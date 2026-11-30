@@ -128,11 +128,9 @@ test.describe("全站零死按钮交互链路、门面视觉工坊、可控自�
 
     // 10. P1-D 390px 窄屏视口零横向溢出校验
     await page.setViewportSize({ width: 390, height: 844 });
-    await mainNav.isHidden();
-    const overflowPx = await page.evaluate(
-      () => document.documentElement.scrollWidth - window.innerWidth,
-    );
-    expect(overflowPx).toBeLessThanOrEqual(2);
+    await expect.poll(() =>
+      page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth),
+    ).toBeLessThanOrEqual(2);
     expect(pageErrors).toEqual([]);
   });
 });

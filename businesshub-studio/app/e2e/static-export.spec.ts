@@ -57,7 +57,11 @@ async function seedAndOpenBuilder(page: Page, state: StudioState) {
 
 function unzip(zipPath: string): { dir: string; list: string[] } {
   const dir = mkdtempSync(join(tmpdir(), "n4-export-"));
-  execFileSync("unzip", ["-o", zipPath, "-d", dir]);
+  if (process.platform === "win32") {
+    execFileSync("tar.exe", ["-xf", zipPath, "-C", dir]);
+  } else {
+    execFileSync("unzip", ["-o", zipPath, "-d", dir]);
+  }
   const list: string[] = [];
   const walk = (rel: string) => {
     for (const entry of readdirSync(join(dir, rel), { withFileTypes: true })) {

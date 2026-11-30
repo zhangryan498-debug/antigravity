@@ -1,0 +1,561 @@
+import { z } from "zod";
+
+// ===== 1. 与前端共享的核心 StudioState 领域契约（保持 schemaVersion=1 100% 向后兼容）=====
+
+export const allowedImageMimeSchema = z.enum([
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+]);
+
+export const mediaRefSchema = z.object({
+  id: z.string().min(1),
+  alt: z.string().trim().min(1).max(160),
+  order: z.number().int().min(0),
+  mime: allowedImageMimeSchema.optional(),
+  bytes: z.number().int().nonnegative().optional(),
+  width: z.number().int().positive().optional(),
+  height: z.number().int().positive().optional(),
+});
+
+export const productStatusSchema = z.enum([
+  "draft",
+  "review",
+  "ready",
+  "archived",
+]);
+export type ProductStatus = z.infer<typeof productStatusSchema>;
+
+export const productSchema = z.object({
+  id: z.string(),
+  name: z.string().trim().min(2).max(120),
+  sku: z
+    .string()
+    .trim()
+    .min(2)
+    .max(64)
+    .regex(/^[A-Za-z0-9_-]+$/)
+    .transform((s) => s.toUpperCase()),
+  category: z.string().trim().min(1).max(80),
+  priceCents: z.number().int().min(1).max(100_000_000),
+  compareAtCents: z.number().int().min(0).max(100_000_000).optional(),
+  stock: z.number().int().min(0).max(10_000_000),
+  description: z.string().max(3000),
+  seoTitle: z.string().max(70),
+  externalUrl: z.string().max(300).optional(),
+  media: z.array(mediaRefSchema).max(5).optional(),
+  status: productStatusSchema,
+  updatedAt: z.string(),
+  palette: z.enum(["sand", "sage", "clay", "stone"]),
+});
+export type Product = z.infer<typeof productSchema>;
+
+export const templateSchema = z.enum([
+  "atelier",
+  "soft",
+  "objects",
+  "monochrome",
+  "botanica",
+]);
+export type TemplateId = z.infer<typeof templateSchema>;
+
+export const faqItemSchema = z.object({
+  q: z.string().trim().min(1).max(120),
+  a: z.string().trim().min(1).max(400),
+});
+
+export const siteSchema = z.object({
+  brand: z.string().trim().min(1).max(40),
+  template: templateSchema,
+  kicker: z.string().max(100),
+  headline: z.string().trim().min(1).max(160),
+  description: z.string().max(600),
+  cta: z.string().trim().min(1).max(60),
+  generated: z.boolean(),
+  productIds: z.array(z.string()),
+  radiusStyle: z.enum(["sharp", "soft", "pill"]).optional(),
+  density: z.enum(["spacious", "balanced", "compact"]).optional(),
+  trustBadges: z.array(z.string().max(40)).max(4).optional(),
+  brandStory: z.string().max(1200).optional(),
+  faqItems: z.array(faqItemSchema).max(6).optional(),
+  shippingPolicy: z.string().max(1200).optional(),
+  externalStoreUrl: z.string().max(300).optional(),
+});
+export type SiteDraft = z.infer<typeof siteSchema>;
+
+export const taskSchema = z.object({
+  id: z.string(),
+  title: z.string().min(1).max(150),
+  source: z.string(),
+  state: z.enum(["todo", "doing", "done"]),
+  priority: z.enum(["high", "normal"]),
+  dedupeKey: z.string().optional(),
+  assignee: z.string().max(40).optional(),
+  dueAt: z.string().optional(),
+  description: z.string().max(1000).optional(),
+  linkedProductId: z.string().optional(),
+  linkedView: z
+    .enum(["overview", "products", "site", "automations", "tasks", "cloud"])
+    .optional(),
+  autoResolvedAt: z.string().optional(),
+});
+
+export const workflowConfigSchema = z.object({
+  lowStockThreshold: z.number().int().min(1).max(10_000).optional(),
+  autoRunOnChange: z.boolean().optional(),
+  intervalMinutes: z.number().int().min(0).max(1440).optional(),
+});
+
+export const workflowSchema = z.object({
+  id: z.enum(["stock", "content", "readiness"]),
+  name: z.string(),
+  description: z.string(),
+  enabled: z.boolean(),
+  config: workflowConfigSchema.optional(),
+});
+
+export const runSchema = z.object({
+  id: z.string(),
+  workflowId: z.string(),
+  title: z.string(),
+  createdAt: z.string(),
+  createdTasks: z.number(),
+  finishedAt: z.string().optional(),
+  status: z.enum(["success", "failed"]).optional(),
+  scannedCount: z.number().int().min(0).optional(),
+  dedupedCount: z.number().int().min(0).optional(),
+  failedCount: z.number().int().min(0).optional(),
+  taskIds: z.array(z.string()).optional(),
+  failedReason: z.string().optional(),
+  triggerSource: z.enum(["manual", "event", "scheduler"]).optional(),
+});
+
+export const releaseSchema = z.object({
+  id: z.string(),
+  version: z.number().int().positive(),
+  createdAt: z.string(),
+  site: siteSchema,
+  products: z.array(productSchema),
+});
+
+export const restoreBackupSchema = z.object({
+  savedAt: z.string(),
+  targetVersion: z.number().int().positive(),
+  site: siteSchema,
+});
+
+export const onboardingSchema = z.object({
+  seenAt: z.string().datetime().optional(),
+  dismissedAt: z.string().datetime().optional(),
+  completedAt: z.string().datetime().optional(),
+});
+
+export const stateSchema = z.object({
+  schemaVersion: z.literal(1),
+  products: z.array(productSchema),
+  site: siteSchema,
+  workflows: z.array(workflowSchema),
+  tasks: z.array(taskSchema),
+  runs: z.array(runSchema),
+  releases: z.array(releaseSchema),
+  restoreBackup: restoreBackupSchema.optional(),
+  onboarding: onboardingSchema.optional(),
+});
+export type StudioState = z.infer<typeof stateSchema>;
+
+export const backupEnvelopeSchema = z.object({
+  format: z.literal("businesshub-backup-v1"),
+  exportedAt: z.string(),
+  state: stateSchema,
+});
+
+// ===== 2. N6 身份认证、租户与 RBAC 权限矩阵（G1 / G2 / G3）=====
+
+export const roleSchema = z.enum([
+  "owner",
+  "admin",
+  "merchandiser",
+  "editor",
+  "operator",
+  "reviewer",
+  "viewer",
+]);
+export type Role = z.infer<typeof roleSchema>;
+
+export type Permission =
+  | "workspace:read"
+  | "workspace:write"
+  | "catalog:write"
+  | "catalog:approve"
+  | "catalog:delete"
+  | "site:write"
+  | "release:publish"
+  | "release:rollback"
+  | "automation:run"
+  | "ai:generate"
+  | "ai:accept"
+  | "channel:sync"
+  | "tenant:manage";
+
+export const ROLE_PERMISSIONS: Record<Role, readonly Permission[]> = {
+  owner: [
+    "workspace:read",
+    "workspace:write",
+    "catalog:write",
+    "catalog:approve",
+    "catalog:delete",
+    "site:write",
+    "release:publish",
+    "release:rollback",
+    "automation:run",
+    "ai:generate",
+    "ai:accept",
+    "channel:sync",
+    "tenant:manage",
+  ],
+  admin: [
+    "workspace:read",
+    "workspace:write",
+    "catalog:write",
+    "catalog:approve",
+    "catalog:delete",
+    "site:write",
+    "release:publish",
+    "release:rollback",
+    "automation:run",
+    "ai:generate",
+    "ai:accept",
+    "channel:sync",
+    "tenant:manage",
+  ],
+  merchandiser: [
+    "workspace:read",
+    "workspace:write",
+    "catalog:write",
+    "catalog:approve",
+    "ai:generate",
+    "ai:accept",
+    "channel:sync",
+  ],
+  editor: [
+    "workspace:read",
+    "workspace:write",
+    "catalog:write",
+    "site:write",
+    "ai:generate",
+    "ai:accept",
+  ],
+  operator: [
+    "workspace:read",
+    "workspace:write",
+    "site:write",
+    "release:publish",
+    "automation:run",
+    "ai:generate",
+    "channel:sync",
+  ],
+  reviewer: ["workspace:read", "catalog:approve", "ai:accept"],
+  viewer: ["workspace:read"],
+};
+
+export function hasPermission(role: Role, perm: Permission): boolean {
+  return ROLE_PERMISSIONS[role]?.includes(perm) ?? false;
+}
+
+// ===== 3. N3 LLM 文案建议与 P0-A 精确可逆状态契约 =====
+
+export const llmProviderIdSchema = z.enum([
+  "auto",
+  "openai",
+  "anthropic",
+  "gemini",
+  "mock",
+]);
+export type LlmProviderId = z.infer<typeof llmProviderIdSchema>;
+
+export const suggestionTargetSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("product"),
+    productId: z.string().min(1),
+    field: z.enum(["description", "seoTitle"]),
+  }),
+  z.object({
+    kind: z.literal("site"),
+    field: z.enum(["kicker", "headline", "description", "cta"]),
+  }),
+]);
+export type SuggestionTarget = z.infer<typeof suggestionTargetSchema>;
+
+export const TARGET_FIELD_MAX_LENGTH: Record<string, number> = {
+  "product.description": 3000,
+  "product.seoTitle": 70,
+  "site.kicker": 100,
+  "site.headline": 160,
+  "site.description": 600,
+  "site.cta": 60,
+};
+
+export const providerOutputSchema = z
+  .object({
+    content: z.string().trim().min(1, "生成内容不能为空"),
+    rationale: z.string().trim().max(300).optional(),
+  })
+  .strict();
+export type ProviderOutput = z.infer<typeof providerOutputSchema>;
+
+export const reviewStatusSchema = z.enum([
+  "pending",
+  "accepted",
+  "rejected",
+  "revoked",
+]);
+export type ReviewStatus = z.infer<typeof reviewStatusSchema>;
+
+export const suggestionSchema = z.object({
+  id: z.string(),
+  tenantId: z.string(),
+  target: suggestionTargetSchema,
+  content: z.string(),
+  rationale: z.string().optional(),
+  generatedBy: z.string(),
+  source: z.literal("llm_suggestion"),
+  promptVersion: z.string(),
+  reviewStatus: reviewStatusSchema,
+  previousValue: z.string().optional(),
+  previousStatus: productStatusSchema.optional(),
+  cost: z.object({
+    inputTokens: z.number().int().nonnegative(),
+    outputTokens: z.number().int().nonnegative(),
+    estimatedUsdMicros: z.number().int().nonnegative(),
+  }),
+  createdBy: z.string(),
+  decidedBy: z.string().optional(),
+  createdAt: z.string(),
+  decidedAt: z.string().optional(),
+});
+export type Suggestion = z.infer<typeof suggestionSchema>;
+
+export const generateSuggestionInputSchema = z.object({
+  provider: llmProviderIdSchema.default("auto"),
+  target: suggestionTargetSchema,
+  tone: z.string().trim().max(80).optional(),
+  language: z.string().trim().max(20).optional(),
+});
+export type GenerateSuggestionInput = z.infer<
+  typeof generateSuggestionInputSchema
+>;
+
+export const batchGenerateInputSchema = z.object({
+  provider: llmProviderIdSchema.default("auto"),
+  fields: z
+    .array(z.enum(["description", "seoTitle"]))
+    .min(1)
+    .max(2)
+    .default(["description", "seoTitle"]),
+  maxProducts: z.number().int().min(1).max(20).default(10),
+  tone: z.string().trim().max(80).optional(),
+  language: z.string().trim().max(20).optional(),
+});
+
+// ===== 4. P1-A Shopify 连接器与 P1-B 后台调度契约 =====
+
+export const shopifyConnectInputSchema = z.object({
+  shopDomain: z
+    .string()
+    .trim()
+    .min(4)
+    .max(120)
+    .regex(
+      /^[a-zA-Z0-9][a-zA-Z0-9.-]*\.[a-zA-Z]{2,}$/,
+      "请输入合法的 Shopify 店铺域名（如 brand-store.myshopify.com）",
+    )
+    .transform((s) => s.toLowerCase()),
+  accessToken: z.string().trim().min(6).max(256).optional(),
+  webhookSecret: z.string().trim().max(256).optional(),
+  sandboxMode: z.boolean().default(false),
+});
+
+export type ShopifyConnectionView = {
+  tenantId: string;
+  shopDomain: string;
+  maskedToken: string;
+  hasWebhookSecret: boolean;
+  sandboxMode: boolean;
+  status: "connected" | "disconnected" | "error";
+  lastSyncedAt?: string;
+  updatedAt: string;
+};
+
+export type ShopifyProductMapping = {
+  id: string;
+  tenantId: string;
+  localProductId: string;
+  sku: string;
+  shopifyProductId: string;
+  shopifyVariantId: string;
+  shopifyInventoryItemId: string;
+  lastSyncedAt: string;
+  remoteUpdatedAt: string;
+  syncStatus: "synced" | "conflict" | "pending_push";
+  conflict?: {
+    detectedAt: string;
+    fields: Array<{
+      field: "name" | "description" | "seoTitle" | "priceCents" | "stock";
+      localValue: string | number;
+      remoteValue: string | number;
+    }>;
+    remoteSnapshot: {
+      title: string;
+      description: string;
+      seoTitle: string;
+      priceCents: number;
+      stock: number;
+      updatedAt: string;
+    };
+  };
+};
+
+export type ShopifyWebhookJob = {
+  id: string;
+  tenantId: string;
+  webhookId: string;
+  topic: string;
+  status: "processed" | "retrying" | "dead_letter";
+  attempts: number;
+  lastError?: string;
+  nextRetryAt?: string;
+  payloadSummary: string;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export const schedulerConfigSchema = z.object({
+  enabled: z.boolean(),
+  intervalMinutes: z.number().int().min(1).max(1440).default(60),
+  lowStockThreshold: z.number().int().min(1).max(10_000).default(10),
+  timezone: z.string().trim().min(1).max(60).default("UTC"),
+  notifyWebhookUrl: z.string().trim().max(300).optional(),
+});
+export type SchedulerConfig = z.infer<typeof schedulerConfigSchema> & {
+  lastRunAt?: string;
+  lastRunSummary?: string;
+};
+
+export function createDefaultStudioSeed(): StudioState {
+  const now = new Date().toISOString();
+  return {
+    schemaVersion: 1,
+    products: [
+      {
+        id: "p-tote",
+        name: "Aster Daily Tote",
+        sku: "AST-TOTE-001",
+        category: "Carry",
+        priceCents: 12800,
+        stock: 24,
+        description:
+          "重磅有机棉帆布日常托特包，内置笔记本隔层与黄铜按扣，兼顾通勤与短途出行。",
+        seoTitle: "Aster Daily Tote | 有机棉通勤托特包",
+        status: "ready",
+        updatedAt: now,
+        palette: "sand",
+      },
+      {
+        id: "p-ceramic",
+        name: "Kuro Pour-Over Set",
+        sku: "KUR-SET-014",
+        category: "Tableware",
+        priceCents: 8600,
+        stock: 8,
+        description: "手工哑光黑釉手冲咖啡滤杯与分享壶套装，适合 1–2 人日常冲煮。",
+        seoTitle: "Kuro 手冲咖啡陶瓷套装 | 独立家居器具",
+        status: "review",
+        updatedAt: now,
+        palette: "stone",
+      },
+      {
+        id: "p-shirt",
+        name: "Noma Linen Shirt",
+        sku: "NOMA-LIN-020",
+        category: "Apparel · New",
+        priceCents: 11200,
+        stock: 32,
+        description: "",
+        seoTitle: "",
+        status: "draft",
+        updatedAt: now,
+        palette: "sage",
+      },
+      {
+        id: "p-candle",
+        name: "Moss Candle No. 3",
+        sku: "MOS-CND-003",
+        category: "Home Fragrance",
+        priceCents: 4200,
+        stock: 6,
+        description: "大豆蜡植物香氛蜡烛，雪松、苔藓与佛手柑木质调，燃烧时长约 45 小时。",
+        seoTitle: "Moss Candle No. 3 | 雪松木质调大豆蜡香氛蜡烛",
+        status: "ready",
+        updatedAt: now,
+        palette: "clay",
+      },
+      {
+        id: "p-lamp",
+        name: "Arc Desk Lamp",
+        sku: "ARC-LMP-007",
+        category: "Lighting",
+        priceCents: 19500,
+        stock: 18,
+        description: "阳极氧化铝桌面阅读灯，支持三档暖白无频闪调光。",
+        seoTitle: "Arc Desk Lamp | 极简桌面调光阅读灯",
+        status: "ready",
+        updatedAt: now,
+        palette: "stone",
+      },
+    ],
+    site: {
+      brand: "Atelier Noma",
+      template: "atelier",
+      kicker: "SEASONAL OBJECTS / SMALL BATCH",
+      headline: "Quiet tools for everyday living.",
+      description:
+        "围绕耐看材质与克制设计打造的小批量生活器物，从工作室直达你的日常空间。",
+      cta: "浏览当季选品",
+      generated: false,
+      productIds: ["p-tote", "p-candle", "p-lamp"],
+    },
+    workflows: [
+      {
+        id: "stock",
+        name: "低库存检查",
+        description: "库存低于 10 件时创建补货任务，相同未完成任务不重复创建。",
+        enabled: true,
+        config: { lowStockThreshold: 10, autoRunOnChange: false },
+      },
+      {
+        id: "content",
+        name: "商品内容缺失检查",
+        description: "扫描缺少商品描述或 SEO 标题的目录项并派发补齐任务。",
+        enabled: true,
+        config: { autoRunOnChange: false },
+      },
+      {
+        id: "readiness",
+        name: "站点发布就绪检查",
+        description: "当站点草稿尚未保存或未关联商品时提醒运营跟进。",
+        enabled: false,
+      },
+    ],
+    tasks: [
+      {
+        id: "t-seed-1",
+        title: "核对夏季新品条码与库存盘点",
+        source: "手动创建",
+        state: "todo",
+        priority: "high",
+      },
+    ],
+    runs: [],
+    releases: [],
+  };
+}

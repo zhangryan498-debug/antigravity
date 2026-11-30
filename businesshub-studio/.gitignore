@@ -1,0 +1,10 @@
+node_modules/
+dist/
+*.tsbuildinfo
+.env
+.env.*
+!.env.example
+app/test-results/
+app/playwright-report/
+.DS_Store
+/server/data/

@@ -1,0 +1,4907 @@
+import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { createPortal } from "react-dom";
+import {
+  productInputSchema,
+  taskInputSchema,
+  taskStateLabels,
+  templates,
+  money,
+  dateLabel,
+  statusLabels,
+  type MediaRef,
+  type Release,
+  type FaqItem,
+  type Product,
+  type ProductInput,
+  type Run,
+  type SiteDraft,
+  type StudioState,
+  type Task,
+  type TaskInput,
+  type TaskTransition,
+  type View,
+  type WorkflowConfig,
+} from "./domain/model";
+import {
+  ImageQuotaError,
+  defaultImageStorage,
+} from "./domain/imageStorage";
+import {
+  MAGIC_HEADER_BYTES,
+  MAX_IMAGES_PER_PRODUCT,
+  applyProductImageLimit,
+  getCoverMedia,
+  normalizeMediaOrder,
+  removeMediaItem,
+  setPrimaryMedia,
+  validateImageFile,
+  validateMediaAltList,
+} from "./domain/productImages";
+import {
+  approvePrecheck,
+  archiveProducts,
+  bulkApprove,
+  deleteProducts,
+  isReferenced,
+  referenceDescription,
+  type ApproveReport,
+  type CatalogActionKind,
+  type CatalogApplyResult,
+  type CatalogItemResult,
+} from "./domain/catalogActions";
+import {
+  checkRestorePreconditions,
+  CRITICAL_CATALOG_UTF16_PRODUCTS,
+  CRITICAL_CATALOG_UTF8_PRODUCTS,
+  diffReleases,
+  diffStateMeta,
+  findStaleDraftProducts,
+  RELEASES_STORAGE_LIMIT,
+  type BlockingProductIssue,
+} from "./domain/releaseHistory";
+import {
+  getLowStockThreshold,
+   normalizeDueAt,
+  RUNS_DISPLAY_LIMIT,
+  RUNS_STORAGE_LIMIT,
+  stockRuleDescription,
+} from "./domain/store";
+import {
+  downloadShopifyCsvFile,
+  exportShopifyCsv,
+  parseShopifyCsv,
+} from "./domain/shopifyCsv";
+import {
+  generateSuggestion,
+  type CloudSession,
+} from "./domain/cloudClient";
+import {
+  CONTRACT_FIELDS,
+  CSV_TEMPLATE,
+  autoMap,
+  buildErrorReport,
+  checkFileLimits,
+  decodeCsv,
+  parseCsv,
+  validateRows,
+  type FieldMapping,
+  type ValidationResult,
+} from "./domain/csvImport";
+import { downloadTextFile } from "./domain/backup";
+import {
+  buildStaticSite,
+  downloadZip,
+  exportFilename,
+  normalizeSiteUrl,
+  packageStaticSite,
+  resolveExportProducts,
+  STOREFRONT_THEME_TOKENS,
+  type StaticSiteResult,
+} from "./domain/staticExport";
+
+/**
+ * N2 本地图片 objectURL 生命周期钩子（#40 规格 §5.4 / R-16）：
+ * 批量读取 IndexedDB blob 创建 blob: URL，卸载或依赖变更时统一 URL.revokeObjectURL。
+ */
+function useMediaObjectUrls(mediaIds: string[], mediaVersion: number) {
+  const key = `${mediaVersion}:${mediaIds.join(",")}`;
+  const [state, setState] = useState<{
+    urls: Map<string, string>;
+    missingIds: Set<string>;
+    loaded: boolean;
+  }>(() => ({ urls: new Map(), missingIds: new Set(), loaded: false }));
+
+  useEffect(() => {
+    let cancelled = false;
+    const created: string[] = [];
+    const unique = [...new Set(mediaIds)].filter(Boolean);
+    if (!unique.length) {
+      setState({ urls: new Map(), missingIds: new Set(), loaded: true });
+      return () => {};
+    }
+    void defaultImageStorage
+      .getMany(unique)
+      .then((records) => {
+        if (cancelled) return;
+        const urls = new Map<string, string>();
+        const missingIds = new Set<string>();
+        for (const id of unique) {
+          const rec = records.get(id);
+          if (rec?.blob) {
+            const url = URL.createObjectURL(rec.blob);
+            created.push(url);
+            urls.set(id, url);
+          } else {
+            missingIds.add(id);
+          }
+        }
+        setState({ urls, missingIds, loaded: true });
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setState({
+            urls: new Map(),
+            missingIds: new Set(unique),
+            loaded: true,
+          });
+        }
+      });
+
+    return () => {
+      cancelled = true;
+      for (const url of created) {
+        URL.revokeObjectURL(url);
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key]);
+
+  return state;
+}
+
+/** 尝试读取图片像素尺寸；解码失败时返回 null，不阻断合法文件。 */
+function readImageDimensions(
+  blob: Blob,
+): Promise<{ width: number; height: number } | null> {
+  if (typeof window === "undefined" || typeof Image === "undefined") {
+    return Promise.resolve(null);
+  }
+  return new Promise((resolve) => {
+    const url = URL.createObjectURL(blob);
+    const img = new Image();
+    img.onload = () => {
+      const width = img.naturalWidth || 0;
+      const height = img.naturalHeight || 0;
+      URL.revokeObjectURL(url);
+      resolve(width > 0 && height > 0 ? { width, height } : null);
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      resolve(null);
+    };
+    img.src = url;
+  });
+}
+
+
+/**
+ * 门面工坊与总览全屏预览共用的可交互独立站画布（ui-ux-pro-max 视觉令牌同源驱动）：
+ * - 支持顶部导航真实点击切换锚点与返回首页
+ * - 支持点击任意商品卡片进入画布内「商品详情页（PDP）」视图，支持多图缩略图切换与外部结算按钮预览
+ * - 支持信任卖点栏、品牌故事、FAQ 折叠问答与退换货政策同源实时渲染
+ */
+export function InteractiveStorefrontCanvas({
+  draft,
+  products,
+  mediaVersion = 0,
+  mobile = false,
+}: {
+  draft: SiteDraft;
+  products: Product[];
+  mediaVersion?: number;
+  mobile?: boolean;
+}) {
+  const [activeProductId, setActiveProductId] = useState<string | null>(null);
+  const [activeImageIdx, setActiveImageIdx] = useState(0);
+  const canvasRef = useRef<HTMLDivElement>(null);
+
+  const allMediaIds = products.flatMap((p) => (p.media ?? []).map((m) => m.id));
+  const { urls: previewMediaUrls } = useMediaObjectUrls(
+    allMediaIds,
+    mediaVersion,
+  );
+
+  const activeProduct = activeProductId
+    ? products.find((p) => p.id === activeProductId) ?? null
+    : null;
+
+  useEffect(() => {
+    if (activeProductId && !products.some((p) => p.id === activeProductId)) {
+      setActiveProductId(null);
+    }
+  }, [activeProductId, products]);
+
+  const tokens =
+    STOREFRONT_THEME_TOKENS[draft.template] ?? STOREFRONT_THEME_TOKENS.atelier;
+  const radiusPx =
+    draft.radiusStyle === "sharp"
+      ? 0
+      : draft.radiusStyle === "pill"
+        ? 20
+        : 8;
+  const heroPad =
+    draft.density === "spacious"
+      ? "44px 38px"
+      : draft.density === "compact"
+        ? "24px 20px"
+        : "34px 30px";
+
+  const badges = (draft.trustBadges ?? []).filter((b) => b.trim().length > 0);
+  const faqItems = (draft.faqItems ?? []).filter(
+    (f) => f.q.trim() && f.a.trim(),
+  );
+  const hasStory = Boolean(draft.brandStory?.trim());
+  const hasPolicy = Boolean(draft.shippingPolicy?.trim());
+  const extStoreCheck = normalizeSiteUrl(draft.externalStoreUrl ?? "");
+  const validExtStoreUrl = extStoreCheck.error ? null : extStoreCheck.url;
+
+  const jumpToSection = (sectionId: string) => {
+    setActiveProductId(null);
+    window.requestAnimationFrame(() => {
+      const root = canvasRef.current;
+      const target = root?.querySelector<HTMLElement>(
+        `[data-preview-section="${sectionId}"]`,
+      );
+      target?.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+  };
+
+  return (
+    <div className={`site-canvas-wrap ${mobile ? "mobile-preview" : ""}`}>
+      <div
+        ref={canvasRef}
+        className="site-canvas"
+        data-testid="interactive-storefront-canvas"
+        style={{
+          background: tokens.bg,
+          color: tokens.ink,
+          borderRadius: Math.max(4, radiusPx),
+        }}
+      >
+        <div
+          className="site-preview-nav"
+          style={{ borderBottom: `1px solid ${tokens.border}` }}
+        >
+          <button
+            type="button"
+            className="site-preview-logo-btn"
+            style={{ color: tokens.ink }}
+            onClick={() => {
+              setActiveProductId(null);
+              setActiveImageIdx(0);
+            }}
+          >
+            {draft.brand || "STUDIO"}.
+          </button>
+          <div className="site-preview-links" role="navigation" aria-label="门面预览导航">
+            <button
+              type="button"
+              className="site-preview-nav-link"
+              onClick={() => jumpToSection("collection")}
+            >
+              COLLECTION
+            </button>
+            <button
+              type="button"
+              className="site-preview-nav-link"
+              onClick={() => jumpToSection("about")}
+            >
+              ABOUT
+            </button>
+            {faqItems.length > 0 && (
+              <button
+                type="button"
+                className="site-preview-nav-link"
+                onClick={() => jumpToSection("faq")}
+              >
+                FAQ
+              </button>
+            )}
+            {hasPolicy && (
+              <button
+                type="button"
+                className="site-preview-nav-link"
+                onClick={() => jumpToSection("policies")}
+              >
+                POLICY
+              </button>
+            )}
+          </div>
+        </div>
+
+        {activeProduct ? (
+          <div className="site-pdp-view" data-testid="storefront-pdp-view">
+            <button
+              type="button"
+              className="site-pdp-back"
+              onClick={() => {
+                setActiveProductId(null);
+                setActiveImageIdx(0);
+              }}
+            >
+              ← 返回商品列表
+            </button>
+            <div className="site-pdp-grid">
+              <div className="site-pdp-gallery">
+                {(() => {
+                  const ordered = normalizeMediaOrder(activeProduct.media ?? []);
+                  const available = ordered
+                    .map((ref) => ({ ref, url: previewMediaUrls.get(ref.id) }))
+                    .filter(
+                      (x): x is { ref: MediaRef; url: string } => Boolean(x.url),
+                    );
+                  const current = available[activeImageIdx] ?? available[0];
+                  if (current) {
+                    return (
+                      <>
+                        <img
+                          className="site-pdp-main-img"
+                          src={current.url}
+                          alt={current.ref.alt}
+                          style={{ borderRadius: radiusPx }}
+                        />
+                        {available.length > 1 && (
+                          <div className="site-pdp-thumbs">
+                            {available.map((item, idx) => (
+                              <button
+                                key={item.ref.id}
+                                type="button"
+                                className={`site-pdp-thumb-btn ${idx === activeImageIdx ? "active" : ""}`}
+                                onClick={() => setActiveImageIdx(idx)}
+                                aria-label={`查看商品图 ${idx + 1}`}
+                              >
+                                <img src={item.url} alt={item.ref.alt} />
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </>
+                    );
+                  }
+                  return (
+                    <div
+                      className={`site-pdp-placeholder palette-${activeProduct.palette}`}
+                      style={{ borderRadius: radiusPx }}
+                      aria-hidden="true"
+                    >
+                      <span>{activeProduct.name[0]}</span>
+                    </div>
+                  );
+                })()}
+              </div>
+              <div className="site-pdp-info">
+                <span className="hero-kicker" style={{ color: tokens.muted }}>
+                  {activeProduct.category} · SKU {activeProduct.sku}
+                </span>
+                <h3 className="site-pdp-title" style={{ color: tokens.ink }}>
+                  {activeProduct.name}
+                </h3>
+                <div className="site-pdp-price" style={{ color: tokens.ink }}>
+                  <strong>{money(activeProduct.priceCents)}</strong>
+                  {activeProduct.compareAtCents &&
+                    activeProduct.compareAtCents > activeProduct.priceCents && (
+                      <s style={{ color: tokens.muted, marginLeft: 8, fontSize: 14 }}>
+                        {money(activeProduct.compareAtCents)}
+                      </s>
+                    )}
+                </div>
+                <span className="site-pdp-stock" style={{ color: tokens.muted }}>
+                  现货库存：{activeProduct.stock} 件
+                </span>
+                <p className="site-pdp-desc" style={{ color: tokens.ink }}>
+                  {activeProduct.description || "暂无商品详情描述。"}
+                </p>
+                {(() => {
+                  const prodExt = normalizeSiteUrl(activeProduct.externalUrl ?? "");
+                  const checkoutUrl =
+                    (!prodExt.error && prodExt.url) || validExtStoreUrl;
+                  return checkoutUrl ? (
+                    <a
+                      href={checkoutUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="site-pdp-buy-btn"
+                      style={{
+                        background: tokens.ink,
+                        color: "#fff",
+                        borderRadius: radiusPx,
+                      }}
+                    >
+                      前往外部店铺购买 · {money(activeProduct.priceCents)} ↗
+                    </a>
+                  ) : (
+                    <div
+                      className="site-pdp-static-note"
+                      style={{
+                        borderColor: tokens.border,
+                        background: tokens.surface,
+                        borderRadius: radiusPx,
+                      }}
+                    >
+                      静态展示门面预览 · 可在右侧检查器或商品编辑中绑定外部结算链接（如 Shopify 产品页）
+                    </div>
+                  );
+                })()}
+                {hasPolicy && (
+                  <div
+                    className="site-pdp-policy"
+                    style={{
+                      borderColor: tokens.border,
+                      background: tokens.surface,
+                      borderRadius: radiusPx,
+                    }}
+                  >
+                    <strong>配送与退换说明：</strong>
+                    <span>{draft.shippingPolicy}</span>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        ) : (
+          <>
+            <div
+              className="site-hero"
+              style={{
+                background: tokens.heroBg,
+                borderRadius: radiusPx,
+                padding: heroPad,
+                border: `1px solid ${tokens.border}`,
+              }}
+            >
+              <div className="hero-copy">
+                <span className="hero-kicker" style={{ color: tokens.muted }}>
+                  {draft.kicker}
+                </span>
+                <h2 style={{ whiteSpace: "pre-line", color: tokens.ink }}>
+                  {draft.headline}
+                </h2>
+                <p style={{ color: tokens.muted }}>{draft.description}</p>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 12, marginTop: 14 }}>
+                  <button
+                    type="button"
+                    style={{ color: tokens.ink, borderColor: tokens.ink }}
+                    onClick={() => jumpToSection("collection")}
+                  >
+                    {draft.cta} ↗
+                  </button>
+                  {validExtStoreUrl && (
+                    <a
+                      href={validExtStoreUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="site-hero-ext-btn"
+                      style={{
+                        background: tokens.ink,
+                        color: "#fff",
+                        borderRadius: radiusPx,
+                      }}
+                    >
+                      前往线上店铺 ↗
+                    </a>
+                  )}
+                </div>
+              </div>
+              <div
+                className="hero-art"
+                style={{
+                  background: tokens.heroArtGradient,
+                  borderRadius: radiusPx,
+                }}
+              >
+                <div className="hero-orb orb-one" />
+                <div className="hero-orb orb-two" />
+                <div
+                  className="hero-arch"
+                  style={{ background: tokens.archGradient }}
+                >
+                  <span>{draft.brand[0] || "N"}</span>
+                </div>
+                <div className="hero-art-caption">
+                  THE EVERYDAY EDIT
+                  <br />
+                  COLLECTION / 01
+                </div>
+              </div>
+            </div>
+
+            {badges.length > 0 && (
+              <div
+                className="site-trust-strip"
+                style={{
+                  background: tokens.surface,
+                  borderColor: tokens.border,
+                  borderRadius: radiusPx,
+                }}
+              >
+                {badges.map((badge, idx) => (
+                  <span
+                    key={`${badge}-${idx}`}
+                    className="site-trust-pill"
+                    style={{
+                      background: tokens.bg,
+                      borderColor: tokens.border,
+                      color: tokens.ink,
+                    }}
+                  >
+                    ✦ {badge}
+                  </span>
+                ))}
+              </div>
+            )}
+
+            <div
+              id="collection"
+              data-preview-section="collection"
+              className="site-products-heading"
+              style={{ color: tokens.ink }}
+            >
+              <span>Selected objects（点击卡片可体验商品详情页）</span>
+              <span style={{ color: tokens.muted }}>{products.length} 件</span>
+            </div>
+            <div className="site-product-grid">
+              {products.map((p) => {
+                const cover = getCoverMedia(p.media);
+                const coverUrl = cover
+                  ? previewMediaUrls.get(cover.id)
+                  : undefined;
+                return (
+                  <div
+                    className="site-product-card site-product-card-interactive"
+                    key={p.id}
+                    role="button"
+                    tabIndex={0}
+                    aria-label={`查看商品详情：${p.name}`}
+                    style={{
+                      background: tokens.surface,
+                      borderColor: tokens.border,
+                      borderRadius: radiusPx,
+                    }}
+                    onClick={() => {
+                      setActiveProductId(p.id);
+                      setActiveImageIdx(0);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        setActiveProductId(p.id);
+                        setActiveImageIdx(0);
+                      }
+                    }}
+                  >
+                    {cover && coverUrl ? (
+                      <img
+                        className="mini-product mini-product-img"
+                        src={coverUrl}
+                        alt={cover.alt}
+                        style={{ borderRadius: Math.max(2, radiusPx - 2) }}
+                      />
+                    ) : (
+                      <>
+                        <div
+                          className={`mini-product palette-${p.palette}`}
+                          style={{ borderRadius: Math.max(2, radiusPx - 2) }}
+                          aria-hidden="true"
+                        >
+                          <span>{p.name[0]}</span>
+                        </div>
+                        <span className="mini-product-pending">图片待补充</span>
+                      </>
+                    )}
+                    <span style={{ color: tokens.ink, fontWeight: 600 }}>
+                      {p.name}
+                    </span>
+                    <strong style={{ color: tokens.ink }}>
+                      {money(p.priceCents)}
+                      {p.compareAtCents && p.compareAtCents > p.priceCents && (
+                        <s
+                          style={{
+                            color: tokens.muted,
+                            fontWeight: 400,
+                            fontSize: 12,
+                            marginLeft: 6,
+                          }}
+                        >
+                          {money(p.compareAtCents)}
+                        </s>
+                      )}
+                    </strong>
+                  </div>
+                );
+              })}
+              {!products.length && (
+                <p className="site-product-empty">
+                  还没有选择商品。在左侧勾选已审核商品后，这里会实时显示。
+                </p>
+              )}
+            </div>
+
+            <div
+              data-preview-section="about"
+              className="site-editorial-block"
+              style={{
+                background: tokens.surface,
+                borderColor: tokens.border,
+                borderRadius: radiusPx,
+              }}
+            >
+              <span className="hero-kicker" style={{ color: tokens.accent }}>
+                BRAND STORY
+              </span>
+              <h3 style={{ color: tokens.ink }}>About {draft.brand}</h3>
+              <p style={{ color: tokens.muted, whiteSpace: "pre-line" }}>
+                {hasStory
+                  ? draft.brandStory
+                  : draft.description || `${draft.brand} — 围绕真实材质与耐看设计打造的生活选品。`}
+              </p>
+            </div>
+
+            {faqItems.length > 0 && (
+              <div
+                data-preview-section="faq"
+                className="site-editorial-block"
+                style={{
+                  background: tokens.surface,
+                  borderColor: tokens.border,
+                  borderRadius: radiusPx,
+                }}
+              >
+                <span className="hero-kicker" style={{ color: tokens.accent }}>
+                  FAQ
+                </span>
+                <h3 style={{ color: tokens.ink }}>常见问答</h3>
+                <div className="site-faq-list">
+                  {faqItems.map((item, idx) => (
+                    <details
+                      key={`${item.q}-${idx}`}
+                      className="site-faq-item"
+                      style={{
+                        background: tokens.bg,
+                        borderColor: tokens.border,
+                        borderRadius: Math.max(4, radiusPx - 2),
+                      }}
+                    >
+                      <summary style={{ color: tokens.ink }}>{item.q}</summary>
+                      <p style={{ color: tokens.muted }}>{item.a}</p>
+                    </details>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {hasPolicy && (
+              <div
+                data-preview-section="policies"
+                className="site-editorial-block"
+                style={{
+                  background: tokens.surface,
+                  borderColor: tokens.border,
+                  borderRadius: radiusPx,
+                }}
+              >
+                <span className="hero-kicker" style={{ color: tokens.accent }}>
+                  SHIPPING &amp; RETURNS
+                </span>
+                <h3 style={{ color: tokens.ink }}>配送与退换货政策</h3>
+                <p style={{ color: tokens.muted, whiteSpace: "pre-line" }}>
+                  {draft.shippingPolicy}
+                </p>
+              </div>
+            )}
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export function Catalog({
+  state,
+  preset,
+  mediaVersion = 0,
+  cloudSession,
+  onMediaChanged,
+  onAdd,
+  onEdit,
+  onApprove,
+  onImportBatch,
+  onApply,
+  onToast,
+}: {
+  state: StudioState;
+  preset?: { status?: string; query?: string; tick: number } | null;
+  mediaVersion?: number;
+  cloudSession?: CloudSession | null;
+  onMediaChanged?: () => void;
+  onAdd: (p: ProductInput) => void;
+  onEdit: (id: string, p: ProductInput) => void;
+  onApprove: (id: string) => void;
+  onImportBatch: (
+    inputs: ProductInput[],
+  ) => { error: string | null; written: number };
+  onApply: (kind: CatalogActionKind, ids: string[]) => CatalogApplyResult;
+  onToast?: (msg: string) => void;
+}) {
+  const [query, setQuery] = useState(() => preset?.query ?? "");
+  const [status, setStatus] = useState(() => preset?.status ?? "all");
+  useEffect(() => {
+    if (!preset) return;
+    if (preset.status !== undefined) setStatus(preset.status);
+    if (preset.query !== undefined) setQuery(preset.query);
+  }, [preset]);
+  const [editing, setEditing] = useState<string | null>(null);
+  const [focusUploadOnOpen, setFocusUploadOnOpen] = useState(false);
+  const [error, setError] = useState("");
+  const [highlightCount, setHighlightCount] = useState(0);
+
+  // O7（#26 规格 §3/§4/§5）：选择集、确认层、批量报告、错误条与结果反馈。
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [confirm, setConfirm] = useState<{
+    kind: CatalogActionKind;
+    ids: string[];
+  } | null>(null);
+  const [approveReport, setApproveReport] = useState<ApproveReport | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [actionNotice, setActionNotice] = useState("");
+  const [retryIds, setRetryIds] = useState<string[]>([]);
+  const [retryKind, setRetryKind] = useState<CatalogActionKind | null>(null);
+
+  // N2 商品图片表单草稿状态（打开弹层时初始化，取消/关闭时丢弃）
+  const [mediaDraft, setMediaDraft] = useState<MediaRef[]>([]);
+  const [mediaUndo, setMediaUndo] = useState<MediaRef[] | null>(null);
+  const [uploadProgress, setUploadProgress] = useState<{
+    current: number;
+    total: number;
+  } | null>(null);
+  const [uploadNotice, setUploadNotice] = useState("");
+  const [uploadErrors, setUploadErrors] = useState<
+    Array<{ fileName: string; message: string }>
+  >([]);
+  const [quotaError, setQuotaError] = useState<{
+    message: string;
+    files: File[];
+  } | null>(null);
+  const [altError, setAltError] = useState<{
+    id: string;
+    message: string;
+  } | null>(null);
+  const [liveStatus, setLiveStatus] = useState("");
+  const [localMediaTick, setLocalMediaTick] = useState(0);
+  const [inlineAiBusy, setInlineAiBusy] = useState<"" | "description" | "seoTitle">("");
+  const [inlineAiPreview, setInlineAiPreview] = useState<{
+    field: "description" | "seoTitle";
+    content: string;
+    sourceLabel: string;
+  } | null>(null);
+  const editFormRef = useRef<HTMLFormElement>(null);
+
+  const imageInputRef = useRef<HTMLInputElement>(null);
+  const uploadTriggerRef = useRef<HTMLLabelElement>(null);
+  const imageSectionRef = useRef<HTMLDivElement>(null);
+  const altInputRefs = useRef<Map<string, HTMLInputElement>>(new Map());
+  const cancelUploadRef = useRef(false);
+
+  const newIds = new Set(
+    state.products.slice(0, highlightCount).map((p) => p.id),
+  );
+  // O7（D3/R15）：归档商品默认列表隐藏，本期不提供查看/恢复入口；「全部」仅活跃商品。
+  const list = state.products.filter(
+    (p) =>
+      p.status !== "archived" &&
+      (status === "all" || p.status === status) &&
+      `${p.name} ${p.sku}`.toLowerCase().includes(query.toLowerCase()),
+  );
+  const product = state.products.find((p) => p.id === editing);
+
+  // O7（R5/D4）：全选仅当前筛选可见行；切换筛选清空选择并提示。
+  const visibleIds = list.map((p) => p.id);
+  const selectedVisible = visibleIds.filter((id) => selected.has(id));
+  const allSelected = list.length > 0 && selectedVisible.length === list.length;
+  const someSelected = selectedVisible.length > 0 && !allSelected;
+  const selectAllRef = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (selectAllRef.current)
+      selectAllRef.current.indeterminate = someSelected;
+  }, [someSelected]);
+  useEffect(() => {
+    setSelected(new Set());
+    setApproveReport(null);
+    setActionNotice("");
+    setActionError(null);
+    setRetryIds([]);
+    setRetryKind(null);
+  }, [status, query]);
+
+  const toggleSelect = (id: string) => {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+  const toggleSelectAll = () => {
+    setSelected((prev) => {
+      if (visibleIds.every((id) => prev.has(id))) {
+        const next = new Set(prev);
+        visibleIds.forEach((id) => next.delete(id));
+        return next;
+      }
+      const next = new Set(prev);
+      visibleIds.forEach((id) => next.add(id));
+      return next;
+    });
+  };
+  const openConfirm = (kind: CatalogActionKind, ids: string[]) => {
+    setActionError(null);
+    setConfirm({ kind, ids });
+  };
+  // 执行一次落盘并展示回执（确认层确认后调用）。
+  const runApply = (kind: CatalogActionKind, ids: string[]) => {
+    const result = onApply(kind, ids);
+    setConfirm(null);
+    if (!result.ok) {
+      setActionError(result.error ?? "操作失败，请重试");
+      setRetryIds(ids);
+      setRetryKind(kind);
+      setApproveReport(null);
+      setActionNotice("");
+      return;
+    }
+    setActionError(null);
+    setRetryIds([]);
+    setRetryKind(null);
+    setSelected(new Set());
+    if (kind === "approve") {
+      setApproveReport(result.approve ?? null);
+      const r = result.approve;
+      setActionNotice(
+        r
+          ? `批量审核完成：成功 ${r.success.length} · 跳过 ${r.skipped.length} · 失败 ${r.failed.length}`
+          : "",
+      );
+    } else if (kind === "archive") {
+      setApproveReport(null);
+      const n = result.archived?.length ?? 0;
+      const draftNote =
+        result.removedFromDraft && result.removedFromDraft.length > 0
+          ? " 站点草稿已更新，需重新生成。"
+          : "";
+      setActionNotice(`已归档 ${n} 件商品，退出活跃目录，历史版本不受影响。${draftNote}`);
+    } else {
+      setApproveReport(null);
+      const n = result.deleted?.length ?? 0;
+      const blockedNote =
+        result.blocked && result.blocked.length > 0
+          ? ` ${result.blocked.length} 件被引用，禁止物理删除（可改归档）。`
+          : "";
+      setActionNotice(`已删除 ${n} 件商品。${blockedNote}`);
+    }
+  };
+
+  const coverIds = list
+    .map((p) => getCoverMedia(p.media)?.id ?? "")
+    .filter(Boolean);
+  const draftMediaIds = mediaDraft.map((m) => m.id);
+  const allVisibleMediaIds = [...new Set([...coverIds, ...draftMediaIds])];
+  const { urls: mediaUrls, missingIds, loaded: mediaLoaded } =
+    useMediaObjectUrls(allVisibleMediaIds, mediaVersion + localMediaTick);
+
+  const openEditor = (targetId: string, focusUpload = false) => {
+    const existing = state.products.find((p) => p.id === targetId);
+    setError("");
+    setMediaDraft(normalizeMediaOrder(existing?.media ?? []));
+    setMediaUndo(null);
+    setUploadProgress(null);
+    setUploadNotice("");
+    setUploadErrors([]);
+    setQuotaError(null);
+    setAltError(null);
+    setLiveStatus("");
+    cancelUploadRef.current = false;
+    setInlineAiPreview(null);
+    setFocusUploadOnOpen(focusUpload);
+    setEditing(targetId);
+  };
+
+  const closeEditor = () => {
+    cancelUploadRef.current = true;
+    setEditing(null);
+    setFocusUploadOnOpen(false);
+    setUploadProgress(null);
+  };
+
+  useEffect(() => {
+    if (!editing || !focusUploadOnOpen) return;
+    imageSectionRef.current?.scrollIntoView({ block: "nearest" });
+    uploadTriggerRef.current?.focus();
+    setFocusUploadOnOpen(false);
+  }, [editing, focusUploadOnOpen]);
+
+  const processSelectedFiles = async (incomingFiles: File[]) => {
+    if (!incomingFiles.length) return;
+    setUploadErrors([]);
+    setQuotaError(null);
+    setUploadNotice("");
+    cancelUploadRef.current = false;
+
+    const { accepted, warning } = applyProductImageLimit(
+      mediaDraft.length,
+      incomingFiles,
+      MAX_IMAGES_PER_PRODUCT,
+    );
+    const errors: Array<{ fileName: string; message: string }> = [];
+    if (warning) {
+      errors.push({ fileName: "数量上限", message: warning });
+    }
+    if (!accepted.length) {
+      setUploadErrors(errors);
+      return;
+    }
+
+    let completed = 0;
+    let nextOrder = mediaDraft.length;
+
+    for (let i = 0; i < accepted.length; i += 1) {
+      if (cancelUploadRef.current) {
+        setUploadNotice(`已取消，保留已完成的 ${completed} 张`);
+        break;
+      }
+      const file = accepted[i];
+      setUploadProgress({ current: i + 1, total: accepted.length });
+      // 让浏览器渲染进度与取消按钮，确保用户可中途取消（R-10 / AC-N2-9）
+      await new Promise((resolve) => window.setTimeout(resolve, 25));
+      if (cancelUploadRef.current) {
+        setUploadNotice(`已取消，保留已完成的 ${completed} 张`);
+        break;
+      }
+
+      let headerBytes: Uint8Array;
+      try {
+        const buf = await file.slice(0, MAGIC_HEADER_BYTES).arrayBuffer();
+        headerBytes = new Uint8Array(buf);
+      } catch {
+        errors.push({
+          fileName: file.name,
+          message: "这个文件读不出来，可能已损坏。换一个文件试试。",
+        });
+        continue;
+      }
+
+      const validation = validateImageFile(file, headerBytes);
+      if (!validation.ok) {
+        errors.push({ fileName: file.name, message: validation.message });
+        continue;
+      }
+
+      const dims = await readImageDimensions(file);
+      if (cancelUploadRef.current) {
+        setUploadNotice(`已取消，保留已完成的 ${completed} 张`);
+        break;
+      }
+
+      const id =
+        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+          ? crypto.randomUUID()
+          : `img-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+
+      // 关键实现顺序（§4.2）：先写 IndexedDB blob，成功后才向表单状态追加引用
+      try {
+        await defaultImageStorage.put({
+          id,
+          blob: file,
+          mime: validation.mime,
+          bytes: file.size,
+          width: dims?.width ?? 0,
+          height: dims?.height ?? 0,
+          createdAt: Date.now(),
+        });
+      } catch (err) {
+        if (err instanceof ImageQuotaError) {
+          setQuotaError({
+            message: err.message,
+            files: accepted.slice(i),
+          });
+          break;
+        }
+        errors.push({
+          fileName: file.name,
+          message: "保存图片到本地存储失败，请重试。",
+        });
+        continue;
+      }
+
+      const newRef: MediaRef = {
+        id,
+        alt: "",
+        order: nextOrder,
+        mime: validation.mime,
+        bytes: file.size,
+        ...(dims ? { width: dims.width, height: dims.height } : {}),
+      };
+      nextOrder += 1;
+      completed += 1;
+      setMediaDraft((prev) => normalizeMediaOrder([...prev, newRef]));
+      setLocalMediaTick((t) => t + 1);
+      onMediaChanged?.();
+    }
+
+    setUploadProgress(null);
+    if (errors.length > 0) {
+      setUploadErrors(errors);
+    }
+  };
+
+  const handleRemoveMedia = (id: string) => {
+    setMediaUndo(mediaDraft);
+    setMediaDraft((prev) => removeMediaItem(prev, id));
+    if (altError?.id === id) setAltError(null);
+    setLiveStatus("已移除 1 张图片");
+  };
+
+  const handleUndoRemove = () => {
+    if (!mediaUndo) return;
+    setMediaDraft(mediaUndo);
+    setMediaUndo(null);
+    setLiveStatus("已恢复移除的图片");
+  };
+
+  return (
+    <>
+      <div className="page-header">
+        <div>
+          <div className="eyebrow">CATALOG / SINGLE SOURCE OF TRUTH</div>
+          <h1>商品</h1>
+          <p>维护商品事实，审核内容，再准备发布。</p>
+        </div>
+        <div className="page-header-actions">
+          <button
+            type="button"
+            className="button button-secondary"
+            onClick={() => {
+              const { csv, exportedCount } = exportShopifyCsv(state);
+              downloadShopifyCsvFile("businesshub-shopify-catalog.csv", csv);
+              onToast?.(`已导出 ${exportedCount} 件活跃商品为 Shopify 官方标准 CSV`);
+            }}
+          >
+            导出 Shopify CSV
+          </button>
+          <button
+            className="button button-primary"
+            onClick={() => openEditor("new", false)}
+          >
+            ＋ 新增商品
+          </button>
+        </div>
+      </div>
+      <ImportPanel
+        state={state}
+        onImportBatch={onImportBatch}
+        onImported={(written) => setHighlightCount(written)}
+        onToast={onToast}
+      />
+      <section className="card product-card">
+        <div className="product-toolbar">
+          <div className="toolbar-tabs">
+            {[
+              ["all", "全部"],
+              ["draft", "草稿"],
+              ["review", "待审核"],
+              ["ready", "已审核"],
+            ].map(([id, label]) => (
+              <button
+                key={id}
+                className={status === id ? "active" : ""}
+                onClick={() => setStatus(id)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          <input
+            aria-label="搜索商品"
+            placeholder="搜索商品 / SKU"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+          />
+        </div>
+        {list.length > 0 && (
+          <div className="catalog-bulk-bar" data-testid="catalog-bulk-bar">
+            <span className="bulk-count" role="status" aria-live="polite">
+              已选 {selectedVisible.length} 件
+            </span>
+            <button
+              type="button"
+              className="button button-secondary bulk-btn"
+              disabled={selectedVisible.length === 0}
+              title={selectedVisible.length === 0 ? "请先选择商品" : undefined}
+              onClick={() => openConfirm("approve", selectedVisible)}
+            >
+              批量审核
+            </button>
+            <button
+              type="button"
+              className="button button-secondary bulk-btn"
+              disabled={selectedVisible.length === 0}
+              title={selectedVisible.length === 0 ? "请先选择商品" : undefined}
+              onClick={() => openConfirm("archive", selectedVisible)}
+            >
+              批量归档
+            </button>
+            <button
+              type="button"
+              className="button button-danger bulk-btn"
+              disabled={selectedVisible.length === 0}
+              title={selectedVisible.length === 0 ? "请先选择商品" : undefined}
+              onClick={() => openConfirm("delete", selectedVisible)}
+            >
+              批量删除
+            </button>
+            {selectedVisible.length === 0 && (
+              <span className="bulk-hint">请先选择商品</span>
+            )}
+          </div>
+        )}
+        {actionError && (
+          <div
+            className="catalog-error-bar"
+            role="alert"
+            data-testid="catalog-error-bar"
+          >
+            <span>{actionError}</span>
+            {retryKind && (
+              <button
+                type="button"
+                className="button button-secondary"
+                onClick={() => runApply(retryKind, retryIds)}
+              >
+                重试
+              </button>
+            )}
+          </div>
+        )}
+        {actionNotice && !actionError && (
+          <div
+            className="catalog-notice"
+            role="status"
+            aria-live="polite"
+            data-testid="catalog-notice"
+          >
+            {actionNotice}
+          </div>
+        )}
+        {approveReport && (
+          <div
+            className="catalog-report"
+            role="status"
+            aria-live="polite"
+            data-testid="catalog-report"
+          >
+            <strong>
+              批量审核结果：成功 {approveReport.success.length} · 跳过{" "}
+              {approveReport.skipped.length} · 失败 {approveReport.failed.length}
+            </strong>
+            {approveReport.skipped.length > 0 && (
+              <ul className="report-list">
+                {approveReport.skipped.map((item) => (
+                  <li key={`skip-${item.id}`}>
+                    跳过 {item.name}（{item.sku}）：{item.reason}
+                  </li>
+                ))}
+              </ul>
+            )}
+            {approveReport.failed.length > 0 && (
+              <>
+                <ul className="report-list report-failed">
+                  {approveReport.failed.map((item) => (
+                    <li key={`fail-${item.id}`}>
+                      失败 {item.name}：{item.reason}
+                    </li>
+                  ))}
+                </ul>
+                <button
+                  type="button"
+                  className="button button-secondary"
+                  onClick={() =>
+                    runApply(
+                      "approve",
+                      approveReport.failed.map((f) => f.id),
+                    )
+                  }
+                >
+                  只重试失败项
+                </button>
+              </>
+            )}
+          </div>
+        )}
+        <div className="table-wrap">
+          <table className="product-table">
+            <thead>
+              <tr>
+                <th scope="col" className="col-select">
+                  <input
+                    ref={selectAllRef}
+                    type="checkbox"
+                    className="row-select"
+                    aria-label={`全选本页，已选 ${selectedVisible.length} 件`}
+                    checked={allSelected}
+                    onChange={toggleSelectAll}
+                  />
+                </th>
+                <th scope="col">商品</th>
+                <th scope="col">SKU</th>
+                <th scope="col">价格 USD</th>
+                <th scope="col">库存</th>
+                <th scope="col">状态</th>
+                <th scope="col">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              {list.map((p) => {
+                const cover = getCoverMedia(p.media);
+                const coverUrl = cover ? mediaUrls.get(cover.id) : undefined;
+                const isMissing = Boolean(
+                  cover && mediaLoaded && missingIds.has(cover.id),
+                );
+                const precheck = approvePrecheck(p);
+                const referenced = isReferenced(state, p.id);
+                return (
+                  <tr
+                    key={p.id}
+                    className={newIds.has(p.id) ? "row-new" : undefined}
+                  >
+                    <td className="col-select">
+                      <input
+                        type="checkbox"
+                        className="row-select"
+                        aria-label={`选择 ${p.name}`}
+                        checked={selected.has(p.id)}
+                        onChange={() => toggleSelect(p.id)}
+                      />
+                    </td>
+                    <td>
+                      <div className="product-name-cell">
+                        {cover && coverUrl ? (
+                          <img
+                            className="product-thumb product-thumb-img"
+                            src={coverUrl}
+                            alt={cover.alt}
+                          />
+                        ) : (
+                          <div className="product-thumb-wrap">
+                            <div
+                              className={`product-thumb palette-${p.palette}`}
+                              aria-hidden="true"
+                            >
+                              {p.name[0]}
+                            </div>
+                          </div>
+                        )}
+                        <div>
+                          <strong>{p.name}</strong>
+                          <span>{p.category}</span>
+                          {!cover && (
+                            <div>
+                              <button
+                                type="button"
+                                className="thumb-action-link"
+                                aria-label={`给 ${p.name} 补图`}
+                                onClick={() => openEditor(p.id, true)}
+                              >
+                                补图
+                              </button>
+                            </div>
+                          )}
+                          {isMissing && (
+                            <div className="thumb-missing-badge" role="status">
+                              <span>图片文件缺失</span>
+                              <button
+                                type="button"
+                                className="thumb-action-link"
+                                aria-label={`重新上传 ${p.name} 的图片`}
+                                onClick={() => openEditor(p.id, true)}
+                              >
+                                重新上传
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    </td>
+                    <td>{p.sku}</td>
+                    <td>{money(p.priceCents)}</td>
+                    <td>{p.stock}</td>
+                    <td>
+                      <span
+                        className={`status-chip ${p.status === "ready" ? "status-success" : p.status === "review" ? "status-warning" : "status-neutral"}`}
+                      >
+                        {statusLabels[p.status]}
+                      </span>
+                    </td>
+                    <td>
+                      <div className="row-actions">
+                        <button
+                          className="text-button"
+                          aria-label={`编辑 ${p.name}`}
+                          onClick={() => openEditor(p.id, false)}
+                        >
+                          编辑
+                        </button>
+                        {p.status !== "ready" &&
+                          (precheck.ok ? (
+                            <button
+                              className="text-button"
+                              aria-label={`审核通过 ${p.name}`}
+                              onClick={() => {
+                                if (
+                                  window.confirm(
+                                    `确认已核实 ${p.name} 的商品事实、描述与 SEO 信息？这不会发布到公网。`,
+                                  )
+                                )
+                                  onApprove(p.id);
+                              }}
+                            >
+                              审核通过
+                            </button>
+                          ) : (
+                            <span className="approve-blocked">
+                              <button
+                                className="text-button"
+                                aria-label={`审核通过 ${p.name}（${precheck.reason}）`}
+                                disabled
+                                title={precheck.reason}
+                              >
+                                审核通过
+                              </button>
+                              <span className="field-hint" role="note">
+                                {precheck.reason}
+                              </span>
+                              <button
+                                className="thumb-action-link"
+                                aria-label={`去补齐 ${p.name} 的内容`}
+                                onClick={() => openEditor(p.id, false)}
+                              >
+                                去补齐
+                              </button>
+                            </span>
+                          ))}
+                        <button
+                          className="text-button"
+                          aria-label={`归档 ${p.name}`}
+                          onClick={() => openConfirm("archive", [p.id])}
+                        >
+                          归档
+                        </button>
+                        <button
+                          className="text-button text-danger"
+                          aria-label={`删除 ${p.name}`}
+                          onClick={() => openConfirm("delete", [p.id])}
+                        >
+                          删除
+                        </button>
+                        {referenced && (
+                          <span className="ref-badge" role="note" title={referenceDescription(state, p.id)}>
+                            被引用
+                          </span>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+          {!list.length &&
+            (state.products.every((p) => p.status === "archived") ? (
+              <div
+                className="empty-state"
+                role="status"
+                data-testid="catalog-empty"
+              >
+                <p>还没有商品。先添加一件商品，才能生成站点。</p>
+                <button
+                  type="button"
+                  className="button button-primary"
+                  onClick={() => openEditor("new", false)}
+                >
+                  ＋ 新增商品
+                </button>
+              </div>
+            ) : (
+              <div
+                className="empty-state"
+                role="status"
+                data-testid="catalog-no-match"
+              >
+                <p>
+                  没有匹配商品。当前筛选：
+                  {status === "all"
+                    ? "全部"
+                    : (statusLabels[status as keyof typeof statusLabels] ??
+                      status)}
+                  {query ? ` / 关键字「${query}」` : ""}。
+                </p>
+                <button
+                  type="button"
+                  className="button button-primary"
+                  onClick={() => {
+                    setStatus("all");
+                    setQuery("");
+                  }}
+                >
+                  清除筛选
+                </button>
+              </div>
+            ))}
+        </div>
+        <div className="table-footer">
+          显示 {list.length} /{" "}
+          {state.products.filter((p) => p.status !== "archived").length} 件活跃商品
+        </div>
+      </section>
+      {confirm && (
+        <CatalogConfirmDialog
+          state={state}
+          kind={confirm.kind}
+          ids={confirm.ids}
+          onCancel={() => setConfirm(null)}
+          onConfirm={() => runApply(confirm.kind, confirm.ids)}
+        />
+      )}
+      {editing && (
+        <div className="form-modal">
+          <form
+            ref={editFormRef}
+            role="dialog"
+            aria-modal="true"
+            aria-label="商品编辑"
+            className="card"
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                e.preventDefault();
+                closeEditor();
+              }
+            }}
+            onSubmit={(e) => {
+              e.preventDefault();
+              const altCheck = validateMediaAltList(mediaDraft);
+              if (!altCheck.ok) {
+                setAltError({ id: altCheck.id, message: altCheck.message });
+                altInputRefs.current.get(altCheck.id)?.focus();
+                return;
+              }
+              setAltError(null);
+              const f = new FormData(e.currentTarget);
+              const rawCompare = String(f.get("compareAtPrice") ?? "").trim();
+              const compareAtCents =
+                rawCompare && Number(rawCompare) > 0
+                  ? Math.round(Number(rawCompare) * 100)
+                  : undefined;
+              const rawExtUrl = String(f.get("externalUrl") ?? "").trim();
+              const result = productInputSchema.safeParse({
+                name: f.get("name"),
+                sku: f.get("sku"),
+                category: f.get("category"),
+                priceCents: Math.round(Number(f.get("price")) * 100),
+                ...(compareAtCents ? { compareAtCents } : {}),
+                stock: Number(f.get("stock")),
+                description: f.get("description"),
+                seoTitle: f.get("seoTitle"),
+                ...(rawExtUrl ? { externalUrl: rawExtUrl } : {}),
+                media: normalizeMediaOrder(mediaDraft),
+              });
+              if (!result.success) {
+                setError(result.error.issues[0].message);
+                return;
+              }
+              if (
+                state.products.some(
+                  (p) => p.id !== editing && p.sku === result.data.sku,
+                )
+              ) {
+                setError("SKU 已存在");
+                return;
+              }
+              if (editing === "new") onAdd(result.data);
+              else onEdit(editing, result.data);
+              onMediaChanged?.();
+              closeEditor();
+            }}
+          >
+            <h2>{product ? "编辑商品" : "新增商品"}</h2>
+            <div className="form-grid">
+              {[
+                ["name", "商品名称", product?.name ?? ""],
+                ["sku", "SKU", product?.sku ?? ""],
+                ["category", "分类", product?.category ?? ""],
+                [
+                  "price",
+                  "价格（USD）",
+                  String((product?.priceCents ?? 100) / 100),
+                ],
+                ["stock", "库存", String(product?.stock ?? 0)],
+                ["seoTitle", "SEO 标题", product?.seoTitle ?? ""],
+              ].map(([name, label, value]) => (
+                <label className="field-label" key={name}>
+                  {label}
+                  <input
+                    autoFocus={!focusUploadOnOpen && name === "name"}
+                    name={name}
+                    defaultValue={value}
+                    required={name !== "seoTitle"}
+                    type={
+                      name === "price" || name === "stock" ? "number" : "text"
+                    }
+                    step={name === "price" ? "0.01" : undefined}
+                    min={
+                      name === "price"
+                        ? "0.01"
+                        : name === "stock"
+                          ? "0"
+                          : undefined
+                    }
+                  />
+                </label>
+              ))}
+            </div>
+
+            <div className="image-section" ref={imageSectionRef}>
+              <div className="image-section-head">
+                <strong>
+                  商品图片（{mediaDraft.length} / {MAX_IMAGES_PER_PRODUCT}）
+                </strong>
+              </div>
+              <div className="upload-drop">
+                <label
+                  ref={uploadTriggerRef}
+                  htmlFor="product-image-input"
+                  tabIndex={0}
+                  role="button"
+                  className="button button-secondary upload-trigger"
+                  aria-label="上传商品图片，支持 JPG、PNG、WebP，单张不超过 5 MB"
+                  aria-describedby="product-image-hint"
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" || event.key === " ") {
+                      event.preventDefault();
+                      imageInputRef.current?.click();
+                    }
+                  }}
+                >
+                  选择图片
+                </label>
+                <input
+                  id="product-image-input"
+                  ref={imageInputRef}
+                  type="file"
+                  multiple
+                  accept="image/jpeg,image/png,image/webp"
+                  className="sr-only"
+                  tabIndex={-1}
+                  onChange={(event) => {
+                    const files = Array.from(event.target.files ?? []);
+                    event.target.value = "";
+                    void processSelectedFiles(files);
+                  }}
+                />
+                <p id="product-image-hint" className="image-hint">
+                  支持 JPG、PNG、WebP，单张不超过 5 MB（每件商品最多{" "}
+                  {MAX_IMAGES_PER_PRODUCT} 张；本地原样保存，未剥离
+                  EXIF，图片可能含定位或设备信息等隐私风险）
+                </p>
+                {mediaDraft.length === 0 && (
+                  <p className="upload-empty-copy">
+                    还没有图片。顾客在站点里会看到色块，而不是商品照片。
+                  </p>
+                )}
+              </div>
+
+              {uploadProgress && (
+                <div className="upload-progress-bar">
+                  <p role="status" aria-live="polite">
+                    正在读取 {uploadProgress.current} / {uploadProgress.total}{" "}
+                    张…
+                  </p>
+                  <button
+                    type="button"
+                    className="button button-secondary"
+                    onClick={() => {
+                      cancelUploadRef.current = true;
+                    }}
+                  >
+                    取消上传
+                  </button>
+                </div>
+              )}
+
+              {uploadNotice && (
+                <p className="image-hint" role="status" aria-live="polite">
+                  {uploadNotice}
+                </p>
+              )}
+
+              {quotaError && (
+                <div className="image-quota-alert" role="alert">
+                  <p>{quotaError.message}</p>
+                  <button
+                    type="button"
+                    className="button button-secondary"
+                    onClick={() => void processSelectedFiles(quotaError.files)}
+                  >
+                    重试
+                  </button>
+                </div>
+              )}
+
+              {uploadErrors.length > 0 && (
+                <ul className="upload-error-list" role="alert">
+                  {uploadErrors.map((err, idx) => (
+                    <li key={`${err.fileName}-${idx}`}>
+                      <strong>{err.fileName}</strong>：{err.message}
+                    </li>
+                  ))}
+                </ul>
+              )}
+
+              {mediaDraft.length > 0 && (
+                <div className="image-grid" data-testid="product-image-grid">
+                  {mediaDraft.map((item, index) => {
+                    const url = mediaUrls.get(item.id);
+                    const isMissing = mediaLoaded && missingIds.has(item.id);
+                    const hasAltError = altError?.id === item.id;
+                    return (
+                      <div className="image-cell" key={item.id}>
+                        {url ? (
+                          <img
+                            className="image-cell-thumb"
+                            src={url}
+                            alt={item.alt || `商品图片 ${index + 1}`}
+                          />
+                        ) : isMissing ? (
+                          <div className="image-cell-missing">
+                            <span>图片文件缺失</span>
+                            <button
+                              type="button"
+                              className="thumb-action-link"
+                              onClick={() => imageInputRef.current?.click()}
+                            >
+                              重新上传
+                            </button>
+                          </div>
+                        ) : (
+                          <div
+                            className="image-cell-thumb"
+                            aria-hidden="true"
+                          />
+                        )}
+                        <input
+                          ref={(el) => {
+                            if (el) altInputRefs.current.set(item.id, el);
+                            else altInputRefs.current.delete(item.id);
+                          }}
+                          type="text"
+                          className="image-cell-alt"
+                          value={item.alt}
+                          placeholder="描述这张图，例如：米色帆布托特包正面"
+                          aria-label={`第 ${index + 1} 张图片描述（alt）`}
+                          aria-invalid={hasAltError}
+                          aria-describedby={
+                            hasAltError ? `alt-error-${item.id}` : undefined
+                          }
+                          onChange={(event) => {
+                            const val = event.target.value;
+                            setMediaDraft((prev) =>
+                              prev.map((m) =>
+                                m.id === item.id ? { ...m, alt: val } : m,
+                              ),
+                            );
+                            if (altError?.id === item.id && val.trim()) {
+                              setAltError(null);
+                            }
+                          }}
+                        />
+                        {hasAltError && (
+                          <span
+                            id={`alt-error-${item.id}`}
+                            className="field-error"
+                            role="alert"
+                          >
+                            {altError.message}
+                          </span>
+                        )}
+                        <div className="image-cell-actions">
+                          <button
+                            type="button"
+                            className="button button-secondary"
+                            disabled={index === 0}
+                            aria-disabled={index === 0}
+                            onClick={() => {
+                              setMediaDraft((prev) =>
+                                setPrimaryMedia(prev, item.id),
+                              );
+                              setLiveStatus("已设为首图");
+                            }}
+                          >
+                            {index === 0 ? "当前首图" : "设为首图"}
+                          </button>
+                          <button
+                            type="button"
+                            className="button button-secondary"
+                            aria-label={`删除第 ${index + 1} 张图片`}
+                            onClick={() => handleRemoveMedia(item.id)}
+                          >
+                            删除
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {mediaUndo && (
+                <div className="image-undo-bar" role="status" aria-live="polite">
+                  <span>已移除 1 张图片</span>
+                  <button
+                    type="button"
+                    className="button button-secondary"
+                    onClick={handleUndoRemove}
+                  >
+                    撤销
+                  </button>
+                </div>
+              )}
+              <p className="sr-only" role="status" aria-live="polite">
+                {liveStatus}
+              </p>
+            </div>
+
+            <div className="form-grid" style={{ marginTop: 8 }}>
+              <label className="field-label">
+                划线原价（USD · 可选）
+                <input
+                  name="compareAtPrice"
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  placeholder="留空不展示划线价"
+                  defaultValue={
+                    product?.compareAtCents
+                      ? String(product.compareAtCents / 100)
+                      : ""
+                  }
+                />
+              </label>
+              <label className="field-label">
+                外部购买跳转链接（可选，如 Shopify 商品链接）
+                <input
+                  name="externalUrl"
+                  type="url"
+                  placeholder="https://shop.example.com/products/..."
+                  defaultValue={product?.externalUrl ?? ""}
+                />
+              </label>
+            </div>
+
+            <div className="inline-ai-bar">
+              <span>
+                ✨ 就地文案助手（
+                {cloudSession
+                  ? `已连云端租户 ${cloudSession.tenant.name}`
+                  : "本地结构化草稿模板"}
+                ）
+              </span>
+              <div className="inline-ai-actions">
+                {(["description", "seoTitle"] as const).map((field) => (
+                  <button
+                    key={field}
+                    type="button"
+                    className="button button-secondary"
+                    disabled={Boolean(inlineAiBusy)}
+                    onClick={async () => {
+                      const formEl = editFormRef.current;
+                      const curName =
+                        (
+                          formEl?.elements.namedItem("name") as
+                            | HTMLInputElement
+                            | null
+                        )?.value.trim() ||
+                        product?.name ||
+                        "精选单品";
+                      const curCat =
+                        (
+                          formEl?.elements.namedItem("category") as
+                            | HTMLInputElement
+                            | null
+                        )?.value.trim() ||
+                        product?.category ||
+                        "日常选品";
+                      setInlineAiBusy(field);
+                      try {
+                        if (cloudSession && editing && editing !== "new") {
+                          const res = await generateSuggestion(cloudSession, {
+                            target: {
+                              kind: "product",
+                              productId: editing,
+                              field,
+                            },
+                            provider: "auto",
+                            language: "zh-CN",
+                          });
+                          setInlineAiPreview({
+                            field,
+                            content: res.suggestion.content,
+                            sourceLabel: `云端模型建议 (${res.suggestion.generatedBy})`,
+                          });
+                        } else {
+                          const draftText =
+                            field === "seoTitle"
+                              ? `${curName} | ${state.site.brand || "Atelier"} ${curCat}`.slice(
+                                  0,
+                                  70,
+                                )
+                              : `${curName} 隶属于 ${curCat} 系列，围绕日常耐用场景与克制比例设计，请在核对实物规格与洗护说明后提交审核。`;
+                          setInlineAiPreview({
+                            field,
+                            content: draftText,
+                            sourceLabel: "本地确定性草稿模板（不虚构材质认证）",
+                          });
+                        }
+                      } catch (err) {
+                        setError(
+                          err instanceof Error
+                            ? err.message
+                            : "生成候选文案失败",
+                        );
+                      } finally {
+                        setInlineAiBusy("");
+                      }
+                    }}
+                  >
+                    {inlineAiBusy === field
+                      ? "生成中…"
+                      : field === "description"
+                        ? "生成详情描述建议"
+                        : "生成 SEO 标题建议"}
+                  </button>
+                ))}
+              </div>
+              {inlineAiPreview && (
+                <div className="inline-ai-preview" role="region" aria-label="AI 候选草稿预览">
+                  <div className="inline-ai-preview-meta">
+                    <strong>
+                      {inlineAiPreview.field === "description"
+                        ? "商品描述候选"
+                        : "SEO 标题候选"}
+                    </strong>
+                    <span>{inlineAiPreview.sourceLabel}</span>
+                  </div>
+                  <p>{inlineAiPreview.content}</p>
+                  <div className="suggestion-actions">
+                    <button
+                      type="button"
+                      className="button button-primary"
+                      onClick={() => {
+                        const formEl = editFormRef.current;
+                        if (!formEl) return;
+                        const el = formEl.elements.namedItem(
+                          inlineAiPreview.field,
+                        ) as HTMLInputElement | HTMLTextAreaElement | null;
+                        if (el) {
+                          el.value = inlineAiPreview.content;
+                        }
+                        setInlineAiPreview(null);
+                      }}
+                    >
+                      填入当前表单
+                    </button>
+                    <button
+                      type="button"
+                      className="button button-secondary"
+                      onClick={() => setInlineAiPreview(null)}
+                    >
+                      忽略
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <label className="field-label">
+              商品描述
+              <textarea
+                name="description"
+                defaultValue={product?.description ?? ""}
+                rows={4}
+              />
+            </label>
+            {error && <p role="alert">{error}</p>}
+            <p>保存后进入草稿/待审核，不会直接上架。</p>
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="button button-secondary"
+                onClick={closeEditor}
+              >
+                取消
+              </button>
+              <button className="button button-primary">保存商品</button>
+            </div>
+          </form>
+        </div>
+      )}
+    </>
+  );
+}
+
+// O7（#26 规格 §4 R9/R10，BL-09）：归档/删除/批量审核确认层。
+// 列明动作、目标商品清单、影响范围与可逆性；焦点环闭、Esc 关闭回焦、背景 inert。
+function CatalogConfirmDialog({
+  state,
+  kind,
+  ids,
+  onCancel,
+  onConfirm,
+}: {
+  state: StudioState;
+  kind: CatalogActionKind;
+  ids: string[];
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const confirmRef = useRef<HTMLButtonElement>(null);
+  const targets = ids
+    .map((id) => state.products.find((p) => p.id === id))
+    .filter((p): p is NonNullable<typeof p> => Boolean(p));
+
+  const approvePreview = kind === "approve" ? bulkApprove(state, ids).report : null;
+  const archivePreview = kind === "archive" ? archiveProducts(state, ids) : null;
+  const deletePreview = kind === "delete" ? deleteProducts(state, ids) : null;
+  const deleteBlocked = deletePreview?.blocked ?? [];
+  const deleteDeletable = deletePreview?.deleted ?? [];
+  const confirmDisabled = kind === "delete" && deleteDeletable.length === 0;
+
+  useEffect(() => {
+    const previous = document.activeElement as HTMLElement | null;
+    const shell = document.querySelector<HTMLElement>(".app-shell");
+    shell?.setAttribute("inert", "");
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    confirmRef.current?.focus();
+    return () => {
+      shell?.removeAttribute("inert");
+      document.body.style.overflow = prevOverflow;
+      previous?.focus();
+    };
+  }, []);
+
+  const onKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      onCancel();
+      return;
+    }
+    if (event.key !== "Tab") return;
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    const focusable = Array.from(
+      dialog.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      ),
+    );
+    if (focusable.length === 0) return;
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    const active = document.activeElement;
+    if (event.shiftKey) {
+      if (active === first || !dialog.contains(active)) {
+        event.preventDefault();
+        last.focus();
+      }
+    } else if (active === last || !dialog.contains(active)) {
+      event.preventDefault();
+      first.focus();
+    }
+  };
+
+  const title =
+    kind === "approve" ? "批量审核" : kind === "archive" ? "归档商品" : "删除商品";
+  const confirmLabel =
+    kind === "approve" ? "确认审核" : kind === "archive" ? "确认归档" : "确认删除";
+
+  //  portal 到 body：背景 .app-shell 置 inert 时弹层不被禁用（BL-09，与任务浮层一致）。
+  return createPortal(
+    <div className="form-modal">
+      <div
+        ref={dialogRef}
+        className="card catalog-confirm"
+        role="dialog"
+        aria-modal="true"
+        aria-label={`${title}确认`}
+        data-testid="catalog-confirm"
+        onKeyDown={onKeyDown}
+      >
+        <h2>{title}</h2>
+        <p className="confirm-summary">
+          已选 {targets.length} 件商品：
+        </p>
+        <ul className="confirm-targets" data-testid="confirm-targets">
+          {targets.map((p) => (
+            <li key={p.id}>
+              {p.name}（{p.sku}）
+            </li>
+          ))}
+        </ul>
+        {kind === "approve" && approvePreview && (
+          <p className="confirm-impact">
+            描述与 SEO 齐全者置为已审核（成功 {approvePreview.success.length}）；
+            已审核或缺内容项跳过（{approvePreview.skipped.length}），不改状态。沿用单件审核语义，不发布到公网。
+          </p>
+        )}
+        {kind === "archive" && archivePreview && (
+          <p className="confirm-impact">
+            归档后退出活跃目录、默认列表隐藏，历史版本不受影响（数据保留）。
+            {archivePreview.removedFromDraft.length > 0 &&
+              " 其中已入站点草稿的商品将同步移出选择集，站点草稿需重新生成。"}
+          </p>
+        )}
+        {kind === "delete" && (
+          <>
+            <p className="confirm-impact">
+              删除后刷新不可恢复，本次会话内可撤销（无回收站）。
+            </p>
+            {deleteBlocked.length > 0 && (
+              <div className="confirm-blocked" role="alert" data-testid="confirm-blocked">
+                <p>以下商品被引用，禁止物理删除：</p>
+                <ul>
+                  {deleteBlocked.map((b) => (
+                    <li key={b.id}>
+                      {b.name}（{b.sku}）：{b.reason}
+                    </li>
+                  ))}
+                </ul>
+                <p className="confirm-alt">
+                  替代动作：先归档（下架）这些商品，或先生成新版本解除引用后再删除。
+                </p>
+              </div>
+            )}
+            {deleteDeletable.length > 0 && (
+              <p className="confirm-impact">
+                将删除 {deleteDeletable.length} 件未引用商品。
+              </p>
+            )}
+          </>
+        )}
+        <div className="modal-actions">
+          <button
+            className="button button-secondary"
+            onClick={onCancel}
+            aria-label="取消操作"
+          >
+            取消
+          </button>
+          <button
+            ref={confirmRef}
+            className={kind === "delete" ? "button button-danger" : "button button-primary"}
+            disabled={confirmDisabled}
+            onClick={onConfirm}
+            aria-label={confirmLabel}
+          >
+            {confirmLabel}
+          </button>
+        </div>
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
+function ImportPanel({
+  state,
+  onImportBatch,
+  onImported,
+  onToast,
+}: {
+  state: StudioState;
+  onImportBatch: (
+    inputs: ProductInput[],
+  ) => { error: string | null; written: number };
+  onImported: (written: number) => void;
+  onToast?: (msg: string) => void;
+}) {
+  const shopifyFileRef = useRef<HTMLInputElement>(null);
+  const [open, setOpen] = useState(false);
+  const [file, setFile] = useState<File | null>(null);
+  const [encoding, setEncoding] = useState<"utf-8" | "gbk">("utf-8");
+  const [fileError, setFileError] = useState("");
+  const [headers, setHeaders] = useState<string[]>([]);
+  const [dataRows, setDataRows] = useState<string[][]>([]);
+  const [mapping, setMapping] = useState<FieldMapping | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState<ValidationResult | null>(null);
+  const [writeError, setWriteError] = useState("");
+  const [summary, setSummary] = useState<{
+    written: number;
+    skipped: number;
+    missing: number;
+  } | null>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
+
+  const processFile = async (
+    nextFile: File,
+    nextEncoding: "utf-8" | "gbk",
+  ) => {
+    setFileError("");
+    setResult(null);
+    setSummary(null);
+    setWriteError("");
+    setHeaders([]);
+    setDataRows([]);
+    setMapping(null);
+    if (nextFile.size > 5 * 1024 * 1024) {
+      setFileError(
+        `文件超出上限（5MB），当前 ${(nextFile.size / 1024 / 1024).toFixed(2)}MB`,
+      );
+      return;
+    }
+    let decoded;
+    try {
+      decoded = decodeCsv(await nextFile.arrayBuffer(), nextEncoding);
+    } catch {
+      setFileError("无法识别文件编码，请切换 UTF-8/GBK");
+      return;
+    }
+    if (decoded.hasReplacement) {
+      setFileError(
+        "检测到无法解码的字符（U+FFFD），请切换 UTF-8/GBK 编码后重试",
+      );
+      return;
+    }
+    let rows: string[][];
+    try {
+      rows = parseCsv(decoded.text);
+    } catch (error) {
+      setFileError(
+        error instanceof Error ? error.message : "文件解析失败",
+      );
+      return;
+    }
+    if (!rows.length || rows[0].every((header) => !header.trim())) {
+      setFileError("文件为空或缺少表头");
+      return;
+    }
+    const nextHeaders = rows[0];
+    const nextDataRows = rows.slice(1);
+    const limitError = checkFileLimits(nextFile.size, nextDataRows.length);
+    if (limitError) {
+      setFileError(limitError);
+      return;
+    }
+    if (!nextDataRows.length) {
+      setFileError("文件为空或缺少表头（0 数据行）");
+      return;
+    }
+    setHeaders(nextHeaders);
+    setDataRows(nextDataRows);
+    setMapping(autoMap(nextHeaders));
+  };
+
+  const requiredUnmapped = mapping
+    ? CONTRACT_FIELDS.filter((field) => field.required && mapping[field.key] < 0)
+    : CONTRACT_FIELDS.filter((field) => field.required);
+  const usedColumns = new Set(
+    mapping ? Object.values(mapping).filter((index) => index >= 0) : [],
+  );
+  const extraColumns = headers.filter((_, index) => !usedColumns.has(index));
+
+  const runValidation = async () => {
+    if (!mapping || requiredUnmapped.length || busy) return;
+    setBusy(true);
+    setWriteError("");
+    setSummary(null);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    setResult(
+      validateRows(
+        dataRows,
+        headers.length,
+        mapping,
+        state.products.map((product) => product.sku),
+      ),
+    );
+    setBusy(false);
+  };
+
+  const downloadReport = () => {
+    if (!result?.errors.length) return;
+    downloadTextFile("csv-import-errors.csv", buildErrorReport(result.errors));
+  };
+
+  const confirmWrite = () => {
+    if (!result || !result.valid.length || busy) return;
+    setBusy(true);
+    const outcome = onImportBatch(result.valid.map((row) => row.input));
+    setBusy(false);
+    if (outcome.error) {
+      setWriteError(outcome.error);
+      return;
+    }
+    setWriteError("");
+    setSummary({
+      written: outcome.written,
+      skipped: result.errors.length,
+      missing: result.valid.filter((row) => row.missingContent).length,
+    });
+    onImported(outcome.written);
+  };
+
+  const retryFailed = () => {
+    if (!result || !mapping || !result.errors.length) return;
+    const retryRows = result.errors.map(
+      (error) => parseCsv(error.rawLine)[0] ?? [],
+    );
+    setResult(
+      validateRows(
+        retryRows,
+        headers.length,
+        mapping,
+        state.products.map((product) => product.sku),
+      ),
+    );
+    setSummary(null);
+    setWriteError("");
+  };
+
+  const cancel = () => {
+    setResult(null);
+    setSummary(null);
+    setWriteError("");
+    setFileError("");
+    // BL-05 保留输入：已选文件与映射不销毁，可重试
+  };
+
+  const focusErrorRow = (index: number) => {
+    document.getElementById(`import-error-row-${index}`)?.focus();
+  };
+
+  return (
+    <section className="card import-card">
+      <div className="import-head">
+        <div>
+          <h2>CSV 导入与 Shopify 表格互通</h2>
+          <p className="field-hint" style={{ margin: "2px 0 0" }}>
+            支持标准 7 列模板校验导入，或直接导入 Shopify 官方导出的商品 CSV。
+          </p>
+        </div>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          <button
+            type="button"
+            className="button button-secondary"
+            onClick={() => shopifyFileRef.current?.click()}
+          >
+            导入 Shopify 标准 CSV
+          </button>
+          <input
+            ref={shopifyFileRef}
+            type="file"
+            accept=".csv,text/csv"
+            style={{ display: "none" }}
+            aria-label="选择 Shopify 标准 CSV 文件"
+            onChange={async (e) => {
+              const f = e.target.files?.[0];
+              e.target.value = "";
+              if (!f) return;
+              const txt = await f.text();
+              const parsed = parseShopifyCsv(txt, state.products);
+              if (parsed.errors.length > 0 && parsed.inputs.length === 0) {
+                onToast?.(parsed.errors[0]);
+                return;
+              }
+              if (parsed.inputs.length === 0) {
+                onToast?.(
+                  `未新增商品（跳过重复 SKU ${parsed.skippedDuplicateCount} 行）`,
+                );
+                return;
+              }
+              const out = onImportBatch(parsed.inputs);
+              if (!out.error) {
+                onImported(out.written);
+                onToast?.(
+                  `已从 Shopify CSV 导入 ${out.written} 件草稿商品（跳过重复 ${parsed.skippedDuplicateCount} 件）`,
+                );
+              } else {
+                onToast?.(out.error);
+              }
+            }}
+          />
+          <button
+            className="button button-secondary"
+            aria-expanded={open}
+            onClick={() => setOpen(!open)}
+          >
+            {open ? "收起" : "展开导入流程"}
+          </button>
+        </div>
+      </div>
+      {open && (
+        <div className="import-body">
+          <div className="import-actions">
+            <button
+              className="button button-secondary"
+              onClick={() =>
+                downloadTextFile("businesshub-template.csv", CSV_TEMPLATE)
+              }
+            >
+              下载 CSV 模板
+            </button>
+            <label className="field-label import-file-label">
+              选择 CSV 文件
+              <input
+                ref={fileRef}
+                type="file"
+                accept=".csv,text/csv"
+                aria-label="选择 CSV 文件"
+                onChange={(event) => {
+                  const nextFile = event.target.files?.[0];
+                  event.target.value = "";
+                  if (nextFile) {
+                    setFile(nextFile);
+                    void processFile(nextFile, encoding);
+                  }
+                }}
+              />
+            </label>
+            <label className="field-label">
+              文件编码
+              <select
+                aria-label="文件编码"
+                value={encoding}
+                onChange={(event) => {
+                  const nextEncoding = event.target.value as "utf-8" | "gbk";
+                  setEncoding(nextEncoding);
+                  if (file) void processFile(file, nextEncoding);
+                }}
+              >
+                <option value="utf-8">UTF-8</option>
+                <option value="gbk">GBK</option>
+              </select>
+            </label>
+          </div>
+          {fileError && (
+            <p role="alert" className="import-error">
+              {fileError}
+            </p>
+          )}
+          {file && !fileError && (
+            <p className="import-meta">
+              已选文件：{file.name} · 编码{" "}
+              {encoding === "utf-8" ? "UTF-8" : "GBK"} · 数据行{" "}
+              {dataRows.length} 行
+            </p>
+          )}
+          {mapping && !fileError && (
+            <>
+              <table className="import-mapping-table">
+                <thead>
+                  <tr>
+                    <th scope="col">契约字段</th>
+                    <th scope="col">文件列</th>
+                    <th scope="col">必填</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {CONTRACT_FIELDS.map((field) => (
+                    <tr key={field.key}>
+                      <td>{field.label}</td>
+                      <td>
+                        <select
+                          aria-label={`映射 ${field.label}`}
+                          aria-invalid={
+                            field.required && mapping[field.key] < 0
+                          }
+                          aria-describedby={
+                            field.required && mapping[field.key] < 0
+                              ? "import-mapping-error"
+                              : undefined
+                          }
+                          value={mapping[field.key]}
+                          onChange={(event) => {
+                            setMapping({
+                              ...mapping,
+                              [field.key]: Number(event.target.value),
+                            });
+                            setResult(null);
+                            setSummary(null);
+                          }}
+                        >
+                          <option value={-1}>未映射</option>
+                          {headers.map((header, index) => (
+                            <option key={index} value={index}>
+                              {header || `第 ${index + 1} 列`}
+                            </option>
+                          ))}
+                        </select>
+                      </td>
+                      <td>{field.required ? "是" : "否"}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              {extraColumns.length > 0 && (
+                <p className="import-meta">
+                  忽略列（不写入）：{extraColumns.join("、")}
+                </p>
+              )}
+              {requiredUnmapped.length > 0 && (
+                <p
+                  id="import-mapping-error"
+                  role="alert"
+                  className="import-error"
+                >
+                  必填字段未全部映射：
+                  {requiredUnmapped.map((field) => field.label).join("、")}
+                </p>
+              )}
+            </>
+          )}
+          <div className="import-actions">
+            <button
+              className="button button-primary"
+              disabled={
+                !mapping || requiredUnmapped.length > 0 || busy || !dataRows.length
+              }
+              onClick={() => void runValidation()}
+            >
+              {busy ? "处理中…" : "开始校验"}
+            </button>
+            {result && result.errors.length > 0 && (
+              <button
+                className="button button-secondary"
+                onClick={downloadReport}
+              >
+                下载错误报告
+              </button>
+            )}
+            {result && (
+              <button className="button button-secondary" onClick={cancel}>
+                取消
+              </button>
+            )}
+          </div>
+          {result && (
+            <p role="status" className="import-meta">
+              校验完成：成功 {result.valid.length} 行 · 错误{" "}
+              {result.errors.length} 行
+            </p>
+          )}
+          {result && result.errors.length > 0 && (
+            <table className="import-error-table">
+              <thead>
+                <tr>
+                  <th scope="col">数据行号</th>
+                  <th scope="col">列名</th>
+                  <th scope="col">原因</th>
+                  <th scope="col">原始行内容</th>
+                </tr>
+              </thead>
+              <tbody>
+                {result.errors.map((error, index) => (
+                  <tr
+                    key={index}
+                    id={`import-error-row-${index}`}
+                    tabIndex={-1}
+                  >
+                    <td data-label="数据行号">
+                      <button
+                        className="text-button import-row-link"
+                        onClick={() => focusErrorRow(index)}
+                      >
+                        第 {error.rowNumber} 行
+                      </button>
+                    </td>
+                    <td data-label="列名">{error.column}</td>
+                    <td data-label="原因">{error.reason}</td>
+                    <td data-label="原始行内容" className="import-raw-cell">
+                      {error.rawLine}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+          {result && result.valid.length > 0 && !summary && (
+            <div className="import-confirm">
+              <p>
+                将写入 {result.valid.length} 行成功行、跳过{" "}
+                {result.errors.length} 行错误行。导入商品为草稿，不会自动审核或上站。
+              </p>
+              <button
+                className="button button-primary"
+                disabled={busy}
+                onClick={confirmWrite}
+              >
+                {busy ? "写入中…" : "确认写入"}
+              </button>
+            </div>
+          )}
+          {writeError && (
+            <div role="alert" className="import-error">
+              <p>{writeError}</p>
+              <button
+                className="button button-secondary"
+                onClick={confirmWrite}
+              >
+                重试写入
+              </button>
+            </div>
+          )}
+          {summary && (
+            <div role="status" className="import-summary">
+              <p>
+                导入完成：成功 {summary.written} 行 · 跳过 {summary.skipped} 行
+                · 失败 0 行
+                {summary.missing > 0
+                  ? `；${summary.missing} 行缺描述/SEO，审核前需补齐`
+                  : ""}
+              </p>
+              {summary.skipped > 0 && (
+                <div className="import-actions">
+                  <button
+                    className="button button-secondary"
+                    onClick={downloadReport}
+                  >
+                    下载错误报告
+                  </button>
+                  <button
+                    className="button button-secondary"
+                    onClick={retryFailed}
+                  >
+                    只重试失败行
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
+
+export function Builder({
+  state,
+  mediaVersion = 0,
+  onSave,
+  onRelease,
+  onRestoreRelease,
+  onRevertBackup,
+  onNavigateProducts,
+}: {
+  state: StudioState;
+  mediaVersion?: number;
+  onSave: (s: SiteDraft) => void;
+  onRelease: () => void;
+  onRestoreRelease?: (
+    releaseId: string,
+  ) =>
+    | { ok: true; version: number; trimmedTotal: number; nearQuota: boolean }
+    | { ok: false; error: string };
+  onRevertBackup?: () => void;
+  onNavigateProducts?: (preset: { status?: string; query?: string }) => void;
+}) {
+  const readyProducts = state.products.filter((p) => p.status === "ready");
+  const pendingProducts = state.products.filter(
+    (p) => p.status !== "ready" && p.status !== "archived",
+  );
+  const staleDraftProducts = findStaleDraftProducts(state);
+  const [draft, setDraft] = useState(state.site);
+  const [selection, setSelection] = useState<string[]>(() => {
+    if (state.site.generated && state.site.productIds.length) {
+      const kept = state.site.productIds.filter((id) =>
+        readyProducts.some((p) => p.id === id),
+      );
+      if (kept.length) return kept;
+    }
+    return readyProducts.map((p) => p.id);
+  });
+  const [mobile, setMobile] = useState(false);
+  const [check, setCheck] = useState(false);
+  const [showPending, setShowPending] = useState(false);
+  // N4 静态站点导出状态机（#24）+ N2 本地图片加载与缺图提示（#41 §8.2）。
+  const [exportOpen, setExportOpen] = useState(false);
+  const [exportSiteUrl, setExportSiteUrl] = useState("");
+  const [exportPreview, setExportPreview] = useState<StaticSiteResult | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [exportBusy, setExportBusy] = useState(false);
+  const [exportSuccess, setExportSuccess] = useState<string | null>(null);
+  const [unsavedPrompt, setUnsavedPrompt] = useState(false);
+  const exportTriggerRef = useRef<HTMLButtonElement>(null);
+  const exportModalRef = useRef<HTMLDivElement>(null);
+  const lastSiteJsonRef = useRef(JSON.stringify(state.site));
+  useEffect(() => {
+    const nextJson = JSON.stringify(state.site);
+    if (nextJson !== lastSiteJsonRef.current) {
+      lastSiteJsonRef.current = nextJson;
+      setDraft(state.site);
+      const kept = state.site.productIds.filter((id) =>
+        readyProducts.some((p) => p.id === id),
+      );
+      setSelection(kept.length ? kept : readyProducts.map((p) => p.id));
+    }
+  }, [state.site, readyProducts]);
+
+  const pendingSite = { ...draft, productIds: selection };
+  const hasUnsavedChanges =
+    JSON.stringify(pendingSite) !== JSON.stringify(state.site);
+
+  // O8（#43）：只读快照查看、版本对比选择、恢复前置拦截/未保存改动提示/确认浮层/存储错误重试。
+  const [viewingReleaseId, setViewingReleaseId] = useState<string | null>(null);
+  const [diffBaseId, setDiffBaseId] = useState<string>("");
+  const [diffTargetId, setDiffTargetId] = useState<string>("");
+  const [restoreConfirmTarget, setRestoreConfirmTarget] =
+    useState<Release | null>(null);
+  const [restoreUnsavedTarget, setRestoreUnsavedTarget] =
+    useState<Release | null>(null);
+  const [restoreBlockError, setRestoreBlockError] = useState<{
+    reason: string;
+    blockingProducts: BlockingProductIssue[];
+  } | null>(null);
+  const [restoreStorageError, setRestoreStorageError] = useState<{
+    releaseId: string;
+    message: string;
+  } | null>(null);
+  const [restoreBusy, setRestoreBusy] = useState(false);
+
+  const viewingRelease =
+    state.releases.find((r) => r.id === viewingReleaseId) ?? null;
+  const effectiveDiffTarget =
+    state.releases.find((r) => r.id === diffTargetId) ??
+    state.releases[0] ??
+    null;
+  const effectiveDiffBase =
+    state.releases.find(
+      (r) => r.id === diffBaseId && r.id !== effectiveDiffTarget?.id,
+    ) ??
+    state.releases.find((r) => r.id !== effectiveDiffTarget?.id) ??
+    null;
+  const activeDiff =
+    state.releases.length >= 2 && effectiveDiffBase && effectiveDiffTarget
+      ? diffReleases(effectiveDiffBase, effectiveDiffTarget)
+      : null;
+
+  const initiateRestore = (rel: Release, sourceState: StudioState = state) => {
+    setRestoreStorageError(null);
+    const checkRes = checkRestorePreconditions(sourceState, rel.id);
+    if (!checkRes.ok) {
+      setRestoreBlockError({
+        reason: checkRes.reason,
+        blockingProducts: checkRes.blockingProducts,
+      });
+      setRestoreConfirmTarget(null);
+      return;
+    }
+    setRestoreBlockError(null);
+    setRestoreConfirmTarget(rel);
+  };
+
+  const requestRestoreClick = (rel: Release) => {
+    setRestoreStorageError(null);
+    const checkRes = checkRestorePreconditions(state, rel.id);
+    if (!checkRes.ok) {
+      setRestoreBlockError({
+        reason: checkRes.reason,
+        blockingProducts: checkRes.blockingProducts,
+      });
+      setRestoreConfirmTarget(null);
+      return;
+    }
+    if (hasUnsavedChanges) {
+      setRestoreUnsavedTarget(rel);
+      return;
+    }
+    initiateRestore(rel, state);
+  };
+
+  const executeRestore = (releaseId: string) => {
+    if (restoreBusy || !onRestoreRelease) return;
+    setRestoreBusy(true);
+    try {
+      const res = onRestoreRelease(releaseId);
+      if (!res.ok) {
+        setRestoreStorageError({ releaseId, message: res.error });
+        setRestoreConfirmTarget(null);
+      } else {
+        setRestoreStorageError(null);
+        setRestoreConfirmTarget(null);
+        setViewingReleaseId(null);
+      }
+    } finally {
+      setRestoreBusy(false);
+    }
+  };
+
+  const loadExportBlobs = async (
+    source: StudioState,
+  ): Promise<Map<string, Uint8Array>> => {
+    const products = resolveExportProducts(source);
+    const ids = products.flatMap((p) => (p.media ?? []).map((m) => m.id));
+    const records = await defaultImageStorage.getMany(ids);
+    const bytesMap = new Map<string, Uint8Array>();
+    for (const [id, rec] of records.entries()) {
+      if (rec?.blob) {
+        bytesMap.set(id, new Uint8Array(await rec.blob.arrayBuffer()));
+      }
+    }
+    return bytesMap;
+  };
+
+  const openExportSummary = async (source: StudioState) => {
+    try {
+      const blobs = await loadExportBlobs(source);
+      const result = buildStaticSite(source, exportSiteUrl, blobs);
+      setExportPreview(result);
+      setExportError(null);
+      setExportSuccess(null);
+      setExportOpen(true);
+    } catch (e) {
+      setExportPreview(null);
+      setExportOpen(false);
+      setExportError(e instanceof Error ? e.message : "导出失败");
+    }
+  };
+  const startExport = () => {
+    setExportSuccess(null);
+    // 先校验已保存草稿的领域资格（未生成/0件/引用非 ready），再查未保存改动。
+    try {
+      resolveExportProducts(state);
+    } catch (e) {
+      setExportPreview(null);
+      setExportOpen(false);
+      setExportError(e instanceof Error ? e.message : "导出失败");
+      return;
+    }
+    if (hasUnsavedChanges) {
+      setUnsavedPrompt(true);
+      return;
+    }
+    void openExportSummary(state);
+  };
+  const saveAndExport = () => {
+    const savedSite = { ...pendingSite, generated: true };
+    onSave(savedSite);
+    setDraft(savedSite);
+    setUnsavedPrompt(false);
+    void openExportSummary({ ...state, site: savedSite });
+  };
+  const confirmExport = async () => {
+    setExportBusy(true);
+    setExportError(null);
+    try {
+      const blobs = await loadExportBlobs(state);
+      const result = buildStaticSite(state, exportSiteUrl, blobs);
+      const bytes = packageStaticSite(result);
+      const filename = exportFilename(result);
+      downloadZip(filename, bytes);
+      setExportSuccess(`已导出 ${result.productCount} 件商品 · ${filename}`);
+      setExportOpen(false);
+      setExportPreview(null);
+    } catch (e) {
+      setExportError(e instanceof Error ? e.message : "导出失败，请重试");
+    } finally {
+      setExportBusy(false);
+    }
+  };
+  const closeExport = () => {
+    setExportOpen(false);
+    setUnsavedPrompt(false);
+    exportTriggerRef.current?.focus();
+  };
+  useEffect(() => {
+    if (!exportOpen && !unsavedPrompt) return;
+    exportModalRef.current?.focus();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") closeExport();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [exportOpen, unsavedPrompt]);
+  const exportUrlCheck = normalizeSiteUrl(exportSiteUrl);
+  // 错误条＋重试：模态打开时渲染在模态内（避免被模态背板拦截点击），关闭时渲染在页面级。
+  const exportErrorBar = exportError ? (
+    <div className="export-banner export-error" role="alert" data-testid="export-error">
+      <span>⚠ {exportError}</span>
+      <button
+        className="button button-secondary"
+        data-testid="export-retry"
+        onClick={confirmExport}
+        disabled={exportBusy}
+      >
+        重试
+      </button>
+    </div>
+  ) : null;
+  const change = (key: keyof SiteDraft, value: string) =>
+    setDraft({ ...draft, [key]: value });
+  const selectedProducts = readyProducts.filter((p) =>
+    selection.includes(p.id),
+  );
+
+  const allSelected =
+    readyProducts.length > 0 && selectedProducts.length === readyProducts.length;
+  const toggle = (id: string) =>
+    setSelection((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
+    );
+  const toggleAll = () =>
+    setSelection(allSelected ? [] : readyProducts.map((p) => p.id));
+  const submit = () => {
+    if (!selection.length) return;
+    const savedSite = { ...draft, generated: true, productIds: selection };
+    onSave(savedSite);
+    setDraft(savedSite);
+  };
+  return (
+    <>
+      <div className="page-header">
+        <div>
+          <div className="eyebrow">STOREFRONT / DRAFT STUDIO</div>
+          <h1>生成你的品牌站点</h1>
+          <p>模板驱动生成 · 本地预览 · 人工审核后保存快照</p>
+        </div>
+        <button
+          className="button button-primary"
+          onClick={submit}
+          disabled={!selection.length}
+          aria-describedby="site-selection-hint"
+        >
+          生成并保存草稿
+        </button>
+        <span id="site-selection-hint" className="sr-only">
+          {selection.length
+            ? `将保存本次选中的 ${selection.length} 件商品`
+            : "至少选择一件已审核商品后才能保存草稿"}
+        </span>
+      </div>
+      {staleDraftProducts.length > 0 && (
+        <div
+          className="stale-draft-banner"
+          role="alert"
+          data-testid="stale-draft-banner"
+        >
+          <div>
+            <strong>{staleDraftProducts.length} 件商品需重新审核</strong>
+            <p>
+              当前站点草稿关联的商品已被修改或退回待审核，需重新审核后才能保存新快照或导出：
+            </p>
+            <ul className="stale-product-list">
+              {staleDraftProducts.map((item) => (
+                <li key={item.id}>
+                  <span>
+                    {item.name}（{item.sku} · {item.reason}）
+                  </span>
+                  <button
+                    type="button"
+                    className="thumb-action-link"
+                    onClick={() =>
+                      onNavigateProducts?.({
+                        status: item.status === "review" ? "review" : "all",
+                        query: item.sku !== "—" ? item.sku : item.name,
+                      })
+                    }
+                  >
+                    去处理「{item.name}」
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </div>
+          <button
+            type="button"
+            className="button button-secondary"
+            onClick={() => onNavigateProducts?.({ status: "review" })}
+          >
+            去审核商品
+          </button>
+        </div>
+      )}
+      {state.restoreBackup && (
+        <div
+          className="restore-backup-banner"
+          role="status"
+          data-testid="restore-backup-banner"
+        >
+          <span>
+            已自动保留恢复至版本 #{state.restoreBackup.targetVersion}{" "}
+            前的站点草稿保护副本（品牌：{state.restoreBackup.site.brand}，不占用版本配额）。
+          </span>
+          {onRevertBackup && (
+            <button
+              type="button"
+              className="button button-secondary"
+              onClick={onRevertBackup}
+            >
+              回退到恢复前草稿
+            </button>
+          )}
+        </div>
+      )}
+      {restoreStorageError && (
+        <div
+          className="export-banner export-error"
+          role="alert"
+          data-testid="restore-storage-error"
+        >
+          <span>⚠ {restoreStorageError.message}</span>
+          <button
+            type="button"
+            className="button button-secondary"
+            data-testid="restore-storage-retry"
+            disabled={restoreBusy}
+            onClick={() => executeRestore(restoreStorageError.releaseId)}
+          >
+            重试
+          </button>
+        </div>
+      )}
+      {restoreBlockError && (
+        <div
+          className="stale-draft-banner"
+          role="alert"
+          data-testid="restore-block-error"
+        >
+          <div>
+            <strong>恢复前置校验未通过</strong>
+            <p>{restoreBlockError.reason}</p>
+            <ul className="stale-product-list">
+              {restoreBlockError.blockingProducts.map((item) => (
+                <li key={item.id}>
+                  <span>
+                    {item.name}（{item.sku} · {item.reason}）
+                  </span>
+                  <button
+                    type="button"
+                    className="thumb-action-link"
+                    onClick={() =>
+                      onNavigateProducts?.({
+                        status: item.status === "review" ? "review" : "all",
+                        query: item.sku !== "—" ? item.sku : item.name,
+                      })
+                    }
+                  >
+                    去修复「{item.name}」
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </div>
+          <div className="restore-block-actions">
+            <button
+              type="button"
+              className="button button-primary"
+              onClick={() => onNavigateProducts?.({ status: "review" })}
+            >
+              去审核商品
+            </button>
+            <button
+              type="button"
+              className="button button-secondary"
+              onClick={() => setRestoreBlockError(null)}
+            >
+              关闭
+            </button>
+          </div>
+        </div>
+      )}
+      <div className="builder-shell">
+        <aside className="builder-rail">
+          <div className="builder-section-label">选择视觉方向</div>
+          <div className="template-list">
+            {templates.map((t, i) => (
+              <button
+                key={t.id}
+                className={`template-card ${draft.template === t.id ? "selected" : ""}`}
+                onClick={() => setDraft({ ...draft, template: t.id })}
+              >
+                <div className={`template-swatch swatch-${i + 1}`}>
+                  <span>{t.name[0]}</span>
+                </div>
+                <div>
+                  <strong>{t.name}</strong>
+                  <span>{t.mood}</span>
+                </div>
+              </button>
+            ))}
+          </div>
+          <div className="builder-section-label builder-section-spaced">
+            选择上站商品
+          </div>
+          {readyProducts.length ? (
+            <>
+              <div className="selection-toolbar">
+                <span aria-live="polite">
+                  本次上站 {selection.length} / {readyProducts.length} 件
+                </span>
+                <button type="button" className="text-button" onClick={toggleAll}>
+                  {allSelected ? "清空选择" : "全选"}
+                </button>
+              </div>
+              <ul className="selection-list" aria-label="站点商品选择">
+                {readyProducts.map((p) => (
+                  <li key={p.id}>
+                    <label className="selection-row">
+                      <input
+                        type="checkbox"
+                        checked={selection.includes(p.id)}
+                        onChange={() => toggle(p.id)}
+                      />
+                      <span className="selection-name">{p.name}</span>
+                      <span className="selection-sku">{p.sku}</span>
+                    </label>
+                  </li>
+                ))}
+              </ul>
+            </>
+          ) : (
+            <div className="selection-empty" role="status">
+              <strong>还没有已审核商品</strong>
+              <p>
+                需要至少 1 件已审核商品才能生成草稿。站点只能使用已审核商品，请到「商品」页完成审核后再回到本页选择。
+              </p>
+              <button
+                type="button"
+                className="button button-primary"
+                style={{ marginBottom: 8 }}
+                onClick={() => onNavigateProducts?.({ status: "review" })}
+              >
+                去审核商品
+              </button>
+              {pendingProducts.length > 0 && (
+                <>
+                  <button
+                    type="button"
+                    className="button button-secondary"
+                    aria-expanded={showPending}
+                    onClick={() => setShowPending((v) => !v)}
+                  >
+                    查看待审核商品（{pendingProducts.length} 件）
+                  </button>
+                  {showPending && (
+                    <ul className="pending-list">
+                      {pendingProducts.map((p) => (
+                        <li key={p.id}>
+                          <strong>{p.name}</strong>
+                          <span>{p.sku}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+          <div className="ai-tip">
+            首版使用确定性模板，不调用 AI，也不虚构商品材质和认证。
+          </div>
+        </aside>
+        <div className="builder-stage">
+          <div className="builder-toolbar">
+            <div>
+              <strong>品牌门面实时交互预览</strong>
+              <span className="scope-pill">静态部署包同源渲染</span>
+            </div>
+            <div className="builder-toolbar-center">
+              <button
+                type="button"
+                className={!mobile ? "active" : ""}
+                onClick={() => setMobile(false)}
+              >
+                桌面
+              </button>
+              <button
+                type="button"
+                className={mobile ? "active" : ""}
+                onClick={() => setMobile(true)}
+              >
+                移动
+              </button>
+            </div>
+          </div>
+          <InteractiveStorefrontCanvas
+            draft={draft}
+            products={selectedProducts}
+            mediaVersion={mediaVersion}
+            mobile={mobile}
+          />
+          <div className="builder-footer">
+            <span>本地快照：{state.releases.length} 个版本</span>
+            <button
+              className="button button-primary"
+              onClick={() => setCheck(true)}
+            >
+              发布前检查
+            </button>
+            <button
+              className="button button-secondary"
+              data-testid="export-static-site"
+              ref={exportTriggerRef}
+              onClick={startExport}
+            >
+              导出静态站点
+            </button>
+          </div>
+        </div>
+        <aside className="builder-inspector">
+          <div className="inspector-head">
+            <strong>品牌视觉与门面内容</strong>
+          </div>
+          <div className="inspector-content">
+            {[
+              ["brand", "品牌名"],
+              ["kicker", "小标题"],
+              ["headline", "主标题"],
+              ["description", "品牌描述"],
+              ["cta", "按钮文案"],
+            ].map(([key, label]) => (
+              <label className="field-label" key={key}>
+                {label}
+                <textarea
+                  aria-label={label}
+                  rows={key === "description" ? 4 : 2}
+                  value={String(draft[key as keyof SiteDraft] ?? "")}
+                  onChange={(e) =>
+                    change(key as keyof SiteDraft, e.target.value)
+                  }
+                />
+              </label>
+            ))}
+
+            <div className="inspector-group-head">
+              <strong>视觉微调拨盘（UI/UX Pro Max）</strong>
+            </div>
+
+            <div className="field-label">
+              <span>组件圆角风格</span>
+              <div className="segmented-control" role="group" aria-label="组件圆角风格">
+                {(
+                  [
+                    ["sharp", "直角画廊"],
+                    ["soft", "柔和现代"],
+                    ["pill", "圆润亲和"],
+                  ] as const
+                ).map(([val, text]) => (
+                  <button
+                    key={val}
+                    type="button"
+                    aria-pressed={(draft.radiusStyle ?? "soft") === val}
+                    className={
+                      (draft.radiusStyle ?? "soft") === val ? "active" : ""
+                    }
+                    onClick={() => setDraft({ ...draft, radiusStyle: val })}
+                  >
+                    {text}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="field-label">
+              <span>版式呼吸密度</span>
+              <div className="segmented-control" role="group" aria-label="版式呼吸密度">
+                {(
+                  [
+                    ["spacious", "舒展画册"],
+                    ["balanced", "均衡标准"],
+                    ["compact", "紧凑陈列"],
+                  ] as const
+                ).map(([val, text]) => (
+                  <button
+                    key={val}
+                    type="button"
+                    aria-pressed={(draft.density ?? "balanced") === val}
+                    className={
+                      (draft.density ?? "balanced") === val ? "active" : ""
+                    }
+                    onClick={() => setDraft({ ...draft, density: val })}
+                  >
+                    {text}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="inspector-group-head">
+              <strong>门面信任背书与政策区块（可选）</strong>
+              <button
+                type="button"
+                className="thumb-action-link"
+                onClick={() =>
+                  setDraft({
+                    ...draft,
+                    trustBadges: [
+                      "小批量工作室直发",
+                      "48 小时内顺丰/DHL 发出",
+                      "14 天无理由退换保障",
+                    ],
+                    brandStory:
+                      draft.brandStory ||
+                      `${draft.brand} 创立于独立设计工作室，坚持围绕可溯源自然材质与耐看比例打磨每一件日常器物。`,
+                    faqItems:
+                      draft.faqItems && draft.faqItems.length > 0
+                        ? draft.faqItems
+                        : [
+                            {
+                              q: "下单后多久发货？",
+                              a: "现货商品均在 48 小时内完成质检并寄出，定制批次详见商品页说明。",
+                            },
+                            {
+                              q: "如何申请退换货？",
+                              a: "签收后 14 天内保持商品与包装完好即可联系客服免费办理退换。",
+                            },
+                          ],
+                    shippingPolicy:
+                      draft.shippingPolicy ||
+                      "满 $120 免运费；支持全球主要地区追踪配送，签收 14 天内未使用商品支持退换。",
+                  })
+                }
+              >
+                一键填入完整门面预设
+              </button>
+            </div>
+
+            <label className="field-label">
+              信任卖点标签（逗号分隔，最多 4 项）
+              <input
+                type="text"
+                aria-label="信任卖点标签"
+                placeholder="例如：有机棉认证, 48h 发货, 14 天退换"
+                value={(draft.trustBadges ?? []).join(", ")}
+                onChange={(e) => {
+                  const arr = e.target.value
+                    .split(/[,，]/)
+                    .map((s) => s.trim())
+                    .filter(Boolean)
+                    .slice(0, 4);
+                  const next = { ...draft };
+                  if (arr.length > 0) next.trustBadges = arr;
+                  else delete next.trustBadges;
+                  setDraft(next);
+                }}
+              />
+            </label>
+
+            <label className="field-label">
+              品牌故事长文（#about 区块）
+              <textarea
+                aria-label="品牌故事长文"
+                rows={3}
+                placeholder="讲述工作室理念、材质标准与创作背景…"
+                value={draft.brandStory ?? ""}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  const next = { ...draft };
+                  if (val) next.brandStory = val;
+                  else delete next.brandStory;
+                  setDraft(next);
+                }}
+              />
+            </label>
+
+            <div className="field-label">
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <span>FAQ 折叠问答（{(draft.faqItems ?? []).length} / 6）</span>
+                {(draft.faqItems ?? []).length < 6 && (
+                  <button
+                    type="button"
+                    className="thumb-action-link"
+                    onClick={() => {
+                      const nextFaqs: FaqItem[] = [
+                        ...(draft.faqItems ?? []),
+                        { q: "常见配送时效说明", a: "现货 48 小时内发出。" },
+                      ];
+                      setDraft({ ...draft, faqItems: nextFaqs });
+                    }}
+                  >
+                    ＋ 添加问答
+                  </button>
+                )}
+              </div>
+              {(draft.faqItems ?? []).map((item, idx) => (
+                <div key={idx} className="faq-editor-box">
+                  <input
+                    type="text"
+                    aria-label={`FAQ 问题 ${idx + 1}`}
+                    value={item.q}
+                    placeholder="问题标题"
+                    onChange={(e) => {
+                      const list = [...(draft.faqItems ?? [])];
+                      list[idx] = { ...list[idx], q: e.target.value };
+                      setDraft({ ...draft, faqItems: list });
+                    }}
+                  />
+                  <textarea
+                    rows={2}
+                    aria-label={`FAQ 回答 ${idx + 1}`}
+                    value={item.a}
+                    placeholder="回答内容"
+                    onChange={(e) => {
+                      const list = [...(draft.faqItems ?? [])];
+                      list[idx] = { ...list[idx], a: e.target.value };
+                      setDraft({ ...draft, faqItems: list });
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="thumb-action-link"
+                    onClick={() => {
+                      const list = (draft.faqItems ?? []).filter(
+                        (_, i) => i !== idx,
+                      );
+                      const next = { ...draft };
+                      if (list.length > 0) next.faqItems = list;
+                      else delete next.faqItems;
+                      setDraft(next);
+                    }}
+                  >
+                    移除此条
+                  </button>
+                </div>
+              ))}
+            </div>
+
+            <label className="field-label">
+              配送与退换政策（#policies 区块）
+              <textarea
+                aria-label="配送与退换政策"
+                rows={2}
+                placeholder="填写发货周期、包邮门槛与退换货规则…"
+                value={draft.shippingPolicy ?? ""}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  const next = { ...draft };
+                  if (val) next.shippingPolicy = val;
+                  else delete next.shippingPolicy;
+                  setDraft(next);
+                }}
+              />
+            </label>
+
+            <label className="field-label">
+              外部线上店铺结算地址（可选，如 Shopify 店铺 URL）
+              <input
+                type="url"
+                aria-label="外部线上店铺结算地址"
+                placeholder="https://atelier-noma.myshopify.com"
+                value={draft.externalStoreUrl ?? ""}
+                onChange={(e) => {
+                  const val = e.target.value.trim();
+                  const next = { ...draft };
+                  if (val) next.externalStoreUrl = val;
+                  else delete next.externalStoreUrl;
+                  setDraft(next);
+                }}
+              />
+            </label>
+          </div>
+        </aside>
+      </div>
+
+      <section
+        className="card release-history-card"
+        aria-labelledby="release-history-heading"
+        data-testid="release-history-panel"
+      >
+        <div className="card-heading release-history-head">
+          <div>
+            <div className="eyebrow">LOCAL SNAPSHOT HISTORY</div>
+            <h2 id="release-history-heading">本地版本历史与差异恢复</h2>
+            <p className="release-limit-note">
+              最多保留 {RELEASES_STORAGE_LIMIT} 份本地快照（超出自动淘汰最旧版本，恢复保护副本不占配额；大目录≥
+              {CRITICAL_CATALOG_UTF16_PRODUCTS} 件满载商品/UTF-8 口径≥
+              {CRITICAL_CATALOG_UTF8_PRODUCTS} 件时启用字节预算裁剪守卫）。仅恢复浏览器内站点草稿，不涉及线上发布。
+            </p>
+          </div>
+          <span className="step-label">共 {state.releases.length} 个版本</span>
+        </div>
+
+        {state.releases.length === 0 ? (
+          <div
+            className="empty-state release-empty"
+            role="status"
+            data-testid="release-empty"
+          >
+            <p>还没有保存过本地版本快照。先生成草稿并保存首个快照，即可随时对比和恢复。</p>
+            <button
+              type="button"
+              className="button button-primary"
+              onClick={() => {
+                if (state.site.generated && selectedProducts.length > 0) {
+                  setCheck(true);
+                } else if (selection.length > 0) {
+                  submit();
+                  setCheck(true);
+                } else {
+                  onNavigateProducts?.({ status: "review" });
+                }
+              }}
+            >
+              去保存首个快照
+            </button>
+          </div>
+        ) : (
+          <div className="release-history-body">
+            <ul className="release-list" aria-label="本地版本快照列表">
+              {state.releases.map((rel) => {
+                const isViewing = viewingRelease?.id === rel.id;
+                return (
+                  <li
+                    key={rel.id}
+                    className={`release-row ${isViewing ? "is-viewing" : ""}`}
+                    data-testid={`release-row-${rel.version}`}
+                  >
+                    <div
+                      className="release-row-info"
+                      tabIndex={0}
+                      role="button"
+                      aria-label={`查看版本 #${rel.version} 快照，品牌 ${rel.site.brand}，含 ${rel.products.length} 件商品`}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          setViewingReleaseId(isViewing ? null : rel.id);
+                        }
+                      }}
+                      onClick={() =>
+                        setViewingReleaseId(isViewing ? null : rel.id)
+                      }
+                    >
+                      <strong>版本 #{rel.version}</strong>
+                      <span className="release-meta">
+                        品牌：{rel.site.brand} · 模板：{rel.site.template} ·{" "}
+                        {rel.products.length} 件商品
+                      </span>
+                      <time
+                        dateTime={rel.createdAt}
+                        title={runAbsoluteTime(rel.createdAt)}
+                        className="release-time"
+                      >
+                        {dateLabel(rel.createdAt)}
+                      </time>
+                    </div>
+                    <div className="release-row-actions">
+                      <button
+                        type="button"
+                        className="button button-secondary release-btn"
+                        aria-pressed={isViewing}
+                        onClick={() =>
+                          setViewingReleaseId(isViewing ? null : rel.id)
+                        }
+                      >
+                        {isViewing ? "收起快照" : `查看快照 #${rel.version}`}
+                      </button>
+                      <button
+                        type="button"
+                        className="button button-primary release-btn"
+                        disabled={restoreBusy}
+                        onClick={() => requestRestoreClick(rel)}
+                      >
+                        恢复版本 #{rel.version}
+                      </button>
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+
+            {viewingRelease && (
+              <div
+                className="release-readonly-preview"
+                role="region"
+                aria-label={`版本 #${viewingRelease.version} 只读快照预览`}
+                data-testid="release-readonly-preview"
+              >
+                <div className="readonly-head">
+                  <span className="status-chip status-neutral">只读</span>
+                  <strong>
+                    版本 #{viewingRelease.version} 快照内容（不可直接编辑）
+                  </strong>
+                  <button
+                    type="button"
+                    className="text-button"
+                    onClick={() => setViewingReleaseId(null)}
+                  >
+                    关闭只读视图
+                  </button>
+                </div>
+                <dl className="readonly-fields">
+                  <div>
+                    <dt>品牌名</dt>
+                    <dd>{viewingRelease.site.brand}</dd>
+                  </div>
+                  <div>
+                    <dt>视觉模板</dt>
+                    <dd>{viewingRelease.site.template}</dd>
+                  </div>
+                  <div>
+                    <dt>主标题</dt>
+                    <dd>{viewingRelease.site.headline}</dd>
+                  </div>
+                  <div>
+                    <dt>按钮文案</dt>
+                    <dd>{viewingRelease.site.cta}</dd>
+                  </div>
+                </dl>
+                <ul className="readonly-products" aria-label="快照商品列表">
+                  {viewingRelease.products.map((p) => (
+                    <li key={p.id}>
+                      {p.name}（{p.sku} · {money(p.priceCents)}）
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            <div className="release-diff-section" data-testid="release-diff-section">
+              <h3>版本字段差异对比</h3>
+              {state.releases.length < 2 ? (
+                <div
+                  className="release-single-hint"
+                  role="status"
+                  data-testid="release-diff-single"
+                >
+                  <p>至少两个版本才能对比字段差异。</p>
+                  <button
+                    type="button"
+                    className="button button-secondary"
+                    onClick={() => setCheck(true)}
+                  >
+                    去保存新快照
+                  </button>
+                </div>
+              ) : (
+                <>
+                  <div className="diff-selectors">
+                    <label className="field-label">
+                      基准版本（旧）
+                      <select
+                        aria-label="基准版本"
+                        value={effectiveDiffBase?.id ?? ""}
+                        onChange={(e) => setDiffBaseId(e.target.value)}
+                      >
+                        {state.releases.map((r) => (
+                          <option key={`base-${r.id}`} value={r.id}>
+                            版本 #{r.version}（{r.site.brand}）
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="field-label">
+                      对比版本（新）
+                      <select
+                        aria-label="对比版本"
+                        value={effectiveDiffTarget?.id ?? ""}
+                        onChange={(e) => setDiffTargetId(e.target.value)}
+                      >
+                        {state.releases.map((r) => (
+                          <option key={`target-${r.id}`} value={r.id}>
+                            版本 #{r.version}（{r.site.brand}）
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+                  {activeDiff && (
+                    <>
+                      <p className="diff-counts" role="status">
+                        对比版本 #{activeDiff.baseVersion} → #
+                        {activeDiff.targetVersion}：~ 修改{" "}
+                        {activeDiff.counts.modified} · + 新增{" "}
+                        {activeDiff.counts.added} · - 缺失{" "}
+                        {activeDiff.counts.removed} · = 相同{" "}
+                        {activeDiff.counts.same}
+                      </p>
+                      <ul className="diff-item-list" aria-label="字段级差异列表">
+                        {activeDiff.allItems.map((item) => {
+                          const meta = diffStateMeta[item.state];
+                          return (
+                            <li
+                              key={item.key}
+                              className={`diff-item diff-${item.state}`}
+                              data-diff-state={item.state}
+                            >
+                              <span className="diff-badge">
+                                {meta.symbol} {meta.label}
+                              </span>
+                              <strong className="diff-field-label">
+                                {item.label}
+                              </strong>
+                              <span className="diff-values">
+                                {item.state === "modified"
+                                  ? `${item.oldValue} → ${item.newValue}`
+                                  : item.state === "added"
+                                    ? `新增：${item.newValue}`
+                                    : item.state === "removed"
+                                      ? `移除：${item.oldValue}`
+                                      : `${item.newValue}`}
+                              </span>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    </>
+                  )}
+                </>
+              )}
+            </div>
+          </div>
+        )}
+      </section>
+
+      {restoreUnsavedTarget && (
+        <ReleaseUnsavedModal
+          onCancel={() => setRestoreUnsavedTarget(null)}
+          onDiscardAndContinue={() => {
+            const target = restoreUnsavedTarget;
+            setRestoreUnsavedTarget(null);
+            setDraft(state.site);
+            setSelection(state.site.productIds);
+            initiateRestore(target, state);
+          }}
+          onSaveAndContinue={() => {
+            const target = restoreUnsavedTarget;
+            setRestoreUnsavedTarget(null);
+            const savedSite = {
+              ...pendingSite,
+              generated: true,
+            };
+            onSave(savedSite);
+            setDraft(savedSite);
+            initiateRestore(target, { ...state, site: savedSite });
+          }}
+        />
+      )}
+
+      {restoreConfirmTarget && (
+        <ReleaseRestoreConfirmDialog
+          target={restoreConfirmTarget}
+          busy={restoreBusy}
+          onCancel={() => setRestoreConfirmTarget(null)}
+          onConfirm={() => executeRestore(restoreConfirmTarget.id)}
+        />
+      )}
+
+      {check && (
+        <div className="form-modal">
+          <div
+            className="card"
+            role="dialog"
+            aria-modal="true"
+            aria-label="发布检查"
+          >
+            <h2>发布前检查</h2>
+            <p>只生成本地版本快照，不发布到公网。</p>
+            <div className="check-group">
+              <strong className="check-group-title">本地快照必检项</strong>
+              <ul className="check-list">
+                <li>{state.site.generated ? "✓" : "○"} 已保存站点草稿</li>
+                <li>
+                  {selectedProducts.length && staleDraftProducts.length === 0
+                    ? "✓"
+                    : "○"}{" "}
+                  至少一个已审核商品
+                  {staleDraftProducts.length > 0
+                    ? `（有 ${staleDraftProducts.length} 件需重新审核）`
+                    : ""}
+                </li>
+              </ul>
+            </div>
+            <div className="check-group check-group-info">
+              <strong className="check-group-title">外部环境说明（不计入本地阻断）</strong>
+              <ul className="check-list">
+                <li>○ 生产域名和 BusinessHub API 尚未连接</li>
+              </ul>
+            </div>
+            <div className="modal-actions">
+              <button
+                className="button button-secondary"
+                onClick={() => setCheck(false)}
+              >
+                取消
+              </button>
+              <button
+                className="button button-primary"
+                disabled={!state.site.generated || !selectedProducts.length || staleDraftProducts.length > 0}
+                onClick={() => {
+                  onRelease();
+                  setCheck(false);
+                }}
+              >
+                确认保存本地快照
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {exportSuccess && (
+        <div className="export-banner export-success" role="status" data-testid="export-success">
+          ✓ {exportSuccess}
+        </div>
+      )}
+      {!exportOpen && exportErrorBar}
+      {unsavedPrompt && (
+        <div className="form-modal">
+          <div
+            className="card"
+            role="dialog"
+            aria-modal="true"
+            aria-label="先保存草稿"
+            tabIndex={-1}
+            ref={exportModalRef}
+            data-testid="export-unsaved-prompt"
+          >
+            <h2>先保存草稿</h2>
+            <p>当前草稿有未保存改动。静态导出以已保存草稿为准，请先保存后再导出。</p>
+            <div className="modal-actions">
+              <button
+                className="button button-secondary"
+                data-testid="export-unsaved-cancel"
+                onClick={closeExport}
+              >
+                取消
+              </button>
+              <button
+                className="button button-primary"
+                data-testid="export-unsaved-save"
+                onClick={saveAndExport}
+              >
+                保存草稿并继续
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {exportOpen && exportPreview && (
+        <div className="form-modal">
+          <div
+            className="card"
+            role="dialog"
+            aria-modal="true"
+            aria-label="导出静态站点"
+            tabIndex={-1}
+            ref={exportModalRef}
+            data-testid="export-summary-modal"
+          >
+            <h2>导出静态站点</h2>
+            <p>生成部署无关的静态站点 zip（首页＋商品页＋CSS＋sitemap＋robots），不发布到公网。</p>
+            <ul className="check-list">
+              <li>品牌：{exportPreview.brand}</li>
+              <li>模板：{exportPreview.template}</li>
+              <li>商品：{exportPreview.productCount} 件</li>
+              <li>
+                图片：{exportPreview.imageCount} 张
+                {exportPreview.missingImageCount > 0
+                  ? `（缺失 ${exportPreview.missingImageCount} 张）`
+                  : ""}
+              </li>
+              <li>版本：{exportPreview.versionLabel}</li>
+            </ul>
+            {exportPreview.missingImageCount > 0 && (
+              <p className="export-warning" role="alert" data-testid="export-missing-images">
+                ⚠ {exportPreview.missingImageCount} 张图片文件缺失，导出将使用色块
+              </p>
+            )}
+            {!exportUrlCheck.url && (
+              <p className="export-warning" role="status">
+                ⚠ 部署前需补全域名，sitemap 才会被搜索引擎识别（未达搜索引擎收录条件）
+              </p>
+            )}
+            <label className="field-label">
+              站点地址（可选，含协议与域名）
+              <input
+                type="text"
+                data-testid="export-site-url"
+                value={exportSiteUrl}
+                placeholder="https://shop.example.com"
+                onChange={(e) => setExportSiteUrl(e.target.value)}
+                aria-describedby="export-site-url-hint"
+              />
+            </label>
+            <span id="export-site-url-hint" className="export-hint">
+              填写后 sitemap 与 robots 生成完整 URL；不填则用相对占位，部署前需补全域名。
+            </span>
+            {exportUrlCheck.error && (
+              <p className="export-warning" role="alert">⚠ {exportUrlCheck.error}</p>
+            )}
+            {exportErrorBar}
+            <div className="modal-actions">
+              <button
+                className="button button-secondary"
+                data-testid="export-cancel"
+                onClick={closeExport}
+              >
+                取消
+              </button>
+              <button
+                className="button button-primary"
+                data-testid="export-confirm"
+                onClick={confirmExport}
+                disabled={exportBusy || Boolean(exportUrlCheck.error)}
+              >
+                {exportBusy ? "导出中…" : "确认导出"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
+
+// ===== O6 运行记录辅助（任务 #38，规格 businesshub-o6-automation-runbook.md）=====
+// 时间以带时区 ISO 存储、浏览器本地时区展示：「刚刚」或 HH:mm，绝对时间放 tooltip。
+function runRelativeTime(iso: string): string {
+  const t = Date.parse(iso);
+  if (Number.isNaN(t)) return "—";
+  if (Date.now() - t < 60_000) return "刚刚";
+  const d = new Date(t);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+function runAbsoluteTime(iso: string | undefined): string {
+  if (!iso) return "—";
+  const t = Date.parse(iso);
+  if (Number.isNaN(t)) return "—";
+  return new Date(t).toLocaleString("zh-CN", {
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+}
+// 旧记录缺可选计数时显示「—」，不伪填 0（规格 §3）。
+const runCount = (v: number | undefined) => (v === undefined ? "—" : String(v));
+
+export function Flows({
+  state,
+  onRun,
+  onToggle,
+  onUpdateConfig,
+  onAutoResolve,
+  onNavigateCloud,
+  runError,
+  onDismissRunError,
+  onOpenTasks,
+}: {
+  state: StudioState;
+  onRun: (id: string) => void;
+  onToggle: (id: string) => void;
+  onUpdateConfig?: (
+    id: "stock" | "content" | "readiness",
+    patch: Partial<WorkflowConfig>,
+  ) => void;
+  onAutoResolve?: () => void;
+  onNavigateCloud?: () => void;
+  runError: { runId: string; workflowId: string; reason: string } | null;
+  onDismissRunError: () => void;
+  onOpenTasks: (run: Run) => void;
+}) {
+  const currentThreshold = getLowStockThreshold(state);
+  const [thresholdInput, setThresholdInput] = useState<string>(
+    String(currentThreshold),
+  );
+  useEffect(() => {
+    setThresholdInput(String(currentThreshold));
+  }, [currentThreshold]);
+  const [expanded, setExpanded] = useState<string | null>(null);
+  // 本地同步执行瞬时完成：用 ref 防止处理中重复点击（规格 §8），无运行中取消语义。
+  const runningRef = useRef(false);
+  const triggerRun = (id: string) => {
+    if (runningRef.current) return;
+    runningRef.current = true;
+    try {
+      onRun(id);
+    } finally {
+      runningRef.current = false;
+    }
+  };
+  const firstEnabled = state.workflows.find((w) => w.enabled);
+  return (
+    <>
+      <div className="page-header">
+        <div>
+          <div className="eyebrow">OPERATIONS / CONTROLLABLE RULE ENGINE</div>
+          <h1>运营自动化</h1>
+          <p>
+            手动试运行即实际执行，将创建任务；同时支持自定义阈值、变更自动巡检、修复后自动核销与云端后台定时轮询。
+          </p>
+        </div>
+        <div className="page-header-actions">
+          {onAutoResolve && (
+            <button
+              type="button"
+              className="button button-secondary"
+              onClick={onAutoResolve}
+            >
+              一键核销已修复任务
+            </button>
+          )}
+          {onNavigateCloud && (
+            <button
+              type="button"
+              className="button button-secondary"
+              onClick={onNavigateCloud}
+            >
+              配置云端后台定时巡检 →
+            </button>
+          )}
+        </div>
+      </div>
+      {runError && (
+        <div className="run-error-bar" role="alert">
+          <div className="run-error-copy">
+            <strong>自动化运行失败</strong>
+            <span>{runError.reason}</span>
+          </div>
+          <div className="run-error-actions">
+            <button
+              className="button button-primary"
+              onClick={() => triggerRun(runError.workflowId)}
+            >
+              重试
+            </button>
+            <button
+              className="button button-secondary"
+              onClick={() => setExpanded(runError.runId)}
+            >
+              查看详情
+            </button>
+            <button
+              type="button"
+              className="run-error-close"
+              aria-label="关闭错误提示"
+              onClick={onDismissRunError}
+            >
+              ×
+            </button>
+          </div>
+        </div>
+      )}
+      <div className="automation-layout">
+        <section className="card">
+          <div className="card-heading">
+            <h2>自动化流程</h2>
+          </div>
+          {state.workflows.map((f) => (
+            <div className="automation-row automation-row-rich" key={f.id}>
+              <div className="automation-copy">
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  <strong>{f.name}</strong>
+                  <span className="scope-pill">
+                    {f.config?.autoRunOnChange ? "变更自动巡检已开启" : "手动或云端定时"}
+                  </span>
+                </div>
+                <span>
+                  {f.id === "stock"
+                    ? stockRuleDescription(currentThreshold)
+                    : f.description}
+                </span>
+                {onUpdateConfig && (
+                  <div className="automation-config-inline">
+                    {f.id === "stock" && (
+                      <div className="threshold-inline-box">
+                        <label htmlFor="low-stock-threshold-input">
+                          低库存阈值：
+                        </label>
+                        <input
+                          id="low-stock-threshold-input"
+                          type="number"
+                          min={1}
+                          max={10000}
+                          aria-label="低库存阈值"
+                          value={thresholdInput}
+                          onChange={(e) => setThresholdInput(e.target.value)}
+                        />
+                        <button
+                          type="button"
+                          className="button button-secondary"
+                          onClick={() => {
+                            const parsed = Math.max(
+                              1,
+                              Math.min(10000, Number(thresholdInput) || 10),
+                            );
+                            onUpdateConfig("stock", {
+                              lowStockThreshold: parsed,
+                            });
+                          }}
+                        >
+                          保存阈值
+                        </button>
+                      </div>
+                    )}
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={Boolean(f.config?.autoRunOnChange)}
+                      className={`auto-run-switch ${f.config?.autoRunOnChange ? "is-on" : ""}`}
+                      onClick={() =>
+                        onUpdateConfig(f.id, {
+                          autoRunOnChange: !f.config?.autoRunOnChange,
+                        })
+                      }
+                    >
+                      {f.config?.autoRunOnChange
+                        ? "✓ 目录变更时自动巡检"
+                        : "○ 目录变更时自动巡检"}
+                    </button>
+                  </div>
+                )}
+              </div>
+              <div className="automation-row-btns">
+                <button
+                  className="button button-secondary"
+                  onClick={() => onToggle(f.id)}
+                >
+                  {f.enabled ? "暂停" : "启用"}
+                </button>
+                <button
+                  className="button button-primary"
+                  disabled={!f.enabled}
+                  onClick={() => triggerRun(f.id)}
+                >
+                  试运行
+                </button>
+              </div>
+            </div>
+          ))}
+        </section>
+        <section className="card">
+          <div className="card-heading">
+            <h2>运行记录</h2>
+            <span className="run-limit-note">
+              本地保留最近 {RUNS_STORAGE_LIMIT} 条
+              {state.runs.length > RUNS_DISPLAY_LIMIT
+                ? ` · 仅显示最近 ${RUNS_DISPLAY_LIMIT} 条`
+                : ""}
+            </span>
+          </div>
+          {!state.runs.length ? (
+            <div className="empty-state run-empty">
+              <p>暂无记录，运行一个流程开始。</p>
+              {firstEnabled ? (
+                <button
+                  className="button button-primary"
+                  onClick={() => triggerRun(firstEnabled.id)}
+                >
+                  运行「{firstEnabled.name}」
+                </button>
+              ) : (
+                <p>启用一个流程后即可运行。</p>
+              )}
+            </div>
+          ) : (
+            state.runs.slice(0, RUNS_DISPLAY_LIMIT).map((r) => {
+              const failed = r.status === "failed";
+              const deduped = r.dedupedCount ?? 0;
+              const open = expanded === r.id;
+              const summary = failed
+                ? "运行失败"
+                : r.createdTasks === 0
+                  ? "无需处理，未新建任务"
+                  : `新建 ${r.createdTasks} 项任务${
+                      deduped > 0 ? ` · 跳过 ${deduped} 项重复` : ""
+                    }`;
+              return (
+                <div
+                  className={`run-row${failed ? " run-row-failed" : ""}`}
+                  key={r.id}
+                >
+                  <div className="run-row-main">
+                    <button
+                      type="button"
+                      className="run-expand"
+                      aria-expanded={open}
+                      aria-label={`展开运行详情：${r.title}`}
+                      onClick={() => setExpanded(open ? null : r.id)}
+                    >
+                      <strong>{r.title}</strong>
+                      {failed && (
+                        <span className="run-failed-badge">运行失败</span>
+                      )}
+                    </button>
+                    <time
+                      dateTime={r.createdAt}
+                      title={runAbsoluteTime(r.createdAt)}
+                    >
+                      {runRelativeTime(r.createdAt)}
+                    </time>
+                  </div>
+                  <div className="run-row-summary">
+                    <span>{summary}</span>
+                    <span className="run-counts">
+                      扫描 {runCount(r.scannedCount)} · 新建 {r.createdTasks} ·
+                      跳过 {runCount(r.dedupedCount)} · 失败{" "}
+                      {failed ? "—" : runCount(r.failedCount)}
+                    </span>
+                  </div>
+                  {open && (
+                    <div className="run-detail">
+                      <dl>
+                        <div>
+                          <dt>开始</dt>
+                          <dd>{runAbsoluteTime(r.createdAt)}</dd>
+                        </div>
+                        <div>
+                          <dt>结束</dt>
+                          <dd>{runAbsoluteTime(r.finishedAt)}</dd>
+                        </div>
+                        <div>
+                          <dt>状态</dt>
+                          <dd>{failed ? "运行失败" : "成功"}</dd>
+                        </div>
+                        {r.workflowId === "stock" && (
+                          <div>
+                            <dt>阈值</dt>
+                            <dd>库存 &lt; {currentThreshold}</dd>
+                          </div>
+                        )}
+                        {failed && r.failedReason && (
+                          <div>
+                            <dt>失败原因</dt>
+                            <dd>{r.failedReason}</dd>
+                          </div>
+                        )}
+                      </dl>
+                      <div className="run-detail-actions">
+                        {failed && (
+                          <button
+                            className="button button-secondary"
+                            onClick={() => triggerRun(r.workflowId)}
+                          >
+                            重试
+                          </button>
+                        )}
+                        {!failed && r.taskIds && r.taskIds.length > 0 && (
+                          <button
+                            className="button button-secondary"
+                            onClick={() => onOpenTasks(r)}
+                          >
+                            查看生成的 {r.taskIds.length} 项任务
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })
+          )}
+        </section>
+      </div>
+    </>
+  );
+}
+// ===== O4 任务板（任务 #19，规格 businesshub-o4-collaboration-spec.md）=====
+// 状态流转为显式动作：推进/退回/重开；done 终态，卡片本体点击/Enter 不产生隐式循环。
+// 负责人为本地标注（非账号）；逾期仅展示标记。浮层满足 BL-09：首字段聚焦、焦点环闭、
+// Esc 关闭回焦触发按钮、背景 inert＋锁滚动。
+
+const taskColumns = ["todo", "doing", "done"] as const;
+
+function taskCardLabel(task: Task): string {
+  if (task.state === "todo")
+    return `${task.title}，当前待处理，按 Enter 推进到进行中`;
+  if (task.state === "doing")
+    return `${task.title}，当前进行中，按 Enter 推进到已完成`;
+  return `${task.title}，当前已完成`;
+}
+
+/** ISO 截止时间 → 浮层输入框展示值（本地时区 YYYY-MM-DD HH:mm）。 */
+function dueAtToInput(iso?: string): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+type TaskMetaPatch = {
+  assignee?: string;
+  dueAt?: string;
+  description?: string;
+};
+
+function resolveTaskJumpTarget(
+  task: Task,
+  state: StudioState,
+): { label: string; view: View; productSku?: string } | null {
+  const pid =
+    task.linkedProductId ??
+    (task.dedupeKey?.startsWith("stock-") || task.dedupeKey?.startsWith("stock:")
+      ? task.dedupeKey.slice(6)
+      : task.dedupeKey?.startsWith("content-") ||
+          task.dedupeKey?.startsWith("content:")
+        ? task.dedupeKey.slice(8)
+        : undefined);
+  if (pid) {
+    const prod = state.products.find((p) => p.id === pid);
+    if (prod) {
+      return {
+        label: `去处理「${prod.name}」→`,
+        view: "products",
+        productSku: prod.sku,
+      };
+    }
+  }
+  if (
+    task.linkedView === "site" ||
+    task.dedupeKey === "readiness" ||
+    task.dedupeKey === "readiness:site" ||
+    task.dedupeKey?.startsWith("site-review-") ||
+    task.source.includes("站点")
+  ) {
+    return { label: "前往门面工坊 →", view: "site" };
+  }
+  if (task.source.includes("审核")) {
+    return { label: "前往商品目录 →", view: "products" };
+  }
+  return null;
+}
+
+export function Board({
+  state,
+  onCreateTask,
+  onTransition,
+  onUpdateMeta,
+  onJumpToTarget,
+  taskFilter,
+  onClearTaskFilter,
+}: {
+  state: StudioState;
+  onCreateTask: (input: TaskInput) => void;
+  onTransition: (id: string, action: TaskTransition) => void;
+  onUpdateMeta: (id: string, patch: TaskMetaPatch) => void;
+  onJumpToTarget?: (target: { view: View; productSku?: string }) => void;
+  taskFilter?: { runId: string; title: string; taskIds: string[] } | null;
+  onClearTaskFilter?: () => void;
+}) {
+  const [modal, setModal] = useState<
+    { mode: "create" } | { mode: "edit"; task: Task } | null
+  >(null);
+  const now = Date.now();
+  return (
+    <>
+      <div className="page-header">
+        <div>
+          <div className="eyebrow">TEAM / TASK BOARD</div>
+          <h1>任务</h1>
+          <p>
+            用卡片上的按钮显式推进状态：待处理 → 进行中 →
+            已完成；已完成为终态，可显式重开。
+          </p>
+        </div>
+        <button
+          className="button button-primary"
+          onClick={() => setModal({ mode: "create" })}
+        >
+          ＋ 新建任务
+        </button>
+      </div>
+      {taskFilter && (
+        <div className="board-filter-banner" role="status">
+          <span>
+            筛选：运行「{taskFilter.title}」生成的 {taskFilter.taskIds.length}{" "}
+            项任务
+          </span>
+          <button
+            className="button button-secondary"
+            onClick={onClearTaskFilter}
+          >
+            清除筛选
+          </button>
+        </div>
+      )}
+      <div className="kanban-grid">
+        {taskColumns.map((s) => {
+          const list = state.tasks.filter(
+            (t) =>
+              t.state === s &&
+              (!taskFilter || taskFilter.taskIds.includes(t.id)),
+          );
+          return (
+            <section className="kanban-column" key={s}>
+              <div className="kanban-column-head">
+                <strong>{taskStateLabels[s]}</strong>
+                <span>{list.length}</span>
+              </div>
+              <div className="kanban-tasks">
+                {list.map((t) => {
+                  const overdue =
+                    t.state !== "done" &&
+                    t.dueAt !== undefined &&
+                    new Date(t.dueAt).getTime() < now;
+                  return (
+                    <article
+                      className="kanban-task"
+                      key={t.id}
+                      tabIndex={0}
+                      aria-label={taskCardLabel(t)}
+                      onKeyDown={(event) => {
+                        if (
+                          event.key === "Enter" &&
+                          event.target === event.currentTarget &&
+                          t.state !== "done"
+                        ) {
+                          event.preventDefault();
+                          onTransition(t.id, "advance");
+                        }
+                      }}
+                    >
+                      <div className="kanban-task-top">
+                        <span
+                          className={`priority-label priority-${t.priority === "high" ? "red" : "blue"}`}
+                        >
+                          {t.priority === "high" ? "高优先级" : "常规"}
+                        </span>
+                        <button
+                          type="button"
+                          className="kanban-edit"
+                          aria-label={`编辑任务：${t.title}`}
+                          onClick={() => setModal({ mode: "edit", task: t })}
+                        >
+                          编辑
+                        </button>
+                      </div>
+                      <strong>{t.title}</strong>
+                      <span className="kanban-meta">{t.source}</span>
+                      <span className="kanban-meta">
+                        负责人：{t.assignee ?? "未指派"}
+                      </span>
+                      {t.dueAt && (
+                        <span className="kanban-meta">
+                          截止：{dateLabel(t.dueAt)}
+                          {overdue && (
+                            <span className="task-overdue">已逾期</span>
+                          )}
+                        </span>
+                      )}
+                      {t.autoResolvedAt && (
+                        <span className="kanban-meta" style={{ color: "var(--teal)" }}>
+                          ✓ 已由巡检自动核销（{dateLabel(t.autoResolvedAt)}）
+                        </span>
+                      )}
+                      <div className="kanban-actions">
+                        {(() => {
+                          const jump =
+                            onJumpToTarget && t.state !== "done"
+                              ? resolveTaskJumpTarget(t, state)
+                              : null;
+                          return jump ? (
+                            <button
+                              type="button"
+                              className="kanban-action kanban-jump-btn"
+                              onClick={() =>
+                                onJumpToTarget?.({
+                                  view: jump.view,
+                                  productSku: jump.productSku,
+                                })
+                              }
+                            >
+                              {jump.label}
+                            </button>
+                          ) : null;
+                        })()}
+                        {t.state !== "done" && (
+                          <button
+                            type="button"
+                            className="kanban-action"
+                            aria-label={`推进任务：${t.title}`}
+                            onClick={() => onTransition(t.id, "advance")}
+                          >
+                            推进
+                          </button>
+                        )}
+                        {t.state === "doing" && (
+                          <button
+                            type="button"
+                            className="kanban-action"
+                            aria-label={`退回任务：${t.title}`}
+                            onClick={() => onTransition(t.id, "back")}
+                          >
+                            退回
+                          </button>
+                        )}
+                        {t.state === "done" && (
+                          <button
+                            type="button"
+                            className="kanban-action"
+                            aria-label={`重开任务：${t.title}`}
+                            onClick={() => onTransition(t.id, "reopen")}
+                          >
+                            重开
+                          </button>
+                        )}
+                      </div>
+                    </article>
+                  );
+                })}
+                {list.length === 0 && (
+                  <div className="kanban-empty">
+                    <p>暂无{taskStateLabels[s]}任务</p>
+                    <button
+                      type="button"
+                      className="kanban-add"
+                      aria-label={`＋ 新建任务（${taskStateLabels[s]}列）`}
+                      onClick={() => setModal({ mode: "create" })}
+                    >
+                      ＋ 新建任务
+                    </button>
+                  </div>
+                )}
+              </div>
+            </section>
+          );
+        })}
+      </div>
+      {modal && (
+        <TaskModal
+          mode={modal.mode}
+          task={modal.mode === "edit" ? modal.task : undefined}
+          onClose={() => setModal(null)}
+          onCreate={onCreateTask}
+          onUpdate={onUpdateMeta}
+        />
+      )}
+    </>
+  );
+}
+
+function TaskModal({
+  mode,
+  task,
+  onClose,
+  onCreate,
+  onUpdate,
+}: {
+  mode: "create" | "edit";
+  task?: Task;
+  onClose: () => void;
+  onCreate: (input: TaskInput) => void;
+  onUpdate: (id: string, patch: TaskMetaPatch) => void;
+}) {
+  const [title, setTitle] = useState(task?.title ?? "");
+  const [assignee, setAssignee] = useState(task?.assignee ?? "");
+  const [dueAt, setDueAt] = useState(dueAtToInput(task?.dueAt));
+  const [description, setDescription] = useState(task?.description ?? "");
+  const [errors, setErrors] = useState<{
+    title?: string;
+    assignee?: string;
+    dueAt?: string;
+    description?: string;
+  }>({});
+  const [submitting, setSubmitting] = useState(false);
+  // 同一提交动作只执行一次（双击/回车连击防护，AC-O4-10）。
+  const submittingRef = useRef(false);
+  const initialDueInput = useRef(dueAtToInput(task?.dueAt));
+  const dialogRef = useRef<HTMLFormElement>(null);
+  const titleRef = useRef<HTMLInputElement>(null);
+  const assigneeRef = useRef<HTMLInputElement>(null);
+  const dueRef = useRef<HTMLInputElement>(null);
+  const descRef = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    const previous = document.activeElement as HTMLElement | null;
+    const shell = document.querySelector<HTMLElement>(".app-shell");
+    shell?.setAttribute("inert", "");
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    (mode === "create" ? titleRef : assigneeRef).current?.focus();
+    return () => {
+      shell?.removeAttribute("inert");
+      document.body.style.overflow = prevOverflow;
+      previous?.focus();
+    };
+  }, [mode]);
+
+  const onKeyDown = (event: ReactKeyboardEvent<HTMLFormElement>) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      onClose();
+      return;
+    }
+    if (event.key !== "Tab") return;
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    const focusable = Array.from(
+      dialog.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), input:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      ),
+    );
+    if (focusable.length === 0) return;
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    const active = document.activeElement;
+    if (event.shiftKey) {
+      if (active === first || !dialog.contains(active)) {
+        event.preventDefault();
+        last.focus();
+      }
+    } else if (active === last || !dialog.contains(active)) {
+      event.preventDefault();
+      first.focus();
+    }
+  };
+
+  const submit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (submittingRef.current) return;
+    const nextErrors: typeof errors = {};
+    let parsedInput: TaskInput | null = null;
+    if (mode === "create") {
+      const parsed = taskInputSchema.safeParse({
+        title,
+        assignee: assignee || undefined,
+        dueAt: dueAt || undefined,
+        description: description || undefined,
+      });
+      if (!parsed.success) {
+        for (const issue of parsed.error.issues) {
+          const key = issue.path[0] as keyof typeof errors;
+          if (key && !nextErrors[key]) nextErrors[key] = issue.message;
+        }
+      } else {
+        parsedInput = parsed.data;
+      }
+    } else {
+      if (assignee.trim().length > 40)
+        nextErrors.assignee = "负责人最多 40 个字符";
+      if (description.length > 1000)
+        nextErrors.description = "描述最多 1000 个字符";
+    }
+    if (dueAt.trim()) {
+      try {
+        normalizeDueAt(dueAt);
+      } catch (error) {
+        nextErrors.dueAt =
+          error instanceof Error ? error.message : "截止时间格式非法";
+      }
+    }
+    if (Object.keys(nextErrors).length > 0) {
+      setErrors(nextErrors);
+      if (nextErrors.title) titleRef.current?.focus();
+      else if (nextErrors.assignee) assigneeRef.current?.focus();
+      else if (nextErrors.dueAt) dueRef.current?.focus();
+      else descRef.current?.focus();
+      return;
+    }
+    submittingRef.current = true;
+    setSubmitting(true);
+    setErrors({});
+    if (mode === "create" && parsedInput) {
+      onCreate(parsedInput);
+    } else if (mode === "edit" && task) {
+      // 截止输入未改动时保留原 ISO 值，避免展示格式往返丢失精度。
+      const duePatch =
+        dueAt === initialDueInput.current && task.dueAt
+          ? task.dueAt
+          : dueAt.trim();
+      onUpdate(task.id, { assignee, dueAt: duePatch, description });
+    }
+    onClose();
+  };
+
+  const label = mode === "create" ? "新建任务" : "编辑任务";
+  return createPortal(
+    <div className="form-modal">
+      <form
+        ref={dialogRef}
+        className="card"
+        role="dialog"
+        aria-modal="true"
+        aria-label={label}
+        onSubmit={submit}
+        onKeyDown={onKeyDown}
+        noValidate
+      >
+        <div className="form-modal-head">
+          <div>
+            <h2>{label}</h2>
+            <p>
+              {mode === "create"
+                ? "标题必填；负责人、截止时间与描述可选。"
+                : `任务：${task?.title ?? ""}（标题与来源不可修改）`}
+            </p>
+          </div>
+          <button
+            type="button"
+            className="form-modal-close"
+            aria-label="关闭浮层"
+            onClick={onClose}
+          >
+            ✕
+          </button>
+        </div>
+        {mode === "create" && (
+          <label className="field-label">
+            任务标题
+            <input
+              ref={titleRef}
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              aria-invalid={errors.title ? true : undefined}
+              aria-describedby={errors.title ? "task-title-error" : undefined}
+              placeholder="例如：联系供应商补货"
+            />
+            {errors.title && (
+              <span className="field-error" id="task-title-error" role="alert">
+                {errors.title}
+              </span>
+            )}
+          </label>
+        )}
+        <label className="field-label">
+          负责人（本地标注）
+          <input
+            ref={assigneeRef}
+            value={assignee}
+            onChange={(e) => setAssignee(e.target.value)}
+            aria-invalid={errors.assignee ? true : undefined}
+            aria-describedby={
+              errors.assignee ? "task-assignee-error" : undefined
+            }
+            placeholder="留空表示未指派"
+          />
+          {errors.assignee && (
+            <span
+              className="field-error"
+              id="task-assignee-error"
+              role="alert"
+            >
+              {errors.assignee}
+            </span>
+          )}
+        </label>
+        <label className="field-label">
+          截止时间
+          <input
+            ref={dueRef}
+            value={dueAt}
+            onChange={(e) => setDueAt(e.target.value)}
+            aria-invalid={errors.dueAt ? true : undefined}
+            aria-describedby={errors.dueAt ? "task-due-error" : undefined}
+            placeholder="例如 2026-12-01 18:00，可只填日期"
+          />
+          {errors.dueAt && (
+            <span className="field-error" id="task-due-error" role="alert">
+              {errors.dueAt}
+            </span>
+          )}
+        </label>
+        <label className="field-label">
+          描述
+          <textarea
+            ref={descRef}
+            value={description}
+            onChange={(e) => setDescription(e.target.value)}
+            rows={3}
+            aria-invalid={errors.description ? true : undefined}
+            aria-describedby={
+              errors.description ? "task-desc-error" : undefined
+            }
+          />
+          {errors.description && (
+            <span className="field-error" id="task-desc-error" role="alert">
+              {errors.description}
+            </span>
+          )}
+        </label>
+        <div className="modal-actions">
+          <button
+            type="button"
+            className="button button-secondary"
+            onClick={onClose}
+          >
+            取消
+          </button>
+          <button
+            type="submit"
+            className="button button-primary"
+            disabled={submitting}
+          >
+            {mode === "create" ? "创建任务" : "保存修改"}
+          </button>
+        </div>
+      </form>
+    </div>,
+    document.body,
+  );
+}
+
+
+function ReleaseUnsavedModal({
+  onCancel,
+  onDiscardAndContinue,
+  onSaveAndContinue,
+}: {
+  onCancel: () => void;
+  onDiscardAndContinue: () => void;
+  onSaveAndContinue: () => void;
+}) {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const saveRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    const previous = document.activeElement as HTMLElement | null;
+    const shell = document.querySelector<HTMLElement>(".app-shell");
+    shell?.setAttribute("inert", "");
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    saveRef.current?.focus();
+    return () => {
+      shell?.removeAttribute("inert");
+      document.body.style.overflow = prevOverflow;
+      previous?.focus();
+    };
+  }, []);
+
+  return createPortal(
+    <div className="form-modal">
+      <div
+        ref={dialogRef}
+        className="card"
+        role="dialog"
+        aria-modal="true"
+        aria-label="未保存草稿提示"
+        data-testid="restore-unsaved-modal"
+        onKeyDown={(e) => {
+          if (e.key === "Escape") {
+            e.preventDefault();
+            onCancel();
+          }
+        }}
+      >
+        <h2>当前草稿有未保存改动</h2>
+        <p>恢复历史快照会覆盖当前草稿，请选择先保存当前改动、放弃改动或取消操作。</p>
+        <div className="modal-actions">
+          <button
+            type="button"
+            className="button button-secondary"
+            onClick={onCancel}
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            className="button button-secondary"
+            onClick={onDiscardAndContinue}
+          >
+            放弃改动并继续
+          </button>
+          <button
+            ref={saveRef}
+            type="button"
+            className="button button-primary"
+            onClick={onSaveAndContinue}
+          >
+            保存草稿并继续
+          </button>
+        </div>
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
+function ReleaseRestoreConfirmDialog({
+  target,
+  busy,
+  onCancel,
+  onConfirm,
+}: {
+  target: Release;
+  busy: boolean;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const confirmRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    const previous = document.activeElement as HTMLElement | null;
+    const shell = document.querySelector<HTMLElement>(".app-shell");
+    shell?.setAttribute("inert", "");
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    confirmRef.current?.focus();
+    return () => {
+      shell?.removeAttribute("inert");
+      document.body.style.overflow = prevOverflow;
+      previous?.focus();
+    };
+  }, []);
+
+  const onKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      onCancel();
+      return;
+    }
+    if (event.key !== "Tab") return;
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    const focusable = Array.from(
+      dialog.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      ),
+    );
+    if (focusable.length === 0) return;
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    const active = document.activeElement;
+    if (event.shiftKey) {
+      if (active === first || !dialog.contains(active)) {
+        event.preventDefault();
+        last.focus();
+      }
+    } else if (active === last || !dialog.contains(active)) {
+      event.preventDefault();
+      first.focus();
+    }
+  };
+
+  return createPortal(
+    <div className="form-modal">
+      <div
+        ref={dialogRef}
+        className="card release-restore-confirm"
+        role="dialog"
+        aria-modal="true"
+        aria-label={`恢复本地版本 #${target.version} 确认`}
+        data-testid="release-restore-confirm"
+        onKeyDown={onKeyDown}
+      >
+        <h2>确认恢复本地版本 #{target.version}</h2>
+        <ul className="check-list">
+          <li>目标版本：#{target.version}</li>
+          <li>品牌名：{target.site.brand}</li>
+          <li>视觉模板：{target.site.template}</li>
+          <li>关联商品数：{target.products.length} 件</li>
+        </ul>
+        <p className="confirm-impact">
+          将覆盖当前站点草稿（含选择集），商品目录主数据不受影响；恢复前会自动保存当前草稿保护副本，且既有历史版本快照不会被修改或删除，恢复后会递增生成新版本快照（仅本地恢复，不涉及公网）。
+        </p>
+        <div className="modal-actions">
+          <button
+            type="button"
+            className="button button-secondary"
+            onClick={onCancel}
+            disabled={busy}
+          >
+            取消
+          </button>
+          <button
+            ref={confirmRef}
+            type="button"
+            className="button button-primary"
+            data-testid="confirm-restore-btn"
+            onClick={onConfirm}
+            disabled={busy}
+          >
+            {busy ? "恢复中…" : "确认恢复"}
+          </button>
+        </div>
+      </div>
+    </div>,
+    document.body,
+  );
+}

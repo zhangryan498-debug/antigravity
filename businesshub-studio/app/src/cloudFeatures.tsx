@@ -1,0 +1,1995 @@
+import { useEffect, useState, type FormEvent } from "react";
+import {
+  actOnSuggestion,
+  batchGenerateSuggestions,
+  CloudApiError,
+  fetchAiBudget,
+  fetchHealth,
+  fetchSchedulerConfigApi,
+  fetchShopifyState,
+  fetchWorkspace,
+  formatUsdFromMicros,
+  generateSuggestion,
+  listAuditLogs,
+  listSuggestions,
+  loginTenant,
+  logoutSession,
+  migrateLocalBackupToServer,
+  pullShopifyCatalogApi,
+  pushShopifyCatalogApi,
+  pushWorkspace,
+  registerTenant,
+  resolveShopifyConflictApi,
+  retryShopifyWebhookJobApi,
+  saveSchedulerConfigApi,
+  saveShopifyConnectionApi,
+  simulateShopifyRemoteEditApi,
+  startDemoSession,
+  startShopifyOAuthApi,
+  triggerServerAutomationNowApi,
+  updateAiBudget,
+  upsertMember,
+  type AiBudgetInfo,
+  type AuditLogEntry,
+  type CloudSession,
+  type HealthInfo,
+  type ProviderChoice,
+  type Role,
+  type SchedulerConfig,
+  type ShopifyConnectionView,
+  type ShopifyProductMapping,
+  type ShopifyWebhookJob,
+  type SuggestionRecord,
+  type SuggestionTarget,
+} from "./domain/cloudClient";
+import { dateLabel, money, type StudioState } from "./domain/model";
+import { downloadShopifyCsvFile, exportShopifyCsv } from "./domain/shopifyCsv";
+
+const ROLE_LABELS: Record<Role, string> = {
+  owner: "所有者 (Owner)",
+  admin: "管理员 (Admin)",
+  merchandiser: "商品运营 (Merchandiser)",
+  editor: "内容编辑 (Editor)",
+  operator: "站点运营 (Operator)",
+  reviewer: "内容审核 (Reviewer)",
+  viewer: "只读成员 (Viewer)",
+};
+
+const PROVIDER_LABELS: Record<ProviderChoice, string> = {
+  auto: "自动优选已配置模型 (Auto)",
+  openai: "OpenAI 接口 (GPT)",
+  anthropic: "Anthropic 接口 (Claude)",
+  gemini: "Google Gemini 接口",
+  mock: "Mock 演示引擎（仅开发兜底）",
+};
+
+const SITE_FIELD_LABELS: Record<
+  "kicker" | "headline" | "description" | "cta",
+  string
+> = {
+  kicker: "首屏眉题 (Kicker · ≤100 字)",
+  headline: "首屏主标题 (Headline · ≤160 字)",
+  description: "首屏品牌介绍 (Description · ≤600 字)",
+  cta: "行动按钮文案 (CTA · ≤60 字)",
+};
+
+const REVIEW_STATUS_LABELS: Record<
+  SuggestionRecord["reviewStatus"],
+  { text: string; cls: string }
+> = {
+  pending: { text: "待人工审核", cls: "chip-review" },
+  accepted: { text: "已采纳生效", cls: "chip-ready" },
+  rejected: { text: "已驳回", cls: "chip-draft" },
+  revoked: { text: "已撤销恢复", cls: "chip-archived" },
+};
+
+function readTargetValueFromState(
+  state: StudioState,
+  target: SuggestionTarget,
+): string | undefined {
+  if (target.kind === "product") {
+    const p = state.products.find((item) => item.id === target.productId);
+    return p ? p[target.field] : undefined;
+  }
+  return state.site[target.field];
+}
+
+export function CloudWorkbench({
+  localState,
+  session,
+  onSessionChange,
+  onApplyServerState,
+  onToast,
+}: {
+  localState: StudioState;
+  session: CloudSession | null;
+  onSessionChange: (next: CloudSession | null) => void;
+  onApplyServerState: (
+    nextState: StudioState,
+    revision: number,
+    message: string,
+  ) => void;
+  onToast: (msg: string) => void;
+}) {
+  const [health, setHealth] = useState<HealthInfo | null>(null);
+  const [healthError, setHealthError] = useState<string>("");
+  const [busy, setBusy] = useState<string>("");
+  const [errorBanner, setErrorBanner] = useState<string>("");
+  const [conflictState, setConflictState] = useState<{
+    expectedRevision: number;
+    serverRevision: number;
+  } | null>(null);
+  const [revokeConflictPrompt, setRevokeConflictPrompt] = useState<{
+    sug: SuggestionRecord;
+    message: string;
+  } | null>(null);
+  const [serverSnapshotJson, setServerSnapshotJson] = useState<string>("");
+
+  // Auth form states
+  const [authMode, setAuthMode] = useState<"login" | "register">("login");
+  const [email, setEmail] = useState("miko@atelier-noma.local");
+  const [password, setPassword] = useState("DemoPass!2026");
+  const [displayName, setDisplayName] = useState("Miko Chen");
+  const [tenantName, setTenantName] = useState("Atelier Noma");
+
+  // N3 AI Suggestion states
+  const [budget, setBudget] = useState<AiBudgetInfo | null>(null);
+  const [suggestions, setSuggestions] = useState<SuggestionRecord[]>([]);
+  const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
+
+  const activeProducts = localState.products.filter(
+    (p) => p.status !== "archived",
+  );
+  const missingCopyProducts = activeProducts.filter(
+    (p) => !p.description.trim() || !p.seoTitle.trim(),
+  );
+  const [targetScope, setTargetScope] = useState<"product" | "site">("product");
+  const [selectedProductId, setSelectedProductId] = useState<string>(
+    activeProducts[0]?.id ?? "",
+  );
+  const [productField, setProductField] = useState<"description" | "seoTitle">(
+    "description",
+  );
+  const [siteField, setSiteField] = useState<
+    "kicker" | "headline" | "description" | "cta"
+  >("headline");
+  const [provider, setProvider] = useState<ProviderChoice>("auto");
+  const [tone, setTone] = useState("克制、真实、现代独立品牌编辑感");
+
+  // P1-A Shopify states
+  const [shopifyConn, setShopifyConn] = useState<ShopifyConnectionView | null>(
+    null,
+  );
+  const [shopifyMappings, setShopifyMappings] = useState<
+    ShopifyProductMapping[]
+  >([]);
+  const [shopifyWebhooks, setShopifyWebhooks] = useState<ShopifyWebhookJob[]>(
+    [],
+  );
+  const [shopDomain, setShopDomain] = useState("atelier-noma.myshopify.com");
+  const [shopToken, setShopToken] = useState("");
+  const [shopWebhookSecret, setShopWebhookSecret] = useState("");
+  const [shopSandbox, setShopSandbox] = useState(true);
+  const [oauthAuthorizeUrl, setOauthAuthorizeUrl] = useState("");
+
+  // P1-B Background Scheduler states
+  const [scheduler, setScheduler] = useState<SchedulerConfig>({
+    enabled: false,
+    intervalMinutes: 60,
+    lowStockThreshold: 10,
+    timezone: "Asia/Shanghai",
+    notifyWebhookUrl: "",
+  });
+
+  // Member management form
+  const [memberEmail, setMemberEmail] = useState("");
+  const [memberRole, setMemberRole] = useState<Role>("editor");
+  const [memberPassword, setMemberPassword] = useState("MemberPass!2026");
+
+  useEffect(() => {
+    if (
+      activeProducts.length > 0 &&
+      !activeProducts.some((p) => p.id === selectedProductId)
+    ) {
+      setSelectedProductId(activeProducts[0].id);
+    }
+  }, [activeProducts, selectedProductId]);
+
+  const refreshHealth = async () => {
+    try {
+      const h = await fetchHealth();
+      setHealth(h);
+      setHealthError("");
+    } catch (err) {
+      setHealth(null);
+      setHealthError(
+        err instanceof Error ? err.message : "暂未检测到双轨服务端连接",
+      );
+    }
+  };
+
+  const refreshTenantResources = async (activeSession: CloudSession) => {
+    try {
+      const [ws, b, sugs, logs, shp, sched] = await Promise.all([
+        fetchWorkspace(activeSession),
+        fetchAiBudget(activeSession),
+        listSuggestions(activeSession),
+        listAuditLogs(activeSession),
+        fetchShopifyState(activeSession),
+        fetchSchedulerConfigApi(activeSession),
+      ]);
+      setServerSnapshotJson(JSON.stringify(ws.state));
+      setBudget(b);
+      setSuggestions(sugs.suggestions);
+      setAuditLogs(logs.logs);
+      setShopifyConn(shp.connection);
+      if (shp.connection) {
+        setShopDomain(shp.connection.shopDomain);
+        setShopSandbox(shp.connection.sandboxMode);
+      }
+      setShopifyMappings(shp.mappings);
+      setShopifyWebhooks(shp.webhookJobs);
+      setScheduler(sched.config);
+      if (activeSession.revision === undefined) {
+        onSessionChange({
+          ...activeSession,
+          tenant: ws.tenant,
+          role: ws.role,
+          permissions: ws.permissions,
+          revision: ws.revision,
+        });
+      }
+    } catch (err) {
+      if (err instanceof CloudApiError && err.statusCode === 401) {
+        onSessionChange(null);
+        setErrorBanner("服务端会话已过期，请重新连接租户会话。");
+      }
+    }
+  };
+
+  useEffect(() => {
+    void refreshHealth();
+  }, []);
+
+  useEffect(() => {
+    if (session) {
+      void refreshTenantResources(session);
+    } else {
+      setBudget(null);
+      setSuggestions([]);
+      setAuditLogs([]);
+      setShopifyConn(null);
+      setShopifyMappings([]);
+      setShopifyWebhooks([]);
+      setConflictState(null);
+      setServerSnapshotJson("");
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [session?.token, session?.tenant.id]);
+
+  const handleConnectDemo = async () => {
+    setBusy("demo");
+    setErrorBanner("");
+    try {
+      const s = await startDemoSession();
+      const ws = await fetchWorkspace(s);
+      const enriched: CloudSession = {
+        ...s,
+        tenant: ws.tenant,
+        role: ws.role,
+        permissions: ws.permissions,
+        revision: ws.revision,
+      };
+      onSessionChange(enriched);
+      await refreshHealth();
+      await refreshTenantResources(enriched);
+      onToast(`已连接演示租户「${ws.tenant.name}」（版本 r${ws.revision}）`);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "连接演示租户失败");
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const handleAuthSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    setBusy("auth");
+    setErrorBanner("");
+    try {
+      const s =
+        authMode === "register"
+          ? await registerTenant({ email, password, displayName, tenantName })
+          : await loginTenant({ email, password });
+      const ws = await fetchWorkspace(s);
+      const enriched: CloudSession = {
+        ...s,
+        tenant: ws.tenant,
+        role: ws.role,
+        permissions: ws.permissions,
+        revision: ws.revision,
+      };
+      onSessionChange(enriched);
+      await refreshTenantResources(enriched);
+      onToast(
+        authMode === "register"
+          ? `已创建并连接租户「${ws.tenant.name}」`
+          : `已登录租户「${ws.tenant.name}」`,
+      );
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "认证失败");
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const handleLogout = async () => {
+    if (!session) return;
+    setBusy("logout");
+    try {
+      await logoutSession(session.token);
+    } catch {
+      // ignore
+    } finally {
+      onSessionChange(null);
+      setBusy("");
+      onToast("已断开服务端会话，当前浏览器本地数据保持完整");
+    }
+  };
+
+  const handleMigratePush = async () => {
+    if (!session) return;
+    setBusy("migrate");
+    setErrorBanner("");
+    setConflictState(null);
+    try {
+      const res = await migrateLocalBackupToServer(session, localState);
+      const nextSession = { ...session, revision: res.revision };
+      onSessionChange(nextSession);
+      setServerSnapshotJson(JSON.stringify(res.state));
+      onApplyServerState(
+        res.state,
+        res.revision,
+        `已将本地工作区迁入服务端（最新服务端版本 r${res.revision}）`,
+      );
+      await refreshTenantResources(nextSession);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "本地数据迁入失败");
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const handlePullFromServer = async () => {
+    if (!session) return;
+    setBusy("pull");
+    setErrorBanner("");
+    setConflictState(null);
+    try {
+      const ws = await fetchWorkspace(session);
+      const nextSession = { ...session, revision: ws.revision };
+      onSessionChange(nextSession);
+      setServerSnapshotJson(JSON.stringify(ws.state));
+      onApplyServerState(
+        ws.state,
+        ws.revision,
+        `已拉取服务端工作区版本 r${ws.revision}`,
+      );
+      await refreshTenantResources(nextSession);
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : "拉取服务端工作区失败",
+      );
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const handleSyncToServer = async () => {
+    if (!session) return;
+    const expectedRev = session.revision ?? 1;
+    setBusy("sync");
+    setErrorBanner("");
+    setConflictState(null);
+    try {
+      const res = await pushWorkspace(
+        session,
+        localState,
+        expectedRev,
+        "workspace.v1.synced_from_ui",
+      );
+      const nextSession = { ...session, revision: res.revision };
+      onSessionChange(nextSession);
+      setServerSnapshotJson(JSON.stringify(res.state));
+      await refreshTenantResources(nextSession);
+      onToast(`已同步到服务端版本 r${res.revision}`);
+    } catch (err) {
+      if (err instanceof CloudApiError && err.code === "VERSION_CONFLICT") {
+        setConflictState({
+          expectedRevision: expectedRev,
+          serverRevision: err.currentRevision ?? expectedRev + 1,
+        });
+      } else {
+        setErrorBanner(err instanceof Error ? err.message : "同步服务端失败");
+      }
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const currentFactPreview = (): { label: string; value: string } => {
+    if (targetScope === "product") {
+      const prod = activeProducts.find((p) => p.id === selectedProductId);
+      if (!prod) return { label: "未选择商品", value: "" };
+      const fieldName =
+        productField === "description" ? "商品描述" : "SEO 标题";
+      return {
+        label: `${prod.name} · ${fieldName}`,
+        value: prod[productField] || "（当前为空）",
+      };
+    }
+    return {
+      label: `独立站 · ${SITE_FIELD_LABELS[siteField]}`,
+      value: localState.site[siteField] || "（当前为空）",
+    };
+  };
+
+  const handleGenerateSuggestion = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!session) return;
+    setBusy("generate");
+    setErrorBanner("");
+    try {
+      const target: SuggestionTarget =
+        targetScope === "product"
+          ? {
+              kind: "product",
+              productId: selectedProductId,
+              field: productField,
+            }
+          : {
+              kind: "site",
+              field: siteField,
+            };
+      const res = await generateSuggestion(session, {
+        target,
+        provider,
+        tone,
+        language: "zh-CN",
+      });
+      await refreshTenantResources(session);
+      onToast(
+        `已生成待审核建议（模型：${res.suggestion.generatedBy}），采纳前不会改动商品或站点事实`,
+      );
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "文案建议生成失败");
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const handleBatchGenerateMissing = async () => {
+    if (!session) return;
+    setBusy("batch-ai");
+    setErrorBanner("");
+    try {
+      const res = await batchGenerateSuggestions(session, {
+        provider,
+        fields: ["description", "seoTitle"],
+        tone,
+        language: "zh-CN",
+      });
+      await refreshTenantResources(session);
+      onToast(
+        res.createdCount > 0
+          ? `已批量生成 ${res.createdCount} 条候选文案建议，请在下方队列逐条审核采纳`
+          : "当前云端工作区所有活跃商品均已具备描述与 SEO 标题",
+      );
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : "批量生成候选文案失败",
+      );
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const handleSuggestionAction = async (
+    sug: SuggestionRecord,
+    action: "accept" | "reject" | "revoke",
+    force = false,
+  ) => {
+    if (!session) return;
+    setBusy(`${action}-${sug.id}`);
+    setErrorBanner("");
+    try {
+      const res = await actOnSuggestion(session, sug.id, action, { force });
+      let activeSession = session;
+      if (res.workspace) {
+        // P0-A 强读回校验：独立向服务端 GET /workspace 二次读回核对逐字节一致性，通过后才展示成功提示！
+        const verifiedWs = await fetchWorkspace({
+          ...session,
+          revision: res.workspace.revision,
+        });
+        const actualVal = readTargetValueFromState(
+          verifiedWs.state,
+          sug.target,
+        );
+        const expectedVal =
+          action === "accept" ? sug.content : (sug.previousValue ?? "");
+        if (actualVal !== expectedVal) {
+          throw new Error(
+            "P0-A 读回完整性校验未通过：服务端持久化文本与预期字节不一致，请刷新重试",
+          );
+        }
+        activeSession = { ...session, revision: verifiedWs.revision };
+        onSessionChange(activeSession);
+        setServerSnapshotJson(JSON.stringify(verifiedWs.state));
+        setRevokeConflictPrompt(null);
+        onApplyServerState(
+          verifiedWs.state,
+          verifiedWs.revision,
+          action === "accept"
+            ? `已采纳文案建议并通过读回校验（工作区 r${verifiedWs.revision}）`
+            : `已撤销采纳并逐字节恢复原文本（工作区 r${verifiedWs.revision}）`,
+        );
+      } else {
+        onToast("已驳回该条文案建议");
+      }
+      await refreshTenantResources(activeSession);
+    } catch (err) {
+      if (err instanceof CloudApiError && err.code === "REVOKE_CONFLICT") {
+        setRevokeConflictPrompt({
+          sug,
+          message: err.message,
+        });
+      } else {
+        setErrorBanner(
+          err instanceof Error ? err.message : "操作建议状态失败",
+        );
+      }
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const handleToggleCircuit = async () => {
+    if (!session || !budget) return;
+    setBusy("budget");
+    setErrorBanner("");
+    try {
+      await updateAiBudget(session, {
+        aiCircuitOpen: !budget.aiCircuitOpen,
+      });
+      await refreshTenantResources(session);
+      onToast(
+        !budget.aiCircuitOpen
+          ? "已开启租户 AI 成本熔断开关"
+          : "已关闭熔断开关，恢复 AI 建议生成",
+      );
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "更新熔断开关失败");
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const handleSaveShopifyConn = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!session) return;
+    setBusy("shopify-save");
+    setErrorBanner("");
+    try {
+      const res = await saveShopifyConnectionApi(session, {
+        shopDomain,
+        accessToken: shopToken.trim() || undefined,
+        webhookSecret: shopWebhookSecret.trim() || undefined,
+        sandboxMode: shopSandbox,
+      });
+      setShopifyConn(res.connection);
+      setShopToken("");
+      setShopWebhookSecret("");
+      await refreshTenantResources(session);
+      onToast(
+        res.connection.sandboxMode
+          ? `已保存 Shopify 沙箱模拟店铺连接（${res.connection.shopDomain}）`
+          : `已加密保存 Shopify 店铺凭据（${res.connection.shopDomain}）`,
+      );
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : "保存 Shopify 连接失败",
+      );
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const handleGenerateOAuthUrl = async () => {
+    if (!session) return;
+    setBusy("shopify-oauth");
+    setErrorBanner("");
+    try {
+      const res = await startShopifyOAuthApi(session, shopDomain);
+      setOauthAuthorizeUrl(res.authorizeUrl);
+      onToast("已生成 Shopify OAuth 2.0 授权跳转链接");
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : "生成 OAuth 链接失败",
+      );
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const handleShopifyPull = async () => {
+    if (!session) return;
+    setBusy("shopify-pull");
+    setErrorBanner("");
+    try {
+      const res = await pullShopifyCatalogApi(session);
+      const nextSession = { ...session, revision: res.workspace.revision };
+      onSessionChange(nextSession);
+      setServerSnapshotJson(JSON.stringify(res.workspace.state));
+      setShopifyMappings(res.mappings);
+      onApplyServerState(
+        res.workspace.state,
+        res.workspace.revision,
+        `Shopify 拉取完成：新增 ${res.importedCount} 件 · 更新 ${res.updatedCount} 件 · 冲突保护 ${res.conflictCount} 件`,
+      );
+      await refreshTenantResources(nextSession);
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : "从 Shopify 拉取商品失败",
+      );
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const handleShopifyPush = async () => {
+    if (!session) return;
+    setBusy("shopify-push");
+    setErrorBanner("");
+    try {
+      const res = await pushShopifyCatalogApi(session);
+      setShopifyMappings(res.mappings);
+      await refreshTenantResources(session);
+      onToast(
+        `已推送 ${res.pushedCount} 件已审核商品至 Shopify（跳过未审核商品 ${res.skippedNotReadyCount} 件）`,
+      );
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : "推送商品至 Shopify 失败",
+      );
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const handleSimulateRemoteConflict = async () => {
+    if (!session) return;
+    setBusy("shopify-sim");
+    setErrorBanner("");
+    try {
+      const targetProd =
+        localState.products.find((p) => p.sku === "AST-TOTE-001") ??
+        activeProducts[0];
+      if (!targetProd) return;
+      await simulateShopifyRemoteEditApi(session, {
+        sku: targetProd.sku,
+        priceCents: targetProd.priceCents + 1500,
+        stock: Math.max(1, targetProd.stock - 3),
+      });
+      onToast(
+        `已在沙箱远端修改 ${targetProd.sku} 价格与库存；点击「从 Shopify 拉取」即可触发字段级冲突对比`,
+      );
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "模拟远端变更失败");
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const handleResolveShopifyConflict = async (
+    localProductId: string,
+    strategy: "keep_local" | "accept_remote",
+  ) => {
+    if (!session) return;
+    setBusy(`conflict-${localProductId}`);
+    setErrorBanner("");
+    try {
+      const res = await resolveShopifyConflictApi(
+        session,
+        localProductId,
+        strategy,
+      );
+      const nextSession = { ...session, revision: res.workspace.revision };
+      onSessionChange(nextSession);
+      setServerSnapshotJson(JSON.stringify(res.workspace.state));
+      setShopifyMappings(res.mappings);
+      onApplyServerState(
+        res.workspace.state,
+        res.workspace.revision,
+        strategy === "accept_remote"
+          ? "已采用 Shopify 远端字段版本并解除冲突"
+          : "已保留本地修改版本并标记待下次推送",
+      );
+      await refreshTenantResources(nextSession);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "裁决同步冲突失败");
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const handleRetryWebhook = async (jobId: string) => {
+    if (!session) return;
+    setBusy(`wh-${jobId}`);
+    setErrorBanner("");
+    try {
+      const res = await retryShopifyWebhookJobApi(session, jobId);
+      const nextSession = { ...session, revision: res.workspace.revision };
+      onSessionChange(nextSession);
+      setServerSnapshotJson(JSON.stringify(res.workspace.state));
+      onApplyServerState(
+        res.workspace.state,
+        res.workspace.revision,
+        "Webhook 任务重试成功并已更新工作区",
+      );
+      await refreshTenantResources(nextSession);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "Webhook 重试失败");
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const handleSaveScheduler = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!session) return;
+    setBusy("sched-save");
+    setErrorBanner("");
+    try {
+      const res = await saveSchedulerConfigApi(session, {
+        enabled: scheduler.enabled,
+        intervalMinutes: scheduler.intervalMinutes,
+        lowStockThreshold: scheduler.lowStockThreshold,
+        timezone: scheduler.timezone,
+        notifyWebhookUrl: scheduler.notifyWebhookUrl?.trim() || undefined,
+      });
+      setScheduler(res.config);
+      onToast(
+        res.config.enabled
+          ? `已开启服务端后台定时巡检（每 ${res.config.intervalMinutes} 分钟，低库存阈值 < ${res.config.lowStockThreshold}）`
+          : "已保存服务端巡检配置（当前定时开关关闭）",
+      );
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "保存调度配置失败");
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const handleRunServerSchedulerNow = async () => {
+    if (!session) return;
+    setBusy("sched-run");
+    setErrorBanner("");
+    try {
+      const res = await triggerServerAutomationNowApi(session);
+      const nextSession = { ...session, revision: res.workspace.revision };
+      onSessionChange(nextSession);
+      setServerSnapshotJson(JSON.stringify(res.workspace.state));
+      setScheduler(res.config);
+      onApplyServerState(
+        res.workspace.state,
+        res.workspace.revision,
+        `云端巡检完成：${res.summary}`,
+      );
+      await refreshTenantResources(nextSession);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "执行云端巡检失败");
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const handleAddMember = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!session || !memberEmail.trim()) return;
+    setBusy("member");
+    setErrorBanner("");
+    try {
+      const res = await upsertMember(session, {
+        email: memberEmail.trim(),
+        role: memberRole,
+        password: memberPassword,
+      });
+      setMemberEmail("");
+      await refreshTenantResources(session);
+      onToast(
+        `已将成员 ${res.member.email} 设为 ${ROLE_LABELS[res.member.role]}`,
+      );
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "成员权限设置失败");
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const describeTarget = (target: SuggestionTarget): string => {
+    if (target.kind === "product") {
+      const p = localState.products.find(
+        (item) => item.id === target.productId,
+      );
+      const pName = p ? `${p.name} (${p.sku})` : target.productId;
+      return `商品 · ${pName} · ${target.field === "description" ? "详情描述" : "SEO 标题"}`;
+    }
+    return `站点 · ${SITE_FIELD_LABELS[target.field]}`;
+  };
+
+  const factInfo = currentFactPreview();
+  const canManageTenant = Boolean(
+    session?.permissions.includes("tenant:manage"),
+  );
+  const canAcceptAi = Boolean(session?.permissions.includes("ai:accept"));
+  const canSyncChannel = Boolean(
+    session?.permissions.includes("channel:sync"),
+  );
+  const canRunAutomation = Boolean(
+    session?.permissions.includes("automation:run"),
+  );
+  const hasUnsyncedLocalDiff = Boolean(
+    session &&
+      serverSnapshotJson &&
+      serverSnapshotJson !== JSON.stringify(localState),
+  );
+  const conflictMappings = shopifyMappings.filter(
+    (m) => m.syncStatus === "conflict" && m.conflict,
+  );
+
+  return (
+    <div className="cloud-workbench" data-testid="cloud-workbench">
+      <div className="page-header">
+        <div>
+          <div className="eyebrow">
+            DUAL-TRACK MONOLITH · MULTI-LLM · SHOPIFY CONNECTOR
+          </div>
+          <h1>云端同步、AI 内容与外部渠道连接器</h1>
+          <p>
+            双轨模块化单体架构：既可纯浏览器离线运行，也可连接 Node + SQLite /
+            PostgreSQL 服务端，启用多模型可逆文案审核、后台定时巡检与 Shopify
+            商品库存双向同步。
+          </p>
+        </div>
+        <div className="page-header-actions">
+          <button
+            type="button"
+            className="button button-secondary"
+            onClick={() => {
+              const { csv, exportedCount } = exportShopifyCsv(localState);
+              downloadShopifyCsvFile("businesshub-shopify-products.csv", csv);
+              onToast(`已导出 ${exportedCount} 件商品的 Shopify 官方标准 CSV`);
+            }}
+          >
+            导出 Shopify 标准 CSV
+          </button>
+          <button
+            type="button"
+            className="button button-secondary"
+            onClick={() => void refreshHealth()}
+          >
+            刷新服务状态
+          </button>
+        </div>
+      </div>
+
+      {/* 服务端健康与模型适配器就绪面板 */}
+      <section
+        className="card cloud-health-card"
+        aria-label="服务端与模型接口状态"
+      >
+        <div className="card-heading">
+          <div>
+            <div className="eyebrow">SERVER &amp; PROVIDER ADAPTERS</div>
+            <h2>模块化单体与三方大模型网关状态</h2>
+          </div>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            {health?.appEnv && (
+              <span className="status-chip status-neutral">
+                运行档位：{health.appEnv === "production" ? "生产安全档" : "开发调试档"}
+              </span>
+            )}
+            <span
+              className={`status-chip ${health?.ok ? "chip-ready" : "chip-draft"}`}
+              data-testid="server-health-badge"
+            >
+              {health?.ok
+                ? `服务端已就绪 (${health.driver.toUpperCase()})`
+                : "纯本地轨道运行中"}
+            </span>
+          </div>
+        </div>
+
+        {health ? (
+          <div className="provider-badge-grid">
+            {(["openai", "anthropic", "gemini", "mock"] as const).map((pid) => {
+              const info = health.providers[pid];
+              return (
+                <div
+                  key={pid}
+                  className="provider-pill-card"
+                  data-testid={`provider-card-${pid}`}
+                >
+                  <div className="provider-pill-top">
+                    <strong>{PROVIDER_LABELS[pid]}</strong>
+                    <span
+                      className={`status-chip ${info.configured ? "chip-ready" : "chip-review"}`}
+                    >
+                      {pid === "mock"
+                        ? info.configured
+                          ? "开发可用"
+                          : "生产已禁用"
+                        : info.configured
+                          ? "密钥已配置"
+                          : "待配环境变量"}
+                    </span>
+                  </div>
+                  <span className="provider-model-hint">
+                    默认模型：{info.defaultModel} · 提示词版本：
+                    {health.promptVersion}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          <p className="cloud-muted-note" role="status">
+            {healthError ||
+              "当前未连接后端进程，商品、门面视觉与本地自动化功能仍可在浏览器完整使用。"}
+          </p>
+        )}
+        <p className="cloud-security-note">
+          安全边界：所有模型密钥与 Shopify Admin Token 均在 <code>server/</code>{" "}
+          进程环境变量或 AES-256-GCM 加密列中隔离存储，前端与审计日志零明文暴露。
+        </p>
+      </section>
+
+      {errorBanner && (
+        <div
+          className="card cloud-error-banner"
+          role="alert"
+          data-testid="cloud-error-banner"
+        >
+          <strong>操作提示：</strong> {errorBanner}
+        </div>
+      )}
+
+      {revokeConflictPrompt && (
+        <div
+          className="card cloud-conflict-banner"
+          role="alert"
+          data-testid="revoke-conflict-banner"
+        >
+          <div>
+            <strong>检测到乱序回退冲突（409 REVOKE_CONFLICT）</strong>
+            <p>{revokeConflictPrompt.message}</p>
+          </div>
+          <div className="modal-actions">
+            <button
+              type="button"
+              className="button button-secondary"
+              onClick={() => setRevokeConflictPrompt(null)}
+            >
+              取消回退（保留当前最新文本）
+            </button>
+            <button
+              type="button"
+              className="button button-primary"
+              onClick={() =>
+                void handleSuggestionAction(
+                  revokeConflictPrompt.sug,
+                  "revoke",
+                  true,
+                )
+              }
+            >
+              强制恢复到该条采纳前原文
+            </button>
+          </div>
+        </div>
+      )}
+
+      {conflictState && (
+        <div
+          className="card cloud-conflict-banner"
+          role="alert"
+          data-testid="cloud-conflict-banner"
+        >
+          <div>
+            <strong>检测到多端版本冲突（409 VERSION_CONFLICT）</strong>
+            <p>
+              本地同步基准为 <code>r{conflictState.expectedRevision}</code>
+              ，但服务端已被推进至 <code>r{conflictState.serverRevision}</code>
+              。为防止静默覆盖他人成果，本次写入已拦截。请选择处理方式：
+            </p>
+          </div>
+          <div className="modal-actions">
+            <button
+              type="button"
+              className="button button-secondary"
+              onClick={handlePullFromServer}
+            >
+              拉取服务端最新版本 (r{conflictState.serverRevision})
+            </button>
+            {canManageTenant && (
+              <button
+                type="button"
+                className="button button-primary"
+                onClick={handleMigratePush}
+              >
+                以当前本地数据覆盖迁入
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {!session ? (
+        <section className="card cloud-auth-card" aria-label="租户连接与登录">
+          <div className="card-heading">
+            <div>
+              <div className="eyebrow">TENANT SESSION (G1 / G2 / G3)</div>
+              <h2>连接商家租户工作区</h2>
+            </div>
+            {health?.demoSessionEnabled !== false && (
+              <button
+                type="button"
+                className="button button-primary"
+                disabled={busy === "demo"}
+                onClick={handleConnectDemo}
+              >
+                {busy === "demo" ? "连接中…" : "一键连接本地演示租户"}
+              </button>
+            )}
+          </div>
+
+          <div className="cloud-auth-tabs" role="tablist" aria-label="认证方式">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={authMode === "login"}
+              className={`button ${authMode === "login" ? "button-primary" : "button-secondary"}`}
+              onClick={() => setAuthMode("login")}
+            >
+              登录已有租户
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={authMode === "register"}
+              className={`button ${authMode === "register" ? "button-primary" : "button-secondary"}`}
+              onClick={() => setAuthMode("register")}
+            >
+              注册新商家租户
+            </button>
+          </div>
+
+          <form className="cloud-form-grid" onSubmit={handleAuthSubmit}>
+            <label>
+              <span>邮箱账号</span>
+              <input
+                type="email"
+                required
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+              />
+            </label>
+            <label>
+              <span>登录密码（至少 8 位）</span>
+              <input
+                type="password"
+                required
+                minLength={8}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+              />
+            </label>
+            {authMode === "register" && (
+              <>
+                <label>
+                  <span>操作人姓名</span>
+                  <input
+                    type="text"
+                    required
+                    value={displayName}
+                    onChange={(e) => setDisplayName(e.target.value)}
+                  />
+                </label>
+                <label>
+                  <span>新商家租户名称</span>
+                  <input
+                    type="text"
+                    required
+                    value={tenantName}
+                    onChange={(e) => setTenantName(e.target.value)}
+                  />
+                </label>
+              </>
+            )}
+            <div className="cloud-form-actions">
+              <button
+                type="submit"
+                className="button button-secondary"
+                disabled={busy === "auth"}
+              >
+                {authMode === "register" ? "创建租户并登录" : "登录服务端"}
+              </button>
+            </div>
+          </form>
+        </section>
+      ) : (
+        <>
+          <section className="card cloud-sync-card" aria-label="双轨工作区同步">
+            <div className="card-heading">
+              <div>
+                <div className="eyebrow">ACTIVE TENANT WORKSPACE</div>
+                <h2>
+                  {session.tenant.name}（<code>{session.tenant.slug}</code>）
+                </h2>
+                <p className="cloud-muted-note">
+                  当前账号：{session.user.displayName} ({session.user.email}) ·
+                  角色：
+                  <strong>{ROLE_LABELS[session.role]}</strong> · 服务端基准版本：
+                  <strong data-testid="cloud-revision-badge">
+                    r{session.revision ?? 1}
+                  </strong>
+                  {hasUnsyncedLocalDiff && (
+                    <span
+                      className="status-chip status-warning"
+                      style={{ marginLeft: 8 }}
+                      data-testid="unsynced-diff-badge"
+                    >
+                      本地有未同步改动
+                    </span>
+                  )}
+                </p>
+              </div>
+              <button
+                type="button"
+                className="button button-secondary"
+                onClick={handleLogout}
+              >
+                断开云端会话
+              </button>
+            </div>
+
+            <div className="cloud-sync-actions">
+              <button
+                type="button"
+                className="button button-primary"
+                disabled={Boolean(busy)}
+                onClick={handleSyncToServer}
+              >
+                同步当前改动到服务端
+              </button>
+              <button
+                type="button"
+                className="button button-secondary"
+                disabled={Boolean(busy)}
+                onClick={handlePullFromServer}
+              >
+                从服务端拉取最新工作区
+              </button>
+              {canManageTenant && (
+                <button
+                  type="button"
+                  className="button button-secondary"
+                  disabled={Boolean(busy)}
+                  onClick={handleMigratePush}
+                >
+                  将当前本地数据迁入服务端
+                </button>
+              )}
+            </div>
+          </section>
+
+          {/* P1-A 外部平台连接器：Shopify 垂直切片 */}
+          <section
+            className="card shopify-connector-card"
+            aria-label="Shopify 平台连接器"
+            data-testid="shopify-connector-panel"
+          >
+            <div className="card-heading">
+              <div>
+                <div className="eyebrow">
+                  P1-A EXTERNAL PLATFORM CONNECTOR · SHOPIFY
+                </div>
+                <h2>Shopify 店铺双向同步连接器</h2>
+                <p className="cloud-muted-note">
+                  支持真实 Shopify Custom App Token / OAuth 2.0 授权，或开启「沙箱模拟店铺」离线演练拉取、已审核商品推送、字段级冲突裁决与 Webhook 幂等重试。
+                </p>
+              </div>
+              <span
+                className={`status-chip ${
+                  shopifyConn
+                    ? shopifyConn.sandboxMode
+                      ? "status-warning"
+                      : "status-success"
+                    : "status-neutral"
+                }`}
+                data-testid="shopify-status-badge"
+              >
+                {shopifyConn
+                  ? shopifyConn.sandboxMode
+                    ? `沙箱模拟店铺 · ${shopifyConn.shopDomain}`
+                    : `已连接真实店铺 · ${shopifyConn.shopDomain}`
+                  : "未配置连接"}
+              </span>
+            </div>
+
+            {canSyncChannel && (
+              <form
+                className="cloud-form-grid"
+                onSubmit={handleSaveShopifyConn}
+              >
+                <label>
+                  <span>Shopify 店铺域名</span>
+                  <input
+                    type="text"
+                    aria-label="Shopify 店铺域名"
+                    required
+                    placeholder="brand-store.myshopify.com"
+                    value={shopDomain}
+                    onChange={(e) => setShopDomain(e.target.value)}
+                  />
+                </label>
+                <label>
+                  <span>连接运行模式</span>
+                  <select
+                    aria-label="Shopify 连接模式"
+                    value={shopSandbox ? "sandbox" : "live"}
+                    onChange={(e) =>
+                      setShopSandbox(e.target.value === "sandbox")
+                    }
+                  >
+                    <option value="sandbox">
+                      沙箱模拟店铺（本地安全演练推拉与冲突）
+                    </option>
+                    <option value="live">
+                      真实 Shopify Admin REST API (2024-10)
+                    </option>
+                  </select>
+                </label>
+                {!shopSandbox && (
+                  <label>
+                    <span>Admin API Access Token（AES-256-GCM 加密存储）</span>
+                    <input
+                      type="password"
+                      aria-label="Shopify Admin Token"
+                      placeholder="shpat_..."
+                      value={shopToken}
+                      onChange={(e) => setShopToken(e.target.value)}
+                    />
+                  </label>
+                )}
+                <label>
+                  <span>Webhook HMAC 签名密钥（可选）</span>
+                  <input
+                    type="password"
+                    aria-label="Webhook HMAC 签名密钥"
+                    placeholder="whsec_..."
+                    value={shopWebhookSecret}
+                    onChange={(e) => setShopWebhookSecret(e.target.value)}
+                  />
+                </label>
+                <div className="cloud-form-actions" style={{ gridColumn: "1 / -1" }}>
+                  <button
+                    type="submit"
+                    className="button button-primary"
+                    disabled={busy === "shopify-save"}
+                  >
+                    {busy === "shopify-save" ? "保存中…" : "保存连接配置"}
+                  </button>
+                  <button
+                    type="button"
+                    className="button button-secondary"
+                    disabled={busy === "shopify-oauth"}
+                    onClick={() => void handleGenerateOAuthUrl()}
+                  >
+                    生成 OAuth 2.0 授权链接
+                  </button>
+                  {shopifyConn && (
+                    <>
+                      <button
+                        type="button"
+                        className="button button-secondary"
+                        disabled={Boolean(busy)}
+                        onClick={() => void handleShopifyPull()}
+                      >
+                        从 Shopify 拉取商品
+                      </button>
+                      <button
+                        type="button"
+                        className="button button-secondary"
+                        disabled={Boolean(busy)}
+                        onClick={() => void handleShopifyPush()}
+                      >
+                        推送已审核商品至 Shopify
+                      </button>
+                      {shopifyConn.sandboxMode && (
+                        <button
+                          type="button"
+                          className="button button-secondary"
+                          disabled={Boolean(busy)}
+                          onClick={() => void handleSimulateRemoteConflict()}
+                        >
+                          模拟远端改价（演练冲突）
+                        </button>
+                      )}
+                    </>
+                  )}
+                </div>
+              </form>
+            )}
+
+            {oauthAuthorizeUrl && (
+              <div className="cloud-current-fact" style={{ marginTop: 12 }}>
+                <strong>Shopify OAuth 2.0 授权地址：</strong>
+                <code style={{ wordBreak: "break-all" }}>{oauthAuthorizeUrl}</code>
+              </div>
+            )}
+
+            {shopifyConn && (
+              <p className="cloud-muted-note">
+                凭据掩码：<code>{shopifyConn.maskedToken}</code> · Webhook 验签：
+                {shopifyConn.hasWebhookSecret ? "已启用 HMAC-SHA256" : "未配置"}
+                {shopifyConn.lastSyncedAt
+                  ? ` · 最近同步：${dateLabel(shopifyConn.lastSyncedAt)}`
+                  : ""}
+              </p>
+            )}
+
+            {conflictMappings.length > 0 && (
+              <div
+                className="shopify-conflict-list"
+                role="alert"
+                data-testid="shopify-conflict-list"
+              >
+                <h3>
+                  检测到 {conflictMappings.length} 件商品存在本地与远端双向冲突（已保护拦截）
+                </h3>
+                {conflictMappings.map((m) => (
+                  <div key={m.id} className="shopify-conflict-card">
+                    <div>
+                      <strong>SKU: {m.sku}</strong>
+                      <ul className="report-list">
+                        {m.conflict!.fields.map((f) => (
+                          <li key={f.field}>
+                            字段 <code>{f.field}</code>：本地{" "}
+                            <strong>
+                              {f.field === "priceCents"
+                                ? money(Number(f.localValue))
+                                : String(f.localValue)}
+                            </strong>{" "}
+                            ↔ 远端{" "}
+                            <strong>
+                              {f.field === "priceCents"
+                                ? money(Number(f.remoteValue))
+                                : String(f.remoteValue)}
+                            </strong>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                    <div className="suggestion-actions">
+                      <button
+                        type="button"
+                        className="button button-secondary"
+                        disabled={Boolean(busy)}
+                        onClick={() =>
+                          void handleResolveShopifyConflict(
+                            m.localProductId,
+                            "keep_local",
+                          )
+                        }
+                      >
+                        保留本地修改
+                      </button>
+                      <button
+                        type="button"
+                        className="button button-primary"
+                        disabled={Boolean(busy)}
+                        onClick={() =>
+                          void handleResolveShopifyConflict(
+                            m.localProductId,
+                            "accept_remote",
+                          )
+                        }
+                      >
+                        采用远端版本
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {shopifyMappings.length > 0 && (
+              <div className="table-wrap" style={{ marginTop: 14 }}>
+                <table className="product-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">SKU</th>
+                      <th scope="col">Shopify Product ID</th>
+                      <th scope="col">Variant / Inventory ID</th>
+                      <th scope="col">同步状态</th>
+                      <th scope="col">最近对账</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {shopifyMappings.map((m) => (
+                      <tr key={m.id}>
+                        <td>{m.sku}</td>
+                        <td>
+                          <code>{m.shopifyProductId}</code>
+                        </td>
+                        <td>
+                          <code>
+                            {m.shopifyVariantId} / {m.shopifyInventoryItemId}
+                          </code>
+                        </td>
+                        <td>
+                          <span
+                            className={`status-chip ${
+                              m.syncStatus === "synced"
+                                ? "status-success"
+                                : m.syncStatus === "conflict"
+                                  ? "status-warning"
+                                  : "status-neutral"
+                            }`}
+                          >
+                            {m.syncStatus === "synced"
+                              ? "已同步"
+                              : m.syncStatus === "conflict"
+                                ? "字段冲突待裁决"
+                                : "待推送"}
+                          </span>
+                        </td>
+                        <td>{dateLabel(m.lastSyncedAt)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {shopifyWebhooks.length > 0 && (
+              <div style={{ marginTop: 16 }}>
+                <h3>Webhook 幂等接收与重试队列</h3>
+                <div className="audit-log-list">
+                  {shopifyWebhooks.slice(0, 8).map((job) => (
+                    <div key={job.id} className="audit-log-row">
+                      <div>
+                        <strong>
+                          {job.payloadSummary}（尝试 {job.attempts} 次）
+                        </strong>
+                        <span>
+                          Webhook ID: <code>{job.webhookId}</code> · 状态：
+                          {job.status}
+                          {job.lastError ? ` · 错误：${job.lastError}` : ""}
+                        </span>
+                      </div>
+                      {job.status !== "processed" && canSyncChannel && (
+                        <button
+                          type="button"
+                          className="button button-secondary"
+                          disabled={Boolean(busy)}
+                          onClick={() => void handleRetryWebhook(job.id)}
+                        >
+                          重试处理
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </section>
+
+          {/* P1-B 服务端后台定时巡检与通知 */}
+          <section
+            className="card"
+            aria-label="云端后台定时巡检配置"
+            data-testid="cloud-scheduler-panel"
+          >
+            <div className="card-heading">
+              <div>
+                <div className="eyebrow">P1-B SERVER BACKGROUND SCHEDULER</div>
+                <h2>云端后台定时巡检与自动核销</h2>
+                <p className="cloud-muted-note">
+                  脱离浏览器标签页存活的后端定时调度器：按设定周期自动扫描低库存与缺内容商品，并在库存或文案补齐后自动核销历史待办。
+                </p>
+              </div>
+              <span
+                className={`status-chip ${scheduler.enabled ? "status-success" : "status-neutral"}`}
+              >
+                {scheduler.enabled
+                  ? `定时巡检开启（每 ${scheduler.intervalMinutes} 分钟）`
+                  : "手动触发模式"}
+              </span>
+            </div>
+
+            {canRunAutomation && (
+              <form className="cloud-form-grid" onSubmit={handleSaveScheduler}>
+                <label>
+                  <span>后台定时开关</span>
+                  <select
+                    aria-label="后台定时开关"
+                    value={scheduler.enabled ? "on" : "off"}
+                    onChange={(e) =>
+                      setScheduler({
+                        ...scheduler,
+                        enabled: e.target.value === "on",
+                      })
+                    }
+                  >
+                    <option value="off">关闭自动轮询（仅手动触发）</option>
+                    <option value="on">开启后台周期巡检</option>
+                  </select>
+                </label>
+                <label>
+                  <span>巡检间隔（分钟）</span>
+                  <input
+                    type="number"
+                    aria-label="巡检间隔分钟"
+                    min={1}
+                    max={1440}
+                    value={scheduler.intervalMinutes}
+                    onChange={(e) =>
+                      setScheduler({
+                        ...scheduler,
+                        intervalMinutes: Math.max(1, Number(e.target.value) || 60),
+                      })
+                    }
+                  />
+                </label>
+                <label>
+                  <span>云端低库存阈值（件）</span>
+                  <input
+                    type="number"
+                    aria-label="云端低库存阈值"
+                    min={1}
+                    max={10000}
+                    value={scheduler.lowStockThreshold}
+                    onChange={(e) =>
+                      setScheduler({
+                        ...scheduler,
+                        lowStockThreshold: Math.max(
+                          1,
+                          Number(e.target.value) || 10,
+                        ),
+                      })
+                    }
+                  />
+                </label>
+                <label>
+                  <span>通知 Webhook 地址（可选，如飞书/Slack/企业微信）</span>
+                  <input
+                    type="url"
+                    aria-label="通知 Webhook 地址"
+                    placeholder="https://hooks.example.com/..."
+                    value={scheduler.notifyWebhookUrl ?? ""}
+                    onChange={(e) =>
+                      setScheduler({
+                        ...scheduler,
+                        notifyWebhookUrl: e.target.value,
+                      })
+                    }
+                  />
+                </label>
+                <div className="cloud-form-actions" style={{ gridColumn: "1 / -1" }}>
+                  <button
+                    type="submit"
+                    className="button button-primary"
+                    disabled={busy === "sched-save"}
+                  >
+                    保存云端调度配置
+                  </button>
+                  <button
+                    type="button"
+                    className="button button-secondary"
+                    disabled={busy === "sched-run"}
+                    onClick={() => void handleRunServerSchedulerNow()}
+                  >
+                    {busy === "sched-run"
+                      ? "正在执行云端巡检…"
+                      : "立即执行云端巡检与自动核销"}
+                  </button>
+                </div>
+              </form>
+            )}
+            {scheduler.lastRunAt && (
+              <p className="cloud-muted-note">
+                最近一次云端执行：{dateLabel(scheduler.lastRunAt)} ·{" "}
+                {scheduler.lastRunSummary}
+              </p>
+            )}
+          </section>
+
+          {/* N3 多模型 AI 文案建议系统 */}
+          <section
+            className="card cloud-ai-card"
+            aria-label="AI 文案建议工作台"
+            data-testid="ai-suggestion-workbench"
+          >
+            <div className="card-heading">
+              <div>
+                <div className="eyebrow">
+                  N3 MULTI-PROVIDER COPYWRITING (P0-A VERIFIED REVERSIBLE)
+                </div>
+                <h2>AI 文案建议工作台（人工审核采纳制）</h2>
+                <p className="cloud-muted-note">
+                  事实隔离与逐字节可逆承诺：AI 仅生成候选建议；采纳或撤销均经服务端二次读回逐字节校验，已审核商品采纳新文案后自动退回待审核复核，撤销后原样还原文本与原状态。
+                </p>
+              </div>
+              {budget && (
+                <div className="cloud-budget-box" data-testid="ai-budget-box">
+                  <span>
+                    今日预估消耗：{formatUsdFromMicros(budget.spentTodayUsdMicros)}{" "}
+                    / {formatUsdFromMicros(budget.dailyBudgetUsdMicros)}
+                  </span>
+                  {canManageTenant && (
+                    <button
+                      type="button"
+                      className="button button-secondary"
+                      disabled={busy === "budget"}
+                      onClick={handleToggleCircuit}
+                    >
+                      {budget.aiCircuitOpen
+                        ? "关闭熔断恢复生成"
+                        : "开启 AI 成本熔断"}
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <form
+              className="cloud-form-grid"
+              onSubmit={handleGenerateSuggestion}
+            >
+              <label>
+                <span>目标类型</span>
+                <select
+                  aria-label="建议目标类型"
+                  value={targetScope}
+                  onChange={(e) =>
+                    setTargetScope(e.target.value as "product" | "site")
+                  }
+                >
+                  <option value="product">
+                    商品文案（详情描述 / SEO 标题）
+                  </option>
+                  <option value="site">
+                    独立站首屏文案（眉题 / 主标题 / 正文 / CTA）
+                  </option>
+                </select>
+              </label>
+
+              {targetScope === "product" ? (
+                <>
+                  <label>
+                    <span>目标商品（仅非归档活跃商品）</span>
+                    <select
+                      aria-label="目标商品"
+                      value={selectedProductId}
+                      onChange={(e) => setSelectedProductId(e.target.value)}
+                    >
+                      {activeProducts.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name} ({p.sku})
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label>
+                    <span>商品目标字段</span>
+                    <select
+                      aria-label="商品目标字段"
+                      value={productField}
+                      onChange={(e) =>
+                        setProductField(
+                          e.target.value as "description" | "seoTitle",
+                        )
+                      }
+                    >
+                      <option value="description">
+                        商品详情描述 (≤3000 字)
+                      </option>
+                      <option value="seoTitle">SEO 标题 (≤70 字)</option>
+                    </select>
+                  </label>
+                </>
+              ) : (
+                <label>
+                  <span>站点首屏字段</span>
+                  <select
+                    aria-label="站点首屏字段"
+                    value={siteField}
+                    onChange={(e) =>
+                      setSiteField(
+                        e.target.value as
+                          | "kicker"
+                          | "headline"
+                          | "description"
+                          | "cta",
+                      )
+                    }
+                  >
+                    <option value="kicker">{SITE_FIELD_LABELS.kicker}</option>
+                    <option value="headline">
+                      {SITE_FIELD_LABELS.headline}
+                    </option>
+                    <option value="description">
+                      {SITE_FIELD_LABELS.description}
+                    </option>
+                    <option value="cta">{SITE_FIELD_LABELS.cta}</option>
+                  </select>
+                </label>
+              )}
+
+              <label>
+                <span>选择大模型接口</span>
+                <select
+                  aria-label="选择大模型接口"
+                  value={provider}
+                  onChange={(e) =>
+                    setProvider(e.target.value as ProviderChoice)
+                  }
+                >
+                  <option value="auto">{PROVIDER_LABELS.auto}</option>
+                  <option value="openai">{PROVIDER_LABELS.openai}</option>
+                  <option value="anthropic">{PROVIDER_LABELS.anthropic}</option>
+                  <option value="gemini">{PROVIDER_LABELS.gemini}</option>
+                  <option value="mock">{PROVIDER_LABELS.mock}</option>
+                </select>
+              </label>
+
+              <label>
+                <span>品牌语气要求</span>
+                <input
+                  type="text"
+                  aria-label="品牌语气要求"
+                  value={tone}
+                  maxLength={80}
+                  onChange={(e) => setTone(e.target.value)}
+                />
+              </label>
+
+              <div className="cloud-current-fact">
+                <strong>当前已生效事实（{factInfo.label}）：</strong>
+                <span>{factInfo.value}</span>
+              </div>
+
+              <div
+                className="cloud-form-actions"
+                style={{ gridColumn: "1 / -1" }}
+              >
+                <button
+                  type="submit"
+                  className="button button-primary"
+                  disabled={
+                    Boolean(busy) ||
+                    (targetScope === "product" && activeProducts.length === 0)
+                  }
+                >
+                  {busy === "generate" ? "正在请求模型生成…" : "生成文案建议"}
+                </button>
+                <button
+                  type="button"
+                  className="button button-secondary"
+                  disabled={Boolean(busy)}
+                  onClick={() => void handleBatchGenerateMissing()}
+                >
+                  {busy === "batch-ai"
+                    ? "正在批量生成…"
+                    : `一键批量补齐缺内容商品建议（当前缺文案 ${missingCopyProducts.length} 件）`}
+                </button>
+              </div>
+            </form>
+
+            {/* 建议审核列表 */}
+            <div className="suggestion-queue" data-testid="suggestion-queue">
+              <h3>候选建议审核队列（共 {suggestions.length} 条）</h3>
+              {suggestions.length === 0 ? (
+                <p className="cloud-muted-note">
+                  当前暂无文案建议记录。选择上方商品或站点字段并点击「生成文案建议」即可体验。
+                </p>
+              ) : (
+                <div className="suggestion-list">
+                  {suggestions.map((sug) => {
+                    const badge = REVIEW_STATUS_LABELS[sug.reviewStatus];
+                    return (
+                      <article
+                        key={sug.id}
+                        className="suggestion-item"
+                        data-testid={`suggestion-item-${sug.id}`}
+                      >
+                        <div className="suggestion-item-head">
+                          <div>
+                            <strong>{describeTarget(sug.target)}</strong>
+                            <span className="suggestion-meta">
+                              来源模型：<code>{sug.generatedBy}</code> · 提示词：
+                              <code>{sug.promptVersion}</code> · Tokens：
+                              {sug.cost.inputTokens} in /{" "}
+                              {sug.cost.outputTokens} out (
+                              {formatUsdFromMicros(sug.cost.estimatedUsdMicros)}
+                              ) · {dateLabel(sug.createdAt)}
+                            </span>
+                          </div>
+                          <span className={`status-chip ${badge.cls}`}>
+                            {badge.text}
+                          </span>
+                        </div>
+
+                        <div className="suggestion-body">
+                          <p className="suggestion-content">{sug.content}</p>
+                          {sug.rationale && (
+                            <p className="suggestion-rationale">
+                              生成依据：{sug.rationale}
+                            </p>
+                          )}
+                          {sug.previousValue !== undefined && (
+                            <p className="suggestion-prev">
+                              采纳前原文备份：
+                              <code>{sug.previousValue || "（空字符串）"}</code>
+                              {sug.previousStatus
+                                ? ` · 原审核态：${sug.previousStatus}`
+                                : ""}
+                            </p>
+                          )}
+                        </div>
+
+                        {canAcceptAi && (
+                          <div className="suggestion-actions">
+                            {sug.reviewStatus === "pending" && (
+                              <>
+                                <button
+                                  type="button"
+                                  className="button button-primary"
+                                  disabled={Boolean(busy)}
+                                  onClick={() =>
+                                    void handleSuggestionAction(sug, "accept")
+                                  }
+                                >
+                                  采纳写入
+                                </button>
+                                <button
+                                  type="button"
+                                  className="button button-secondary"
+                                  disabled={Boolean(busy)}
+                                  onClick={() =>
+                                    void handleSuggestionAction(sug, "reject")
+                                  }
+                                >
+                                  驳回
+                                </button>
+                              </>
+                            )}
+                            {sug.reviewStatus === "accepted" && (
+                              <button
+                                type="button"
+                                className="button button-secondary"
+                                disabled={Boolean(busy)}
+                                onClick={() =>
+                                  void handleSuggestionAction(sug, "revoke")
+                                }
+                              >
+                                撤销采纳（恢复原文）
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </section>
+
+          {/* 团队 RBAC 与不可变审计日志 */}
+          <section className="overview-grid">
+            {canManageTenant && (
+              <div className="card" aria-label="成员角色权限管理">
+                <div className="card-heading">
+                  <div>
+                    <div className="eyebrow">RBAC MEMBERSHIPS (G3)</div>
+                    <h2>添加或调整租户成员角色</h2>
+                  </div>
+                </div>
+                <form className="cloud-form-grid" onSubmit={handleAddMember}>
+                  <label>
+                    <span>成员邮箱</span>
+                    <input
+                      type="email"
+                      required
+                      placeholder="editor@brand.example"
+                      value={memberEmail}
+                      onChange={(e) => setMemberEmail(e.target.value)}
+                    />
+                  </label>
+                  <label>
+                    <span>分配角色</span>
+                    <select
+                      aria-label="分配角色"
+                      value={memberRole}
+                      onChange={(e) => setMemberRole(e.target.value as Role)}
+                    >
+                      <option value="admin">{ROLE_LABELS.admin}</option>
+                      <option value="merchandiser">
+                        {ROLE_LABELS.merchandiser}
+                      </option>
+                      <option value="editor">{ROLE_LABELS.editor}</option>
+                      <option value="operator">{ROLE_LABELS.operator}</option>
+                      <option value="reviewer">{ROLE_LABELS.reviewer}</option>
+                      <option value="viewer">{ROLE_LABELS.viewer}</option>
+                    </select>
+                  </label>
+                  <label>
+                    <span>初始密码（新成员适用）</span>
+                    <input
+                      type="password"
+                      minLength={8}
+                      value={memberPassword}
+                      onChange={(e) => setMemberPassword(e.target.value)}
+                    />
+                  </label>
+                  <div className="cloud-form-actions">
+                    <button
+                      type="submit"
+                      className="button button-secondary"
+                      disabled={busy === "member"}
+                    >
+                      保存成员权限
+                    </button>
+                  </div>
+                </form>
+              </div>
+            )}
+
+            <div
+              className="card"
+              aria-label="不可变安全审计日志"
+              data-testid="audit-log-panel"
+            >
+              <div className="card-heading">
+                <div>
+                  <div className="eyebrow">IMMUTABLE AUDIT LOGS (G4 / G9)</div>
+                  <h2>租户关键动作审计流（只增不可删改）</h2>
+                </div>
+              </div>
+              {auditLogs.length === 0 ? (
+                <p className="cloud-muted-note">暂无审计记录</p>
+              ) : (
+                <div className="audit-log-list">
+                  {auditLogs.slice(0, 12).map((log) => (
+                    <div key={log.id} className="audit-log-row">
+                      <div>
+                        <strong>{log.action}</strong>
+                        <span>
+                          {log.actorEmail} ({log.actorRole}) · Trace:{" "}
+                          <code>{log.traceId}</code>
+                        </span>
+                      </div>
+                      <time>{dateLabel(log.createdAt)}</time>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </section>
+        </>
+      )}
+    </div>
+  );
+}

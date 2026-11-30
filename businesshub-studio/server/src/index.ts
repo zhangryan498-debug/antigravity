@@ -1,0 +1,71 @@
+import { resolve } from "node:path";
+import { createBusinessHubServer, executeServerAutomationRun, type AppEnv } from "./app.js";
+import { PostgresRepository, SqliteRepository, type Repository } from "./db/repository.js";
+
+const PORT = Number(process.env.PORT || 4180);
+const HOST = process.env.HOST || "127.0.0.1";
+const APP_ENV: AppEnv =
+  process.env.APP_ENV === "production" || process.env.NODE_ENV === "production"
+    ? "production"
+    : "development";
+
+async function main() {
+  let repo: Repository;
+  const databaseUrl = process.env.DATABASE_URL?.trim();
+  if (databaseUrl && /^postgres(ql)?:\/\//i.test(databaseUrl)) {
+    const ddlPath = resolve(process.cwd(), "sql/postgres-schema.sql");
+    repo = await PostgresRepository.connect(databaseUrl, ddlPath);
+    console.log(`[BusinessHub Server] Connected to PostgreSQL repository (${APP_ENV}).`);
+  } else {
+    const rawSqlitePath = process.env.SQLITE_PATH?.trim() || "data/businesshub.sqlite";
+    const sqlitePath =
+      rawSqlitePath === ":memory:"
+        ? ":memory:"
+        : resolve(process.cwd(), rawSqlitePath);
+    repo = new SqliteRepository(sqlitePath);
+    console.log(`[BusinessHub Server] Using SQLite repository at ${sqlitePath} (${APP_ENV})`);
+  }
+
+  const server = createBusinessHubServer({ repo, appEnv: APP_ENV });
+  server.listen(PORT, HOST, () => {
+    console.log(
+      `[BusinessHub Server] Modular monolith listening on http://${HOST}:${PORT} (profile=${APP_ENV})`,
+    );
+  });
+
+  // P1-B 后台定时巡检轮询器（每 60 秒检查已开启定时调度的租户是否到达 intervalMinutes）
+  const schedulerTimer = setInterval(async () => {
+    try {
+      const tenantIds = await repo.listEnabledScheduledTenants();
+      const nowMs = Date.now();
+      for (const tenantId of tenantIds) {
+        const cfg = await repo.getSchedulerConfig(tenantId);
+        if (!cfg.enabled) continue;
+        const lastMs = cfg.lastRunAt ? Date.parse(cfg.lastRunAt) : 0;
+        const dueMs = cfg.intervalMinutes * 60_000;
+        if (!lastMs || nowMs - lastMs >= dueMs) {
+          await executeServerAutomationRun({
+            repo,
+            tenantId,
+            actorId: "system:scheduler",
+            triggerSource: "scheduler",
+          });
+        }
+      }
+    } catch (err) {
+      console.error("[BusinessHub Scheduler] tick error:", err);
+    }
+  }, 60_000);
+  schedulerTimer.unref();
+
+  const shutdown = async () => {
+    clearInterval(schedulerTimer);
+    server.close();
+    await repo.close();
+    process.exit(0);
+  };
+  process.on("SIGINT", () => void shutdown());
+  process.on("SIGTERM", () => void shutdown());
+}
+
+void main();

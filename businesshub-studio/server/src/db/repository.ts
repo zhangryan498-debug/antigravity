@@ -1,0 +1,2253 @@
+import { createHash, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
+import { mkdirSync, readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import pg from "pg";
+import {
+  createDefaultStudioSeed,
+  stateSchema,
+  type ProductStatus,
+  type Role,
+  type SchedulerConfig,
+  type ShopifyConnectionView,
+  type ShopifyProductMapping,
+  type ShopifyWebhookJob,
+  type StudioState,
+  type Suggestion,
+  type SuggestionTarget,
+} from "../contracts.js";
+
+export type UserRecord = {
+  id: string;
+  email: string;
+  displayName: string;
+  passwordHash: string;
+  createdAt: string;
+};
+
+export type TenantRecord = {
+  id: string;
+  name: string;
+  slug: string;
+  status: string;
+  dailyBudgetUsdMicros: number;
+  aiCircuitOpen: boolean;
+  createdAt: string;
+};
+
+export type MembershipRecord = {
+  id: string;
+  tenantId: string;
+  userId: string;
+  role: Role;
+  status: string;
+};
+
+export type SessionContext = {
+  user: Omit<UserRecord, "passwordHash">;
+  tenant: TenantRecord;
+  role: Role;
+};
+
+export type WorkspaceSnapshot = {
+  tenantId: string;
+  revision: number;
+  state: StudioState;
+  updatedBy: string | null;
+  updatedAt: string;
+};
+
+export type AuditEntry = {
+  id: string;
+  tenantId: string;
+  actorId: string;
+  actorEmail: string;
+  actorRole: Role;
+  action: string;
+  resourceType: string;
+  resourceId: string;
+  reason?: string;
+  traceId: string;
+  metadata: Record<string, unknown>;
+  createdAt: string;
+};
+
+export type StoredShopifyConnection = ShopifyConnectionView & {
+  encryptedToken?: string;
+  encryptedWebhookSecret?: string;
+};
+
+export class VersionConflictError extends Error {
+  readonly currentRevision: number;
+  constructor(currentRevision: number) {
+    super(`版本冲突：服务端当前版本为 v${currentRevision}，请先拉取最新数据后再提交`);
+    this.currentRevision = currentRevision;
+  }
+}
+
+export function hashPassword(password: string): string {
+  const salt = randomBytes(16).toString("hex");
+  const derived = scryptSync(password, salt, 64).toString("hex");
+  return `scrypt$${salt}$${derived}`;
+}
+
+export function verifyPassword(password: string, stored: string): boolean {
+  const parts = stored.split("$");
+  if (parts.length !== 3 || parts[0] !== "scrypt") return false;
+  const [, salt, hex] = parts;
+  const derived = scryptSync(password, salt, 64);
+  const expected = Buffer.from(hex, "hex");
+  if (derived.length !== expected.length) return false;
+  return timingSafeEqual(derived, expected);
+}
+
+export function hashSessionToken(token: string): string {
+  return createHash("sha256").update(token).digest("hex");
+}
+
+function redactMetadata(meta: Record<string, unknown>): Record<string, unknown> {
+  const clean: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(meta)) {
+    if (/key|token|secret|password|authorization/i.test(k)) {
+      clean[k] = "[REDACTED]";
+    } else if (typeof v === "string") {
+      clean[k] = v.replace(
+        /(sk-[A-Za-z0-9_-]{8,}|shpat_[A-Za-z0-9_-]{8,}|Bearer\s+[A-Za-z0-9._-]+)/gi,
+        "[REDACTED]",
+      );
+    } else {
+      clean[k] = v;
+    }
+  }
+  return clean;
+}
+
+export interface Repository {
+  readonly driver: "sqlite" | "postgres";
+  close(): Promise<void>;
+  registerUserWithTenant(input: {
+    email: string;
+    password: string;
+    displayName: string;
+    tenantName: string;
+  }): Promise<{ user: Omit<UserRecord, "passwordHash">; tenant: TenantRecord; role: Role }>;
+  authenticateUser(email: string, password: string): Promise<{
+    user: Omit<UserRecord, "passwordHash">;
+    memberships: Array<{ tenant: TenantRecord; role: Role }>;
+  } | null>;
+  ensureDemoAccount(): Promise<{
+    user: Omit<UserRecord, "passwordHash">;
+    tenant: TenantRecord;
+    role: Role;
+  }>;
+  createSession(userId: string, tenantId: string, ttlMs?: number): Promise<string>;
+  resolveSession(rawToken: string): Promise<SessionContext | null>;
+  deleteSession(rawToken: string): Promise<void>;
+  getMembership(tenantId: string, userId: string): Promise<MembershipRecord | null>;
+  upsertMemberRole(input: {
+    tenantId: string;
+    email: string;
+    displayName?: string;
+    password?: string;
+    role: Role;
+  }): Promise<{ userId: string; email: string; displayName: string; role: Role }>;
+  getTenant(tenantId: string): Promise<TenantRecord | null>;
+  updateTenantBudget(
+    tenantId: string,
+    patch: { dailyBudgetUsdMicros?: number; aiCircuitOpen?: boolean },
+  ): Promise<TenantRecord>;
+  getWorkspace(tenantId: string): Promise<WorkspaceSnapshot>;
+  saveWorkspace(input: {
+    tenantId: string;
+    expectedRevision?: number;
+    state: StudioState;
+    actorId: string;
+    eventType: string;
+    traceId: string;
+  }): Promise<WorkspaceSnapshot>;
+  getIdempotencyRecord(
+    tenantId: string,
+    idemKey: string,
+  ): Promise<{ statusCode: number; response: unknown } | null>;
+  saveIdempotencyRecord(input: {
+    tenantId: string;
+    idemKey: string;
+    method: string;
+    path: string;
+    statusCode: number;
+    response: unknown;
+  }): Promise<void>;
+  appendAudit(entry: Omit<AuditEntry, "id" | "createdAt">): Promise<AuditEntry>;
+  listAuditLogs(tenantId: string, limit?: number): Promise<AuditEntry[]>;
+  getTodayAiSpendMicros(tenantId: string): Promise<number>;
+  recordAiAttempt(input: {
+    tenantId: string;
+    provider: string;
+    model: string;
+    status: "succeeded" | "failed";
+    errorCode?: string;
+    reason?: string;
+    inputTokens: number;
+    outputTokens: number;
+    estimatedUsdMicros: number;
+  }): Promise<void>;
+  createSuggestion(input: Omit<Suggestion, "id" | "createdAt">): Promise<Suggestion>;
+  listSuggestions(tenantId: string, limit?: number): Promise<Suggestion[]>;
+  getSuggestion(tenantId: string, suggestionId: string): Promise<Suggestion | null>;
+  updateSuggestionStatus(input: {
+    tenantId: string;
+    suggestionId: string;
+    reviewStatus: Suggestion["reviewStatus"];
+    previousValue?: string;
+    previousStatus?: ProductStatus;
+    decidedBy: string;
+  }): Promise<Suggestion>;
+
+  // P1-A Shopify Connector
+  saveShopifyConnection(input: {
+    tenantId: string;
+    shopDomain: string;
+    encryptedToken?: string;
+    maskedToken: string;
+    encryptedWebhookSecret?: string;
+    sandboxMode: boolean;
+  }): Promise<ShopifyConnectionView>;
+  getShopifyConnection(tenantId: string): Promise<StoredShopifyConnection | null>;
+  touchShopifyLastSynced(tenantId: string, iso: string): Promise<void>;
+  listShopifyMappings(tenantId: string): Promise<ShopifyProductMapping[]>;
+  upsertShopifyMappings(
+    tenantId: string,
+    mappings: Array<Omit<ShopifyProductMapping, "id">>,
+  ): Promise<ShopifyProductMapping[]>;
+  recordShopifyWebhookJob(input: {
+    tenantId: string;
+    webhookId: string;
+    topic: string;
+    status: ShopifyWebhookJob["status"];
+    attempts: number;
+    lastError?: string;
+    nextRetryAt?: string;
+    payloadSummary: string;
+    payload: unknown;
+  }): Promise<{ job: ShopifyWebhookJob; duplicate: boolean }>;
+  updateShopifyWebhookJob(input: {
+    tenantId: string;
+    jobId: string;
+    status: ShopifyWebhookJob["status"];
+    attempts: number;
+    lastError?: string;
+    nextRetryAt?: string;
+  }): Promise<ShopifyWebhookJob | null>;
+  listShopifyWebhookJobs(tenantId: string, limit?: number): Promise<ShopifyWebhookJob[]>;
+  getShopifyWebhookJobPayload(
+    tenantId: string,
+    jobId: string,
+  ): Promise<{ job: ShopifyWebhookJob; payload: unknown } | null>;
+
+  // P1-B Background Scheduler
+  getSchedulerConfig(tenantId: string): Promise<SchedulerConfig>;
+  saveSchedulerConfig(
+    tenantId: string,
+    config: SchedulerConfig,
+  ): Promise<SchedulerConfig>;
+  listEnabledScheduledTenants(): Promise<string[]>;
+}
+
+// ===== 1. SQLite Repository =====
+
+export class SqliteRepository implements Repository {
+  readonly driver = "sqlite" as const;
+  readonly db: DatabaseSync;
+
+  constructor(dbPath = ":memory:") {
+    if (dbPath !== ":memory:") {
+      mkdirSync(dirname(resolve(dbPath)), { recursive: true });
+    }
+    this.db = new DatabaseSync(dbPath);
+    this.initSchema();
+  }
+
+  private initSchema() {
+    this.db.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA foreign_keys = ON;
+
+      CREATE TABLE IF NOT EXISTS users (
+        id TEXT PRIMARY KEY,
+        email TEXT NOT NULL UNIQUE,
+        display_name TEXT NOT NULL,
+        password_hash TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS tenants (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        slug TEXT NOT NULL UNIQUE,
+        status TEXT NOT NULL DEFAULT 'active',
+        daily_budget_usd_micros INTEGER NOT NULL DEFAULT 2000000,
+        ai_circuit_open INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS memberships (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        role TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'active',
+        created_at TEXT NOT NULL,
+        UNIQUE (tenant_id, user_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS sessions (
+        token_hash TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        expires_at TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS tenant_workspaces (
+        tenant_id TEXT PRIMARY KEY REFERENCES tenants(id) ON DELETE CASCADE,
+        revision INTEGER NOT NULL DEFAULT 1,
+        state_json TEXT NOT NULL,
+        updated_by TEXT,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS suggestions (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        target_kind TEXT NOT NULL,
+        target_product_id TEXT,
+        target_field TEXT NOT NULL,
+        content TEXT NOT NULL,
+        rationale TEXT,
+        generated_by TEXT NOT NULL,
+        source TEXT NOT NULL DEFAULT 'llm_suggestion',
+        prompt_version TEXT NOT NULL,
+        review_status TEXT NOT NULL DEFAULT 'pending',
+        previous_value TEXT,
+        previous_status TEXT,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        estimated_usd_micros INTEGER NOT NULL DEFAULT 0,
+        created_by TEXT NOT NULL,
+        decided_by TEXT,
+        created_at TEXT NOT NULL,
+        decided_at TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS ai_attempts (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        provider TEXT NOT NULL,
+        model TEXT NOT NULL,
+        status TEXT NOT NULL,
+        error_code TEXT,
+        reason TEXT,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        estimated_usd_micros INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS shopify_connections (
+        tenant_id TEXT PRIMARY KEY REFERENCES tenants(id) ON DELETE CASCADE,
+        shop_domain TEXT NOT NULL,
+        encrypted_token TEXT,
+        masked_token TEXT NOT NULL,
+        encrypted_webhook_secret TEXT,
+        sandbox_mode INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'connected',
+        last_synced_at TEXT,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS shopify_mappings (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        local_product_id TEXT NOT NULL,
+        sku TEXT NOT NULL,
+        shopify_product_id TEXT NOT NULL,
+        shopify_variant_id TEXT NOT NULL,
+        shopify_inventory_item_id TEXT NOT NULL,
+        last_synced_at TEXT NOT NULL,
+        remote_updated_at TEXT NOT NULL,
+        sync_status TEXT NOT NULL DEFAULT 'synced',
+        conflict_json TEXT,
+        UNIQUE (tenant_id, local_product_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS shopify_webhook_jobs (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        webhook_id TEXT NOT NULL,
+        topic TEXT NOT NULL,
+        status TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 1,
+        last_error TEXT,
+        next_retry_at TEXT,
+        payload_summary TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE (tenant_id, webhook_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS scheduler_configs (
+        tenant_id TEXT PRIMARY KEY REFERENCES tenants(id) ON DELETE CASCADE,
+        enabled INTEGER NOT NULL DEFAULT 0,
+        interval_minutes INTEGER NOT NULL DEFAULT 60,
+        low_stock_threshold INTEGER NOT NULL DEFAULT 10,
+        timezone TEXT NOT NULL DEFAULT 'UTC',
+        notify_webhook_url TEXT,
+        last_run_at TEXT,
+        last_run_summary TEXT,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS idempotency_keys (
+        tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        idem_key TEXT NOT NULL,
+        method TEXT NOT NULL,
+        path TEXT NOT NULL,
+        status_code INTEGER NOT NULL,
+        response_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (tenant_id, idem_key)
+      );
+
+      CREATE TABLE IF NOT EXISTS outbox_events (
+        event_id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        event_type TEXT NOT NULL,
+        version INTEGER NOT NULL DEFAULT 1,
+        actor_id TEXT,
+        trace_id TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        occurred_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS audit_logs (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        actor_id TEXT NOT NULL,
+        actor_email TEXT NOT NULL,
+        actor_role TEXT NOT NULL,
+        action TEXT NOT NULL,
+        resource_type TEXT NOT NULL,
+        resource_id TEXT NOT NULL,
+        reason TEXT,
+        trace_id TEXT NOT NULL,
+        metadata_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TRIGGER IF NOT EXISTS trg_audit_no_update
+      BEFORE UPDATE ON audit_logs
+      BEGIN
+        SELECT RAISE(ABORT, 'audit_logs is append-only and immutable');
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS trg_audit_no_delete
+      BEFORE DELETE ON audit_logs
+      BEGIN
+        SELECT RAISE(ABORT, 'audit_logs is append-only and immutable');
+      END;
+    `);
+    try {
+      this.db.exec("ALTER TABLE suggestions ADD COLUMN previous_status TEXT");
+    } catch {
+      // 列已存在，忽略
+    }
+  }
+
+  async close(): Promise<void> {
+    this.db.close();
+  }
+
+  private mapTenant(row: Record<string, unknown>): TenantRecord {
+    return {
+      id: String(row.id),
+      name: String(row.name),
+      slug: String(row.slug),
+      status: String(row.status),
+      dailyBudgetUsdMicros: Number(row.daily_budget_usd_micros),
+      aiCircuitOpen: Boolean(row.ai_circuit_open),
+      createdAt: String(row.created_at),
+    };
+  }
+
+  async registerUserWithTenant(input: {
+    email: string;
+    password: string;
+    displayName: string;
+    tenantName: string;
+  }) {
+    const email = input.email.trim().toLowerCase();
+    const existing = this.db
+      .prepare("SELECT id FROM users WHERE email = ?")
+      .get(email);
+    if (existing) {
+      throw new Error("该邮箱已注册，请直接登录");
+    }
+    const now = new Date().toISOString();
+    const userId = `usr_${randomBytes(8).toString("hex")}`;
+    const tenantId = `ten_${randomBytes(8).toString("hex")}`;
+    const slugBase =
+      input.tenantName
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-|-$/g, "") || "studio";
+    const slug = `${slugBase}-${randomBytes(3).toString("hex")}`;
+    const seed = createDefaultStudioSeed();
+    seed.site.brand = input.tenantName.trim().slice(0, 40) || seed.site.brand;
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db
+        .prepare(
+          "INSERT INTO users (id, email, display_name, password_hash, created_at) VALUES (?, ?, ?, ?, ?)",
+        )
+        .run(userId, email, input.displayName.trim(), hashPassword(input.password), now);
+      this.db
+        .prepare(
+          "INSERT INTO tenants (id, name, slug, status, daily_budget_usd_micros, ai_circuit_open, created_at, updated_at) VALUES (?, ?, ?, 'active', 2000000, 0, ?, ?)",
+        )
+        .run(tenantId, input.tenantName.trim(), slug, now, now);
+      this.db
+        .prepare(
+          "INSERT INTO memberships (id, tenant_id, user_id, role, status, created_at) VALUES (?, ?, ?, 'owner', 'active', ?)",
+        )
+        .run(`mbr_${randomBytes(8).toString("hex")}`, tenantId, userId, now);
+      this.db
+        .prepare(
+          "INSERT INTO tenant_workspaces (tenant_id, revision, state_json, updated_by, updated_at) VALUES (?, 1, ?, ?, ?)",
+        )
+        .run(tenantId, JSON.stringify(seed), userId, now);
+      this.db.exec("COMMIT");
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    }
+
+    return {
+      user: {
+        id: userId,
+        email,
+        displayName: input.displayName.trim(),
+        createdAt: now,
+      },
+      tenant: {
+        id: tenantId,
+        name: input.tenantName.trim(),
+        slug,
+        status: "active",
+        dailyBudgetUsdMicros: 2_000_000,
+        aiCircuitOpen: false,
+        createdAt: now,
+      },
+      role: "owner" as const,
+    };
+  }
+
+  async authenticateUser(email: string, password: string) {
+    const cleanEmail = email.trim().toLowerCase();
+    const userRow = this.db
+      .prepare("SELECT * FROM users WHERE email = ?")
+      .get(cleanEmail) as Record<string, unknown> | undefined;
+    if (!userRow || !verifyPassword(password, String(userRow.password_hash))) {
+      return null;
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT m.role, t.* FROM memberships m
+         JOIN tenants t ON t.id = m.tenant_id
+         WHERE m.user_id = ? AND m.status = 'active' AND t.status = 'active'
+         ORDER BY m.created_at ASC`,
+      )
+      .all(String(userRow.id)) as Array<Record<string, unknown>>;
+
+    return {
+      user: {
+        id: String(userRow.id),
+        email: String(userRow.email),
+        displayName: String(userRow.display_name),
+        createdAt: String(userRow.created_at),
+      },
+      memberships: rows.map((r) => ({
+        tenant: this.mapTenant(r),
+        role: String(r.role) as Role,
+      })),
+    };
+  }
+
+  async ensureDemoAccount() {
+    const demoEmail = "demo@atelier-noma.local";
+    const userRow = this.db
+      .prepare("SELECT * FROM users WHERE email = ?")
+      .get(demoEmail) as Record<string, unknown> | undefined;
+    if (!userRow) {
+      return this.registerUserWithTenant({
+        email: demoEmail,
+        password: "demo-local-password-2026",
+        displayName: "Miko (Demo Owner)",
+        tenantName: "Atelier Noma",
+      });
+    }
+    const row = this.db
+      .prepare(
+        `SELECT m.role, t.* FROM memberships m
+         JOIN tenants t ON t.id = m.tenant_id
+         WHERE m.user_id = ? LIMIT 1`,
+      )
+      .get(String(userRow.id)) as Record<string, unknown>;
+    return {
+      user: {
+        id: String(userRow.id),
+        email: String(userRow.email),
+        displayName: String(userRow.display_name),
+        createdAt: String(userRow.created_at),
+      },
+      tenant: this.mapTenant(row),
+      role: String(row.role) as Role,
+    };
+  }
+
+  async createSession(userId: string, tenantId: string, ttlMs = 7 * 86_400_000): Promise<string> {
+    const rawToken = `bhs_${randomBytes(24).toString("hex")}`;
+    const now = new Date();
+    const expires = new Date(now.getTime() + ttlMs);
+    this.db
+      .prepare(
+        "INSERT INTO sessions (token_hash, user_id, tenant_id, expires_at, created_at) VALUES (?, ?, ?, ?, ?)",
+      )
+      .run(
+        hashSessionToken(rawToken),
+        userId,
+        tenantId,
+        expires.toISOString(),
+        now.toISOString(),
+      );
+    return rawToken;
+  }
+
+  async resolveSession(rawToken: string): Promise<SessionContext | null> {
+    const row = this.db
+      .prepare(
+        `SELECT s.expires_at, u.id AS u_id, u.email AS u_email, u.display_name AS u_name, u.created_at AS u_created,
+                m.role AS m_role, m.status AS m_status,
+                t.*
+         FROM sessions s
+         JOIN users u ON u.id = s.user_id
+         JOIN tenants t ON t.id = s.tenant_id
+         JOIN memberships m ON m.tenant_id = s.tenant_id AND m.user_id = s.user_id
+         WHERE s.token_hash = ?`,
+      )
+      .get(hashSessionToken(rawToken)) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    if (String(row.m_status) !== "active") return null;
+    if (Date.parse(String(row.expires_at)) <= Date.now()) return null;
+    return {
+      user: {
+        id: String(row.u_id),
+        email: String(row.u_email),
+        displayName: String(row.u_name),
+        createdAt: String(row.u_created),
+      },
+      tenant: this.mapTenant(row),
+      role: String(row.m_role) as Role,
+    };
+  }
+
+  async deleteSession(rawToken: string): Promise<void> {
+    this.db
+      .prepare("DELETE FROM sessions WHERE token_hash = ?")
+      .run(hashSessionToken(rawToken));
+  }
+
+  async getMembership(tenantId: string, userId: string): Promise<MembershipRecord | null> {
+    const row = this.db
+      .prepare(
+        "SELECT * FROM memberships WHERE tenant_id = ? AND user_id = ? AND status = 'active'",
+      )
+      .get(tenantId, userId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      id: String(row.id),
+      tenantId: String(row.tenant_id),
+      userId: String(row.user_id),
+      role: String(row.role) as Role,
+      status: String(row.status),
+    };
+  }
+
+  async upsertMemberRole(input: {
+    tenantId: string;
+    email: string;
+    displayName?: string;
+    password?: string;
+    role: Role;
+  }) {
+    const email = input.email.trim().toLowerCase();
+    const now = new Date().toISOString();
+    let userRow = this.db
+      .prepare("SELECT * FROM users WHERE email = ?")
+      .get(email) as Record<string, unknown> | undefined;
+    let userId: string;
+    let displayName: string;
+    if (!userRow) {
+      userId = `usr_${randomBytes(8).toString("hex")}`;
+      displayName = input.displayName?.trim() || email.split("@")[0];
+      this.db
+        .prepare(
+          "INSERT INTO users (id, email, display_name, password_hash, created_at) VALUES (?, ?, ?, ?, ?)",
+        )
+        .run(userId, email, displayName, hashPassword(input.password || "ChangeMe123!"), now);
+    } else {
+      userId = String(userRow.id);
+      displayName = String(userRow.display_name);
+    }
+    this.db
+      .prepare(
+        `INSERT INTO memberships (id, tenant_id, user_id, role, status, created_at)
+         VALUES (?, ?, ?, ?, 'active', ?)
+         ON CONFLICT (tenant_id, user_id) DO UPDATE SET role = excluded.role, status = 'active'`,
+      )
+      .run(`mbr_${randomBytes(8).toString("hex")}`, input.tenantId, userId, input.role, now);
+    return { userId, email, displayName, role: input.role };
+  }
+
+  async getTenant(tenantId: string): Promise<TenantRecord | null> {
+    const row = this.db
+      .prepare("SELECT * FROM tenants WHERE id = ?")
+      .get(tenantId) as Record<string, unknown> | undefined;
+    return row ? this.mapTenant(row) : null;
+  }
+
+  async updateTenantBudget(
+    tenantId: string,
+    patch: { dailyBudgetUsdMicros?: number; aiCircuitOpen?: boolean },
+  ): Promise<TenantRecord> {
+    const cur = await this.getTenant(tenantId);
+    if (!cur) throw new Error("租户不存在");
+    const nextBudget = patch.dailyBudgetUsdMicros ?? cur.dailyBudgetUsdMicros;
+    const nextCircuit = patch.aiCircuitOpen ?? cur.aiCircuitOpen;
+    this.db
+      .prepare(
+        "UPDATE tenants SET daily_budget_usd_micros = ?, ai_circuit_open = ?, updated_at = ? WHERE id = ?",
+      )
+      .run(nextBudget, nextCircuit ? 1 : 0, new Date().toISOString(), tenantId);
+    return (await this.getTenant(tenantId))!;
+  }
+
+  async getWorkspace(tenantId: string): Promise<WorkspaceSnapshot> {
+    const row = this.db
+      .prepare("SELECT * FROM tenant_workspaces WHERE tenant_id = ?")
+      .get(tenantId) as Record<string, unknown> | undefined;
+    if (!row) throw new Error("租户工作区不存在");
+    return {
+      tenantId,
+      revision: Number(row.revision),
+      state: stateSchema.parse(JSON.parse(String(row.state_json))),
+      updatedBy: row.updated_by ? String(row.updated_by) : null,
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  async saveWorkspace(input: {
+    tenantId: string;
+    expectedRevision?: number;
+    state: StudioState;
+    actorId: string;
+    eventType: string;
+    traceId: string;
+  }): Promise<WorkspaceSnapshot> {
+    const validated = stateSchema.parse(input.state);
+    const now = new Date().toISOString();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const cur = this.db
+        .prepare("SELECT revision FROM tenant_workspaces WHERE tenant_id = ?")
+        .get(input.tenantId) as Record<string, unknown> | undefined;
+      if (!cur) throw new Error("租户工作区不存在");
+      const currentRev = Number(cur.revision);
+      if (
+        input.expectedRevision !== undefined &&
+        input.expectedRevision !== currentRev
+      ) {
+        throw new VersionConflictError(currentRev);
+      }
+      const nextRev = currentRev + 1;
+      this.db
+        .prepare(
+          "UPDATE tenant_workspaces SET revision = ?, state_json = ?, updated_by = ?, updated_at = ? WHERE tenant_id = ?",
+        )
+        .run(nextRev, JSON.stringify(validated), input.actorId, now, input.tenantId);
+
+      this.db
+        .prepare(
+          "INSERT INTO outbox_events (event_id, tenant_id, event_type, version, actor_id, trace_id, payload_json, occurred_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run(
+          `evt_${randomBytes(8).toString("hex")}`,
+          input.tenantId,
+          input.eventType,
+          nextRev,
+          input.actorId,
+          input.traceId,
+          JSON.stringify({ revision: nextRev, productCount: validated.products.length }),
+          now,
+        );
+      this.db.exec("COMMIT");
+      return {
+        tenantId: input.tenantId,
+        revision: nextRev,
+        state: validated,
+        updatedBy: input.actorId,
+        updatedAt: now,
+      };
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    }
+  }
+
+  async getIdempotencyRecord(tenantId: string, idemKey: string) {
+    const row = this.db
+      .prepare(
+        "SELECT status_code, response_json FROM idempotency_keys WHERE tenant_id = ? AND idem_key = ?",
+      )
+      .get(tenantId, idemKey) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      statusCode: Number(row.status_code),
+      response: JSON.parse(String(row.response_json)),
+    };
+  }
+
+  async saveIdempotencyRecord(input: {
+    tenantId: string;
+    idemKey: string;
+    method: string;
+    path: string;
+    statusCode: number;
+    response: unknown;
+  }) {
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO idempotency_keys
+         (tenant_id, idem_key, method, path, status_code, response_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.tenantId,
+        input.idemKey,
+        input.method,
+        input.path,
+        input.statusCode,
+        JSON.stringify(input.response),
+        new Date().toISOString(),
+      );
+  }
+
+  async appendAudit(entry: Omit<AuditEntry, "id" | "createdAt">): Promise<AuditEntry> {
+    const id = `aud_${randomBytes(8).toString("hex")}`;
+    const createdAt = new Date().toISOString();
+    const safeMeta = redactMetadata(entry.metadata);
+    this.db
+      .prepare(
+        `INSERT INTO audit_logs
+         (id, tenant_id, actor_id, actor_email, actor_role, action, resource_type, resource_id, reason, trace_id, metadata_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        entry.tenantId,
+        entry.actorId,
+        entry.actorEmail,
+        entry.actorRole,
+        entry.action,
+        entry.resourceType,
+        entry.resourceId,
+        entry.reason ?? null,
+        entry.traceId,
+        JSON.stringify(safeMeta),
+        createdAt,
+      );
+    return { ...entry, id, metadata: safeMeta, createdAt };
+  }
+
+  async listAuditLogs(tenantId: string, limit = 30): Promise<AuditEntry[]> {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM audit_logs WHERE tenant_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
+      )
+      .all(tenantId, limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      tenantId: String(r.tenant_id),
+      actorId: String(r.actor_id),
+      actorEmail: String(r.actor_email),
+      actorRole: String(r.actor_role) as Role,
+      action: String(r.action),
+      resourceType: String(r.resource_type),
+      resourceId: String(r.resource_id),
+      ...(r.reason ? { reason: String(r.reason) } : {}),
+      traceId: String(r.trace_id),
+      metadata: JSON.parse(String(r.metadata_json)),
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  async getTodayAiSpendMicros(tenantId: string): Promise<number> {
+    const dayPrefix = new Date().toISOString().slice(0, 10);
+    const row = this.db
+      .prepare(
+        "SELECT COALESCE(SUM(estimated_usd_micros), 0) AS total FROM ai_attempts WHERE tenant_id = ? AND created_at >= ?",
+      )
+      .get(tenantId, `${dayPrefix}T00:00:00.000Z`) as Record<string, unknown>;
+    return Number(row?.total ?? 0);
+  }
+
+  async recordAiAttempt(input: {
+    tenantId: string;
+    provider: string;
+    model: string;
+    status: "succeeded" | "failed";
+    errorCode?: string;
+    reason?: string;
+    inputTokens: number;
+    outputTokens: number;
+    estimatedUsdMicros: number;
+  }): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO ai_attempts
+         (id, tenant_id, provider, model, status, error_code, reason, input_tokens, output_tokens, estimated_usd_micros, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        `att_${randomBytes(8).toString("hex")}`,
+        input.tenantId,
+        input.provider,
+        input.model,
+        input.status,
+        input.errorCode ?? null,
+        input.reason ?? null,
+        input.inputTokens,
+        input.outputTokens,
+        input.estimatedUsdMicros,
+        new Date().toISOString(),
+      );
+  }
+
+  private mapSuggestion(r: Record<string, unknown>): Suggestion {
+    const kind = String(r.target_kind);
+    const target: SuggestionTarget =
+      kind === "product"
+        ? {
+            kind: "product",
+            productId: String(r.target_product_id),
+            field: String(r.target_field) as "description" | "seoTitle",
+          }
+        : {
+            kind: "site",
+            field: String(r.target_field) as
+              | "kicker"
+              | "headline"
+              | "description"
+              | "cta",
+          };
+    return {
+      id: String(r.id),
+      tenantId: String(r.tenant_id),
+      target,
+      content: String(r.content),
+      ...(r.rationale ? { rationale: String(r.rationale) } : {}),
+      generatedBy: String(r.generated_by),
+      source: "llm_suggestion",
+      promptVersion: String(r.prompt_version),
+      reviewStatus: String(r.review_status) as Suggestion["reviewStatus"],
+      ...(r.previous_value !== null && r.previous_value !== undefined
+        ? { previousValue: String(r.previous_value) }
+        : {}),
+      ...(r.previous_status
+        ? { previousStatus: String(r.previous_status) as ProductStatus }
+        : {}),
+      cost: {
+        inputTokens: Number(r.input_tokens),
+        outputTokens: Number(r.output_tokens),
+        estimatedUsdMicros: Number(r.estimated_usd_micros),
+      },
+      createdBy: String(r.created_by),
+      ...(r.decided_by ? { decidedBy: String(r.decided_by) } : {}),
+      createdAt: String(r.created_at),
+      ...(r.decided_at ? { decidedAt: String(r.decided_at) } : {}),
+    };
+  }
+
+  async createSuggestion(
+    input: Omit<Suggestion, "id" | "createdAt">,
+  ): Promise<Suggestion> {
+    const id = `sug_${randomBytes(8).toString("hex")}`;
+    const createdAt = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO suggestions
+         (id, tenant_id, target_kind, target_product_id, target_field, content, rationale,
+          generated_by, source, prompt_version, review_status, previous_value, previous_status,
+          input_tokens, output_tokens, estimated_usd_micros, created_by, decided_by, created_at, decided_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'llm_suggestion', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.tenantId,
+        input.target.kind,
+        input.target.kind === "product" ? input.target.productId : null,
+        input.target.field,
+        input.content,
+        input.rationale ?? null,
+        input.generatedBy,
+        input.promptVersion,
+        input.reviewStatus,
+        input.previousValue ?? null,
+        input.previousStatus ?? null,
+        input.cost.inputTokens,
+        input.cost.outputTokens,
+        input.cost.estimatedUsdMicros,
+        input.createdBy,
+        input.decidedBy ?? null,
+        createdAt,
+        input.decidedAt ?? null,
+      );
+    return (await this.getSuggestion(input.tenantId, id))!;
+  }
+
+  async listSuggestions(tenantId: string, limit = 30): Promise<Suggestion[]> {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM suggestions WHERE tenant_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
+      )
+      .all(tenantId, limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapSuggestion(r));
+  }
+
+  async getSuggestion(
+    tenantId: string,
+    suggestionId: string,
+  ): Promise<Suggestion | null> {
+    const row = this.db
+      .prepare("SELECT * FROM suggestions WHERE tenant_id = ? AND id = ?")
+      .get(tenantId, suggestionId) as Record<string, unknown> | undefined;
+    return row ? this.mapSuggestion(row) : null;
+  }
+
+  async updateSuggestionStatus(input: {
+    tenantId: string;
+    suggestionId: string;
+    reviewStatus: Suggestion["reviewStatus"];
+    previousValue?: string;
+    previousStatus?: ProductStatus;
+    decidedBy: string;
+  }): Promise<Suggestion> {
+    const now = new Date().toISOString();
+    if (input.previousValue !== undefined) {
+      this.db
+        .prepare(
+          "UPDATE suggestions SET review_status = ?, previous_value = ?, previous_status = ?, decided_by = ?, decided_at = ? WHERE tenant_id = ? AND id = ?",
+        )
+        .run(
+          input.reviewStatus,
+          input.previousValue,
+          input.previousStatus ?? null,
+          input.decidedBy,
+          now,
+          input.tenantId,
+          input.suggestionId,
+        );
+    } else {
+      this.db
+        .prepare(
+          "UPDATE suggestions SET review_status = ?, decided_by = ?, decided_at = ? WHERE tenant_id = ? AND id = ?",
+        )
+        .run(
+          input.reviewStatus,
+          input.decidedBy,
+          now,
+          input.tenantId,
+          input.suggestionId,
+        );
+    }
+    const updated = await this.getSuggestion(input.tenantId, input.suggestionId);
+    if (!updated) throw new Error("建议记录不存在");
+    return updated;
+  }
+
+  // ===== P1-A Shopify SQLite Methods =====
+  async saveShopifyConnection(input: {
+    tenantId: string;
+    shopDomain: string;
+    encryptedToken?: string;
+    maskedToken: string;
+    encryptedWebhookSecret?: string;
+    sandboxMode: boolean;
+  }): Promise<ShopifyConnectionView> {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO shopify_connections
+         (tenant_id, shop_domain, encrypted_token, masked_token, encrypted_webhook_secret, sandbox_mode, status, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'connected', ?)
+         ON CONFLICT(tenant_id) DO UPDATE SET
+           shop_domain = excluded.shop_domain,
+           encrypted_token = COALESCE(excluded.encrypted_token, shopify_connections.encrypted_token),
+           masked_token = excluded.masked_token,
+           encrypted_webhook_secret = COALESCE(excluded.encrypted_webhook_secret, shopify_connections.encrypted_webhook_secret),
+           sandbox_mode = excluded.sandbox_mode,
+           status = 'connected',
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        input.tenantId,
+        input.shopDomain,
+        input.encryptedToken ?? null,
+        input.maskedToken,
+        input.encryptedWebhookSecret ?? null,
+        input.sandboxMode ? 1 : 0,
+        now,
+      );
+    const saved = await this.getShopifyConnection(input.tenantId);
+    const { encryptedToken: _et, encryptedWebhookSecret: _ew, ...view } = saved!;
+    return view;
+  }
+
+  async getShopifyConnection(tenantId: string): Promise<StoredShopifyConnection | null> {
+    const r = this.db
+      .prepare("SELECT * FROM shopify_connections WHERE tenant_id = ?")
+      .get(tenantId) as Record<string, unknown> | undefined;
+    if (!r) return null;
+    return {
+      tenantId: String(r.tenant_id),
+      shopDomain: String(r.shop_domain),
+      maskedToken: String(r.masked_token),
+      hasWebhookSecret: Boolean(r.encrypted_webhook_secret),
+      sandboxMode: Boolean(r.sandbox_mode),
+      status: String(r.status) as ShopifyConnectionView["status"],
+      ...(r.last_synced_at ? { lastSyncedAt: String(r.last_synced_at) } : {}),
+      updatedAt: String(r.updated_at),
+      ...(r.encrypted_token ? { encryptedToken: String(r.encrypted_token) } : {}),
+      ...(r.encrypted_webhook_secret
+        ? { encryptedWebhookSecret: String(r.encrypted_webhook_secret) }
+        : {}),
+    };
+  }
+
+  async touchShopifyLastSynced(tenantId: string, iso: string): Promise<void> {
+    this.db
+      .prepare(
+        "UPDATE shopify_connections SET last_synced_at = ?, updated_at = ? WHERE tenant_id = ?",
+      )
+      .run(iso, iso, tenantId);
+  }
+
+  async listShopifyMappings(tenantId: string): Promise<ShopifyProductMapping[]> {
+    const rows = this.db
+      .prepare("SELECT * FROM shopify_mappings WHERE tenant_id = ? ORDER BY sku ASC")
+      .all(tenantId) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      tenantId: String(r.tenant_id),
+      localProductId: String(r.local_product_id),
+      sku: String(r.sku),
+      shopifyProductId: String(r.shopify_product_id),
+      shopifyVariantId: String(r.shopify_variant_id),
+      shopifyInventoryItemId: String(r.shopify_inventory_item_id),
+      lastSyncedAt: String(r.last_synced_at),
+      remoteUpdatedAt: String(r.remote_updated_at),
+      syncStatus: String(r.sync_status) as ShopifyProductMapping["syncStatus"],
+      ...(r.conflict_json ? { conflict: JSON.parse(String(r.conflict_json)) } : {}),
+    }));
+  }
+
+  async upsertShopifyMappings(
+    tenantId: string,
+    mappings: Array<Omit<ShopifyProductMapping, "id">>,
+  ): Promise<ShopifyProductMapping[]> {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const stmt = this.db.prepare(
+        `INSERT INTO shopify_mappings
+         (id, tenant_id, local_product_id, sku, shopify_product_id, shopify_variant_id, shopify_inventory_item_id, last_synced_at, remote_updated_at, sync_status, conflict_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(tenant_id, local_product_id) DO UPDATE SET
+           sku = excluded.sku,
+           shopify_product_id = excluded.shopify_product_id,
+           shopify_variant_id = excluded.shopify_variant_id,
+           shopify_inventory_item_id = excluded.shopify_inventory_item_id,
+           last_synced_at = excluded.last_synced_at,
+           remote_updated_at = excluded.remote_updated_at,
+           sync_status = excluded.sync_status,
+           conflict_json = excluded.conflict_json`,
+      );
+      for (const m of mappings) {
+        stmt.run(
+          `map_${randomBytes(8).toString("hex")}`,
+          tenantId,
+          m.localProductId,
+          m.sku,
+          m.shopifyProductId,
+          m.shopifyVariantId,
+          m.shopifyInventoryItemId,
+          m.lastSyncedAt,
+          m.remoteUpdatedAt,
+          m.syncStatus,
+          m.conflict ? JSON.stringify(m.conflict) : null,
+        );
+      }
+      this.db.exec("COMMIT");
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    }
+    return this.listShopifyMappings(tenantId);
+  }
+
+  private mapWebhookJob(r: Record<string, unknown>): ShopifyWebhookJob {
+    return {
+      id: String(r.id),
+      tenantId: String(r.tenant_id),
+      webhookId: String(r.webhook_id),
+      topic: String(r.topic),
+      status: String(r.status) as ShopifyWebhookJob["status"],
+      attempts: Number(r.attempts),
+      ...(r.last_error ? { lastError: String(r.last_error) } : {}),
+      ...(r.next_retry_at ? { nextRetryAt: String(r.next_retry_at) } : {}),
+      payloadSummary: String(r.payload_summary),
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    };
+  }
+
+  async recordShopifyWebhookJob(input: {
+    tenantId: string;
+    webhookId: string;
+    topic: string;
+    status: ShopifyWebhookJob["status"];
+    attempts: number;
+    lastError?: string;
+    nextRetryAt?: string;
+    payloadSummary: string;
+    payload: unknown;
+  }): Promise<{ job: ShopifyWebhookJob; duplicate: boolean }> {
+    const existing = this.db
+      .prepare(
+        "SELECT * FROM shopify_webhook_jobs WHERE tenant_id = ? AND webhook_id = ?",
+      )
+      .get(input.tenantId, input.webhookId) as Record<string, unknown> | undefined;
+    if (existing) {
+      return { job: this.mapWebhookJob(existing), duplicate: true };
+    }
+    const id = `whj_${randomBytes(8).toString("hex")}`;
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO shopify_webhook_jobs
+         (id, tenant_id, webhook_id, topic, status, attempts, last_error, next_retry_at, payload_summary, payload_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.tenantId,
+        input.webhookId,
+        input.topic,
+        input.status,
+        input.attempts,
+        input.lastError ?? null,
+        input.nextRetryAt ?? null,
+        input.payloadSummary,
+        JSON.stringify(input.payload),
+        now,
+        now,
+      );
+    const created = this.db
+      .prepare("SELECT * FROM shopify_webhook_jobs WHERE id = ?")
+      .get(id) as Record<string, unknown>;
+    return { job: this.mapWebhookJob(created), duplicate: false };
+  }
+
+  async updateShopifyWebhookJob(input: {
+    tenantId: string;
+    jobId: string;
+    status: ShopifyWebhookJob["status"];
+    attempts: number;
+    lastError?: string;
+    nextRetryAt?: string;
+  }): Promise<ShopifyWebhookJob | null> {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE shopify_webhook_jobs
+         SET status = ?, attempts = ?, last_error = ?, next_retry_at = ?, updated_at = ?
+         WHERE tenant_id = ? AND id = ?`,
+      )
+      .run(
+        input.status,
+        input.attempts,
+        input.lastError ?? null,
+        input.nextRetryAt ?? null,
+        now,
+        input.tenantId,
+        input.jobId,
+      );
+    const row = this.db
+      .prepare(
+        "SELECT * FROM shopify_webhook_jobs WHERE tenant_id = ? AND id = ?",
+      )
+      .get(input.tenantId, input.jobId) as Record<string, unknown> | undefined;
+    return row ? this.mapWebhookJob(row) : null;
+  }
+
+  async listShopifyWebhookJobs(
+    tenantId: string,
+    limit = 20,
+  ): Promise<ShopifyWebhookJob[]> {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM shopify_webhook_jobs WHERE tenant_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
+      )
+      .all(tenantId, limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapWebhookJob(r));
+  }
+
+  async getShopifyWebhookJobPayload(tenantId: string, jobId: string) {
+    const row = this.db
+      .prepare(
+        "SELECT * FROM shopify_webhook_jobs WHERE tenant_id = ? AND id = ?",
+      )
+      .get(tenantId, jobId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      job: this.mapWebhookJob(row),
+      payload: JSON.parse(String(row.payload_json)),
+    };
+  }
+
+  // ===== P1-B Scheduler SQLite Methods =====
+  async getSchedulerConfig(tenantId: string): Promise<SchedulerConfig> {
+    const row = this.db
+      .prepare("SELECT * FROM scheduler_configs WHERE tenant_id = ?")
+      .get(tenantId) as Record<string, unknown> | undefined;
+    if (!row) {
+      return {
+        enabled: false,
+        intervalMinutes: 60,
+        lowStockThreshold: 10,
+        timezone: "UTC",
+      };
+    }
+    return {
+      enabled: Boolean(row.enabled),
+      intervalMinutes: Number(row.interval_minutes),
+      lowStockThreshold: Number(row.low_stock_threshold),
+      timezone: String(row.timezone),
+      ...(row.notify_webhook_url
+        ? { notifyWebhookUrl: String(row.notify_webhook_url) }
+        : {}),
+      ...(row.last_run_at ? { lastRunAt: String(row.last_run_at) } : {}),
+      ...(row.last_run_summary
+        ? { lastRunSummary: String(row.last_run_summary) }
+        : {}),
+    };
+  }
+
+  async saveSchedulerConfig(
+    tenantId: string,
+    config: SchedulerConfig,
+  ): Promise<SchedulerConfig> {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO scheduler_configs
+         (tenant_id, enabled, interval_minutes, low_stock_threshold, timezone, notify_webhook_url, last_run_at, last_run_summary, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(tenant_id) DO UPDATE SET
+           enabled = excluded.enabled,
+           interval_minutes = excluded.interval_minutes,
+           low_stock_threshold = excluded.low_stock_threshold,
+           timezone = excluded.timezone,
+           notify_webhook_url = excluded.notify_webhook_url,
+           last_run_at = COALESCE(excluded.last_run_at, scheduler_configs.last_run_at),
+           last_run_summary = COALESCE(excluded.last_run_summary, scheduler_configs.last_run_summary),
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        tenantId,
+        config.enabled ? 1 : 0,
+        config.intervalMinutes,
+        config.lowStockThreshold,
+        config.timezone,
+        config.notifyWebhookUrl ?? null,
+        config.lastRunAt ?? null,
+        config.lastRunSummary ?? null,
+        now,
+      );
+    return this.getSchedulerConfig(tenantId);
+  }
+
+  async listEnabledScheduledTenants(): Promise<string[]> {
+    const rows = this.db
+      .prepare("SELECT tenant_id FROM scheduler_configs WHERE enabled = 1")
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => String(r.tenant_id));
+  }
+}
+
+// ===== 2. PostgreSQL Repository =====
+
+export class PostgresRepository implements Repository {
+  readonly driver = "postgres" as const;
+  private readonly pool: pg.Pool;
+
+  private constructor(pool: pg.Pool) {
+    this.pool = pool;
+  }
+
+  static async connect(
+    connectionString: string,
+    schemaSqlPath?: string,
+  ): Promise<PostgresRepository> {
+    const pool = new pg.Pool({ connectionString });
+    if (schemaSqlPath) {
+      const ddl = readFileSync(schemaSqlPath, "utf-8");
+      await pool.query(ddl);
+    }
+    return new PostgresRepository(pool);
+  }
+
+  async close(): Promise<void> {
+    await this.pool.end();
+  }
+
+  private mapTenant(row: Record<string, unknown>): TenantRecord {
+    return {
+      id: String(row.id),
+      name: String(row.name),
+      slug: String(row.slug),
+      status: String(row.status),
+      dailyBudgetUsdMicros: Number(row.daily_budget_usd_micros),
+      aiCircuitOpen: Boolean(row.ai_circuit_open),
+      createdAt: new Date(String(row.created_at)).toISOString(),
+    };
+  }
+
+  async registerUserWithTenant(input: {
+    email: string;
+    password: string;
+    displayName: string;
+    tenantName: string;
+  }) {
+    const email = input.email.trim().toLowerCase();
+    const userId = `usr_${randomBytes(8).toString("hex")}`;
+    const tenantId = `ten_${randomBytes(8).toString("hex")}`;
+    const slug = `studio-${randomBytes(4).toString("hex")}`;
+    const seed = createDefaultStudioSeed();
+    seed.site.brand = input.tenantName.trim().slice(0, 40) || seed.site.brand;
+    const now = new Date().toISOString();
+
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query(
+        "INSERT INTO users (id, email, display_name, password_hash, created_at) VALUES ($1, $2, $3, $4, $5)",
+        [userId, email, input.displayName.trim(), hashPassword(input.password), now],
+      );
+      await client.query(
+        "INSERT INTO tenants (id, name, slug, status, daily_budget_usd_micros, ai_circuit_open, created_at, updated_at) VALUES ($1, $2, $3, 'active', 2000000, FALSE, $4, $4)",
+        [tenantId, input.tenantName.trim(), slug, now],
+      );
+      await client.query(
+        "INSERT INTO memberships (id, tenant_id, user_id, role, status, created_at) VALUES ($1, $2, $3, 'owner', 'active', $4)",
+        [`mbr_${randomBytes(8).toString("hex")}`, tenantId, userId, now],
+      );
+      await client.query(
+        "INSERT INTO tenant_workspaces (tenant_id, revision, state_json, updated_by, updated_at) VALUES ($1, 1, $2::jsonb, $3, $4)",
+        [tenantId, JSON.stringify(seed), userId, now],
+      );
+      await client.query("COMMIT");
+    } catch (e) {
+      await client.query("ROLLBACK");
+      throw e;
+    } finally {
+      client.release();
+    }
+    return {
+      user: { id: userId, email, displayName: input.displayName.trim(), createdAt: now },
+      tenant: {
+        id: tenantId,
+        name: input.tenantName.trim(),
+        slug,
+        status: "active",
+        dailyBudgetUsdMicros: 2_000_000,
+        aiCircuitOpen: false,
+        createdAt: now,
+      },
+      role: "owner" as const,
+    };
+  }
+
+  async authenticateUser(email: string, password: string) {
+    const cleanEmail = email.trim().toLowerCase();
+    const res = await this.pool.query("SELECT * FROM users WHERE email = $1", [cleanEmail]);
+    const userRow = res.rows[0];
+    if (!userRow || !verifyPassword(password, String(userRow.password_hash))) return null;
+    const mbrRes = await this.pool.query(
+      `SELECT m.role, t.* FROM memberships m
+       JOIN tenants t ON t.id = m.tenant_id
+       WHERE m.user_id = $1 AND m.status = 'active'`,
+      [userRow.id],
+    );
+    return {
+      user: {
+        id: String(userRow.id),
+        email: String(userRow.email),
+        displayName: String(userRow.display_name),
+        createdAt: new Date(String(userRow.created_at)).toISOString(),
+      },
+      memberships: mbrRes.rows.map((r) => ({
+        tenant: this.mapTenant(r),
+        role: String(r.role) as Role,
+      })),
+    };
+  }
+
+  async ensureDemoAccount() {
+    const demoEmail = "demo@atelier-noma.local";
+    const existing = await this.pool.query("SELECT * FROM users WHERE email = $1", [demoEmail]);
+    if (!existing.rows[0]) {
+      return this.registerUserWithTenant({
+        email: demoEmail,
+        password: "demo-local-password-2026",
+        displayName: "Miko (Demo Owner)",
+        tenantName: "Atelier Noma",
+      });
+    }
+    const u = existing.rows[0];
+    const mbr = await this.pool.query(
+      "SELECT m.role, t.* FROM memberships m JOIN tenants t ON t.id = m.tenant_id WHERE m.user_id = $1 LIMIT 1",
+      [u.id],
+    );
+    return {
+      user: {
+        id: String(u.id),
+        email: String(u.email),
+        displayName: String(u.display_name),
+        createdAt: new Date(String(u.created_at)).toISOString(),
+      },
+      tenant: this.mapTenant(mbr.rows[0]),
+      role: String(mbr.rows[0].role) as Role,
+    };
+  }
+
+  async createSession(userId: string, tenantId: string, ttlMs = 7 * 86_400_000): Promise<string> {
+    const rawToken = `bhs_${randomBytes(24).toString("hex")}`;
+    const now = new Date();
+    const exp = new Date(now.getTime() + ttlMs);
+    await this.pool.query(
+      "INSERT INTO sessions (token_hash, user_id, tenant_id, expires_at, created_at) VALUES ($1, $2, $3, $4, $5)",
+      [hashSessionToken(rawToken), userId, tenantId, exp.toISOString(), now.toISOString()],
+    );
+    return rawToken;
+  }
+
+  async resolveSession(rawToken: string): Promise<SessionContext | null> {
+    const res = await this.pool.query(
+      `SELECT s.expires_at, u.id AS u_id, u.email AS u_email, u.display_name AS u_name, u.created_at AS u_created,
+              m.role AS m_role, m.status AS m_status, t.*
+       FROM sessions s
+       JOIN users u ON u.id = s.user_id
+       JOIN tenants t ON t.id = s.tenant_id
+       JOIN memberships m ON m.tenant_id = s.tenant_id AND m.user_id = s.user_id
+       WHERE s.token_hash = $1`,
+      [hashSessionToken(rawToken)],
+    );
+    const row = res.rows[0];
+    if (!row || row.m_status !== "active" || new Date(row.expires_at).getTime() <= Date.now()) {
+      return null;
+    }
+    return {
+      user: {
+        id: String(row.u_id),
+        email: String(row.u_email),
+        displayName: String(row.u_name),
+        createdAt: new Date(String(row.u_created)).toISOString(),
+      },
+      tenant: this.mapTenant(row),
+      role: String(row.m_role) as Role,
+    };
+  }
+
+  async deleteSession(rawToken: string): Promise<void> {
+    await this.pool.query("DELETE FROM sessions WHERE token_hash = $1", [hashSessionToken(rawToken)]);
+  }
+
+  async getMembership(tenantId: string, userId: string): Promise<MembershipRecord | null> {
+    const res = await this.pool.query(
+      "SELECT * FROM memberships WHERE tenant_id = $1 AND user_id = $2 AND status = 'active'",
+      [tenantId, userId],
+    );
+    const r = res.rows[0];
+    return r
+      ? {
+          id: String(r.id),
+          tenantId: String(r.tenant_id),
+          userId: String(r.user_id),
+          role: String(r.role) as Role,
+          status: String(r.status),
+        }
+      : null;
+  }
+
+  async upsertMemberRole(input: {
+    tenantId: string;
+    email: string;
+    displayName?: string;
+    password?: string;
+    role: Role;
+  }) {
+    const email = input.email.trim().toLowerCase();
+    const now = new Date().toISOString();
+    const uRes = await this.pool.query("SELECT * FROM users WHERE email = $1", [email]);
+    let userId: string;
+    let displayName: string;
+    if (!uRes.rows[0]) {
+      userId = `usr_${randomBytes(8).toString("hex")}`;
+      displayName = input.displayName?.trim() || email.split("@")[0];
+      await this.pool.query(
+        "INSERT INTO users (id, email, display_name, password_hash, created_at) VALUES ($1, $2, $3, $4, $5)",
+        [userId, email, displayName, hashPassword(input.password || "ChangeMe123!"), now],
+      );
+    } else {
+      userId = String(uRes.rows[0].id);
+      displayName = String(uRes.rows[0].display_name);
+    }
+    await this.pool.query(
+      `INSERT INTO memberships (id, tenant_id, user_id, role, status, created_at)
+       VALUES ($1, $2, $3, $4, 'active', $5)
+       ON CONFLICT (tenant_id, user_id) DO UPDATE SET role = EXCLUDED.role, status = 'active'`,
+      [`mbr_${randomBytes(8).toString("hex")}`, input.tenantId, userId, input.role, now],
+    );
+    return { userId, email, displayName, role: input.role };
+  }
+
+  async getTenant(tenantId: string): Promise<TenantRecord | null> {
+    const res = await this.pool.query("SELECT * FROM tenants WHERE id = $1", [tenantId]);
+    return res.rows[0] ? this.mapTenant(res.rows[0]) : null;
+  }
+
+  async updateTenantBudget(
+    tenantId: string,
+    patch: { dailyBudgetUsdMicros?: number; aiCircuitOpen?: boolean },
+  ): Promise<TenantRecord> {
+    const cur = await this.getTenant(tenantId);
+    if (!cur) throw new Error("租户不存在");
+    await this.pool.query(
+      "UPDATE tenants SET daily_budget_usd_micros = $1, ai_circuit_open = $2, updated_at = NOW() WHERE id = $3",
+      [
+        patch.dailyBudgetUsdMicros ?? cur.dailyBudgetUsdMicros,
+        patch.aiCircuitOpen ?? cur.aiCircuitOpen,
+        tenantId,
+      ],
+    );
+    return (await this.getTenant(tenantId))!;
+  }
+
+  async getWorkspace(tenantId: string): Promise<WorkspaceSnapshot> {
+    const res = await this.pool.query(
+      "SELECT * FROM tenant_workspaces WHERE tenant_id = $1",
+      [tenantId],
+    );
+    const row = res.rows[0];
+    if (!row) throw new Error("租户工作区未初始化");
+    return {
+      tenantId,
+      revision: Number(row.revision),
+      state: stateSchema.parse(row.state_json),
+      updatedBy: row.updated_by ? String(row.updated_by) : null,
+      updatedAt: new Date(String(row.updated_at)).toISOString(),
+    };
+  }
+
+  async saveWorkspace(input: {
+    tenantId: string;
+    expectedRevision?: number;
+    state: StudioState;
+    actorId: string;
+    eventType: string;
+    traceId: string;
+  }): Promise<WorkspaceSnapshot> {
+    const validated = stateSchema.parse(input.state);
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      const cur = await client.query(
+        "SELECT revision FROM tenant_workspaces WHERE tenant_id = $1 FOR UPDATE",
+        [input.tenantId],
+      );
+      if (!cur.rows[0]) throw new Error("租户工作区不存在");
+      const currentRev = Number(cur.rows[0].revision);
+      if (input.expectedRevision !== undefined && input.expectedRevision !== currentRev) {
+        throw new VersionConflictError(currentRev);
+      }
+      const nextRev = currentRev + 1;
+      const now = new Date().toISOString();
+      await client.query(
+        "UPDATE tenant_workspaces SET revision = $1, state_json = $2::jsonb, updated_by = $3, updated_at = $4 WHERE tenant_id = $5",
+        [nextRev, JSON.stringify(validated), input.actorId, now, input.tenantId],
+      );
+      await client.query(
+        "INSERT INTO outbox_events (event_id, tenant_id, event_type, version, actor_id, trace_id, payload_json, occurred_at) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8)",
+        [
+          `evt_${randomBytes(8).toString("hex")}`,
+          input.tenantId,
+          input.eventType,
+          nextRev,
+          input.actorId,
+          input.traceId,
+          JSON.stringify({ revision: nextRev }),
+          now,
+        ],
+      );
+      await client.query("COMMIT");
+      return {
+        tenantId: input.tenantId,
+        revision: nextRev,
+        state: validated,
+        updatedBy: input.actorId,
+        updatedAt: now,
+      };
+    } catch (e) {
+      await client.query("ROLLBACK");
+      throw e;
+    } finally {
+      client.release();
+    }
+  }
+
+  async getIdempotencyRecord(tenantId: string, idemKey: string) {
+    const res = await this.pool.query(
+      "SELECT status_code, response_json FROM idempotency_keys WHERE tenant_id = $1 AND idem_key = $2",
+      [tenantId, idemKey],
+    );
+    return res.rows[0]
+      ? { statusCode: Number(res.rows[0].status_code), response: res.rows[0].response_json }
+      : null;
+  }
+
+  async saveIdempotencyRecord(input: {
+    tenantId: string;
+    idemKey: string;
+    method: string;
+    path: string;
+    statusCode: number;
+    response: unknown;
+  }) {
+    await this.pool.query(
+      `INSERT INTO idempotency_keys (tenant_id, idem_key, method, path, status_code, response_json)
+       VALUES ($1, $2, $3, $4, $5, $6::jsonb) ON CONFLICT DO NOTHING`,
+      [input.tenantId, input.idemKey, input.method, input.path, input.statusCode, JSON.stringify(input.response)],
+    );
+  }
+
+  async appendAudit(entry: Omit<AuditEntry, "id" | "createdAt">): Promise<AuditEntry> {
+    const id = `aud_${randomBytes(8).toString("hex")}`;
+    const createdAt = new Date().toISOString();
+    const safeMeta = redactMetadata(entry.metadata);
+    await this.pool.query(
+      `INSERT INTO audit_logs (id, tenant_id, actor_id, actor_email, actor_role, action, resource_type, resource_id, reason, trace_id, metadata_json, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12)`,
+      [
+        id,
+        entry.tenantId,
+        entry.actorId,
+        entry.actorEmail,
+        entry.actorRole,
+        entry.action,
+        entry.resourceType,
+        entry.resourceId,
+        entry.reason ?? null,
+        entry.traceId,
+        JSON.stringify(safeMeta),
+        createdAt,
+      ],
+    );
+    return { ...entry, id, metadata: safeMeta, createdAt };
+  }
+
+  async listAuditLogs(tenantId: string, limit = 30): Promise<AuditEntry[]> {
+    const res = await this.pool.query(
+      "SELECT * FROM audit_logs WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT $2",
+      [tenantId, limit],
+    );
+    return res.rows.map((r) => ({
+      id: String(r.id),
+      tenantId: String(r.tenant_id),
+      actorId: String(r.actor_id),
+      actorEmail: String(r.actor_email),
+      actorRole: String(r.actor_role) as Role,
+      action: String(r.action),
+      resourceType: String(r.resource_type),
+      resourceId: String(r.resource_id),
+      ...(r.reason ? { reason: String(r.reason) } : {}),
+      traceId: String(r.trace_id),
+      metadata: (r.metadata_json as Record<string, unknown>) ?? {},
+      createdAt: new Date(String(r.created_at)).toISOString(),
+    }));
+  }
+
+  async getTodayAiSpendMicros(tenantId: string): Promise<number> {
+    const dayStart = `${new Date().toISOString().slice(0, 10)}T00:00:00.000Z`;
+    const res = await this.pool.query(
+      "SELECT COALESCE(SUM(estimated_usd_micros), 0) AS total FROM ai_attempts WHERE tenant_id = $1 AND created_at >= $2",
+      [tenantId, dayStart],
+    );
+    return Number(res.rows[0]?.total ?? 0);
+  }
+
+  async recordAiAttempt(input: {
+    tenantId: string;
+    provider: string;
+    model: string;
+    status: "succeeded" | "failed";
+    errorCode?: string;
+    reason?: string;
+    inputTokens: number;
+    outputTokens: number;
+    estimatedUsdMicros: number;
+  }): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO ai_attempts (id, tenant_id, provider, model, status, error_code, reason, input_tokens, output_tokens, estimated_usd_micros)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+      [
+        `att_${randomBytes(8).toString("hex")}`,
+        input.tenantId,
+        input.provider,
+        input.model,
+        input.status,
+        input.errorCode ?? null,
+        input.reason ?? null,
+        input.inputTokens,
+        input.outputTokens,
+        input.estimatedUsdMicros,
+      ],
+    );
+  }
+
+  private mapPgSuggestion(r: Record<string, unknown>): Suggestion {
+    const target: SuggestionTarget =
+      String(r.target_kind) === "product"
+        ? {
+            kind: "product",
+            productId: String(r.target_product_id),
+            field: String(r.target_field) as "description" | "seoTitle",
+          }
+        : {
+            kind: "site",
+            field: String(r.target_field) as "kicker" | "headline" | "description" | "cta",
+          };
+    return {
+      id: String(r.id),
+      tenantId: String(r.tenant_id),
+      target,
+      content: String(r.content),
+      ...(r.rationale ? { rationale: String(r.rationale) } : {}),
+      generatedBy: String(r.generated_by),
+      source: "llm_suggestion",
+      promptVersion: String(r.prompt_version),
+      reviewStatus: String(r.review_status) as Suggestion["reviewStatus"],
+      ...(r.previous_value !== null && r.previous_value !== undefined
+        ? { previousValue: String(r.previous_value) }
+        : {}),
+      ...(r.previous_status
+        ? { previousStatus: String(r.previous_status) as ProductStatus }
+        : {}),
+      cost: {
+        inputTokens: Number(r.input_tokens),
+        outputTokens: Number(r.output_tokens),
+        estimatedUsdMicros: Number(r.estimated_usd_micros),
+      },
+      createdBy: String(r.created_by),
+      ...(r.decided_by ? { decidedBy: String(r.decided_by) } : {}),
+      createdAt: new Date(String(r.created_at)).toISOString(),
+      ...(r.decided_at ? { decidedAt: new Date(String(r.decided_at)).toISOString() } : {}),
+    };
+  }
+
+  async createSuggestion(input: Omit<Suggestion, "id" | "createdAt">): Promise<Suggestion> {
+    const id = `sug_${randomBytes(8).toString("hex")}`;
+    await this.pool.query(
+      `INSERT INTO suggestions
+       (id, tenant_id, target_kind, target_product_id, target_field, content, rationale,
+        generated_by, source, prompt_version, review_status, previous_value, previous_status,
+        input_tokens, output_tokens, estimated_usd_micros, created_by)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'llm_suggestion', $9, $10, $11, $12, $13, $14, $15, $16)`,
+      [
+        id,
+        input.tenantId,
+        input.target.kind,
+        input.target.kind === "product" ? input.target.productId : null,
+        input.target.field,
+        input.content,
+        input.rationale ?? null,
+        input.generatedBy,
+        input.promptVersion,
+        input.reviewStatus,
+        input.previousValue ?? null,
+        input.previousStatus ?? null,
+        input.cost.inputTokens,
+        input.cost.outputTokens,
+        input.cost.estimatedUsdMicros,
+        input.createdBy,
+      ],
+    );
+    return (await this.getSuggestion(input.tenantId, id))!;
+  }
+
+  async listSuggestions(tenantId: string, limit = 30): Promise<Suggestion[]> {
+    const res = await this.pool.query(
+      "SELECT * FROM suggestions WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT $2",
+      [tenantId, limit],
+    );
+    return res.rows.map((r) => this.mapPgSuggestion(r));
+  }
+
+  async getSuggestion(tenantId: string, suggestionId: string): Promise<Suggestion | null> {
+    const res = await this.pool.query(
+      "SELECT * FROM suggestions WHERE tenant_id = $1 AND id = $2",
+      [tenantId, suggestionId],
+    );
+    return res.rows[0] ? this.mapPgSuggestion(res.rows[0]) : null;
+  }
+
+  async updateSuggestionStatus(input: {
+    tenantId: string;
+    suggestionId: string;
+    reviewStatus: Suggestion["reviewStatus"];
+    previousValue?: string;
+    previousStatus?: ProductStatus;
+    decidedBy: string;
+  }): Promise<Suggestion> {
+    if (input.previousValue !== undefined) {
+      await this.pool.query(
+        "UPDATE suggestions SET review_status = $1, previous_value = $2, previous_status = $3, decided_by = $4, decided_at = NOW() WHERE tenant_id = $5 AND id = $6",
+        [
+          input.reviewStatus,
+          input.previousValue,
+          input.previousStatus ?? null,
+          input.decidedBy,
+          input.tenantId,
+          input.suggestionId,
+        ],
+      );
+    } else {
+      await this.pool.query(
+        "UPDATE suggestions SET review_status = $1, decided_by = $2, decided_at = NOW() WHERE tenant_id = $3 AND id = $4",
+        [input.reviewStatus, input.decidedBy, input.tenantId, input.suggestionId],
+      );
+    }
+    return (await this.getSuggestion(input.tenantId, input.suggestionId))!;
+  }
+
+  async saveShopifyConnection(input: {
+    tenantId: string;
+    shopDomain: string;
+    encryptedToken?: string;
+    maskedToken: string;
+    encryptedWebhookSecret?: string;
+    sandboxMode: boolean;
+  }): Promise<ShopifyConnectionView> {
+    await this.pool.query(
+      `INSERT INTO shopify_connections
+       (tenant_id, shop_domain, encrypted_token, masked_token, encrypted_webhook_secret, sandbox_mode, status, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, 'connected', NOW())
+       ON CONFLICT(tenant_id) DO UPDATE SET
+         shop_domain = EXCLUDED.shop_domain,
+         encrypted_token = COALESCE(EXCLUDED.encrypted_token, shopify_connections.encrypted_token),
+         masked_token = EXCLUDED.masked_token,
+         encrypted_webhook_secret = COALESCE(EXCLUDED.encrypted_webhook_secret, shopify_connections.encrypted_webhook_secret),
+         sandbox_mode = EXCLUDED.sandbox_mode,
+         status = 'connected',
+         updated_at = NOW()`,
+      [
+        input.tenantId,
+        input.shopDomain,
+        input.encryptedToken ?? null,
+        input.maskedToken,
+        input.encryptedWebhookSecret ?? null,
+        input.sandboxMode,
+      ],
+    );
+    const saved = await this.getShopifyConnection(input.tenantId);
+    const { encryptedToken: _et, encryptedWebhookSecret: _ew, ...view } = saved!;
+    return view;
+  }
+
+  async getShopifyConnection(tenantId: string): Promise<StoredShopifyConnection | null> {
+    const res = await this.pool.query(
+      "SELECT * FROM shopify_connections WHERE tenant_id = $1",
+      [tenantId],
+    );
+    const r = res.rows[0];
+    if (!r) return null;
+    return {
+      tenantId: String(r.tenant_id),
+      shopDomain: String(r.shop_domain),
+      maskedToken: String(r.masked_token),
+      hasWebhookSecret: Boolean(r.encrypted_webhook_secret),
+      sandboxMode: Boolean(r.sandbox_mode),
+      status: String(r.status) as ShopifyConnectionView["status"],
+      ...(r.last_synced_at
+        ? { lastSyncedAt: new Date(String(r.last_synced_at)).toISOString() }
+        : {}),
+      updatedAt: new Date(String(r.updated_at)).toISOString(),
+      ...(r.encrypted_token ? { encryptedToken: String(r.encrypted_token) } : {}),
+      ...(r.encrypted_webhook_secret
+        ? { encryptedWebhookSecret: String(r.encrypted_webhook_secret) }
+        : {}),
+    };
+  }
+
+  async touchShopifyLastSynced(tenantId: string, iso: string): Promise<void> {
+    await this.pool.query(
+      "UPDATE shopify_connections SET last_synced_at = $1, updated_at = $1 WHERE tenant_id = $2",
+      [iso, tenantId],
+    );
+  }
+
+  async listShopifyMappings(tenantId: string): Promise<ShopifyProductMapping[]> {
+    const res = await this.pool.query(
+      "SELECT * FROM shopify_mappings WHERE tenant_id = $1 ORDER BY sku ASC",
+      [tenantId],
+    );
+    return res.rows.map((r) => ({
+      id: String(r.id),
+      tenantId: String(r.tenant_id),
+      localProductId: String(r.local_product_id),
+      sku: String(r.sku),
+      shopifyProductId: String(r.shopify_product_id),
+      shopifyVariantId: String(r.shopify_variant_id),
+      shopifyInventoryItemId: String(r.shopify_inventory_item_id),
+      lastSyncedAt: new Date(String(r.last_synced_at)).toISOString(),
+      remoteUpdatedAt: new Date(String(r.remote_updated_at)).toISOString(),
+      syncStatus: String(r.sync_status) as ShopifyProductMapping["syncStatus"],
+      ...(r.conflict_json
+        ? { conflict: r.conflict_json as ShopifyProductMapping["conflict"] }
+        : {}),
+    }));
+  }
+
+  async upsertShopifyMappings(
+    tenantId: string,
+    mappings: Array<Omit<ShopifyProductMapping, "id">>,
+  ): Promise<ShopifyProductMapping[]> {
+    for (const m of mappings) {
+      await this.pool.query(
+        `INSERT INTO shopify_mappings
+         (id, tenant_id, local_product_id, sku, shopify_product_id, shopify_variant_id, shopify_inventory_item_id, last_synced_at, remote_updated_at, sync_status, conflict_json)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb)
+         ON CONFLICT(tenant_id, local_product_id) DO UPDATE SET
+           sku = EXCLUDED.sku,
+           shopify_product_id = EXCLUDED.shopify_product_id,
+           shopify_variant_id = EXCLUDED.shopify_variant_id,
+           shopify_inventory_item_id = EXCLUDED.shopify_inventory_item_id,
+           last_synced_at = EXCLUDED.last_synced_at,
+           remote_updated_at = EXCLUDED.remote_updated_at,
+           sync_status = EXCLUDED.sync_status,
+           conflict_json = EXCLUDED.conflict_json`,
+        [
+          `map_${randomBytes(8).toString("hex")}`,
+          tenantId,
+          m.localProductId,
+          m.sku,
+          m.shopifyProductId,
+          m.shopifyVariantId,
+          m.shopifyInventoryItemId,
+          m.lastSyncedAt,
+          m.remoteUpdatedAt,
+          m.syncStatus,
+          m.conflict ? JSON.stringify(m.conflict) : null,
+        ],
+      );
+    }
+    return this.listShopifyMappings(tenantId);
+  }
+
+  private mapPgWebhookJob(r: Record<string, unknown>): ShopifyWebhookJob {
+    return {
+      id: String(r.id),
+      tenantId: String(r.tenant_id),
+      webhookId: String(r.webhook_id),
+      topic: String(r.topic),
+      status: String(r.status) as ShopifyWebhookJob["status"],
+      attempts: Number(r.attempts),
+      ...(r.last_error ? { lastError: String(r.last_error) } : {}),
+      ...(r.next_retry_at
+        ? { nextRetryAt: new Date(String(r.next_retry_at)).toISOString() }
+        : {}),
+      payloadSummary: String(r.payload_summary),
+      createdAt: new Date(String(r.created_at)).toISOString(),
+      updatedAt: new Date(String(r.updated_at)).toISOString(),
+    };
+  }
+
+  async recordShopifyWebhookJob(input: {
+    tenantId: string;
+    webhookId: string;
+    topic: string;
+    status: ShopifyWebhookJob["status"];
+    attempts: number;
+    lastError?: string;
+    nextRetryAt?: string;
+    payloadSummary: string;
+    payload: unknown;
+  }): Promise<{ job: ShopifyWebhookJob; duplicate: boolean }> {
+    const existing = await this.pool.query(
+      "SELECT * FROM shopify_webhook_jobs WHERE tenant_id = $1 AND webhook_id = $2",
+      [input.tenantId, input.webhookId],
+    );
+    if (existing.rows[0]) {
+      return { job: this.mapPgWebhookJob(existing.rows[0]), duplicate: true };
+    }
+    const id = `whj_${randomBytes(8).toString("hex")}`;
+    const res = await this.pool.query(
+      `INSERT INTO shopify_webhook_jobs
+       (id, tenant_id, webhook_id, topic, status, attempts, last_error, next_retry_at, payload_summary, payload_json)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb)
+       RETURNING *`,
+      [
+        id,
+        input.tenantId,
+        input.webhookId,
+        input.topic,
+        input.status,
+        input.attempts,
+        input.lastError ?? null,
+        input.nextRetryAt ?? null,
+        input.payloadSummary,
+        JSON.stringify(input.payload),
+      ],
+    );
+    return { job: this.mapPgWebhookJob(res.rows[0]), duplicate: false };
+  }
+
+  async updateShopifyWebhookJob(input: {
+    tenantId: string;
+    jobId: string;
+    status: ShopifyWebhookJob["status"];
+    attempts: number;
+    lastError?: string;
+    nextRetryAt?: string;
+  }): Promise<ShopifyWebhookJob | null> {
+    const res = await this.pool.query(
+      `UPDATE shopify_webhook_jobs
+       SET status = $1, attempts = $2, last_error = $3, next_retry_at = $4, updated_at = NOW()
+       WHERE tenant_id = $5 AND id = $6 RETURNING *`,
+      [
+        input.status,
+        input.attempts,
+        input.lastError ?? null,
+        input.nextRetryAt ?? null,
+        input.tenantId,
+        input.jobId,
+      ],
+    );
+    return res.rows[0] ? this.mapPgWebhookJob(res.rows[0]) : null;
+  }
+
+  async listShopifyWebhookJobs(tenantId: string, limit = 20): Promise<ShopifyWebhookJob[]> {
+    const res = await this.pool.query(
+      "SELECT * FROM shopify_webhook_jobs WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT $2",
+      [tenantId, limit],
+    );
+    return res.rows.map((r) => this.mapPgWebhookJob(r));
+  }
+
+  async getShopifyWebhookJobPayload(tenantId: string, jobId: string) {
+    const res = await this.pool.query(
+      "SELECT * FROM shopify_webhook_jobs WHERE tenant_id = $1 AND id = $2",
+      [tenantId, jobId],
+    );
+    if (!res.rows[0]) return null;
+    return {
+      job: this.mapPgWebhookJob(res.rows[0]),
+      payload: res.rows[0].payload_json,
+    };
+  }
+
+  async getSchedulerConfig(tenantId: string): Promise<SchedulerConfig> {
+    const res = await this.pool.query(
+      "SELECT * FROM scheduler_configs WHERE tenant_id = $1",
+      [tenantId],
+    );
+    const r = res.rows[0];
+    if (!r) {
+      return {
+        enabled: false,
+        intervalMinutes: 60,
+        lowStockThreshold: 10,
+        timezone: "UTC",
+      };
+    }
+    return {
+      enabled: Boolean(r.enabled),
+      intervalMinutes: Number(r.interval_minutes),
+      lowStockThreshold: Number(r.low_stock_threshold),
+      timezone: String(r.timezone),
+      ...(r.notify_webhook_url ? { notifyWebhookUrl: String(r.notify_webhook_url) } : {}),
+      ...(r.last_run_at ? { lastRunAt: new Date(String(r.last_run_at)).toISOString() } : {}),
+      ...(r.last_run_summary ? { lastRunSummary: String(r.last_run_summary) } : {}),
+    };
+  }
+
+  async saveSchedulerConfig(
+    tenantId: string,
+    config: SchedulerConfig,
+  ): Promise<SchedulerConfig> {
+    await this.pool.query(
+      `INSERT INTO scheduler_configs
+       (tenant_id, enabled, interval_minutes, low_stock_threshold, timezone, notify_webhook_url, last_run_at, last_run_summary, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
+       ON CONFLICT(tenant_id) DO UPDATE SET
+         enabled = EXCLUDED.enabled,
+         interval_minutes = EXCLUDED.interval_minutes,
+         low_stock_threshold = EXCLUDED.low_stock_threshold,
+         timezone = EXCLUDED.timezone,
+         notify_webhook_url = EXCLUDED.notify_webhook_url,
+         last_run_at = COALESCE(EXCLUDED.last_run_at, scheduler_configs.last_run_at),
+         last_run_summary = COALESCE(EXCLUDED.last_run_summary, scheduler_configs.last_run_summary),
+         updated_at = NOW()`,
+      [
+        tenantId,
+        config.enabled,
+        config.intervalMinutes,
+        config.lowStockThreshold,
+        config.timezone,
+        config.notifyWebhookUrl ?? null,
+        config.lastRunAt ?? null,
+        config.lastRunSummary ?? null,
+      ],
+    );
+    return this.getSchedulerConfig(tenantId);
+  }
+
+  async listEnabledScheduledTenants(): Promise<string[]> {
+    const res = await this.pool.query(
+      "SELECT tenant_id FROM scheduler_configs WHERE enabled = TRUE",
+    );
+    return res.rows.map((r) => String(r.tenant_id));
+  }
+}

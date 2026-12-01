@@ -59,7 +59,6 @@ import {
   isSameCloudSession,
   syncComparableJson,
 } from "./domain/cloudApproval";
-import { attemptSave } from "./domain/saveOutcome";
 import {
   archiveProducts,
   bulkApprove,

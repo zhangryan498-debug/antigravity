@@ -132,7 +132,12 @@ describe("U-01 approveProductInCloud", () => {
       serverSnapshot: syncComparableJson(local),
       fetchImpl: stubFetch(
         200,
-        { revision: 5, updatedAt: "2026-12-02T00:00:00Z", state: serverState },
+        {
+          tenantId: "tenant-a",
+          revision: 5,
+          updatedAt: "2026-12-02T00:00:00Z",
+          state: serverState,
+        },
         calls,
       ),
     });
@@ -158,12 +163,51 @@ describe("U-01 approveProductInCloud", () => {
     const calls: Call[] = [];
     const res = await approveProductInCloud(session, local, "p-ceramic", {
       serverSnapshot: syncComparableJson(local),
-      fetchImpl: stubFetch(200, { revision: 5, state: { products: 1 } }, calls),
+      fetchImpl: stubFetch(
+        200,
+        { tenantId: "tenant-a", revision: 5, state: { products: 1 } },
+        calls,
+      ),
     });
     expect(calls.length).toBe(1);
     expect(res.kind).toBe("error");
     if (res.kind === "error") expect(res.message).toContain(WORKSPACE_REJECTED_PREFIX);
   });
+
+  it.each([
+    ["missing", {}],
+    ["another tenant", { tenantId: "tenant-b" }],
+    ["tenant.id differs", { tenantId: "tenant-a", tenant: { id: "tenant-b" } }],
+  ])(
+    "rejects an approve response with tenantId %s and leaves local state untouched",
+    async (_name, tenantFields) => {
+      const local = createSeed();
+      const localBefore = JSON.stringify(local);
+      const calls: Call[] = [];
+      const res = await approveProductInCloud(session, local, "p-ceramic", {
+        serverSnapshot: syncComparableJson(local),
+        fetchImpl: stubFetch(
+          200,
+          {
+            ...tenantFields,
+            revision: 5,
+            updatedAt: "2026-12-02T00:00:00Z",
+            state: approveProduct(local, "p-ceramic"),
+          },
+          calls,
+        ),
+      });
+      expect(calls.length).toBe(1);
+      expect(res.kind).toBe("error");
+      if (res.kind === "error") {
+        expect(res.message).toContain(WORKSPACE_REJECTED_PREFIX);
+        expect(res.message).toContain("租户");
+      }
+      expect("state" in res).toBe(false);
+      expect(res.serverState).toBeUndefined();
+      expect(JSON.stringify(local)).toBe(localBefore);
+    },
+  );
 
   it("already-ready product is a no-op without a request", async () => {
     const local = approveProduct(createSeed(), "p-ceramic");

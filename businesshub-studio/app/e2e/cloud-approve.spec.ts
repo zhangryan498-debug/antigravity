@@ -79,7 +79,13 @@ test("U-01 (STUB): cloud approve posts {expectedRevision}, applies validated sta
     }
     await route.fulfill({
       status: 200,
-      json: { revision: 2, updatedAt: "2026-12-02T00:00:00.000Z", state },
+      json: {
+        // The real server echoes the URL's tenant as tenantId (U-13).
+        tenantId: decodeURIComponent(new URL(req.url()).pathname.split("/")[4]),
+        revision: 2,
+        updatedAt: "2026-12-02T00:00:00.000Z",
+        state,
+      },
     });
   });
 

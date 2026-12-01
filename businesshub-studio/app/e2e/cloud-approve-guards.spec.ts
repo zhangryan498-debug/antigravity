@@ -68,6 +68,13 @@ async function storedSession(page: Page) {
   return raw ? JSON.parse(raw) : null;
 }
 
+/** The tenant in the approve URL; the real server echoes it as tenantId (U-13). */
+function routeTenantId(route: Route): string {
+  return decodeURIComponent(
+    new URL(route.request().url()).pathname.split("/")[4],
+  );
+}
+
 /** Real server workspace (fetched with the request's token), product approved. */
 async function approvedServerState(route: Route) {
   const req = route.request();
@@ -93,7 +100,12 @@ async function gateApprove(page: Page) {
     await gate;
     await route.fulfill({
       status: 200,
-      json: { revision: 2, updatedAt: "2026-12-02T00:00:00.000Z", state },
+      json: {
+        tenantId: routeTenantId(route),
+        revision: 2,
+        updatedAt: "2026-12-02T00:00:00.000Z",
+        state,
+      },
     });
   });
   return { release, started: startedP };
@@ -175,7 +187,12 @@ test.describe("U-01 round 2 (STUB approve)", () => {
       const state = await approvedServerState(route);
       await route.fulfill({
         status: 200,
-        json: { revision: 2, updatedAt: "2026-12-02T00:00:00.000Z", state },
+        json: {
+        tenantId: routeTenantId(route),
+        revision: 2,
+        updatedAt: "2026-12-02T00:00:00.000Z",
+        state,
+      },
       });
     });
 
@@ -274,7 +291,12 @@ test.describe("U-01 round 2 (STUB approve)", () => {
       const state = await approvedServerState(route);
       await route.fulfill({
         status: 200,
-        json: { revision: 2, updatedAt: "2026-12-02T00:00:00.000Z", state },
+        json: {
+        tenantId: routeTenantId(route),
+        revision: 2,
+        updatedAt: "2026-12-02T00:00:00.000Z",
+        state,
+      },
       });
     });
     const before = await stored(page);

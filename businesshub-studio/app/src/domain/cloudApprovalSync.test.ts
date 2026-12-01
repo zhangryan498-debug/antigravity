@@ -65,6 +65,7 @@ function editedLocally() {
 
 const workspaceBody = (state: unknown) => ({
   tenant: session.tenant,
+  tenantId: session.tenant.id,
   role: "reviewer",
   permissions: session.permissions,
   revision: 4,
@@ -140,6 +141,7 @@ describe("U-01 round 2: approve is blocked on unsynced local edits", () => {
           "/approve": {
             status: 200,
             body: {
+              tenantId: session.tenant.id,
               revision: 5,
               updatedAt: "2026-12-02T00:00:00Z",
               state: approveProduct(local, "p-ceramic"),

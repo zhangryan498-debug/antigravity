@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { z } from "zod";
+import { authorizeWorkspaceChange, WorkspaceChangeError } from "./modules/workspace/permissions.js";
 import {
   backupEnvelopeSchema,
   batchGenerateInputSchema,
@@ -597,6 +598,7 @@ export function createBusinessHubServer(options: ServerOptions) {
         403,
         "PERMISSION_DENIED",
         `权限不足：当前角色「${membership.role}」缺少动作权限「${requiredPerm}」`,
+        { details: { deniedAreas: [requiredPerm] } },
       );
     }
     return { session, role: membership.role };
@@ -1106,26 +1108,7 @@ export function createBusinessHubServer(options: ServerOptions) {
 
           const currentWs = await repo.getWorkspace(tenantId);
           const nextState = stateSchema.parse(rawBody.state);
-          if (
-            nextState.products.length < currentWs.state.products.length &&
-            !hasPermission(role, "catalog:delete")
-          ) {
-            throw new HttpError(
-              403,
-              "PERMISSION_DENIED",
-              "权限不足：删除商品需要 catalog:delete 权限",
-            );
-          }
-          if (
-            nextState.releases.length > currentWs.state.releases.length &&
-            !hasPermission(role, "release:publish")
-          ) {
-            throw new HttpError(
-              403,
-              "PERMISSION_DENIED",
-              "权限不足：创建或恢复版本快照需要 release:publish 权限",
-            );
-          }
+          authorizeWorkspaceChange(role, currentWs.state, nextState);
 
           const saved = await repo.saveWorkspace({
             tenantId,
@@ -1171,6 +1154,34 @@ export function createBusinessHubServer(options: ServerOptions) {
           return;
         }
 
+        const approvalMatch = subPath.match(/^\/catalog\/products\/([^/]+)\/approve$/);
+        if (method === "POST" && approvalMatch) {
+          const { session, role } = await requireTenantAccess(req, tenantId, "catalog:approve");
+          const { expectedRevision } = z.object({ expectedRevision: z.number().int().positive() })
+            .strict().parse(await readJsonBody(req));
+          const current = await repo.getWorkspace(tenantId);
+          if (expectedRevision !== current.revision) throw new VersionConflictError(current.revision);
+          const productId = decodeURIComponent(approvalMatch[1]);
+          const product = current.state.products.find(item => item.id === productId);
+          if (!product) throw new HttpError(404, "PRODUCT_NOT_FOUND", "商品不存在");
+          if (product.status === "archived" || !product.description.trim() || !product.seoTitle.trim()) {
+            throw new HttpError(422, "PRODUCT_NOT_APPROVABLE", "商品已归档或缺少描述、SEO 标题，不能审核");
+          }
+          if (product.status === "ready") {
+            sendJson(req, res, 200, { revision: current.revision, updatedAt: current.updatedAt, state: current.state }, traceId);
+            return;
+          }
+          product.status = "ready";
+          product.updatedAt = new Date().toISOString();
+          const saved = await repo.saveWorkspace({ tenantId, expectedRevision, state: current.state,
+            actorId: session.user.id, eventType: "catalog.product.approved", traceId });
+          await repo.appendAudit({ tenantId, actorId: session.user.id, actorEmail: session.user.email,
+            actorRole: role, action: "catalog.product.approved", resourceType: "product", resourceId: productId,
+            traceId, metadata: { fromRevision: expectedRevision, toRevision: saved.revision } });
+          sendJson(req, res, 200, { revision: saved.revision, updatedAt: saved.updatedAt, state: saved.state }, traceId);
+          return;
+        }
+
         // 3.3 O2 Dual-Track Migration Bridge
         if (method === "POST" && subPath === "/migrate/import-backup") {
           const { session, role } = await requireTenantAccess(
@@ -1201,8 +1212,11 @@ export function createBusinessHubServer(options: ServerOptions) {
             }
             importedState = direct.data.state;
           }
+          const currentWs = await repo.getWorkspace(tenantId);
+          authorizeWorkspaceChange(role, currentWs.state, importedState);
           const saved = await repo.saveWorkspace({
             tenantId,
+            expectedRevision: currentWs.revision,
             state: importedState,
             actorId: session.user.id,
             eventType: "workspace.v1.migrated_from_local",
@@ -2374,6 +2388,11 @@ export function createBusinessHubServer(options: ServerOptions) {
 
       throw new HttpError(404, "NOT_FOUND", `未找到接口路径：${method} ${path}`);
     } catch (err) {
+      if (err instanceof WorkspaceChangeError) {
+        sendJson(req, res, err.statusCode, { error: { code: err.code, message: err.message,
+          ...(err.deniedAreas ? { details: { deniedAreas: err.deniedAreas } } : {}) } }, traceId);
+        return;
+      }
       if (err instanceof VersionConflictError) {
         sendJson(req, res, 409, {
           error: {

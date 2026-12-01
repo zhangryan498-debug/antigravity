@@ -1,5 +1,4 @@
 import { z } from "zod";
-import { isNotificationUrl, isShopifyHost } from "./modules/outbound.js";
 
 // ===== 1. 与前端共享的核心 StudioState 领域契约（保持 schemaVersion=1 100% 向后兼容）=====
 
@@ -372,19 +371,17 @@ export const batchGenerateInputSchema = z.object({
 
 // ===== 4. P1-A Shopify 连接器与 P1-B 后台调度契约 =====
 
-export const shopifyHostSchema = z
+export const shopifyConnectInputSchema = z.object({
+  shopDomain: z
     .string()
     .trim()
     .min(4)
     .max(120)
-    .refine(
-      isShopifyHost,
+    .regex(
+      /^[a-zA-Z0-9][a-zA-Z0-9.-]*\.[a-zA-Z]{2,}$/,
       "请输入合法的 Shopify 店铺域名（如 brand-store.myshopify.com）",
     )
-    .transform((s) => s.toLowerCase());
-
-export const shopifyConnectInputSchema = z.object({
-  shopDomain: shopifyHostSchema,
+    .transform((s) => s.toLowerCase()),
   accessToken: z.string().trim().min(6).max(256).optional(),
   webhookSecret: z.string().trim().max(256).optional(),
   sandboxMode: z.boolean().default(false),
@@ -449,9 +446,7 @@ export const schedulerConfigSchema = z.object({
   intervalMinutes: z.number().int().min(1).max(1440).default(60),
   lowStockThreshold: z.number().int().min(1).max(10_000).default(10),
   timezone: z.string().trim().min(1).max(60).default("UTC"),
-  notifyWebhookUrl: z.string().trim().max(300)
-    .refine(value => !value || isNotificationUrl(value), "Notification destination must be a public HTTP(S) URL on its default port")
-    .optional(),
+  notifyWebhookUrl: z.string().trim().max(300).optional(),
 });
 export type SchedulerConfig = z.infer<typeof schedulerConfigSchema> & {
   lastRunAt?: string;

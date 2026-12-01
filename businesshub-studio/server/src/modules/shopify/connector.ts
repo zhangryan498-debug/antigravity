@@ -5,7 +5,6 @@ import {
 import {
   DEFAULT_CLIENT_USER_AGENT,
 } from "../ai/providers.js";
-import { isShopifyHost, outboundClient, OutboundRequestError, type OutboundClient } from "../outbound.js";
 import type {
   Product,
   ShopifyProductMapping,
@@ -65,8 +64,7 @@ export async function fetchShopifyRemoteCatalog(opts: {
   accessToken?: string;
   sandboxMode: boolean;
   sandboxRemoteStore?: Map<string, RemoteShopifyProduct>;
-  outboundClient?: OutboundClient;
-  tenantId: string;
+  fetchImpl?: typeof fetch;
 }): Promise<RemoteShopifyProduct[]> {
   if (opts.sandboxMode) {
     if (opts.sandboxRemoteStore && opts.sandboxRemoteStore.size > 0) {
@@ -107,10 +105,9 @@ export async function fetchShopifyRemoteCatalog(opts: {
   if (!opts.accessToken) {
     throw new Error("缺少 Shopify Admin Access Token，无法连接真实店铺");
   }
-  if (!isShopifyHost(opts.shopDomain)) throw new OutboundRequestError("OUTBOUND_DESTINATION_DENIED", 422, "Unsupported Shopify store hostname");
+  const fetcher = opts.fetchImpl ?? fetch;
   const url = `https://${opts.shopDomain}/admin/api/2024-10/products.json?limit=50`;
-  const resp = await (opts.outboundClient ?? outboundClient).request(url, {
-    kind: "shopify", tenantId: opts.tenantId,
+  const resp = await fetcher(url, {
     headers: {
       "X-Shopify-Access-Token": opts.accessToken,
       Accept: "application/json",
@@ -174,8 +171,7 @@ export async function pushProductToShopifyRemote(opts: {
   product: Product;
   existingMapping?: ShopifyProductMapping | null;
   sandboxRemoteStore?: Map<string, RemoteShopifyProduct>;
-  outboundClient?: OutboundClient;
-  tenantId: string;
+  fetchImpl?: typeof fetch;
 }): Promise<RemoteShopifyProduct> {
   const { product, existingMapping } = opts;
   if (product.status !== "ready") {
@@ -216,14 +212,13 @@ export async function pushProductToShopifyRemote(opts: {
   if (!opts.accessToken) {
     throw new Error("缺少 Shopify Admin Access Token，无法推送至真实店铺");
   }
-  if (!isShopifyHost(opts.shopDomain)) throw new OutboundRequestError("OUTBOUND_DESTINATION_DENIED", 422, "Unsupported Shopify store hostname");
+  const fetcher = opts.fetchImpl ?? fetch;
   const endpoint = existingMapping?.shopifyProductId
     ? `https://${opts.shopDomain}/admin/api/2024-10/products/${encodeURIComponent(existingMapping.shopifyProductId)}.json`
     : `https://${opts.shopDomain}/admin/api/2024-10/products.json`;
   const method = existingMapping?.shopifyProductId ? "PUT" : "POST";
 
-  const resp = await (opts.outboundClient ?? outboundClient).request(endpoint, {
-    kind: "shopify", tenantId: opts.tenantId,
+  const resp = await fetcher(endpoint, {
     method,
     headers: {
       "Content-Type": "application/json",

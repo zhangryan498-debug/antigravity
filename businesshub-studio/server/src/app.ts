@@ -1,7 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { z } from "zod";
-import { outboundClient, OutboundRequestError, type OutboundClient } from "./modules/outbound.js";
 import { authorizeWorkspaceChange, WorkspaceChangeError } from "./modules/workspace/permissions.js";
 import { ShopifyCredentialError, validateCredentialKeys, type CredentialKeys } from "./modules/shopify/credentials.js";
 import {
@@ -14,7 +13,6 @@ import {
   roleSchema,
   schedulerConfigSchema,
   shopifyConnectInputSchema,
-  shopifyHostSchema,
   stateSchema,
   workspaceResponseSchema,
   type Permission,
@@ -37,7 +35,6 @@ import {
   ADAPTER_REGISTRY,
   DEFAULT_CLIENT_USER_AGENT,
   LlmSuggestionError,
-  AiRequestBudget,
   PROMPT_VERSION,
   runValidatedSuggestionGeneration,
   type ProviderEnvConfig,
@@ -60,7 +57,6 @@ export type ServerOptions = {
   appEnv?: AppEnv;
   providerConfig?: ProviderEnvConfig;
   fetchImpl?: typeof fetch;
-  outboundClient?: OutboundClient;
   corsOrigin?: string;
   corsOrigins?: string[];
   rateLimitPerMinute?: number;
@@ -193,7 +189,6 @@ export async function executeServerAutomationRun(opts: {
   actorId: string;
   triggerSource: "manual" | "scheduler";
   fetchImpl?: typeof fetch;
-  outboundClient?: OutboundClient;
 }): Promise<{
   createdTasks: number;
   autoResolvedTasks: number;
@@ -374,11 +369,14 @@ export async function executeServerAutomationRun(opts: {
 
   if (
     schedCfg.notifyWebhookUrl &&
+    /^https?:\/\//i.test(schedCfg.notifyWebhookUrl) &&
     (totalCreated > 0 || autoResolvedTasks > 0)
   ) {
+    const fetcher = opts.fetchImpl ?? fetch;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 5000);
     try {
-      await (opts.outboundClient ?? outboundClient).request(schedCfg.notifyWebhookUrl, {
-        kind: "notification", tenantId,
+      await fetcher(schedCfg.notifyWebhookUrl, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -393,9 +391,12 @@ export async function executeServerAutomationRun(opts: {
           summary,
           timestamp: now,
         }),
+        signal: ctrl.signal,
       });
     } catch {
       // 通知 Webhook 异常不阻断主巡检落库
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -413,7 +414,6 @@ export async function executeServerAutomationRun(opts: {
 }
 
 export function createBusinessHubServer(options: ServerOptions) {
-  const aiRequestBudget = new AiRequestBudget();
   const { repo } = options;
   const appEnv: AppEnv =
     options.appEnv ??
@@ -1413,8 +1413,6 @@ export function createBusinessHubServer(options: ServerOptions) {
                 tone: input.tone,
                 language: input.language,
                 fetchImpl: options.fetchImpl,
-                tenantId,
-                requestBudget: aiRequestBudget,
               },
             );
             await repo.recordAiAttempt({
@@ -1546,8 +1544,6 @@ export function createBusinessHubServer(options: ServerOptions) {
                     tone: input.tone,
                     language: input.language,
                     fetchImpl: options.fetchImpl,
-                    tenantId,
-                    requestBudget: aiRequestBudget,
                   },
                 );
                 await repo.recordAiAttempt({
@@ -1926,7 +1922,10 @@ export function createBusinessHubServer(options: ServerOptions) {
           await requireTenantAccess(req, tenantId, "channel:sync");
           const body = z
             .object({
-              shopDomain: shopifyHostSchema,
+              shopDomain: z
+                .string()
+                .trim()
+                .regex(/^[a-zA-Z0-9][a-zA-Z0-9.-]*\.[a-zA-Z]{2,}$/),
               redirectUri: z.string().url().optional(),
             })
             .parse(await readJsonBody(req));
@@ -1976,7 +1975,7 @@ export function createBusinessHubServer(options: ServerOptions) {
             sandboxRemoteStore: conn.sandboxMode
               ? getSandboxStore(tenantId)
               : undefined,
-            outboundClient: options.outboundClient, tenantId,
+            fetchImpl: options.fetchImpl,
           });
           const ws = await repo.getWorkspace(tenantId);
           const existingMappings = await repo.listShopifyMappings(tenantId);
@@ -2094,7 +2093,7 @@ export function createBusinessHubServer(options: ServerOptions) {
               sandboxRemoteStore: conn.sandboxMode
                 ? getSandboxStore(tenantId)
                 : undefined,
-              outboundClient: options.outboundClient, tenantId,
+              fetchImpl: options.fetchImpl,
             });
             upserts.push({
               tenantId,
@@ -2385,7 +2384,6 @@ export function createBusinessHubServer(options: ServerOptions) {
             actorId: session.user.id,
             triggerSource: "manual",
             fetchImpl: options.fetchImpl,
-            outboundClient: options.outboundClient,
           });
           await repo.appendAudit({
             tenantId,
@@ -2443,10 +2441,6 @@ export function createBusinessHubServer(options: ServerOptions) {
             currentRevision: err.currentRevision,
           },
         }, traceId);
-        return;
-      }
-      if (err instanceof OutboundRequestError) {
-        sendJson(req, res, err.statusCode, { error: { code: err.code, message: err.message } }, traceId);
         return;
       }
       if (err instanceof HttpError) {

@@ -3,6 +3,7 @@ import type { AddressInfo } from "node:net";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createBusinessHubServer } from "../src/app.js";
 import { SqliteRepository } from "../src/db/repository.js";
+import { outboundFixture } from "./helpers/outbound-fixture.js";
 
 describe("Stage C & Audit Release Gates: N6/N3 + P0-A + P1-A/B/C", () => {
   let repo: SqliteRepository;
@@ -85,6 +86,7 @@ describe("Stage C & Audit Release Gates: N6/N3 + P0-A + P1-A/B/C", () => {
         allowMockFallback: true,
       },
       fetchImpl: fakeFetch,
+      outboundClient: outboundFixture().client,
     });
     await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", resolve));
     const port = (srv.address() as AddressInfo).port;

@@ -6,6 +6,7 @@ import {
   type StudioState,
   type SuggestionTarget,
 } from "../../contracts.js";
+import { OUTBOUND_MAX_BYTES } from "../outbound.js";
 
 export const PROMPT_VERSION = "n3-v1.1";
 export const MAX_OUTPUT_TOKENS = 512;
@@ -58,6 +59,8 @@ export class LlmSuggestionError extends Error {
     | "PROVIDER_NOT_CONFIGURED"
     | "PROVIDER_HTTP_ERROR"
     | "PROVIDER_TIMEOUT"
+    | "PROVIDER_BODY_TOO_LARGE"
+    | "PROVIDER_RATE_LIMITED"
     | "OUTPUT_SCHEMA_INVALID"
     | "TARGET_NOT_FOUND"
     | "BUDGET_EXCEEDED";
@@ -81,17 +84,83 @@ function resolveUserAgent(cfg: ProviderEnvConfig): string {
   return cfg.userAgent?.trim() || DEFAULT_CLIENT_USER_AGENT;
 }
 
+// Implementation default, shared across providers and single/batch entrypoints.
+export class AiRequestBudget {
+  private readonly buckets = new Map<string, { count: number; resetAt: number }>();
+
+  consume(tenantId: string): void {
+    const now = Date.now();
+    let bucket = this.buckets.get(tenantId);
+    if (!bucket || bucket.resetAt <= now) {
+      for (const [key, value] of this.buckets) if (value.resetAt <= now) this.buckets.delete(key);
+      if (!tenantId || this.buckets.size >= 1024) {
+        throw new LlmSuggestionError("PROVIDER_RATE_LIMITED", "Model request budget is unavailable", true, 429);
+      }
+      bucket = { count: 0, resetAt: now + 60_000 };
+      this.buckets.set(tenantId, bucket);
+    }
+    if (bucket.count >= 60) {
+      throw new LlmSuggestionError("PROVIDER_RATE_LIMITED", "Model request limit reached; retry later", true, 429);
+    }
+    bucket.count++;
+  }
+}
+const defaultRequestBudget = new AiRequestBudget();
+
 async function fetchWithTimeout(
   fetchImpl: typeof fetch,
   url: string,
   init: RequestInit,
   timeoutMs = 20_000,
 ): Promise<Response> {
+  if (Buffer.byteLength(String(init.body ?? ""), "utf8") > OUTBOUND_MAX_BYTES) {
+    throw new LlmSuggestionError("PROVIDER_BODY_TOO_LARGE", "Model request body exceeds 6 MiB", false, 413);
+  }
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let timer: ReturnType<typeof setTimeout>;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new LlmSuggestionError("PROVIDER_TIMEOUT", `模型服务请求超时（>${timeoutMs}ms），请稍后重试`, true, 504));
+      controller.abort();
+    }, timeoutMs);
+  });
+  const send = async () => {
+    const response = await fetchImpl(url, { ...init, signal: controller.signal });
+    // A synthetic/custom transport can ignore abort; never consume its late response.
+    if (controller.signal.aborted || !response.ok || Number(response.headers.get("content-length")) > OUTBOUND_MAX_BYTES) {
+      void response.body?.cancel().catch(() => {});
+      controller.signal.throwIfAborted();
+      if (!response.ok) return response;
+      throw new LlmSuggestionError("PROVIDER_BODY_TOO_LARGE", "Model response body exceeds 6 MiB", false, 502);
+    }
+    const reader = response.body?.getReader();
+    if (!reader) return response;
+    const cancel = () => { void reader.cancel().catch(() => {}); };
+    controller.signal.addEventListener("abort", cancel, { once: true });
+    try {
+      const chunks: Uint8Array[] = [];
+      let size = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        controller.signal.throwIfAborted();
+        if (done) break;
+        size += value.byteLength;
+        if (size > OUTBOUND_MAX_BYTES) {
+          controller.abort();
+          throw new LlmSuggestionError("PROVIDER_BODY_TOO_LARGE", "Model response body exceeds 6 MiB", false, 502);
+        }
+        chunks.push(value);
+      }
+      return new Response(Buffer.concat(chunks), { status: response.status, headers: response.headers });
+    } finally {
+      controller.signal.removeEventListener("abort", cancel);
+      reader.releaseLock();
+    }
+  };
   try {
-    return await fetchImpl(url, { ...init, signal: controller.signal });
+    return await Promise.race([send(), deadline]);
   } catch (err) {
+    if (err instanceof LlmSuggestionError) throw err;
     if (err instanceof Error && err.name === "AbortError") {
       throw new LlmSuggestionError(
         "PROVIDER_TIMEOUT",
@@ -107,7 +176,7 @@ async function fetchWithTimeout(
       502,
     );
   } finally {
-    clearTimeout(timer);
+    clearTimeout(timer!);
   }
 }
 
@@ -553,7 +622,9 @@ export async function runValidatedSuggestionGeneration(
   target: SuggestionTarget,
   state: StudioState,
   cfg: ProviderEnvConfig,
-  opts?: {
+  opts: {
+    tenantId: string;
+    requestBudget?: AiRequestBudget;
     tone?: string;
     language?: string;
     fetchImpl?: typeof fetch;
@@ -570,6 +641,7 @@ export async function runValidatedSuggestionGeneration(
   const key = `${target.kind}.${target.field}`;
   const maxChars = TARGET_FIELD_MAX_LENGTH[key] ?? 600;
   const adapter = selectProviderAdapter(requestedProvider, cfg);
+  if (adapter.id !== "mock") (opts.requestBudget ?? defaultRequestBudget).consume(opts.tenantId);
   const raw = await adapter.generate(
     {
       target,

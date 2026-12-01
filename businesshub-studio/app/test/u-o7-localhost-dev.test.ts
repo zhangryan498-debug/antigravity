@@ -5,11 +5,12 @@
 // and the developer environment can never influence a probe. m1-check probes
 // resolve config only and never listen (dedicated check ports stay untouched).
 import { afterEach, describe, expect, it } from 'vitest'
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
-import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises'
+import { spawn } from 'node:child_process'
+import { mkdtemp, mkdir, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { cleanupProbe, type OwnedProbe } from './helpers/probe-cleanup'
 
 const appDir = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const runner = resolve(appDir, 'test', 'helpers', 'vite-probe.mjs')
@@ -38,7 +39,7 @@ interface ProbeResult {
   listening: boolean
 }
 
-const owned: Array<{ child: ChildProcess; dir: string }> = []
+const owned: OwnedProbe[] = []
 
 function childEnv(extra: Record<string, string>, home: string): Record<string, string> {
   const env: Record<string, string> = { CI: 'true', HOME: home, USERPROFILE: home }
@@ -62,7 +63,8 @@ async function probe(req: ProbeRequest): Promise<ProbeResult> {
     [runner, JSON.stringify({ appDir, command: req.command, mode: req.mode, listen: req.listen, env: req.env, inline: req.inline })],
     { cwd: dir, env: childEnv(req.env ?? {}, dir), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] },
   )
-  owned.push({ child, dir })
+  const closed = new Promise<void>((resolveClose) => { child.once('close', () => resolveClose()) })
+  owned.push({ child, closed, dir })
   let stdout = ''
   let stderr = ''
   child.stdout?.on('data', (chunk) => { stdout += String(chunk) })
@@ -70,31 +72,16 @@ async function probe(req: ProbeRequest): Promise<ProbeResult> {
   const code = await new Promise<number | null>((resolveExit, rejectExit) => {
     const timer = setTimeout(() => rejectExit(new Error('probe child timed out: ' + stderr)), 60000)
     child.on('error', (err) => { clearTimeout(timer); rejectExit(err) })
-    child.on('exit', (c) => { clearTimeout(timer); resolveExit(c) })
+    child.on('close', (c) => { clearTimeout(timer); resolveExit(c) })
   })
   if (code !== 0) throw new Error('probe child exit ' + code + ': ' + stderr)
   return JSON.parse(stdout) as ProbeResult
 }
 
 afterEach(async () => {
-  // Close only fixture-owned children (and their vite/esbuild descendants) and
-  // temporary roots. On Windows a lingering descendant keeps the cwd locked,
-  // so reap the owned tree first and retry the removal briefly.
-  for (const { child, dir } of owned.splice(0)) {
-    if (child.exitCode === null && !child.killed) child.kill('SIGKILL')
-    if (process.platform === 'win32' && child.pid !== undefined) {
-      spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' })
-    }
-    for (let attempt = 0; attempt < 5; attempt++) {
-      try {
-        await rm(dir, { recursive: true, force: true })
-        break
-      } catch {
-        // transient Windows lock; retry after a short pause
-        await new Promise((r) => setTimeout(r, 200))
-      }
-    }
-  }
+  const results = await Promise.allSettled(owned.splice(0).map(item => cleanupProbe(item)))
+  const errors = results.filter(result => result.status === 'rejected').map(result => result.reason)
+  if (errors.length) throw new AggregateError(errors, 'probe cleanup failed')
 })
 
 describe('U-O7 localhost dev defaults (hermetic probes)', () => {

@@ -1,7 +1,7 @@
 import { createCipheriv, createHash, randomBytes } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import type { AddressInfo } from "node:net";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createBusinessHubServer } from "../src/app.js";
 import { SqliteRepository } from "../src/db/repository.js";
 import { decryptCredential, encryptCredential } from "../src/modules/shopify/connector.js";
@@ -20,6 +20,8 @@ function legacyCiphertext(secret: string): string {
 
 describe("M1 U-03 explicit and versioned Shopify keys", () => {
   const cleanups: Array<() => Promise<void>> = [];
+  // This worker must never use the machine's encryption key on baseline source.
+  beforeEach(() => { process.env.SHOPIFY_TOKEN_SECRET = ""; });
   afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
   it("never encrypts or decrypts with an implicit source-code key", () => {

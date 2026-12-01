@@ -188,11 +188,11 @@ test.describe("U-01 round 2 (STUB approve)", () => {
       await route.fulfill({
         status: 200,
         json: {
-        tenantId: routeTenantId(route),
-        revision: 2,
-        updatedAt: "2026-12-02T00:00:00.000Z",
-        state,
-      },
+          tenantId: routeTenantId(route),
+          revision: 2,
+          updatedAt: "2026-12-02T00:00:00.000Z",
+          state,
+        },
       });
     });
 
@@ -292,11 +292,11 @@ test.describe("U-01 round 2 (STUB approve)", () => {
       await route.fulfill({
         status: 200,
         json: {
-        tenantId: routeTenantId(route),
-        revision: 2,
-        updatedAt: "2026-12-02T00:00:00.000Z",
-        state,
-      },
+          tenantId: routeTenantId(route),
+          revision: 2,
+          updatedAt: "2026-12-02T00:00:00.000Z",
+          state,
+        },
       });
     });
     const before = await stored(page);

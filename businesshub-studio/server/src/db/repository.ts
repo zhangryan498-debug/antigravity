@@ -178,7 +178,7 @@ export interface Repository {
   getIdempotencyRecord(
     tenantId: string,
     idemKey: string,
-  ): Promise<{ statusCode: number; response: unknown } | null>;
+  ): Promise<{ method: string; path: string; statusCode: number; response: unknown } | null>;
   saveIdempotencyRecord(input: {
     tenantId: string;
     idemKey: string;
@@ -830,11 +830,13 @@ export class SqliteRepository implements Repository {
   async getIdempotencyRecord(tenantId: string, idemKey: string) {
     const row = this.db
       .prepare(
-        "SELECT status_code, response_json FROM idempotency_keys WHERE tenant_id = ? AND idem_key = ?",
+        "SELECT method, path, status_code, response_json FROM idempotency_keys WHERE tenant_id = ? AND idem_key = ?",
       )
       .get(tenantId, idemKey) as Record<string, unknown> | undefined;
     if (!row) return null;
     return {
+      method: String(row.method),
+      path: String(row.path),
       statusCode: Number(row.status_code),
       response: JSON.parse(String(row.response_json)),
     };
@@ -1750,11 +1752,11 @@ export class PostgresRepository implements Repository {
 
   async getIdempotencyRecord(tenantId: string, idemKey: string) {
     const res = await this.pool.query(
-      "SELECT status_code, response_json FROM idempotency_keys WHERE tenant_id = $1 AND idem_key = $2",
+      "SELECT method, path, status_code, response_json FROM idempotency_keys WHERE tenant_id = $1 AND idem_key = $2",
       [tenantId, idemKey],
     );
     return res.rows[0]
-      ? { statusCode: Number(res.rows[0].status_code), response: res.rows[0].response_json }
+      ? { method: String(res.rows[0].method), path: String(res.rows[0].path), statusCode: Number(res.rows[0].status_code), response: res.rows[0].response_json }
       : null;
   }
 

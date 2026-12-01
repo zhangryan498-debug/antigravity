@@ -2314,3 +2314,7 @@ textarea {
 /* U-11: error toast (save failures) */
 .toast.toast-error { border-color: #e3b7b1; }
 .toast.toast-error .toast-icon { color: #8c3a32; background: #fdf1f0; }
+/* U-02: inline field hint / error inside cloud forms */
+.field-hint { margin: 0; font-size: 12px; font-weight: 400; color: var(--ink-600, #57534a); }
+.field-error { margin: 0; font-size: 12px; font-weight: 500; color: #8c3a32; }
+.cloud-form-grid input[aria-invalid="true"] { border-color: #b0453b; outline-color: #b0453b; }

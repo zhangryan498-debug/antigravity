@@ -5,7 +5,7 @@
 // and the developer environment can never influence a probe. m1-check probes
 // resolve config only and never listen (dedicated check ports stay untouched).
 import { afterEach, describe, expect, it } from 'vitest'
-import { spawn, type ChildProcess } from 'node:child_process'
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -77,10 +77,23 @@ async function probe(req: ProbeRequest): Promise<ProbeResult> {
 }
 
 afterEach(async () => {
-  // Close only fixture-owned children and temporary roots.
+  // Close only fixture-owned children (and their vite/esbuild descendants) and
+  // temporary roots. On Windows a lingering descendant keeps the cwd locked,
+  // so reap the owned tree first and retry the removal briefly.
   for (const { child, dir } of owned.splice(0)) {
     if (child.exitCode === null && !child.killed) child.kill('SIGKILL')
-    await rm(dir, { recursive: true, force: true })
+    if (process.platform === 'win32' && child.pid !== undefined) {
+      spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' })
+    }
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try {
+        await rm(dir, { recursive: true, force: true })
+        break
+      } catch {
+        // transient Windows lock; retry after a short pause
+        await new Promise((r) => setTimeout(r, 200))
+      }
+    }
   }
 })
 

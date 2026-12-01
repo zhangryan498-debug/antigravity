@@ -69,6 +69,7 @@ import {
 import {
   defaultImageStorage,
   IMAGES_STAY_LOCAL_LABEL,
+  IMAGES_STAY_LOCAL_SENTENCE,
   runStartupOrphanCleanup,
 } from "./domain/imageStorage";
 import { formatBytesMB } from "./domain/productImages";
@@ -1328,12 +1329,20 @@ function App() {
                 </>
               )}
             </p>
-            <span className="media-usage-pill" data-testid="media-usage-pill">
-              本地图片占用约 {formatBytesMB(mediaBytes)} MB ·{" "}
-              <span data-testid="images-local-label">
-                {IMAGES_STAY_LOCAL_LABEL}
+            <div className="media-local-note" data-testid="media-local-note">
+              <span className="media-usage-pill" data-testid="media-usage-pill">
+                本地图片占用约 {formatBytesMB(mediaBytes)} MB ·{" "}
+                <span data-testid="images-local-label">
+                  {IMAGES_STAY_LOCAL_LABEL}
+                </span>
               </span>
-            </span>
+              <small
+                className="media-local-sentence"
+                data-testid="images-local-sentence"
+              >
+                {IMAGES_STAY_LOCAL_SENTENCE}
+              </small>
+            </div>
             <button onClick={onExportBackup}>导出备份</button>
             <button onClick={() => fileRef.current?.click()}>导入备份</button>
             <button onClick={() => setResetOpen(true)}>重置演示数据</button>

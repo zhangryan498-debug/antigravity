@@ -93,12 +93,42 @@ for (const c of CASES) {
   });
 }
 
-test("U-12: image usage shows that images stay on this device", async ({
-  page,
-}) => {
-  await page.goto("/");
-  await expect(page.getByTestId("media-usage-pill")).toBeVisible();
-  await expect(page.getByTestId("images-local-label")).toHaveText(
-    "Images stay on this device",
-  );
-});
+const D5_LABEL = "Images stay on this device";
+const D5_SENTENCE =
+  "Images are not uploaded to the cloud workspace or synced to other devices, so moving them requires a backup or export.";
+
+for (const vp of [
+  { name: "desktop", width: 1440, height: 1000 },
+  { name: "390px", width: 390, height: 844 },
+] as const) {
+  test(`U-12 / D5: label and sentence render and wrap inside the viewport (${vp.name})`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: vp.width, height: vp.height });
+    await page.goto("/");
+    await expect(page.getByTestId("media-usage-pill")).toBeVisible();
+    await expect(page.getByTestId("images-local-label")).toHaveText(D5_LABEL);
+    const sentence = page.getByTestId("images-local-sentence");
+    await expect(sentence).toBeVisible();
+    await expect(sentence).toHaveText(D5_SENTENCE);
+
+    // Neither string may be clipped or push the page sideways.
+    for (const id of ["media-usage-pill", "images-local-sentence"]) {
+      const box = await page.getByTestId(id).boundingBox();
+      expect(box, id).not.toBeNull();
+      expect(box!.x, id).toBeGreaterThanOrEqual(0);
+      expect(box!.x + box!.width, id).toBeLessThanOrEqual(vp.width);
+      const clipped = await page
+        .getByTestId(id)
+        .evaluate((el) => el.scrollWidth > el.clientWidth + 1);
+      expect(clipped, `${id} overflows its box`).toBe(false);
+    }
+    const pageOverflow = await page.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth,
+    );
+    expect(pageOverflow).toBe(false);
+    await page
+      .getByTestId("media-local-note")
+      .screenshot({ path: `artifacts/u12-d5-note-${vp.name}.png` });
+  });
+}

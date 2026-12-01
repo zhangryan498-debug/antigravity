@@ -11,11 +11,12 @@ export const IMAGE_STORE_NAME = "blobs";
 /** §5.6 / D2d：孤儿 blob 保留 90 天后再清理，防误删未保存或待恢复的图片。 */
 export const ORPHAN_GRACE_MS = 90 * 24 * 60 * 60 * 1000;
 
-/**
- * U-12: label shown next to local image usage. Placeholder English copy;
- * the final wording comes from Art Director and replaces this one constant.
- */
+/** U-12 / D5: label shown next to local image usage (Art Director, final). */
 export const IMAGES_STAY_LOCAL_LABEL = "Images stay on this device";
+
+/** U-12 / D5: supporting sentence shown with the label (Art Director, final). */
+export const IMAGES_STAY_LOCAL_SENTENCE =
+  "Images are not uploaded to the cloud workspace or synced to other devices, so moving them requires a backup or export.";
 
 export type StartupBootKind = "ok" | "empty" | "corrupt" | "legacy";
 

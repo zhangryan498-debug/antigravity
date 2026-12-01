@@ -2,6 +2,7 @@ import { resolve } from "node:path";
 import { createBusinessHubServer, executeServerAutomationRun, type AppEnv } from "./app.js";
 import { PostgresRepository, SqliteRepository, type Repository } from "./db/repository.js";
 import { readShopifyConfig, validateCredentialKeys } from "./modules/shopify/credentials.js";
+import { readRateLimitConfig } from "./startup-config.js";
 
 const PORT = Number(process.env.PORT || 4180);
 const HOST = process.env.HOST || "127.0.0.1";
@@ -30,7 +31,9 @@ async function main() {
     console.log(`[BusinessHub Server] Using SQLite repository at ${sqlitePath} (${APP_ENV})`);
   }
 
-  const server = createBusinessHubServer({ repo, appEnv: APP_ENV, ...shopifyConfig });
+  const server = createBusinessHubServer({
+    repo, appEnv: APP_ENV, ...shopifyConfig, ...readRateLimitConfig(process.env, APP_ENV),
+  });
   server.listen(PORT, HOST, () => {
     console.log(
       `[BusinessHub Server] Modular monolith listening on http://${HOST}:${PORT} (profile=${APP_ENV})`,

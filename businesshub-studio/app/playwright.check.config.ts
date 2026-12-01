@@ -13,7 +13,10 @@ export default defineConfig({
       command: "node ../server/dist/index.js",
       url: "http://127.0.0.1:43180/api/v1/health",
       reuseExistingServer: false,
-      env: { PORT: "43180", HOST: "127.0.0.1", SQLITE_PATH: ":memory:", DATABASE_URL: "", SHOPIFY_REAL_ENABLED: "false" },
+      env: {
+        PORT: "43180", HOST: "127.0.0.1", SQLITE_PATH: ":memory:", DATABASE_URL: "", SHOPIFY_REAL_ENABLED: "false",
+        RATE_LIMIT_PER_MINUTE: "6000", AUTH_RATE_LIMIT_PER_MINUTE: "1200",
+      },
     },
     {
       command: "node node_modules/vite/bin/vite.js --mode m1-check --host 127.0.0.1 --port 43178 --strictPort",

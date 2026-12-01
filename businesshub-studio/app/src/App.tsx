@@ -53,6 +53,7 @@ import {
 } from "./domain/releaseHistory";
 import {
   APPROVED_BUT_LOCAL_SAVE_FAILED_MESSAGE,
+  APPROVED_BUT_LOCAL_EDITS_KEPT_MESSAGE,
   approveProductInCloud,
   cloudSessionIdentity,
   isSameCloudSession,
@@ -431,6 +432,10 @@ function App() {
   const [studio, setStudio] = useState<StudioState>(() =>
     boot.kind === "ok" ? boot.state : createSeed(),
   );
+  // U-01 round 3: latest local workspace, read after an await instead of a
+  // render closure. Any change (an edit saved meanwhile) gives a new object.
+  const studioRef = useRef(studio);
+  studioRef.current = studio;
   const [recovered, setRecovered] = useState(false);
   const [recoveryStep, setRecoveryStep] = useState<"warn" | "confirm">("warn");
   const [rawExported, setRawExported] = useState(false);
@@ -1448,9 +1453,10 @@ function App() {
                   ? async (id) => {
                       const started = cloudSessionRef.current;
                       if (!started) return { kind: "discarded" };
+                      const startedState = studioRef.current;
                       const res = await approveProductInCloud(
                         started,
-                        studio,
+                        startedState,
                         id,
                         { serverSnapshot: serverSnapshotFor(started) || undefined },
                       );
@@ -1469,6 +1475,14 @@ function App() {
                         ...current,
                         revision: res.revision,
                       });
+                      // Round 3: the local workspace changed while the
+                      // request was in flight; keep it, do not save res.state.
+                      if (studioRef.current !== startedState) {
+                        return {
+                          kind: "error",
+                          message: APPROVED_BUT_LOCAL_EDITS_KEPT_MESSAGE,
+                        };
+                      }
                       // Defect 3: persist first; a failed local save is never
                       // reported as success and leaves the page unchanged.
                       const next = stampOnboardingMeta(res.state);

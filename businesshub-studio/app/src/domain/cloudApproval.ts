@@ -93,6 +93,10 @@ export const UNSYNCED_LOCAL_CHANGES_MESSAGE =
 export const APPROVED_BUT_LOCAL_SAVE_FAILED_MESSAGE =
   "商品已在云端审核通过，但本地保存失败，当前页面未更新。请到「云端与 AI」重新拉取服务端工作区";
 
+/** U-01 round 3: a local edit saved while the approve was in flight is kept. */
+export const APPROVED_BUT_LOCAL_EDITS_KEPT_MESSAGE =
+  "商品已在云端审核通过；审核期间本地有新的改动，本地改动未被覆盖。请到「云端与 AI」同步后获取审核结果";
+
 /** Token + tenant: a response belongs to the session with the same identity. */
 export function cloudSessionIdentity(session: {
   token: string;

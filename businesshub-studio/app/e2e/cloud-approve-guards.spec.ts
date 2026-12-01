@@ -203,6 +203,37 @@ test.describe("U-01 round 2 (STUB approve)", () => {
     await expect(page.getByText("云端租户 · r1")).toBeVisible();
   });
 
+  test("local edit saved while approve is in flight is not overwritten", async ({
+    page,
+  }) => {
+    await syncedCatalog(page);
+    const { release, started } = await gateApprove(page);
+    await rowOf(page)
+      .getByRole("button", { name: `审核通过 ${SERVER_PRODUCT}` })
+      .click();
+    await started;
+
+    await page.getByRole("button", { name: `编辑 ${SERVER_PRODUCT}` }).click();
+    await page.getByLabel("价格（USD）", { exact: true }).fill("99");
+    await page.getByRole("button", { name: "保存商品" }).click();
+    const product = async () =>
+      JSON.parse((await stored(page)) ?? "{}").products.find(
+        (p: { id: string }) => p.id === PRODUCT_ID,
+      );
+    expect((await product()).priceCents).toBe(9900);
+
+    await releaseAndSettle(page, release);
+
+    const after = await product();
+    expect(after.priceCents).toBe(9900);
+    expect(after.status).not.toBe("ready");
+    await expect(page.getByTestId("cloud-approve-error")).toContainText(
+      "本地改动未被覆盖",
+    );
+    await expect(page.locator(".toast", { hasText: SUCCESS_TOAST })).toHaveCount(0);
+    expect((await storedSession(page))?.revision).toBe(2);
+  });
+
   test("failed local save after a server approve is not reported as success", async ({
     page,
   }) => {

@@ -14,6 +14,7 @@ import {
   schedulerConfigSchema,
   shopifyConnectInputSchema,
   stateSchema,
+  workspaceResponseSchema,
   type Permission,
   type ProductStatus,
   type Role,
@@ -21,6 +22,7 @@ import {
   type ShopifyConnectionView,
   type StudioState,
   type Suggestion,
+  type WorkspaceResponse,
 } from "./contracts.js";
 import {
   VersionConflictError,
@@ -80,6 +82,34 @@ class HttpError extends Error {
     this.code = code;
     this.details = details;
   }
+}
+
+function workspaceResponse(snapshot: WorkspaceResponse): WorkspaceResponse {
+  const { tenantId, revision, updatedAt, state } = snapshot;
+  return { tenantId, revision, updatedAt, state };
+}
+
+const legacyWorkspaceResponseSchema = workspaceResponseSchema.extend({
+  tenantId: workspaceResponseSchema.shape.tenantId.optional(),
+}).strict();
+
+function replayResponse(
+  cached: NonNullable<Awaited<ReturnType<Repository["getIdempotencyRecord"]>>>,
+  tenantId: string,
+  method: string,
+  path: string,
+  containsWorkspace = false,
+): unknown {
+  if (cached.method !== method || cached.path !== path) {
+    throw new HttpError(409, "IDEMPOTENCY_KEY_CONFLICT", "幂等键已用于不同的请求");
+  }
+  if (!containsWorkspace || cached.statusCode < 200 || cached.statusCode >= 300) return cached.response;
+  const parsed = legacyWorkspaceResponseSchema.safeParse(cached.response);
+  if (!parsed.success || (parsed.data.tenantId !== undefined && parsed.data.tenantId !== tenantId)) {
+    throw new HttpError(409, "IDEMPOTENCY_RESPONSE_INVALID", "缓存工作区身份无效，请使用新的幂等键");
+  }
+  // Legacy responses inherit identity from the authorized, tenant-scoped cache row, never the request body.
+  return { ...(cached.response as Record<string, unknown>), tenantId };
 }
 
 async function readRawBody(
@@ -167,6 +197,8 @@ export async function executeServerAutomationRun(opts: {
   config: SchedulerConfig;
   state: StudioState;
   revision: number;
+  tenantId: string;
+  updatedAt: string;
 }> {
   const { repo, tenantId, actorId, triggerSource } = opts;
   const schedCfg = await repo.getSchedulerConfig(tenantId);
@@ -376,6 +408,8 @@ export async function executeServerAutomationRun(opts: {
     config: updatedConfig,
     state: savedWs.state,
     revision: savedWs.revision,
+    tenantId: savedWs.tenantId,
+    updatedAt: savedWs.updatedAt,
   };
 }
 
@@ -1076,19 +1110,17 @@ export function createBusinessHubServer(options: ServerOptions) {
 
         // 3.2 Workspace Read & Optimistic-Locked Write (G5 409 VERSION_CONFLICT)
         if (method === "GET" && subPath === "/workspace") {
-          const { session, role } = await requireTenantAccess(
+          const { role } = await requireTenantAccess(
             req,
             tenantId,
             "workspace:read",
           );
           const ws = await repo.getWorkspace(tenantId);
           sendJson(req, res, 200, {
-            tenant: session.tenant,
+            tenant: await repo.getTenant(tenantId),
             role,
             permissions: ROLE_PERMISSIONS[role],
-            revision: ws.revision,
-            updatedAt: ws.updatedAt,
-            state: ws.state,
+            ...workspaceResponse(ws),
           }, traceId);
           return;
         }
@@ -1102,7 +1134,7 @@ export function createBusinessHubServer(options: ServerOptions) {
           if (idemKey) {
             const cached = await repo.getIdempotencyRecord(tenantId, idemKey);
             if (cached) {
-              sendJson(req, res, cached.statusCode, cached.response, traceId);
+              sendJson(req, res, cached.statusCode, replayResponse(cached, tenantId, method, path, true), traceId);
               return;
             }
           }
@@ -1155,11 +1187,7 @@ export function createBusinessHubServer(options: ServerOptions) {
               releaseCount: saved.state.releases.length,
             },
           });
-          const payload = {
-            revision: saved.revision,
-            updatedAt: saved.updatedAt,
-            state: saved.state,
-          };
+          const payload = workspaceResponse(saved);
           if (idemKey) {
             await repo.saveIdempotencyRecord({
               tenantId,
@@ -1188,7 +1216,7 @@ export function createBusinessHubServer(options: ServerOptions) {
             throw new HttpError(422, "PRODUCT_NOT_APPROVABLE", "商品已归档或缺少描述、SEO 标题，不能审核");
           }
           if (product.status === "ready") {
-            sendJson(req, res, 200, { revision: current.revision, updatedAt: current.updatedAt, state: current.state }, traceId);
+            sendJson(req, res, 200, workspaceResponse(current), traceId);
             return;
           }
           product.status = "ready";
@@ -1198,7 +1226,7 @@ export function createBusinessHubServer(options: ServerOptions) {
           await repo.appendAudit({ tenantId, actorId: session.user.id, actorEmail: session.user.email,
             actorRole: role, action: "catalog.product.approved", resourceType: "product", resourceId: productId,
             traceId, metadata: { fromRevision: expectedRevision, toRevision: saved.revision } });
-          sendJson(req, res, 200, { revision: saved.revision, updatedAt: saved.updatedAt, state: saved.state }, traceId);
+          sendJson(req, res, 200, workspaceResponse(saved), traceId);
           return;
         }
 
@@ -1212,7 +1240,7 @@ export function createBusinessHubServer(options: ServerOptions) {
           if (idemKey) {
             const cached = await repo.getIdempotencyRecord(tenantId, idemKey);
             if (cached) {
-              sendJson(req, res, cached.statusCode, cached.response, traceId);
+              sendJson(req, res, cached.statusCode, replayResponse(cached, tenantId, method, path, true), traceId);
               return;
             }
           }
@@ -1257,11 +1285,7 @@ export function createBusinessHubServer(options: ServerOptions) {
               importedReleases: saved.state.releases.length,
             },
           });
-          const payload = {
-            revision: saved.revision,
-            updatedAt: saved.updatedAt,
-            state: saved.state,
-          };
+          const payload = workspaceResponse(saved);
           if (idemKey) {
             await repo.saveIdempotencyRecord({
               tenantId,
@@ -1354,7 +1378,7 @@ export function createBusinessHubServer(options: ServerOptions) {
           if (idemKey) {
             const cached = await repo.getIdempotencyRecord(tenantId, idemKey);
             if (cached) {
-              sendJson(req, res, cached.statusCode, cached.response, traceId);
+              sendJson(req, res, cached.statusCode, replayResponse(cached, tenantId, method, path), traceId);
               return;
             }
           }
@@ -1719,10 +1743,7 @@ export function createBusinessHubServer(options: ServerOptions) {
             });
             sendJson(req, res, 200, {
               suggestion: updatedSug,
-              workspace: {
-                revision: savedWs.revision,
-                state: savedWs.state,
-              },
+              workspace: workspaceResponse(savedWs),
             }, traceId);
             return;
           }
@@ -1817,10 +1838,7 @@ export function createBusinessHubServer(options: ServerOptions) {
             });
             sendJson(req, res, 200, {
               suggestion: updatedSug,
-              workspace: {
-                revision: savedWs.revision,
-                state: savedWs.state,
-              },
+              workspace: workspaceResponse(savedWs),
             }, traceId);
             return;
           }
@@ -2002,10 +2020,7 @@ export function createBusinessHubServer(options: ServerOptions) {
             updatedCount: reconciled.updatedCount,
             conflictCount: reconciled.conflictCount,
             mappings: savedMappings,
-            workspace: {
-              revision: savedWs.revision,
-              state: savedWs.state,
-            },
+            workspace: workspaceResponse(savedWs),
           }, traceId);
           return;
         }
@@ -2254,10 +2269,7 @@ export function createBusinessHubServer(options: ServerOptions) {
           });
           sendJson(req, res, 200, {
             mappings: updatedMappings,
-            workspace: {
-              revision: savedWs.revision,
-              state: savedWs.state,
-            },
+            workspace: workspaceResponse(savedWs),
           }, traceId);
           return;
         }
@@ -2319,7 +2331,7 @@ export function createBusinessHubServer(options: ServerOptions) {
           const ws = await repo.getWorkspace(tenantId);
           sendJson(req, res, 200, {
             job: updatedJob,
-            workspace: { revision: ws.revision, state: ws.state },
+            workspace: workspaceResponse(ws),
           }, traceId);
           return;
         }
@@ -2392,10 +2404,7 @@ export function createBusinessHubServer(options: ServerOptions) {
             summary: result.summary,
             createdTasks: result.createdTasks,
             autoResolvedTasks: result.autoResolvedTasks,
-            workspace: {
-              revision: result.revision,
-              state: result.state,
-            },
+            workspace: workspaceResponse(result),
           }, traceId);
           return;
         }

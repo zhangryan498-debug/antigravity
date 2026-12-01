@@ -13,6 +13,7 @@ import {
   saveCloudSession,
   type CloudSession,
 } from "./domain/cloudClient";
+import { cloudRequestGuard } from "./domain/cloudRequestGuard";
 import { downloadShopifyCsvFile, exportShopifyCsv } from "./domain/shopifyCsv";
 import {
   useEffect,
@@ -369,10 +370,14 @@ function Icon({
 
 function App() {
   const [view, setView] = useState<View>("overview");
-  const [cloudSession, setCloudSession] = useState<CloudSession | null>(() =>
-    loadSavedCloudSession(),
-  );
+  const [cloudSession, setCloudSession] = useState<CloudSession | null>(() => {
+    const saved = loadSavedCloudSession();
+    cloudRequestGuard.noteSession(saved);
+    return saved;
+  });
   const handleCloudSessionChange = (next: CloudSession | null) => {
+    // U-13: invalidate requests of the old session before anything re-renders.
+    cloudRequestGuard.noteSession(next);
     setCloudSession(next);
     if (next) saveCloudSession(next);
     else clearCloudSession();
@@ -1806,11 +1811,16 @@ function App() {
                     style={{ color: "var(--red)" }}
                     onClick={async () => {
                       setActivePopover(null);
+                      // U-13: responses still in flight belong to the old session.
+                      cloudRequestGuard.noteSession(null);
+                      const ticket = cloudRequestGuard.begin();
                       try {
                         await logoutSession(cloudSession.token);
                       } catch {
                         // ignore
                       }
+                      // A newer session exists: this late logout must not touch it.
+                      if (!cloudRequestGuard.isCurrent(ticket)) return;
                       handleCloudSessionChange(null);
                       showToast("已安全退出云端租户会话");
                     }}

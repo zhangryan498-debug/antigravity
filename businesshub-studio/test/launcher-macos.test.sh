@@ -41,6 +41,13 @@ PS_BIN="$(printf '%s' "${SYSTEMROOT:-C:\\Windows}" | tr '\\' '/')/System32/Windo
 # A requested graceful shutdown traps TERM and ends in `wait`; bash reports the
 # interrupted wait as 128+SIGTERM. Any other code is NOT a requested clean stop.
 EXPECTED_SHUTDOWN_CODE=143
+# Verify liveness/identity prerequisites BEFORE any owned process is started.
+# A missing tool must fail the suite, never be read as "process ended".
+if [ "$IS_WIN" = yes ]; then
+  command -v tasklist >/dev/null 2>&1 || { echo "FAIL: prerequisite tasklist unavailable"; exit 1; }
+  [ -x "$PS_BIN" ] || { echo "FAIL: prerequisite powershell unavailable"; exit 1; }
+fi
+command -v node >/dev/null 2>&1 || { echo "FAIL: prerequisite node unavailable"; exit 1; }
 
 ok()  { echo "PASS: $1"; PASS=$((PASS + 1)); }
 bad() { echo "FAIL: $1"; FAIL=$((FAIL + 1)); }
@@ -92,7 +99,10 @@ alive() {
   valid_pid "${1:-}" || return 1
   owned "$1" || return 1
   if [ "$IS_WIN" = yes ] && [ "$(kind_of "$1")" = native ]; then
-    tasklist //FI "PID eq $1" //NH //FO CSV 2>/dev/null | grep -q "\"node.exe\",\"$1\""
+    command -v tasklist >/dev/null 2>&1 || return 2
+    tl="$(tasklist //FI "PID eq $1" //NH //FO CSV 2>/dev/null)"; trc=$?
+    [ "$trc" -eq 0 ] || return 2
+    case "$tl" in *"\"node.exe\",\"$1\""*) return 0 ;; *) return 1 ;; esac
   else
     kill -0 "$1" 2>/dev/null
   fi
@@ -131,7 +141,9 @@ controlled_live() {
 reap() {
   valid_pid "${1:-}" || return 1
   owned "$1" || return 1
-  if ! alive "$1"; then
+  alive "$1"; arc=$?
+  if [ "$arc" -eq 2 ]; then return 1; fi
+  if [ "$arc" -ne 0 ]; then
     retire "$1" || return 1
     return 0
   fi
@@ -145,8 +157,9 @@ reap() {
     if alive "$1"; then kill -KILL "$1" 2>/dev/null || return 1; fi
   fi
   i=0
-  while [ "$i" -lt 10 ] && alive "$1"; do sleep 0.2; i=$((i + 1)); done
-  if alive "$1"; then return 1; fi
+  while [ "$i" -lt 10 ]; do alive "$1"; a=$?; [ "$a" -eq 0 ] || break; sleep 0.2; i=$((i + 1)); done
+  alive "$1"; a=$?
+  if [ "$a" -ne 1 ]; then return 1; fi
   retire "$1" || return 1
   return 0
 }
@@ -157,6 +170,12 @@ reap_pidfile() {
   owned "$p" || return 1
   reap "$p"
 }
+# Optional pidfiles: absent = nothing to clean (not a failure); present but
+# unreapable = a real cleanup failure, never blanket-ignored.
+reap_optional() {
+  [ -f "$1" ] || return 0
+  reap_pidfile "$1" || { bad "cleanup: owned pidfile present but reap failed: $1"; return 1; }
+}
 # R17-4: removal is bounded to the RESOLVED fixture-owned temporary root only.
 # Unowned/arbitrary paths are refused WITHOUT invoking rm (no destructive test).
 remove_root() {
@@ -164,6 +183,7 @@ remove_root() {
   [ -n "$root" ] || return 1
   [ -d "$root" ] || return 0
   phys="$(cd "$root" 2>/dev/null && pwd -P)" || return 1
+  [ -n "${WORK_REAL:-}" ] || return 1
   case "$phys" in
     "$WORK_REAL"|"$WORK_REAL"/*) : ;;
     *) return 1 ;;
@@ -403,7 +423,7 @@ EOF
     while [ "$i" -lt 20 ] && alive "$runner"; do sleep 0.25; i=$((i + 1)); done
   fi
   wait "$runner" 2>/dev/null || true
-  retire "$runner" 2>/dev/null || true
+  if retire "$runner"; then echo yes > "$root/runner_retired"; else echo no > "$root/runner_retired"; fi
   if alive "$runner"; then echo no > "$root/runner_stopped"; else echo yes > "$root/runner_stopped"; fi
   # Grace period: the LAUNCHER's own cleanup must stop its trees before any
   # fixture fallback reap happens.
@@ -441,6 +461,7 @@ launcher_success() {
   [ "$code" -eq "$EXPECTED_SHUTDOWN_CODE" ] || return 1
   [ "$(cat "$root/forced" 2>/dev/null)" = no ] || return 1
   [ "$(cat "$root/runner_stopped" 2>/dev/null)" = yes ] || return 1
+  [ "$(cat "$root/runner_retired" 2>/dev/null)" = yes ] || return 1
   [ "$(cat "$root/cleaned_by_launcher" 2>/dev/null)" = yes ] || return 1
   return 0
 }
@@ -577,7 +598,7 @@ RT="$WORK/t-stuck"
 mkdir -p "$RT"
 printf '已成功启动\n' > "$RT/run.log"
 for svc in srv app child; do echo yes > "$RT/started_$svc"; done
-echo no > "$RT/forced"; echo yes > "$RT/runner_stopped"; echo yes > "$RT/cleaned_by_launcher"
+echo no > "$RT/forced"; echo yes > "$RT/runner_stopped"; echo yes > "$RT/cleaned_by_launcher"; echo yes > "$RT/runner_retired"
 echo sent > "$RT/launcher.signal"
 if launcher_success "$RT"; then rc=1; else rc=0; fi
 check $rc "R17-3: missing launcher exit fails success evaluation (fake)"
@@ -668,6 +689,40 @@ check $? "R17-4: reap failure sets CLEANUP_RC and withholds root removal (fake w
 )
 check $? "R17-4: removal failure sets CLEANUP_RC and preserves scenario failure (fake wiring)"
 
+# R17-1 fake: failing liveness tool => alive=2 (failure), reap refuses, zero signals.
+(
+  IS_WIN=yes
+  TREG="$(mktemp)"; printf '424242 native old\n' > "$TREG"; REG="$TREG"
+  TC=0
+  kind_of() { echo native; }
+  tasklist() { return 127; }
+  taskkill() { TC=$((TC + 1)); }
+  kill() { TC=$((TC + 1)); }
+  alive 424242; a=$?
+  if reap 424242; then r=0; else r=1; fi
+  rm -f "$TREG" 2>/dev/null
+  [ "$a" -eq 2 ] && [ "$r" -eq 1 ] && [ "$TC" -eq 0 ]
+)
+check $? "R17-1: failing liveness tool is a failure not ended; reap refuses (fake)"
+
+# R17-4 fake: remove_root with unset owned root refuses with zero rm calls.
+(
+  RC=0
+  rm() { RC=$((RC + 1)); }
+  WORK_REAL=""
+  if remove_root "$HOME"; then r=0; else r=1; fi
+  [ "$RC" -eq 0 ] && [ "$r" -eq 1 ]
+)
+check $? "R17-4: remove_root refuses when owned root unset, zero rm (fake)"
+
+# R17-4 fake: absent optional pidfile is skipped, not a failure.
+(
+  OF="$(mktemp -d)/missing.pid"
+  if reap_optional "$OF"; then r=0; else r=1; fi
+  [ "$r" -eq 0 ]
+)
+check $? "R17-4: absent optional pidfile skipped not failed (fake)"
+
 # --- fake-only gate: run ownership/cleanup fakes WITHOUT executable scenarios --
 if [ -n "${BH_FIX_FAKE_ONLY:-}" ]; then
   echo "== FAKE-ONLY RESULT: pass=$PASS fail=$FAIL"
@@ -721,7 +776,7 @@ if [ ! -f "$RB/pwned" ]; then rc=0; else rc=1; fi
 check $rc "B: .env values never executed by shell (no sourcing side effect)"
 if port_free 4180 && port_free 4173; then rc=0; else rc=1; fi
 check $rc "B: ports released after launcher shutdown"
-for svc in srv app child; do reap_pidfile "$RB/$svc.pid" || true; done
+for svc in srv app child; do reap_optional "$RB/$svc.pid"; done
 
 # --- scenario C: space path, config present ----------------------------------
 RC="$WORK/c space/fixture root"
@@ -736,7 +791,7 @@ if grep -q 'c space/fixture root/server/.env|dist/index.js' "$RC/node.argv" 2>/d
 check $rc "C: space-path env-file is a single intact argument in recorded argv"
 if launcher_success "$RC"; then rc=0; else rc=1; fi
 check $rc "C: space-path expected exit + sent signal + job stopped + own trees cleaned before fallback"
-for svc in srv app child; do reap_pidfile "$RC/$svc.pid" || true; done
+for svc in srv app child; do reap_optional "$RC/$svc.pid"; done
 
 # --- scenario D: no-space path, truly absent config (R17-2) ------------------
 RD="$WORK/d"
@@ -753,7 +808,7 @@ if grep -q '^NODEARGV: dist/index.js$' "$RD/node.argv" 2>/dev/null && ! grep -q 
 check $rc "D: recorded Node argv is only dist/index.js (no env-file, no config created)"
 if launcher_success "$RD"; then rc=0; else rc=1; fi
 check $rc "D: plain-path no-config expected exit + sent signal + job stopped + cleaned before fallback"
-for svc in srv app child; do reap_pidfile "$RD/$svc.pid" || true; done
+for svc in srv app child; do reap_optional "$RD/$svc.pid"; done
 
 # --- scenario E: space path, truly absent config (R17-2) ---------------------
 RE="$WORK/e space/fixture root"
@@ -770,7 +825,7 @@ if grep -q '^NODEARGV: dist/index.js$' "$RE/node.argv" 2>/dev/null && ! grep -q 
 check $rc "E: space-path recorded Node argv is only dist/index.js (no env-file)"
 if launcher_success "$RE"; then rc=0; else rc=1; fi
 check $rc "E: space-path no-config expected exit + sent signal + job stopped + cleaned before fallback"
-for svc in srv app child; do reap_pidfile "$RE/$svc.pid" || true; done
+for svc in srv app child; do reap_optional "$RE/$svc.pid"; done
 
 # --- scenario I: initialization from .env.example only (R17-2 separate) ------
 RI="$WORK/i"
@@ -785,7 +840,7 @@ if grep -q '^NODEARGV: --env-file=.*|dist/index.js$' "$RI/node.argv" 2>/dev/null
 check $rc "I: initialized config passed as one --env-file argument"
 if launcher_success "$RI"; then rc=0; else rc=1; fi
 check $rc "I: initialization expected exit + sent signal + job stopped + cleaned before fallback"
-for svc in srv app child; do reap_pidfile "$RI/$svc.pid" || true; done
+for svc in srv app child; do reap_optional "$RI/$svc.pid"; done
 
 # --- scenario F: locked-install failure propagates ---------------------------
 RF="$WORK/f"
@@ -796,7 +851,7 @@ if [ "$(cat "$RF/launcher.code" 2>/dev/null || echo 0)" -eq 7 ]; then rc=0; else
 check $rc "F: npm ci exit 7 propagates as launcher exit 7"
 if [ "$(cat "$RF/started_srv" 2>/dev/null)" = no ]; then rc=0; else rc=1; fi
 check $rc "F: no service started after locked-install failure"
-for svc in srv app child; do reap_pidfile "$RF/$svc.pid" || true; done
+for svc in srv app child; do reap_optional "$RF/$svc.pid"; done
 
 # --- scenario G: Node 22.4 must be rejected (>=22.5 gate) --------------------
 RG="$WORK/g"
@@ -807,7 +862,7 @@ if grep -q '22.5' "$RG/run.log" 2>/dev/null && [ "$(cat "$RG/launcher.code" 2>/d
 check $rc "G: Node 22.4 rejected with >=22.5 message and nonzero exit"
 if [ -f "$RG/npm.log" ]; then rc=1; else rc=0; fi
 check $rc "G: no install attempted when Node gate fails"
-for svc in srv app child; do reap_pidfile "$RG/$svc.pid" || true; done
+for svc in srv app child; do reap_optional "$RG/$svc.pid"; done
 
 # --- scenario H: unrelated fixture sentinel survives own-tree cleanup --------
 RH="$WORK/h"

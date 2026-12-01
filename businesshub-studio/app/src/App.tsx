@@ -525,6 +525,21 @@ function App() {
     }
     return true;
   };
+  /**
+   * U-11 site save: persist first, then update studio (the "saved version").
+   * On failure studio is untouched, so the Builder draft stays unsaved and
+   * export/restore keep prompting. Other callers still use commit().
+   */
+  const commitPersistFirst = (rawNext: StudioState): boolean => {
+    const next = stampOnboardingMeta(rawNext);
+    const outcome = attemptSave(() => saveState(next));
+    if (!outcome.ok) {
+      showErrorToast(outcome.error);
+      return false;
+    }
+    setStudio(next);
+    return true;
+  };
   // O4 任务写入：先持久化成功再更新界面（AC-O4-14：存储失败时任务数不变、不静默丢失）。
   const commitTasks = (next: StudioState, message: string) => {
     try {
@@ -847,7 +862,7 @@ function App() {
       showToast("请填写品牌名、主标题和按钮文案，并检查字段长度");
       return false;
     }
-    if (!commit(generated)) return false;
+    if (!commitPersistFirst(generated)) return false;
     showToast("站点草稿已生成，已创建审核任务");
     return true;
   };

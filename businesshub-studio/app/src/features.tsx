@@ -2858,7 +2858,8 @@ export function Builder({
   const submit = () => {
     if (!selection.length) return;
     const savedSite = { ...draft, generated: true, productIds: selection };
-    onSave(savedSite);
+    // U-11：保存失败（错误已由 App 提示）时不更新草稿，保持未保存状态。
+    if (!onSave(savedSite)) return;
     setDraft(savedSite);
   };
   return (

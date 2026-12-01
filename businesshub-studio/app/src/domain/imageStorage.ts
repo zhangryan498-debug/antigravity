@@ -16,7 +16,7 @@ export const IMAGES_STAY_LOCAL_LABEL = "Images stay on this device";
 
 /** U-12 / D5: supporting sentence shown with the label (Art Director, final). */
 export const IMAGES_STAY_LOCAL_SENTENCE =
-  "Images are not uploaded to the cloud workspace or synced to other devices, so moving them requires a backup or export.";
+  "Images are not uploaded to the cloud workspace, synced to other devices, or in JSON backups. Keep originals to re-upload on another device.";
 
 export type StartupBootKind = "ok" | "empty" | "corrupt" | "legacy";
 

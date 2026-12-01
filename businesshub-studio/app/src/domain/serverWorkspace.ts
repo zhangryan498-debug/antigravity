@@ -33,6 +33,7 @@ const revisionSchema = z.number().int().positive();
 /** GET /api/v1/tenants/:tenantId/workspace */
 export const serverWorkspaceSchema = z.object({
   tenant: tenantInfoSchema,
+  tenantId: z.string().min(1),
   role: cloudRoleSchema,
   permissions: z.array(z.string()),
   revision: revisionSchema,
@@ -42,15 +43,16 @@ export const serverWorkspaceSchema = z.object({
 
 /**
  * Workspace returned by writes (PUT /workspace, migrate, suggestion accept or
- * revoke, Shopify pull/resolve/retry, scheduler run-now). The server does not
- * include a tenant here today; if it ever does, it must match too.
+ * revoke, Shopify pull/resolve/retry, scheduler run-now). The server returns
+ * the authorized tenantId on every write; it is required and must match the
+ * session (and tenant.id, if a tenant object is also present).
  */
 export const serverWorkspaceWriteSchema = z.object({
+  tenantId: z.string().min(1),
   revision: revisionSchema,
   updatedAt: z.string().optional(),
   state: stateSchema,
   tenant: z.object({ id: z.string() }).passthrough().optional(),
-  tenantId: z.string().optional(),
 });
 
 export type ServerWorkspace = Omit<
@@ -58,6 +60,7 @@ export type ServerWorkspace = Omit<
   "state"
 > & { state: StudioState };
 export type ServerWorkspaceWrite = {
+  tenantId: string;
   revision: number;
   updatedAt?: string;
   state: StudioState;
@@ -88,11 +91,20 @@ function asRecord(v: unknown): Record<string, unknown> | null {
     : null;
 }
 
-function payloadTenantId(p: Record<string, unknown>): unknown {
+/** tenantId (top level) is the required claim; tenant.id, when present, must agree. */
+function payloadTenantId(
+  p: Record<string, unknown>,
+): { ok: true; id: unknown } | { ok: false; detail: string } {
   const tenant = asRecord(p.tenant);
-  if (tenant && "id" in tenant) return tenant.id;
-  if ("tenantId" in p) return p.tenantId;
-  return undefined;
+  const nested = tenant && "id" in tenant ? tenant.id : undefined;
+  const top = "tenantId" in p ? p.tenantId : undefined;
+  if (nested !== undefined && top !== undefined && nested !== top) {
+    return {
+      ok: false,
+      detail: `租户标识不一致（tenant.id ${String(nested)}，tenantId ${String(top)}）`,
+    };
+  }
+  return { ok: true, id: top };
 }
 
 function check<T>(
@@ -108,7 +120,11 @@ function check<T>(
       error: new WorkspaceRejectedError("schema", "响应不是工作区对象"),
     };
   }
-  const tenantId = payloadTenantId(p);
+  const claim = payloadTenantId(p);
+  if (!claim.ok) {
+    return { ok: false, error: new WorkspaceRejectedError("tenant", claim.detail) };
+  }
+  const tenantId = claim.id;
   if (tenantId === undefined && tenantRequired) {
     return {
       ok: false,
@@ -162,7 +178,7 @@ export function validateServerWorkspaceWrite(
   payload: unknown,
   expectedTenantId: string,
 ): WorkspaceValidation<ServerWorkspaceWrite> {
-  return check(serverWorkspaceWriteSchema, payload, expectedTenantId, false);
+  return check(serverWorkspaceWriteSchema, payload, expectedTenantId, true);
 }
 
 /** Throwing form for the cloud client: callers' catch blocks keep local state. */

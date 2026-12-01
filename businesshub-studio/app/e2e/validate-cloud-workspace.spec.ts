@@ -49,6 +49,7 @@ const CASES: {
     name: "workspace of another tenant",
     mutate: (body) => {
       body.tenant = { ...body.tenant, id: "tenant-foreign", name: "Foreign" };
+      body.tenantId = "tenant-foreign";
       body.revision = 9;
       body.state.products = [{ ...body.state.products[0], name: FOREIGN }];
     },

@@ -207,6 +207,8 @@ test.describe("U-01 round 2 (STUB approve)", () => {
     page,
   }) => {
     await syncedCatalog(page);
+    const revisionBefore = (await storedSession(page))?.revision;
+    expect(revisionBefore).toBe(1);
     const { release, started } = await gateApprove(page);
     await rowOf(page)
       .getByRole("button", { name: `审核通过 ${SERVER_PRODUCT}` })
@@ -227,11 +229,41 @@ test.describe("U-01 round 2 (STUB approve)", () => {
     const after = await product();
     expect(after.priceCents).toBe(9900);
     expect(after.status).not.toBe("ready");
+    // The local sync base stays at the pre-approve revision.
+    expect((await storedSession(page))?.revision).toBe(revisionBefore);
     await expect(page.getByTestId("cloud-approve-error")).toContainText(
       "本地改动未被覆盖",
     );
+    await expect(page.getByTestId("cloud-approve-error")).toContainText(
+      "下次同步时会提示版本冲突",
+    );
     await expect(page.locator(".toast", { hasText: SUCCESS_TOAST })).toHaveCount(0);
-    expect((await storedSession(page))?.revision).toBe(2);
+
+    // The server is at r2 after the approve (stubbed above), so a push based
+    // on r1 must conflict instead of silently reverting the approval.
+    const pushed: Array<{ expectedRevision: number }> = [];
+    await page.route("**/api/v1/tenants/*/workspace", async (route) => {
+      if (route.request().method() !== "PUT") return route.fallback();
+      pushed.push(route.request().postDataJSON());
+      await route.fulfill({
+        status: 409,
+        json: {
+          error: {
+            code: "VERSION_CONFLICT",
+            message: "conflict",
+            currentRevision: 2,
+          },
+        },
+      });
+    });
+    await nav(page).getByRole("button", { name: "云端与 AI" }).click();
+    await page.getByRole("button", { name: "同步当前改动到服务端" }).click();
+    await expect(page.getByTestId("cloud-conflict-banner")).toContainText(
+      "409 VERSION_CONFLICT",
+    );
+    expect(pushed).toHaveLength(1);
+    expect(pushed[0].expectedRevision).toBe(revisionBefore);
+    expect((await product()).priceCents).toBe(9900);
   });
 
   test("failed local save after a server approve is not reported as success", async ({

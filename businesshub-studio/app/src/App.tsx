@@ -1467,6 +1467,19 @@ function App() {
                       if (!current || !isSameCloudSession(started, current)) {
                         return { kind: "discarded" };
                       }
+                      // Round 3/4: the local workspace changed while the
+                      // request was in flight. Keep it and leave the session
+                      // revision and server snapshot as they were, so the
+                      // next push gets 409 instead of reverting the approval.
+                      if (
+                        res.kind === "applied" &&
+                        studioRef.current !== startedState
+                      ) {
+                        return {
+                          kind: "error",
+                          message: APPROVED_BUT_LOCAL_EDITS_KEPT_MESSAGE,
+                        };
+                      }
                       if (res.serverState) {
                         storeServerSnapshot(current, res.serverState);
                       }
@@ -1475,14 +1488,6 @@ function App() {
                         ...current,
                         revision: res.revision,
                       });
-                      // Round 3: the local workspace changed while the
-                      // request was in flight; keep it, do not save res.state.
-                      if (studioRef.current !== startedState) {
-                        return {
-                          kind: "error",
-                          message: APPROVED_BUT_LOCAL_EDITS_KEPT_MESSAGE,
-                        };
-                      }
                       // Defect 3: persist first; a failed local save is never
                       // reported as success and leaves the page unchanged.
                       const next = stampOnboardingMeta(res.state);

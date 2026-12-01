@@ -2,140 +2,146 @@
 # BusinessHub Studio v0.3.0 — macOS 双击一键启动脚本
 # 用法：解压 businesshub-studio-fullstack.zip 后，直接双击文件夹内的 start-businesshub.command 即可启动。
 
-set -u
+set -u -o pipefail
 
 pause_on_exit() {
   echo ""
   read -r -p "按回车键关闭此窗口..." _ || true
 }
 
+fail() {
+  echo "❌ $1"
+  pause_on_exit
+  exit "${2:-1}"
+}
+
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 # 1. 自动定位项目根目录（支持放在项目内、项目同级目录、成果/下载/桌面目录）
-ROOT_DIR=""
-for candidate in \
-  "$SCRIPT_DIR" \
-  "$SCRIPT_DIR/businesshub-studio" \
-  "$HOME/成果/businesshub-studio" \
-  "$HOME/Downloads/businesshub-studio" \
-  "$HOME/Desktop/businesshub-studio"; do
-  if [ -f "$candidate/app/package.json" ] && [ -f "$candidate/server/package.json" ]; then
-    ROOT_DIR="$candidate"
-    break
-  fi
-done
-
-if [ -z "$ROOT_DIR" ]; then
-  echo "========================================================"
-  echo "❌ 未找到 businesshub-studio 项目目录。"
-  echo "请先把 businesshub-studio-fullstack.zip 解压，"
-  echo "然后双击 businesshub-studio 文件夹内的 start-businesshub.command。"
-  echo "========================================================"
-  pause_on_exit
-  exit 1
-fi
+find_root() {
+  local candidate
+  for candidate in \
+    "$SCRIPT_DIR" \
+    "$SCRIPT_DIR/businesshub-studio" \
+    "$HOME/成果/businesshub-studio" \
+    "$HOME/Downloads/businesshub-studio" \
+    "$HOME/Desktop/businesshub-studio"; do
+    if [ -f "$candidate/app/package.json" ] && [ -f "$candidate/server/package.json" ]; then
+      echo "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
 
 # 2. 加载 macOS 常见 Node.js 路径（Intel /usr/local/bin、Apple Silicon /opt/homebrew/bin、Volta、NVM、fnm）
-export PATH="/usr/local/bin:/opt/homebrew/opt/node@22/bin:/opt/homebrew/bin:$HOME/.volta/bin:$PATH"
+load_node_paths() {
+  export PATH="/usr/local/bin:/opt/homebrew/opt/node@22/bin:/opt/homebrew/bin:$HOME/.volta/bin:$PATH"
 
-if [ -s "$HOME/.nvm/nvm.sh" ]; then
-  # shellcheck disable=SC1090
-  . "$HOME/.nvm/nvm.sh" >/dev/null 2>&1 || true
-fi
+  if [ -s "$HOME/.nvm/nvm.sh" ]; then
+    # shellcheck disable=SC1090
+    . "$HOME/.nvm/nvm.sh" >/dev/null 2>&1 || true
+  fi
 
-if command -v fnm >/dev/null 2>&1; then
-  eval "$(fnm env 2>/dev/null)" || true
-fi
-
-get_node_major() {
-  if command -v node >/dev/null 2>&1; then
-    node -p "process.versions.node.split('.')[0]" 2>/dev/null || echo "0"
-  else
-    echo "0"
+  if command -v fnm >/dev/null 2>&1; then
+    eval "$(fnm env 2>/dev/null)" || true
   fi
 }
 
-NODE_MAJOR="$(get_node_major)"
-if [ "$NODE_MAJOR" -lt 22 ] && [ -d "$HOME/.nvm/versions/node" ]; then
-  LATEST_NVM_NODE="$(find "$HOME/.nvm/versions/node" -maxdepth 1 -type d -name 'v2[2-9]*' | sort -V | tail -n 1)"
-  if [ -n "$LATEST_NVM_NODE" ] && [ -x "$LATEST_NVM_NODE/bin/node" ]; then
-    export PATH="$LATEST_NVM_NODE/bin:$PATH"
-    NODE_MAJOR="$(get_node_major)"
+node_version() {
+  if command -v node >/dev/null 2>&1; then
+    node -p "process.versions.node" 2>/dev/null || echo "0.0.0"
+  else
+    echo "0.0.0"
   fi
-fi
+}
 
-if [ "$NODE_MAJOR" -lt 22 ]; then
-  echo "========================================================"
-  echo "⚠️  需要 Node.js 22 或更高版本（当前检测到：$(command -v node >/dev/null 2>&1 && node -v || echo '未安装')）。"
-  echo "正在打开 Node.js 下载页（Intel Mac 请选择 x64 的 .pkg 安装包）..."
-  echo "========================================================"
-  if command -v open >/dev/null 2>&1; then
-    open "https://nodejs.org/zh-cn/download"
+# 与 Windows 启动器一致：Node >= 22.5.0
+node_version_ok() {
+  local v major minor
+  v="$(node_version)"
+  major="${v%%.*}"
+  minor="${v#*.}"
+  minor="${minor%%.*}"
+  case "$major" in ''|*[!0-9]*) return 1 ;; esac
+  case "$minor" in ''|*[!0-9]*) minor=0 ;; esac
+  if [ "$major" -gt 22 ]; then return 0; fi
+  if [ "$major" -eq 22 ] && [ "$minor" -ge 5 ]; then return 0; fi
+  return 1
+}
+
+# 3. 首次运行自动初始化环境变量（与 Windows 启动器一致）
+init_env_file() {
+  local root="$1"
+  if [ ! -f "$root/server/.env" ] && [ -f "$root/server/.env.example" ]; then
+    cp "$root/server/.env.example" "$root/server/.env"
+    echo "✅ 已初始化 server/.env（如需配置 OpenAI / Anthropic / Gemini / Shopify 密钥可编辑该文件）"
   fi
-  pause_on_exit
-  exit 1
-fi
+}
 
-echo "========================================================"
-echo "🚀 BusinessHub Studio v0.3.0 全栈工作台启动器"
-echo "📂 项目目录: $ROOT_DIR"
-echo "🟢 Node 版本: $(node -v) | npm 版本: $(npm -v)"
-echo "========================================================"
-
-# 3. 首次运行自动初始化环境变量与前后端依赖
-if [ ! -f "$ROOT_DIR/server/.env" ] && [ -f "$ROOT_DIR/server/.env.example" ]; then
-  cp "$ROOT_DIR/server/.env.example" "$ROOT_DIR/server/.env"
-  echo "✅ 已初始化 server/.env（如需配置 OpenAI / Anthropic / Gemini / Shopify 密钥可编辑该文件）"
-fi
-
-if [ ! -d "$ROOT_DIR/server/node_modules" ]; then
-  echo "📦 正在安装后端服务依赖 (server)..."
-  (cd "$ROOT_DIR/server" && npm install --ignore-scripts) || {
-    echo "❌ 后端依赖安装失败，请检查网络连接后重试。"
-    pause_on_exit
-    exit 1
-  }
-fi
-
-if [ ! -d "$ROOT_DIR/app/node_modules" ]; then
-  echo "📦 正在安装前端页面依赖 (app)..."
-  (cd "$ROOT_DIR/app" && npm install --ignore-scripts) || {
-    echo "❌ 前端依赖安装失败，请检查网络连接后重试。"
-    pause_on_exit
-    exit 1
-  }
-fi
-
-# 若 4180 或 4173 仍残留旧版本进程，先安全释放以便加载最新代码
-if command -v lsof >/dev/null 2>&1; then
-  OLD_SRV_PIDS="$(lsof -ti tcp:4180 2>/dev/null || true)"
-  if [ -n "$OLD_SRV_PIDS" ]; then
-    echo "🔄 正在重启旧版 4180 后端服务以加载最新更新..."
-    kill $OLD_SRV_PIDS 2>/dev/null || true
-    sleep 0.6
+# 运行时由 Node 自己加载 .env（--env-file），绝不在 shell 中 source 密钥文件，也不打印其内容
+node_env_args() {
+  local root="$1"
+  if [ -f "$root/server/.env" ]; then
+    echo "--env-file=$root/server/.env"
   fi
-  OLD_APP_PIDS="$(lsof -ti tcp:4173 2>/dev/null || true)"
-  if [ -n "$OLD_APP_PIDS" ]; then
-    echo "🔄 正在重启旧版 4173 前端服务以加载最新界面..."
-    kill $OLD_APP_PIDS 2>/dev/null || true
-    sleep 0.6
-  fi
-fi
+}
 
-SERVER_PID=""
-APP_PID=""
+# 按锁文件安装依赖（npm ci，与 Windows 启动器一致）；失败码原样向上传递
+install_deps() {
+  local root="$1"
+  echo "📦 正在按锁文件安装后端服务依赖 (server)..."
+  (cd "$root/server" && npm ci --ignore-scripts --no-audit) || return $?
+  echo "📦 正在按锁文件安装前端页面依赖 (app)..."
+  (cd "$root/app" && npm ci --ignore-scripts --no-audit) || return $?
+}
+
+# 端口占用探测：只读绑定测试，不枚举、不终止任何进程
+port_in_use() {
+  local port="$1"
+  node -e "
+    const net = require('net');
+    const s = net.createServer();
+    s.once('error', () => process.exit(0));
+    s.once('listening', () => s.close(() => process.exit(1)));
+    s.listen($port, '127.0.0.1');
+  " 2>/dev/null
+}
+
+# 端口被无关进程占用时明确报错退出，绝不 kill 无关进程
+require_ports_free() {
+  local port
+  for port in 4180 4173; do
+    if port_in_use "$port"; then
+      echo "❌ 端口 $port 已被其他进程占用。本启动器不会终止无关进程；请先自行停止占用该端口的程序后重试。"
+      return 1
+    fi
+  done
+  return 0
+}
+
+BH_OWN_PIDS=""
+
+remember_pid() {
+  BH_OWN_PIDS="$BH_OWN_PIDS $1"
+}
+
+# 只清理本启动器自己启动的进程组（含其子进程），不触碰任何其他进程
+kill_own_tree() {
+  local pid="$1"
+  kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+}
 
 cleanup() {
   echo ""
   echo "🛑 正在关闭 BusinessHub Studio 前后端服务..."
-  if [ -n "$APP_PID" ] && kill -0 "$APP_PID" 2>/dev/null; then
-    kill "$APP_PID" 2>/dev/null || true
-  fi
-  if [ -n "$SERVER_PID" ] && kill -0 "$SERVER_PID" 2>/dev/null; then
-    kill "$SERVER_PID" 2>/dev/null || true
-  fi
+  local pid
+  for pid in $BH_OWN_PIDS; do
+    if kill -0 "$pid" 2>/dev/null; then
+      kill_own_tree "$pid"
+    fi
+  done
 }
-trap cleanup INT TERM EXIT
 
 wait_url() {
   local url="$1"
@@ -151,36 +157,97 @@ wait_url() {
   return 1
 }
 
-echo "⚙️  正在编译并启动双轨后端服务 (http://127.0.0.1:4180)..."
-(cd "$ROOT_DIR/server" && npm run build && PORT=4180 HOST=127.0.0.1 npm start) &
-SERVER_PID=$!
-if ! wait_url "http://127.0.0.1:4180/api/v1/health" 40; then
-  echo "❌ 后端服务启动超时，请检查上方输出日志。"
-  pause_on_exit
-  exit 1
+start_server() {
+  local root="$1"
+  # shellcheck disable=SC2046
+  (cd "$root/server" && PORT=4180 HOST=127.0.0.1 exec node $(node_env_args "$root") dist/index.js) &
+  remember_pid $!
+}
+
+start_app() {
+  local root="$1"
+  (cd "$root/app" && exec ./node_modules/.bin/vite --host 127.0.0.1 --port 4173 --strictPort) &
+  remember_pid $!
+}
+
+main() {
+  local ROOT_DIR
+  ROOT_DIR="$(find_root)" || {
+    echo "========================================================"
+    echo "❌ 未找到 businesshub-studio 项目目录。"
+    echo "请先把 businesshub-studio-fullstack.zip 解压，"
+    echo "然后双击 businesshub-studio 文件夹内的 start-businesshub.command。"
+    echo "========================================================"
+    pause_on_exit
+    exit 1
+  }
+
+  load_node_paths
+
+  if ! node_version_ok && [ -d "$HOME/.nvm/versions/node" ]; then
+    LATEST_NVM_NODE="$(find "$HOME/.nvm/versions/node" -maxdepth 1 -type d -name 'v2[2-9]*' | sort -V | tail -n 1)"
+    if [ -n "$LATEST_NVM_NODE" ] && [ -x "$LATEST_NVM_NODE/bin/node" ]; then
+      export PATH="$LATEST_NVM_NODE/bin:$PATH"
+    fi
+  fi
+
+  if ! node_version_ok; then
+    echo "========================================================"
+    echo "⚠️  需要 Node.js 22.5.0 或更高版本（当前检测到：$(node_version)）。"
+    echo "正在打开 Node.js 下载页（Intel Mac 请选择 x64 的 .pkg 安装包）..."
+    echo "========================================================"
+    if command -v open >/dev/null 2>&1; then
+      open "https://nodejs.org/zh-cn/download"
+    fi
+    pause_on_exit
+    exit 1
+  fi
+
+  echo "========================================================"
+  echo "🚀 BusinessHub Studio v0.3.0 全栈工作台启动器"
+  echo "📂 项目目录: $ROOT_DIR"
+  echo "🟢 Node 版本: $(node -v) | npm 版本: $(npm -v)"
+  echo "========================================================"
+
+  init_env_file "$ROOT_DIR"
+  install_deps "$ROOT_DIR" || fail "依赖安装失败（npm ci），请检查网络连接与锁文件后重试。" $?
+  require_ports_free || { pause_on_exit; exit 1; }
+
+  trap cleanup INT TERM EXIT
+  # 让每个后台服务自成进程组，清理时只杀自己的组
+  set -m
+
+  echo "⚙️  正在编译并启动双轨后端服务 (http://127.0.0.1:4180)..."
+  (cd "$ROOT_DIR/server" && npm run build) || fail "后端编译失败，请检查上方输出日志。"
+  start_server "$ROOT_DIR"
+  if ! wait_url "http://127.0.0.1:4180/api/v1/health" 40; then
+    fail "后端服务启动超时，请检查上方输出日志。"
+  fi
+
+  echo "🎨 正在启动前端可视化工作台 (http://127.0.0.1:4173)..."
+  start_app "$ROOT_DIR"
+  if ! wait_url "http://127.0.0.1:4173" 40; then
+    fail "前端服务启动超时，请检查上方输出日志。"
+  fi
+
+  echo ""
+  echo "========================================================"
+  echo "✅ BusinessHub Studio v0.3.0 已成功启动！"
+  echo "👉 前端操作后台: http://127.0.0.1:4173"
+  echo "🔑 模型与 Shopify 配置: $ROOT_DIR/server/.env"
+  echo "💡 使用期间请保持本终端窗口开启；关闭窗口或按 Ctrl+C 即可停止服务。"
+  echo "========================================================"
+
+  if command -v open >/dev/null 2>&1; then
+    open "http://127.0.0.1:4173"
+  elif command -v xdg-open >/dev/null 2>&1; then
+    xdg-open "http://127.0.0.1:4173" >/dev/null 2>&1 || true
+  fi
+
+  wait
+}
+
+# 被 source 时只暴露函数供测试使用，不自动执行 main
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+  main "$@"
 fi
-
-echo "🎨 正在启动前端可视化工作台 (http://127.0.0.1:4173)..."
-(cd "$ROOT_DIR/app" && ./node_modules/.bin/vite --host 127.0.0.1 --port 4173 --strictPort) &
-APP_PID=$!
-if ! wait_url "http://127.0.0.1:4173" 40; then
-  echo "❌ 前端服务启动超时，请检查上方输出日志。"
-  pause_on_exit
-  exit 1
-fi
-
-echo ""
-echo "========================================================"
-echo "✅ BusinessHub Studio v0.3.0 已成功启动！"
-echo "👉 前端操作后台: http://127.0.0.1:4173"
-echo "🔑 模型与 Shopify 配置: $ROOT_DIR/server/.env"
-echo "💡 使用期间请保持本终端窗口开启；关闭窗口或按 Ctrl+C 即可停止服务。"
-echo "========================================================"
-
-if command -v open >/dev/null 2>&1; then
-  open "http://127.0.0.1:4173"
-elif command -v xdg-open >/dev/null 2>&1; then
-  xdg-open "http://127.0.0.1:4173" >/dev/null 2>&1 || true
-fi
-
-wait

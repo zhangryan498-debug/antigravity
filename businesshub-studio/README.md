@@ -12,7 +12,7 @@
    - **画布全链路可交互预览**：支持顶部导航切换锚点、点击任意商品卡片直接进入画布内「商品详情页（PDP）」切换多图与查看规格，且与导出的零外部依赖 `.zip` 静态部署包 100% 同源一致。
 3. **可控运营自动化与任务协同看板（`Controllable Flows` + `Task Board` · `P1-B`）**
    - 支持自定义低库存阈值、开启目录变更即时自动巡检，以及连接云端后的**后台脱离浏览器定时巡检与 Webhook 告警通知**。
-   - 任务卡片内置「去处理 →」一键直达对应 SKU 或门面工坊；当商品完成补货或补齐文案后，系统自动将对应待办核销归档为「已完成」。
+   - 任务卡片内置「去处理 →」一键直达对应 SKU 或门面工坊，系统自动将对应待办核销归档为「已完成」。
 4. **外部平台连接器（`Shopify Connector` 垂直切片 · `P1-A`）**
    - 支持 AES-256-GCM 加密保存真实 Shopify Admin API Token、生成 OAuth 2.0 授权链接，或开启显式标注的「沙箱模拟店铺」离线演练商品拉取、已审核商品（`ready`）推送、字段级双向冲突对比裁决，以及 HMAC-SHA256 验签的幂等 Webhook 重试队列。
 
@@ -23,7 +23,7 @@
 ## 环境要求与一键启动
 
 - **Node.js >= 22.5.0**（Intel / Apple Silicon macOS、Linux 或 Windows；已兼容 Node 22 / 24 / 26）
-- **macOS 一键启动**：解压后直接双击根目录下的 `start-businesshub.command`（若 macOS 首次拦截下载脚本，在终端执行一次 `xattr -cr start-businesshub.command && chmod +x start-businesshub.command` 后即可随时双击启动）。
+- **macOS 一键启动**：解压后直接双击根目录下的 `start-businesshub.command`（若 macOS 首次拦截下载脚本，在终端执行一次 `xattr -cr start-businesshub.command && chmod +x start-businesshub.command` 后即可随时双击启动）。 The macOS launcher now matches the Windows one: Node >= 22.5.0 gate, `npm ci --ignore-scripts --no-audit` lockfile installs on every start, runtime `node --env-file` loading of `server/.env` (never shell-sourced, never printed), a clear nonzero exit when port 4180/4173 is already occupied (it never kills unrelated processes), and shutdown limited to its own process groups. Bash fixture suite: `bash test/launcher-macos.test.sh` (the fixtures do not exercise macOS hardware itself).
 
 - **Windows 一键启动**：双击根目录的 start-businesshub.cmd。启动器按锁文件安装当前平台依赖并加载 server/.env。打开 http://127.0.0.1:4173 使用工作台，关闭两个窗口停止服务。
 

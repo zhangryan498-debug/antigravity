@@ -34,7 +34,8 @@ behavior. This is not a claim that every server network client shares this polic
   A second DNS lookup cannot rebind the connection. One checked address is used
   per attempt; there is no automatic retry or multi-address fallback.
 - Reject every 3xx response. Do not follow even relative or same-origin locations.
-  Tokens and notification bodies cannot be forwarded to redirect targets. Require
+  Tokens and notification bodies cannot be forwarded to redirect targets. Invalid
+  final response status codes fail safely instead of reaching stream callbacks. Require
   identity response encoding so compressed bodies cannot evade the byte ceiling.
 
 ## Limits and rationale

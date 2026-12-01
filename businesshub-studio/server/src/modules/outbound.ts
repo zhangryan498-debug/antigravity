@@ -151,6 +151,10 @@ export class OutboundClient {
         const fail = (error: OutboundRequestError) => { reject(error); res.destroy(); req.destroy(); };
         res.on("error", reject);
         const status = res.statusCode ?? 502;
+        if (status < 200 || status > 599) {
+          fail(new OutboundRequestError("OUTBOUND_NETWORK_ERROR", 502, "Outbound request failed"));
+          return;
+        }
         // Never forward tokens or notification bodies to a Location, including same-origin redirects.
         if (status >= 300 && status < 400) {
           fail(new OutboundRequestError("OUTBOUND_REDIRECT_DENIED", 502, "Outbound redirects are not allowed"));

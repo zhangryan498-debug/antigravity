@@ -148,6 +148,12 @@ describe("U-04 bounded time, bytes and per-tenant traffic", () => {
     }
   });
 
+  it.each([100, 600, 999])("rejects invalid final upstream status %i without throwing from a stream callback", async status => {
+    const fixture = outboundFixture({ status });
+    await expect(fixture.client.request("https://hooks.example/", notification)).rejects.toMatchObject({ code: "OUTBOUND_NETWORK_ERROR", statusCode: 502 });
+    expect(fixture.calls[0].destroyed).toBe(true);
+  });
+
   it.each(["notification", "shopify"] as const)("enforces the %s minute boundary, without hostname rotation bypass", async kind => {
     let now = 0;
     const fixture = outboundFixture({}, () => now);

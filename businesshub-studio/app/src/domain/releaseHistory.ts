@@ -6,6 +6,7 @@ import {
   type SiteDraft,
   type StudioState,
 } from "./model";
+import type { SaveOutcome } from "./saveOutcome";
 
 // ===== O8 发布历史与安全恢复领域引擎（#29 规格 + #39 有效口径 U1–U5）=====
 // U5 保留上限与字节维度守卫参数（实测 Chromium localStorage 配额 ≈ 5,177,344 UTF-16 units；
@@ -68,7 +69,28 @@ export type ReleaseStorageEnforcement = {
   trimmedTotal: number;
   utf16Units: number;
   nearQuota: boolean;
+  /** U-01: cloud mode only. Serialized state exceeds the local budget; nothing was dropped. */
+  overBudget: boolean;
 };
+
+/**
+ * U-01: "local" trims history (count + byte budget) exactly as before.
+ * "cloud" never drops or changes an existing release: the server requires the
+ * stored list to be an unchanged suffix of the uploaded one.
+ */
+export type ReleaseHistoryMode = "local" | "cloud";
+
+export const CLOUD_HISTORY_OVER_BUDGET_ERROR =
+  "保存失败：云端发布历史超出浏览器本地存储预算，未删除任何历史快照，本次操作未写入本地。请导出备份或清理空间后重试";
+
+/** U-01: converts an enforcement result into the U-11 save outcome shape. */
+export function releaseSaveOutcome(
+  enforced: Pick<ReleaseStorageEnforcement, "overBudget">,
+): SaveOutcome {
+  return enforced.overBudget
+    ? { ok: false, error: CLOUD_HISTORY_OVER_BUDGET_ERROR }
+    : { ok: true };
+}
 
 function clone<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
@@ -89,8 +111,21 @@ export function enforceReleaseStorageLimits(
   state: StudioState,
   maxCount = RELEASES_STORAGE_LIMIT,
   maxUtf16Units = LOCAL_STORAGE_BUDGET_UNITS,
+  options: { mode?: ReleaseHistoryMode } = {},
 ): ReleaseStorageEnforcement {
   const next = clone(state);
+  if (options.mode === "cloud") {
+    const utf16Units = estimateStateUtf16Units(next);
+    return {
+      state: next,
+      trimmedByCount: 0,
+      trimmedByBytes: 0,
+      trimmedTotal: 0,
+      utf16Units,
+      nearQuota: utf16Units >= LOCAL_STORAGE_SOFT_WARN_UNITS,
+      overBudget: utf16Units > maxUtf16Units,
+    };
+  }
   let trimmedByCount = 0;
   if (next.releases.length > maxCount) {
     trimmedByCount = next.releases.length - maxCount;
@@ -110,6 +145,7 @@ export function enforceReleaseStorageLimits(
     trimmedTotal: trimmedByCount + trimmedByBytes,
     utf16Units,
     nearQuota: utf16Units >= LOCAL_STORAGE_SOFT_WARN_UNITS,
+    overBudget: false,
   };
 }
 
@@ -407,6 +443,7 @@ export function checkRestorePreconditions(
 export function restoreRelease(
   state: StudioState,
   releaseId: string,
+  mode: ReleaseHistoryMode = "local",
 ): ReleaseStorageEnforcement & { newVersion: number } {
   const check = checkRestorePreconditions(state, releaseId);
   if (!check.ok) {
@@ -439,7 +476,12 @@ export function restoreRelease(
     products: clone(check.readyProducts),
   });
 
-  const enforced = enforceReleaseStorageLimits(next);
+  const enforced = enforceReleaseStorageLimits(
+    next,
+    RELEASES_STORAGE_LIMIT,
+    LOCAL_STORAGE_BUDGET_UNITS,
+    { mode },
+  );
   return {
     ...enforced,
     newVersion,

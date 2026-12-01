@@ -19,6 +19,7 @@ const tenant = (id: string) => ({
 export function validWorkspaceRead(): Record<string, unknown> {
   return {
     tenant: tenant(FIXTURE_TENANT_ID),
+    tenantId: FIXTURE_TENANT_ID,
     role: "owner",
     permissions: ["workspace:read", "workspace:write"],
     revision: 3,
@@ -27,9 +28,10 @@ export function validWorkspaceRead(): Record<string, unknown> {
   };
 }
 
-/** A complete, valid write response ({revision, updatedAt, state}). */
+/** A complete, valid write response ({tenantId, revision, updatedAt, state}). */
 export function validWorkspaceWrite(): Record<string, unknown> {
   return {
+    tenantId: FIXTURE_TENANT_ID,
     revision: 4,
     updatedAt: "2026-12-01T00:00:00.000Z",
     state: createSeed(),
@@ -77,20 +79,47 @@ export const VALID_WORKSPACE_READ_FIXTURES: {
 
 export const INVALID_WORKSPACE_READ_FIXTURES: Fixture[] = [
   {
-    name: "other tenant",
+    name: "other tenant (tenant.id and tenantId both name it)",
     payload: () => ({
       ...validWorkspaceRead(),
       tenant: tenant(FIXTURE_OTHER_TENANT_ID),
+      tenantId: FIXTURE_OTHER_TENANT_ID,
     }),
     reason: "tenant",
   },
   {
-    name: "tenant missing",
+    name: "tenant and tenantId missing",
     payload: () => {
       const p = validWorkspaceRead();
       delete p.tenant;
+      delete p.tenantId;
       return p;
     },
+    reason: "tenant",
+  },
+  {
+    name: "tenantId missing (tenant.id correct)",
+    payload: () => {
+      const p = validWorkspaceRead();
+      delete p.tenantId;
+      return p;
+    },
+    reason: "tenant",
+  },
+  {
+    name: "tenant.id correct but tenantId names another tenant",
+    payload: () => ({
+      ...validWorkspaceRead(),
+      tenantId: FIXTURE_OTHER_TENANT_ID,
+    }),
+    reason: "tenant",
+  },
+  {
+    name: "tenantId correct but tenant.id names another tenant",
+    payload: () => ({
+      ...validWorkspaceRead(),
+      tenant: tenant(FIXTURE_OTHER_TENANT_ID),
+    }),
     reason: "tenant",
   },
   {
@@ -147,6 +176,28 @@ export const INVALID_WORKSPACE_READ_FIXTURES: Fixture[] = [
 
 export const INVALID_WORKSPACE_WRITE_FIXTURES: Fixture[] = [
   {
+    name: "write result tenantId missing",
+    payload: () => {
+      const p = validWorkspaceWrite();
+      delete p.tenantId;
+      return p;
+    },
+    reason: "tenant",
+  },
+  {
+    name: "write result tenantId empty",
+    payload: () => ({ ...validWorkspaceWrite(), tenantId: "" }),
+    reason: "tenant",
+  },
+  {
+    name: "write result tenant.id differs from tenantId",
+    payload: () => ({
+      ...validWorkspaceWrite(),
+      tenant: { id: FIXTURE_OTHER_TENANT_ID },
+    }),
+    reason: "tenant",
+  },
+  {
     name: "write result names another tenant",
     payload: () => ({
       ...validWorkspaceWrite(),
@@ -163,7 +214,11 @@ export const INVALID_WORKSPACE_WRITE_FIXTURES: Fixture[] = [
   },
   {
     name: "write result missing state",
-    payload: () => ({ revision: 5, updatedAt: "2026-12-01T00:00:00.000Z" }),
+    payload: () => ({
+      tenantId: FIXTURE_TENANT_ID,
+      revision: 5,
+      updatedAt: "2026-12-01T00:00:00.000Z",
+    }),
     reason: "schema",
   },
   {

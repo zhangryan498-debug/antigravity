@@ -72,6 +72,13 @@ describe("U-13 validateServerWorkspace (fixtures)", () => {
     expect(
       validateServerWorkspaceWrite(validWorkspaceWrite(), FIXTURE_TENANT_ID).ok,
     ).toBe(true);
+    // tenant.id alongside tenantId is accepted when both name the session's tenant.
+    expect(
+      validateServerWorkspaceWrite(
+        { ...validWorkspaceWrite(), tenant: { id: FIXTURE_TENANT_ID } },
+        FIXTURE_TENANT_ID,
+      ).ok,
+    ).toBe(true);
     for (const f of INVALID_WORKSPACE_WRITE_FIXTURES) {
       const v = validateServerWorkspaceWrite(f.payload(), FIXTURE_TENANT_ID);
       expect(v.ok, f.name).toBe(false);
@@ -85,6 +92,7 @@ describe("U-13 cloud client validates before returning a workspace", () => {
     const other = {
       ...validWorkspaceRead(),
       tenant: { ...session.tenant, id: FIXTURE_OTHER_TENANT_ID },
+      tenantId: FIXTURE_OTHER_TENANT_ID,
     };
     await expect(
       fetchWorkspace(session, "", fetchReturning(other)),
@@ -113,7 +121,11 @@ describe("U-13 cloud client validates before returning a workspace", () => {
         3,
         "sync",
         "",
-        fetchReturning({ revision: 4, state: { schemaVersion: 2 } }),
+        fetchReturning({
+          tenantId: FIXTURE_TENANT_ID,
+          revision: 4,
+          state: { schemaVersion: 2 },
+        }),
       ),
     ).rejects.toMatchObject({ reason: "version" });
   });
@@ -123,10 +135,31 @@ describe("U-13 cloud client validates before returning a workspace", () => {
       actOnSuggestion(session, "s1", "accept", {
         fetchImpl: fetchReturning({
           suggestion: { id: "s1" },
-          workspace: { revision: 4, state: null },
+          workspace: { tenantId: FIXTURE_TENANT_ID, revision: 4, state: null },
         }),
       }),
     ).rejects.toBeInstanceOf(WorkspaceRejectedError);
+  });
+
+  it("pushWorkspace rejects a write result without tenantId", async () => {
+    const noTenant = validWorkspaceWrite();
+    delete noTenant.tenantId;
+    await expect(
+      pushWorkspace(session, createSeed(), 3, "sync", "", fetchReturning(noTenant)),
+    ).rejects.toMatchObject({ reason: "tenant" });
+  });
+
+  it("pushWorkspace accepts a write result with the session's tenantId", async () => {
+    const ws = await pushWorkspace(
+      session,
+      createSeed(),
+      3,
+      "sync",
+      "",
+      fetchReturning(validWorkspaceWrite()),
+    );
+    expect(ws.tenantId).toBe(FIXTURE_TENANT_ID);
+    expect(ws.revision).toBe(4);
   });
 
   it("Shopify pull validates its workspace", async () => {

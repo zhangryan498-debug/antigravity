@@ -1,111 +1,170 @@
 // U-O7 regression: dev + preview must bind loopback by default; LAN only via
 // explicit opt-in (BUSINESSHUB_DEV_HOST env or Vite CLI --host). Proxy preserved.
+// Hermetic: every probe runs the real vite.config.ts inside a bounded child
+// process whose cwd is a fixture-owned temporary root, so developer .env files
+// and the developer environment can never influence a probe. m1-check probes
+// resolve config only and never listen (dedicated check ports stay untouched).
 import { afterEach, describe, expect, it } from 'vitest'
-import { createServer, preview, resolveConfig } from 'vite'
-import type { PreviewServer, ViteDevServer } from 'vite'
-import { dirname, resolve } from 'node:path'
+import { spawn, type ChildProcess } from 'node:child_process'
+import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import type { AddressInfo } from 'node:net'
 
 const appDir = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-const configFile = resolve(appDir, 'vite.config.ts')
+const runner = resolve(appDir, 'test', 'helpers', 'vite-probe.mjs')
 const OPT_IN = 'BUSINESSHUB_DEV_HOST'
 const PROXY_VAR = 'VITE_API_PROXY_TARGET'
+const HOSTILE_HOST = '127.0.0.2'
+const HOSTILE_PROXY = 'http://127.0.0.1:43299'
 
-const opened: Array<ViteDevServer | PreviewServer> = []
-const savedEnv: Record<string, string | undefined> = {}
+interface ProbeRequest {
+  command: 'config' | 'dev' | 'preview'
+  mode?: string
+  listen?: boolean
+  env?: Record<string, string>
+  inline?: Record<string, unknown>
+  files?: Record<string, string>
+}
 
-function setEnv(name: string, value: string | undefined) {
-  if (!(name in savedEnv)) savedEnv[name] = process.env[name]
-  if (value === undefined) delete process.env[name]
-  else process.env[name] = value
+interface ProbeResult {
+  host: string | boolean
+  previewHost: string | boolean
+  proxy: { target?: string; changeOrigin?: boolean } | null
+  previewProxy: { target?: string; changeOrigin?: boolean } | null
+  envDir: string | false
+  port: number
+  address: string | null
+  listening: boolean
+}
+
+const owned: Array<{ child: ChildProcess; dir: string }> = []
+
+function childEnv(extra: Record<string, string>, home: string): Record<string, string> {
+  const env: Record<string, string> = { CI: 'true', HOME: home, USERPROFILE: home }
+  for (const key of ['PATH', 'PATHEXT', 'SYSTEMROOT', 'SYSTEMDRIVE', 'WINDIR', 'TEMP', 'TMP']) {
+    const value = process.env[key]
+    if (value !== undefined) env[key] = value
+  }
+  return { ...env, ...extra }
+}
+
+async function probe(req: ProbeRequest): Promise<ProbeResult> {
+  const dir = await mkdtemp(join(tmpdir(), 'uo7-probe-'))
+  await mkdir(join(dir, 'dist'), { recursive: true })
+  await writeFile(join(dir, 'index.html'), '<!doctype html><html><body>uo7 probe</body></html>\n')
+  await writeFile(join(dir, 'dist', 'index.html'), '<!doctype html><html><body>uo7 probe</body></html>\n')
+  for (const [name, content] of Object.entries(req.files ?? {})) {
+    await writeFile(join(dir, name), content)
+  }
+  const child = spawn(
+    process.execPath,
+    [runner, JSON.stringify({ appDir, command: req.command, mode: req.mode, listen: req.listen, env: req.env, inline: req.inline })],
+    { cwd: dir, env: childEnv(req.env ?? {}, dir), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] },
+  )
+  owned.push({ child, dir })
+  let stdout = ''
+  let stderr = ''
+  child.stdout?.on('data', (chunk) => { stdout += String(chunk) })
+  child.stderr?.on('data', (chunk) => { stderr += String(chunk) })
+  const code = await new Promise<number | null>((resolveExit, rejectExit) => {
+    const timer = setTimeout(() => rejectExit(new Error('probe child timed out: ' + stderr)), 60000)
+    child.on('error', (err) => { clearTimeout(timer); rejectExit(err) })
+    child.on('exit', (c) => { clearTimeout(timer); resolveExit(c) })
+  })
+  if (code !== 0) throw new Error('probe child exit ' + code + ': ' + stderr)
+  return JSON.parse(stdout) as ProbeResult
 }
 
 afterEach(async () => {
-  for (const s of opened.splice(0)) await s.close()
-  for (const [name, value] of Object.entries(savedEnv)) {
-    if (value === undefined) delete process.env[name]
-    else process.env[name] = value
+  // Close only fixture-owned children and temporary roots.
+  for (const { child, dir } of owned.splice(0)) {
+    if (child.exitCode === null && !child.killed) child.kill('SIGKILL')
+    await rm(dir, { recursive: true, force: true })
   }
-  for (const key of Object.keys(savedEnv)) delete savedEnv[key]
 })
 
-async function resolved(command: 'serve' | 'build', inline: Record<string, unknown> = {}) {
-  return resolveConfig({ configFile, ...inline }, command)
-}
-
-function boundAddress(server: ViteDevServer | PreviewServer): string {
-  const addr = server.httpServer?.address() as AddressInfo | null
-  return addr ? addr.address : 'not-listening'
-}
-
-describe('U-O7 localhost dev defaults', () => {
-  it('dev server config binds 127.0.0.1 by default', async () => {
-    setEnv(OPT_IN, undefined)
-    const config = await resolved('serve')
-    expect(config.server.host).toBe('127.0.0.1')
-  })
-
-  it('preview config binds 127.0.0.1 by default', async () => {
-    setEnv(OPT_IN, undefined)
-    const config = await resolved('serve')
-    expect(config.preview.host).toBe('127.0.0.1')
-  })
-
-  it('explicit BUSINESSHUB_DEV_HOST opt-in exposes LAN for dev and preview', async () => {
-    setEnv(OPT_IN, '0.0.0.0')
-    const config = await resolved('serve')
-    expect(config.server.host).toBe('0.0.0.0')
-    expect(config.preview.host).toBe('0.0.0.0')
-  })
-
-  it('Vite CLI --host override still wins over the loopback default', async () => {
-    setEnv(OPT_IN, undefined)
-    const dev = await resolved('serve', { server: { host: true } })
-    expect(dev.server.host).toBe(true)
-    const pre = await resolved('serve', { preview: { host: '0.0.0.0' } })
-    expect(pre.preview.host).toBe('0.0.0.0')
-  })
-
-  it('api proxy target and changeOrigin are preserved', async () => {
-    setEnv(OPT_IN, undefined)
-    setEnv(PROXY_VAR, undefined)
-    const def = await resolved('serve')
-    expect(def.server.proxy?.['/api']).toMatchObject({
-      target: 'http://127.0.0.1:4180',
-      changeOrigin: true,
-    })
-    expect(def.preview.proxy?.['/api']).toMatchObject({
-      target: 'http://127.0.0.1:4180',
-      changeOrigin: true,
-    })
-    setEnv(PROXY_VAR, 'http://127.0.0.1:9999')
-    const custom = await resolved('serve')
-    expect(custom.server.proxy?.['/api']).toMatchObject({ target: 'http://127.0.0.1:9999' })
-    expect(custom.preview.proxy?.['/api']).toMatchObject({ target: 'http://127.0.0.1:9999' })
-  })
+describe('U-O7 localhost dev defaults (hermetic probes)', () => {
+  it('dev and preview config bind 127.0.0.1 by default and read only the probe cwd', async () => {
+    const res = await probe({ command: 'config' })
+    expect(res.host).toBe('127.0.0.1')
+    expect(res.previewHost).toBe('127.0.0.1')
+    expect(res.envDir).not.toBe(false)
+    expect(res.listening).toBe(false)
+  }, 60000)
 
   it('live dev listener is loopback-only by default', async () => {
-    setEnv(OPT_IN, undefined)
-    const server = await createServer({ configFile, server: { port: 0 }, logLevel: 'silent' })
-    opened.push(server)
-    await server.listen()
-    expect(boundAddress(server)).toBe('127.0.0.1')
-  }, 30000)
-
-  it('live dev listener honors the explicit LAN opt-in', async () => {
-    setEnv(OPT_IN, '0.0.0.0')
-    const server = await createServer({ configFile, server: { port: 0 }, logLevel: 'silent' })
-    opened.push(server)
-    await server.listen()
-    expect(boundAddress(server)).toBe('0.0.0.0')
-  }, 30000)
+    const res = await probe({ command: 'dev', listen: true })
+    expect(res.listening).toBe(true)
+    expect(res.address).toBe('127.0.0.1')
+  }, 60000)
 
   it('live preview listener is loopback-only by default', async () => {
-    setEnv(OPT_IN, undefined)
-    // Vite 6 preview() returns an already-listening server.
-    const server = await preview({ configFile, preview: { port: 0 }, logLevel: 'silent' })
-    opened.push(server)
-    expect(boundAddress(server)).toBe('127.0.0.1')
-  }, 30000)
+    const res = await probe({ command: 'preview' })
+    expect(res.listening).toBe(true)
+    expect(res.address).toBe('127.0.0.1')
+  }, 60000)
+
+  it('live dev listener honors BUSINESSHUB_DEV_HOST from the probe cwd env file', async () => {
+    const res = await probe({
+      command: 'dev',
+      listen: true,
+      files: { '.env.development.local': OPT_IN + '=0.0.0.0\n' },
+    })
+    expect(res.address).toBe('0.0.0.0')
+  }, 60000)
+
+  it('explicit process env opt-in exposes LAN for dev and preview', async () => {
+    const res = await probe({ command: 'config', env: { [OPT_IN]: '0.0.0.0' } })
+    expect(res.host).toBe('0.0.0.0')
+    expect(res.previewHost).toBe('0.0.0.0')
+  }, 60000)
+
+  it('Vite CLI --host override still wins over the loopback default', async () => {
+    const dev = await probe({ command: 'config', inline: { server: { host: true } } })
+    expect(dev.host).toBe(true)
+    const pre = await probe({ command: 'config', inline: { preview: { host: '0.0.0.0' } } })
+    expect(pre.previewHost).toBe('0.0.0.0')
+  }, 60000)
+
+  it('api proxy target and changeOrigin are preserved by default', async () => {
+    const res = await probe({ command: 'config' })
+    expect(res.proxy).toMatchObject({ target: 'http://127.0.0.1:4180', changeOrigin: true })
+    expect(res.previewProxy).toMatchObject({ target: 'http://127.0.0.1:4180', changeOrigin: true })
+  }, 60000)
+
+  it('ordinary dev honors an explicit proxy override from its cwd', async () => {
+    const res = await probe({
+      command: 'config',
+      files: { '.env.development.local': PROXY_VAR + '=' + HOSTILE_PROXY + '\n' },
+    })
+    expect(res.proxy).toMatchObject({ target: HOSTILE_PROXY })
+    expect(res.previewProxy).toMatchObject({ target: HOSTILE_PROXY })
+    expect(res.host).toBe('127.0.0.1')
+  }, 60000)
+
+  it('ordinary dev reads the probe cwd env file, never the project directory', async () => {
+    const res = await probe({
+      command: 'config',
+      files: { '.env.development.local': OPT_IN + '=' + HOSTILE_HOST + '\n' },
+    })
+    expect(res.host).toBe(HOSTILE_HOST)
+  }, 60000)
+
+  it('m1-check ignores env files and process env, keeps envDir false and the fixed check proxy', async () => {
+    const hostile = OPT_IN + '=' + HOSTILE_HOST + '\n' + PROXY_VAR + '=' + HOSTILE_PROXY + '\n'
+    const res = await probe({
+      command: 'config',
+      mode: 'm1-check',
+      env: { [OPT_IN]: HOSTILE_HOST, [PROXY_VAR]: HOSTILE_PROXY },
+      files: { '.env': hostile, '.env.m1-check.local': hostile },
+    })
+    expect(res.host).toBe('127.0.0.1')
+    expect(res.previewHost).toBe('127.0.0.1')
+    expect(res.envDir).toBe(false)
+    expect(res.proxy).toMatchObject({ target: 'http://127.0.0.1:43180', changeOrigin: true })
+    expect(res.previewProxy).toMatchObject({ target: 'http://127.0.0.1:43180', changeOrigin: true })
+    expect(res.listening).toBe(false)
+    expect(res.address).toBe(null)
+  }, 60000)
 })

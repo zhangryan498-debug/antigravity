@@ -27,6 +27,8 @@
 
 - **Windows 一键启动**：双击根目录的 start-businesshub.cmd。启动器按锁文件安装当前平台依赖并加载 server/.env。打开 http://127.0.0.1:4173 使用工作台，关闭两个窗口停止服务。
 
+- **Dev/preview network binding (U-O7)**: `npm run dev` and `npm run preview` bind `127.0.0.1` by default; the API server already defaults to loopback. LAN exposure is explicit opt-in only: set `BUSINESSHUB_DEV_HOST=0.0.0.0` (any host address is accepted) or use the Vite CLI, e.g. `npm run dev -- --host 0.0.0.0` (`--host` with no value listens on all interfaces). The `/api` proxy is unchanged: target `VITE_API_PROXY_TARGET`, default `http://127.0.0.1:4180`.
+
 ## 手动命令行启动与全量测试
 
 ### M1 统一检查（SQLite 门禁）

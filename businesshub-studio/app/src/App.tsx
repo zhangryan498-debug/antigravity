@@ -1480,24 +1480,32 @@ function App() {
                           message: APPROVED_BUT_LOCAL_EDITS_KEPT_MESSAGE,
                         };
                       }
-                      if (res.serverState) {
-                        storeServerSnapshot(current, res.serverState);
+                      if (res.kind !== "applied") {
+                        if (res.serverState) {
+                          storeServerSnapshot(current, res.serverState);
+                        }
+                        return res;
                       }
-                      if (res.kind !== "applied") return res;
-                      handleCloudSessionChange({
-                        ...current,
-                        revision: res.revision,
-                      });
                       // Defect 3: persist first; a failed local save is never
                       // reported as success and leaves the page unchanged.
                       const next = stampOnboardingMeta(res.state);
                       const saved = attemptSave(() => saveState(next));
                       if (!saved.ok) {
+                        // Round 5: the local state is still pre-approve, so
+                        // the sync base (revision + snapshot) stays too; the
+                        // next push gets 409 instead of reverting the approval.
                         return {
                           kind: "error",
                           message: APPROVED_BUT_LOCAL_SAVE_FAILED_MESSAGE,
                         };
                       }
+                      if (res.serverState) {
+                        storeServerSnapshot(current, res.serverState);
+                      }
+                      handleCloudSessionChange({
+                        ...current,
+                        revision: res.revision,
+                      });
                       setStudio(next);
                       showToast(
                         `商品已在云端审核通过（服务端版本 r${res.revision}）`,

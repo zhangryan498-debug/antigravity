@@ -71,22 +71,12 @@ test.describe("U-02 add-member password", () => {
     const { form, email, pw, save } = memberForm(page);
 
     // Backend U-02 contract: new email + no password -> 422 MEMBER_PASSWORD_REQUIRED.
-    await page.route("**/memberships", async (route) => {
-      if (route.request().method() !== "POST") return route.continue();
-      await route.fulfill({
-        status: 422,
-        contentType: "application/json",
-        body: JSON.stringify({
-          error: {
-            code: "MEMBER_PASSWORD_REQUIRED",
-            message: "A new member needs a password",
-          },
-        }),
-      });
-    });
-
     await email.fill("brand-new@brand.example");
+    const rejected = page.waitForResponse(response => isMembershipPost(response.request()));
     await save.click();
+    const response = await rejected;
+    expect(response.status()).toBe(422);
+    expect((await response.json()).error.code).toBe("MEMBER_PASSWORD_REQUIRED");
     const alert = form.getByRole("alert");
     await expect(alert).toContainText("新成员需要设置初始密码");
     await expect(pw).toHaveAttribute("aria-invalid", "true");
@@ -96,6 +86,9 @@ test.describe("U-02 add-member password", () => {
     // typing clears the field error
     await pw.fill("NewMember!2026");
     await expect(alert).toHaveCount(0);
+    await save.click();
+    await expect(email).toHaveValue("");
+    await expect(pw).toHaveValue("");
   });
 
   test("existing member + password succeeds with no password-reset claim", async ({
@@ -124,5 +117,14 @@ test.describe("U-02 add-member password", () => {
     await expect(page.locator(".field-error")).toHaveCount(0);
     await expect(email).toHaveValue("");
     await expect(pw).toHaveValue("");
+    // Check the stored credential through the real backend, not just the success toast.
+    const oldPassword = await page.request.post("/api/v1/auth/login", {
+      data: { email: "again@brand.example", password: "FirstPass!2026" },
+    });
+    expect(oldPassword.status()).toBe(200);
+    const replacementPassword = await page.request.post("/api/v1/auth/login", {
+      data: { email: "again@brand.example", password: "OtherPass!2026" },
+    });
+    expect(replacementPassword.status()).toBe(401);
   });
 });

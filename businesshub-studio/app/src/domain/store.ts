@@ -1,6 +1,13 @@
 import { createSeed } from "./seed";
 import { normalizeMediaOrder } from "./productImages";
-import { enforceReleaseStorageLimits } from "./releaseHistory";
+import {
+  enforceReleaseStorageLimits,
+  LOCAL_STORAGE_BUDGET_UNITS,
+  RELEASES_STORAGE_LIMIT,
+  releaseSaveOutcome,
+  type ReleaseHistoryMode,
+} from "./releaseHistory";
+import type { SaveOutcome } from "./saveOutcome";
 import {
   onboardingSchema,
   productInputSchema,
@@ -451,6 +458,18 @@ export function runWorkflow(
 }
 
 export function createRelease(state: StudioState): StudioState {
+  return createReleaseWithOutcome(state, "local").state;
+}
+
+/**
+ * U-01: creates a new newest-first snapshot. In "cloud" mode existing releases
+ * are never dropped; if the result exceeds the local budget the outcome is a
+ * save failure (callers must not save or report success).
+ */
+export function createReleaseWithOutcome(
+  state: StudioState,
+  mode: ReleaseHistoryMode,
+): { state: StudioState; outcome: SaveOutcome } {
   if (!state.site.generated || !state.site.productIds.length)
     throw new Error("请先保存包含已审核商品的站点草稿");
   if (
@@ -477,7 +496,13 @@ export function createRelease(state: StudioState): StudioState {
     ),
   });
   next.site.generated = true;
-  return enforceReleaseStorageLimits(next).state;
+  const enforced = enforceReleaseStorageLimits(
+    next,
+    RELEASES_STORAGE_LIMIT,
+    LOCAL_STORAGE_BUDGET_UNITS,
+    { mode },
+  );
+  return { state: enforced.state, outcome: releaseSaveOutcome(enforced) };
 }
 
 export function markOnboarding(

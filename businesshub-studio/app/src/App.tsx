@@ -29,7 +29,7 @@ import {
   autoResolveTasks,
   bulkImport,
   clearState,
-  createRelease,
+  createReleaseWithOutcome,
   dismissOnboarding,
   generateSite,
   getLowStockThreshold,
@@ -47,9 +47,18 @@ import {
 } from "./domain/store";
 import {
   findStaleDraftProducts,
+  releaseSaveOutcome,
   restoreRelease,
   revertRestoreBackup,
 } from "./domain/releaseHistory";
+import {
+  APPROVED_BUT_LOCAL_SAVE_FAILED_MESSAGE,
+  APPROVED_BUT_LOCAL_EDITS_KEPT_MESSAGE,
+  approveProductInCloud,
+  cloudSessionIdentity,
+  isSameCloudSession,
+  syncComparableJson,
+} from "./domain/cloudApproval";
 import {
   archiveProducts,
   bulkApprove,
@@ -375,12 +384,41 @@ function App() {
     cloudRequestGuard.noteSession(saved);
     return saved;
   });
+  // U-01 round 2: the session in effect NOW (not a render closure). Updated
+  // synchronously on every change so a late response can compare against it.
+  const cloudSessionRef = useRef<CloudSession | null>(cloudSession);
   const handleCloudSessionChange = (next: CloudSession | null) => {
     // U-13: invalidate requests of the old session before anything re-renders.
     cloudRequestGuard.noteSession(next);
+    cloudSessionRef.current = next;
     setCloudSession(next);
     if (next) saveCloudSession(next);
     else clearCloudSession();
+  };
+  // U-01 round 2: last server workspace seen for a session, as
+  // syncComparableJson. Shared by the cloud page (unsynced badge) and the
+  // catalog approve (which must not run on unsynced local edits).
+  const [serverSnapshot, setServerSnapshot] = useState<{
+    key: string;
+    json: string;
+  } | null>(null);
+  const serverSnapshotRef = useRef(serverSnapshot);
+  const storeServerSnapshot = (
+    session: CloudSession | null,
+    serverState: StudioState | null,
+  ) => {
+    const next =
+      session && serverState
+        ? { key: cloudSessionIdentity(session), json: syncComparableJson(serverState) }
+        : null;
+    serverSnapshotRef.current = next;
+    setServerSnapshot(next);
+  };
+  const serverSnapshotFor = (session: CloudSession | null) => {
+    const snap = serverSnapshotRef.current;
+    return session && snap && snap.key === cloudSessionIdentity(session)
+      ? snap.json
+      : "";
   };
   const [mobileNav, setMobileNav] = useState(false);
   const [toast, setToast] = useState("");
@@ -399,6 +437,10 @@ function App() {
   const [studio, setStudio] = useState<StudioState>(() =>
     boot.kind === "ok" ? boot.state : createSeed(),
   );
+  // U-01 round 3: latest local workspace, read after an await instead of a
+  // render closure. Any change (an edit saved meanwhile) gives a new object.
+  const studioRef = useRef(studio);
+  studioRef.current = studio;
   const [recovered, setRecovered] = useState(false);
   const [recoveryStep, setRecoveryStep] = useState<"warn" | "confirm">("warn");
   const [rawExported, setRawExported] = useState(false);
@@ -908,7 +950,15 @@ function App() {
   };
   const onRelease = () => {
     try {
-      const next = createRelease(studio);
+      // U-01: cloud history is never trimmed; over budget is a save failure.
+      const { state: next, outcome } = createReleaseWithOutcome(
+        studio,
+        cloudSession ? "cloud" : "local",
+      );
+      if (!outcome.ok) {
+        showToast(outcome.error);
+        return;
+      }
       const createdVersion = next.releases[0]?.version ?? 1;
       if (!commit(next)) return;
       showToast(`已创建本地版本 #${createdVersion}，未发布到公网`);
@@ -923,12 +973,20 @@ function App() {
     | { ok: false; error: string } => {
     let enforced;
     try {
-      enforced = restoreRelease(studio, releaseId);
+      enforced = restoreRelease(
+        studio,
+        releaseId,
+        cloudSession ? "cloud" : "local",
+      );
     } catch (error) {
       return {
         ok: false,
         error: error instanceof Error ? error.message : "恢复失败",
       };
+    }
+    const historyOutcome = releaseSaveOutcome(enforced);
+    if (!historyOutcome.ok) {
+      return { ok: false, error: historyOutcome.error };
     }
     const stamped = stampOnboardingMeta(enforced.state);
     try {
@@ -1442,6 +1500,72 @@ function App() {
               onImportBatch={importBatch}
               onApply={applyCatalogAction}
               onToast={showToast}
+              onApproveCloud={
+                cloudSession
+                  ? async (id) => {
+                      const started = cloudSessionRef.current;
+                      if (!started) return { kind: "discarded" };
+                      const startedState = studioRef.current;
+                      const res = await approveProductInCloud(
+                        started,
+                        startedState,
+                        id,
+                        { serverSnapshot: serverSnapshotFor(started) || undefined },
+                      );
+                      // Defect 1: the session may have logged out or switched
+                      // tenant while the request was in flight. Compare with
+                      // the CURRENT session; on mismatch drop everything.
+                      const current = cloudSessionRef.current;
+                      if (!current || !isSameCloudSession(started, current)) {
+                        return { kind: "discarded" };
+                      }
+                      // Round 3/4: the local workspace changed while the
+                      // request was in flight. Keep it and leave the session
+                      // revision and server snapshot as they were, so the
+                      // next push gets 409 instead of reverting the approval.
+                      if (
+                        res.kind === "applied" &&
+                        studioRef.current !== startedState
+                      ) {
+                        return {
+                          kind: "error",
+                          message: APPROVED_BUT_LOCAL_EDITS_KEPT_MESSAGE,
+                        };
+                      }
+                      if (res.kind !== "applied") {
+                        if (res.serverState) {
+                          storeServerSnapshot(current, res.serverState);
+                        }
+                        return res;
+                      }
+                      // Defect 3: persist first; a failed local save is never
+                      // reported as success and leaves the page unchanged.
+                      const next = stampOnboardingMeta(res.state);
+                      const saved = attemptSave(() => saveState(next));
+                      if (!saved.ok) {
+                        // Round 5: the local state is still pre-approve, so
+                        // the sync base (revision + snapshot) stays too; the
+                        // next push gets 409 instead of reverting the approval.
+                        return {
+                          kind: "error",
+                          message: APPROVED_BUT_LOCAL_SAVE_FAILED_MESSAGE,
+                        };
+                      }
+                      if (res.serverState) {
+                        storeServerSnapshot(current, res.serverState);
+                      }
+                      handleCloudSessionChange({
+                        ...current,
+                        revision: res.revision,
+                      });
+                      setStudio(next);
+                      showToast(
+                        `商品已在云端审核通过（服务端版本 r${res.revision}）`,
+                      );
+                      return res;
+                    }
+                  : undefined
+              }
               onApprove={(id) => {
                 try {
                   if (
@@ -1503,6 +1627,16 @@ function App() {
               localState={studio}
               session={cloudSession}
               onSessionChange={handleCloudSessionChange}
+              serverSnapshot={
+                cloudSession &&
+                serverSnapshot &&
+                serverSnapshot.key === cloudSessionIdentity(cloudSession)
+                  ? serverSnapshot.json
+                  : ""
+              }
+              onServerSnapshot={(state) =>
+                storeServerSnapshot(cloudSessionRef.current, state)
+              }
               onApplyServerState={(nextState, _rev, msg) => {
                 if (commit(nextState)) showToast(msg);
               }}
@@ -1814,6 +1948,9 @@ function App() {
                       // U-13: responses still in flight belong to the old session.
                       cloudRequestGuard.noteSession(null);
                       const ticket = cloudRequestGuard.begin();
+                      // U-01 round 2: requests in flight belong to the session
+                      // being closed; mark it gone before awaiting logout.
+                      cloudSessionRef.current = null;
                       try {
                         await logoutSession(cloudSession.token);
                       } catch {

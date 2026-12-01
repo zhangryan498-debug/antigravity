@@ -6,6 +6,7 @@ import {
   batchGenerateInputSchema,
   generateSuggestionInputSchema,
   hasPermission,
+  memberPasswordSchema,
   ROLE_PERMISSIONS,
   roleSchema,
   schedulerConfigSchema,
@@ -21,6 +22,7 @@ import {
 } from "./contracts.js";
 import {
   VersionConflictError,
+  MemberPasswordRequiredError,
   type Repository,
   type SessionContext,
   type StoredShopifyConnection,
@@ -1029,7 +1031,7 @@ export function createBusinessHubServer(options: ServerOptions) {
             .object({
               email: z.string().email(),
               displayName: z.string().max(60).optional(),
-              password: z.string().min(8).optional(),
+              password: memberPasswordSchema.optional(),
               role: roleSchema,
             })
             .parse(await readJsonBody(req));
@@ -2374,6 +2376,10 @@ export function createBusinessHubServer(options: ServerOptions) {
 
       throw new HttpError(404, "NOT_FOUND", `未找到接口路径：${method} ${path}`);
     } catch (err) {
+      if (err instanceof MemberPasswordRequiredError) {
+        sendJson(req, res, 422, { error: { code: "MEMBER_PASSWORD_REQUIRED", message: err.message } }, traceId);
+        return;
+      }
       if (err instanceof VersionConflictError) {
         sendJson(req, res, 409, {
           error: {

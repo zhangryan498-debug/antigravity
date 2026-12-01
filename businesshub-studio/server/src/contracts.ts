@@ -182,6 +182,10 @@ export const roleSchema = z.enum([
 ]);
 export type Role = z.infer<typeof roleSchema>;
 
+// Membership creation requires a password; adding an existing user does not reset it.
+export const memberPasswordSchema = z.string().min(8).refine(value => value.trim().length > 0,
+  "密码不得全部为空白字符");
+
 export type Permission =
   | "workspace:read"
   | "workspace:write"

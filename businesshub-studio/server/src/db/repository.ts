@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import pg from "pg";
 import {
   createDefaultStudioSeed,
+  memberPasswordSchema,
   stateSchema,
   type ProductStatus,
   type Role,
@@ -83,6 +84,15 @@ export class VersionConflictError extends Error {
     super(`版本冲突：服务端当前版本为 v${currentRevision}，请先拉取最新数据后再提交`);
     this.currentRevision = currentRevision;
   }
+}
+
+export class MemberPasswordRequiredError extends Error {
+  constructor() { super("新成员必须设置至少 8 位的初始密码"); }
+}
+
+function newMemberPassword(password?: string): string {
+  if (password === undefined) throw new MemberPasswordRequiredError();
+  return memberPasswordSchema.parse(password);
 }
 
 export function hashPassword(password: string): string {
@@ -707,7 +717,7 @@ export class SqliteRepository implements Repository {
         .prepare(
           "INSERT INTO users (id, email, display_name, password_hash, created_at) VALUES (?, ?, ?, ?, ?)",
         )
-        .run(userId, email, displayName, hashPassword(input.password || "ChangeMe123!"), now);
+        .run(userId, email, displayName, hashPassword(newMemberPassword(input.password)), now);
     } else {
       userId = String(userRow.id);
       displayName = String(userRow.display_name);
@@ -1629,7 +1639,7 @@ export class PostgresRepository implements Repository {
       displayName = input.displayName?.trim() || email.split("@")[0];
       await this.pool.query(
         "INSERT INTO users (id, email, display_name, password_hash, created_at) VALUES ($1, $2, $3, $4, $5)",
-        [userId, email, displayName, hashPassword(input.password || "ChangeMe123!"), now],
+        [userId, email, displayName, hashPassword(newMemberPassword(input.password)), now],
       );
     } else {
       userId = String(uRes.rows[0].id);

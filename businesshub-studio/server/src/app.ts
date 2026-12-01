@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { z } from "zod";
 import { authorizeWorkspaceChange, WorkspaceChangeError } from "./modules/workspace/permissions.js";
+import { ShopifyCredentialError, validateCredentialKeys, type CredentialKeys } from "./modules/shopify/credentials.js";
 import {
   backupEnvelopeSchema,
   batchGenerateInputSchema,
@@ -59,6 +60,8 @@ export type ServerOptions = {
   rateLimitPerMinute?: number;
   authRateLimitPerMinute?: number;
   tokenEncryptionSecret?: string;
+  tokenEncryptionKeys?: CredentialKeys;
+  realShopifyEnabled?: boolean;
 };
 
 class HttpError extends Error {
@@ -385,6 +388,20 @@ export function createBusinessHubServer(options: ServerOptions) {
       ? "production"
       : "development");
   const isProd = appEnv === "production";
+  const realShopifyEnabled = options.realShopifyEnabled ?? false;
+  if (options.tokenEncryptionKeys !== undefined && options.tokenEncryptionSecret !== undefined) {
+    throw new ShopifyCredentialError("SHOPIFY_CREDENTIAL_KEY_INVALID", "Choose one explicit key configuration format");
+  }
+  const keyInput = options.tokenEncryptionKeys ?? options.tokenEncryptionSecret;
+  const credentialKeys = keyInput === undefined ? undefined : validateCredentialKeys(keyInput);
+  if (isProd && realShopifyEnabled) validateCredentialKeys(credentialKeys);
+
+  function requireShopifyMode(sandboxMode: boolean) {
+    if (!sandboxMode && !realShopifyEnabled) {
+      throw new HttpError(403, "REAL_SHOPIFY_DISABLED", "真实 Shopify 尚未显式启用");
+    }
+    if (!sandboxMode) validateCredentialKeys(credentialKeys);
+  }
 
   // P1-C：解析允许的 CORS 来源列表；生产档位严格禁止通配符 *
   const rawCorsList =
@@ -768,9 +785,10 @@ export function createBusinessHubServer(options: ServerOptions) {
             "该租户尚未配置 Shopify Webhook 签名密钥",
           );
         }
+        requireShopifyMode(conn.sandboxMode);
         const secret = decryptCredential(
           conn.encryptedWebhookSecret,
-          options.tokenEncryptionSecret,
+          credentialKeys,
         );
         const sigHeader =
           typeof req.headers["x-shopify-hmac-sha256"] === "string"
@@ -1843,13 +1861,14 @@ export function createBusinessHubServer(options: ServerOptions) {
               "真实店铺连接必须提供 Shopify Admin API Access Token（shpat_...），或显式勾选沙箱模拟模式",
             );
           }
+          requireShopifyMode(input.sandboxMode);
           const encryptedToken = input.accessToken
-            ? encryptCredential(input.accessToken, options.tokenEncryptionSecret)
+            ? encryptCredential(input.accessToken, credentialKeys)
             : undefined;
           const encryptedWebhookSecret = input.webhookSecret
             ? encryptCredential(
                 input.webhookSecret,
-                options.tokenEncryptionSecret,
+                credentialKeys,
               )
             : undefined;
           const savedConn = await repo.saveShopifyConnection({
@@ -1924,10 +1943,11 @@ export function createBusinessHubServer(options: ServerOptions) {
               "尚未配置 Shopify 店铺连接，请先保存店铺域名与凭据",
             );
           }
+          requireShopifyMode(conn.sandboxMode);
           const accessToken = conn.encryptedToken
             ? decryptCredential(
                 conn.encryptedToken,
-                options.tokenEncryptionSecret,
+                credentialKeys,
               )
             : undefined;
           const remoteCatalog = await fetchShopifyRemoteCatalog({
@@ -2009,10 +2029,11 @@ export function createBusinessHubServer(options: ServerOptions) {
               "尚未配置 Shopify 店铺连接，请先保存店铺域名与凭据",
             );
           }
+          requireShopifyMode(conn.sandboxMode);
           const accessToken = conn.encryptedToken
             ? decryptCredential(
                 conn.encryptedToken,
-                options.tokenEncryptionSecret,
+                credentialKeys,
               )
             : undefined;
           const ws = await repo.getWorkspace(tenantId);
@@ -2397,6 +2418,10 @@ export function createBusinessHubServer(options: ServerOptions) {
       }
       if (err instanceof MemberPasswordRequiredError) {
         sendJson(req, res, 422, { error: { code: "MEMBER_PASSWORD_REQUIRED", message: err.message } }, traceId);
+        return;
+      }
+      if (err instanceof ShopifyCredentialError) {
+        sendJson(req, res, 503, { error: { code: err.code, message: err.message } }, traceId);
         return;
       }
       if (err instanceof VersionConflictError) {

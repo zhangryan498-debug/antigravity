@@ -1,6 +1,7 @@
 import { resolve } from "node:path";
 import { createBusinessHubServer, executeServerAutomationRun, type AppEnv } from "./app.js";
 import { PostgresRepository, SqliteRepository, type Repository } from "./db/repository.js";
+import { readShopifyConfig, validateCredentialKeys } from "./modules/shopify/credentials.js";
 
 const PORT = Number(process.env.PORT || 4180);
 const HOST = process.env.HOST || "127.0.0.1";
@@ -10,6 +11,9 @@ const APP_ENV: AppEnv =
     : "development";
 
 async function main() {
+  const shopifyConfig = readShopifyConfig(process.env);
+  // Fail before opening a database when production explicitly enables real Shopify.
+  if (APP_ENV === "production" && shopifyConfig.realShopifyEnabled) validateCredentialKeys(shopifyConfig.tokenEncryptionKeys);
   let repo: Repository;
   const databaseUrl = process.env.DATABASE_URL?.trim();
   if (databaseUrl && /^postgres(ql)?:\/\//i.test(databaseUrl)) {
@@ -26,7 +30,7 @@ async function main() {
     console.log(`[BusinessHub Server] Using SQLite repository at ${sqlitePath} (${APP_ENV})`);
   }
 
-  const server = createBusinessHubServer({ repo, appEnv: APP_ENV });
+  const server = createBusinessHubServer({ repo, appEnv: APP_ENV, ...shopifyConfig });
   server.listen(PORT, HOST, () => {
     console.log(
       `[BusinessHub Server] Modular monolith listening on http://${HOST}:${PORT} (profile=${APP_ENV})`,
@@ -68,4 +72,7 @@ async function main() {
   process.on("SIGTERM", () => void shutdown());
 }
 
-void main();
+void main().catch(error => {
+  console.error(error instanceof Error ? error.message : "Server startup failed");
+  process.exitCode = 1;
+});

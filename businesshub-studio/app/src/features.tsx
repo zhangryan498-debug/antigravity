@@ -75,6 +75,7 @@ import {
   generateSuggestion,
   type CloudSession,
 } from "./domain/cloudClient";
+import type { CloudApprovalResult } from "./domain/cloudApproval";
 import {
   CONTRACT_FIELDS,
   CSV_TEMPLATE,
@@ -714,6 +715,7 @@ export function Catalog({
   onAdd,
   onEdit,
   onApprove,
+  onApproveCloud,
   onImportBatch,
   onApply,
   onToast,
@@ -726,6 +728,8 @@ export function Catalog({
   onAdd: (p: ProductInput) => void;
   onEdit: (id: string, p: ProductInput) => void;
   onApprove: (id: string) => void;
+  /** U-01: set only in cloud mode; replaces the local confirm + approve. */
+  onApproveCloud?: (id: string) => Promise<CloudApprovalResult>;
   onImportBatch: (
     inputs: ProductInput[],
   ) => { error: string | null; written: number };
@@ -755,6 +759,20 @@ export function Catalog({
   const [actionNotice, setActionNotice] = useState("");
   const [retryIds, setRetryIds] = useState<string[]>([]);
   const [retryKind, setRetryKind] = useState<CatalogActionKind | null>(null);
+  // U-01 cloud approval: in-flight product and the last failure message.
+  const [approvingId, setApprovingId] = useState<string | null>(null);
+  const [cloudApproveError, setCloudApproveError] = useState("");
+  const runCloudApprove = async (id: string) => {
+    if (!onApproveCloud || approvingId) return;
+    setApprovingId(id);
+    setCloudApproveError("");
+    try {
+      const res = await onApproveCloud(id);
+      if (res.kind === "error") setCloudApproveError(res.message);
+    } finally {
+      setApprovingId(null);
+    }
+  };
 
   // N2 商品图片表单草稿状态（打开弹层时初始化，取消/关闭时丢弃）
   const [mediaDraft, setMediaDraft] = useState<MediaRef[]>([]);
@@ -1170,6 +1188,23 @@ export function Catalog({
             )}
           </div>
         )}
+        {cloudApproveError && (
+          <div
+            className="catalog-error-bar"
+            role="alert"
+            data-testid="cloud-approve-error"
+          >
+            <span>{cloudApproveError}</span>
+            <button
+              type="button"
+              className="button button-secondary"
+              aria-label="关闭审核错误提示"
+              onClick={() => setCloudApproveError("")}
+            >
+              知道了
+            </button>
+          </div>
+        )}
         {actionNotice && !actionError && (
           <div
             className="catalog-notice"
@@ -1340,20 +1375,32 @@ export function Catalog({
                         </button>
                         {p.status !== "ready" &&
                           (precheck.ok ? (
-                            <button
-                              className="text-button"
-                              aria-label={`审核通过 ${p.name}`}
-                              onClick={() => {
-                                if (
-                                  window.confirm(
-                                    `确认已核实 ${p.name} 的商品事实、描述与 SEO 信息？这不会发布到公网。`,
+                            onApproveCloud ? (
+                              <button
+                                className="text-button"
+                                aria-label={`审核通过 ${p.name}`}
+                                aria-busy={approvingId === p.id}
+                                disabled={approvingId !== null}
+                                onClick={() => void runCloudApprove(p.id)}
+                              >
+                                {approvingId === p.id ? "审核中…" : "审核通过"}
+                              </button>
+                            ) : (
+                              <button
+                                className="text-button"
+                                aria-label={`审核通过 ${p.name}`}
+                                onClick={() => {
+                                  if (
+                                    window.confirm(
+                                      `确认已核实 ${p.name} 的商品事实、描述与 SEO 信息？这不会发布到公网。`,
+                                    )
                                   )
-                                )
-                                  onApprove(p.id);
-                              }}
-                            >
-                              审核通过
-                            </button>
+                                    onApprove(p.id);
+                                }}
+                              >
+                                审核通过
+                              </button>
+                            )
                           ) : (
                             <span className="approve-blocked">
                               <button

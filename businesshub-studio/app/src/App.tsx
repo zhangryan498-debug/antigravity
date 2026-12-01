@@ -29,7 +29,7 @@ import {
   autoResolveTasks,
   bulkImport,
   clearState,
-  createRelease,
+  createReleaseWithOutcome,
   dismissOnboarding,
   generateSite,
   getLowStockThreshold,
@@ -47,9 +47,11 @@ import {
 } from "./domain/store";
 import {
   findStaleDraftProducts,
+  releaseSaveOutcome,
   restoreRelease,
   revertRestoreBackup,
 } from "./domain/releaseHistory";
+import { approveProductInCloud } from "./domain/cloudApproval";
 import {
   archiveProducts,
   bulkApprove,
@@ -863,7 +865,15 @@ function App() {
   };
   const onRelease = () => {
     try {
-      const next = createRelease(studio);
+      // U-01: cloud history is never trimmed; over budget is a save failure.
+      const { state: next, outcome } = createReleaseWithOutcome(
+        studio,
+        cloudSession ? "cloud" : "local",
+      );
+      if (!outcome.ok) {
+        showToast(outcome.error);
+        return;
+      }
       const createdVersion = next.releases[0]?.version ?? 1;
       commit(next);
       showToast(`已创建本地版本 #${createdVersion}，未发布到公网`);
@@ -878,12 +888,20 @@ function App() {
     | { ok: false; error: string } => {
     let enforced;
     try {
-      enforced = restoreRelease(studio, releaseId);
+      enforced = restoreRelease(
+        studio,
+        releaseId,
+        cloudSession ? "cloud" : "local",
+      );
     } catch (error) {
       return {
         ok: false,
         error: error instanceof Error ? error.message : "恢复失败",
       };
+    }
+    const historyOutcome = releaseSaveOutcome(enforced);
+    if (!historyOutcome.ok) {
+      return { ok: false, error: historyOutcome.error };
     }
     const stamped = stampOnboardingMeta(enforced.state);
     try {
@@ -1389,6 +1407,30 @@ function App() {
               onImportBatch={importBatch}
               onApply={applyCatalogAction}
               onToast={showToast}
+              onApproveCloud={
+                cloudSession
+                  ? async (id) => {
+                      const session = cloudSession;
+                      const res = await approveProductInCloud(
+                        session,
+                        studio,
+                        id,
+                      );
+                      if (res.kind === "error") return res;
+                      if (res.kind === "applied") {
+                        handleCloudSessionChange({
+                          ...session,
+                          revision: res.revision,
+                        });
+                        commit(res.state);
+                        showToast(
+                          `商品已在云端审核通过（服务端版本 r${res.revision}）`,
+                        );
+                      }
+                      return res;
+                    }
+                  : undefined
+              }
               onApprove={(id) => {
                 try {
                   commit(runEventDrivenWorkflows(approveProduct(studio, id)));

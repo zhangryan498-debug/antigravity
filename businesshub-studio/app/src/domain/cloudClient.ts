@@ -213,6 +213,8 @@ export class CloudApiError extends Error {
   readonly retryable?: boolean;
   readonly currentRevision?: number;
   readonly traceId?: string;
+  /** U-01: server `error.details` (e.g. `deniedAreas` on PERMISSION_DENIED). */
+  readonly details?: Record<string, unknown>;
 
   constructor(params: {
     statusCode: number;
@@ -221,6 +223,7 @@ export class CloudApiError extends Error {
     retryable?: boolean;
     currentRevision?: number;
     traceId?: string;
+    details?: Record<string, unknown>;
   }) {
     super(params.message);
     this.statusCode = params.statusCode;
@@ -228,6 +231,7 @@ export class CloudApiError extends Error {
     this.retryable = params.retryable;
     this.currentRevision = params.currentRevision;
     this.traceId = params.traceId;
+    this.details = params.details;
   }
 }
 
@@ -300,9 +304,22 @@ async function requestJson<T>(
               message?: string;
               retryable?: boolean;
               currentRevision?: number;
+              details?: unknown;
             };
           }).error
         : undefined;
+    // `error.details` is the contract; some server errors spread details flat
+    // (`error.deniedAreas`), which is accepted for message text only.
+    const flatDenied = (errObj as { deniedAreas?: unknown } | undefined)
+      ?.deniedAreas;
+    const details =
+      errObj?.details &&
+      typeof errObj.details === "object" &&
+      !Array.isArray(errObj.details)
+        ? (errObj.details as Record<string, unknown>)
+        : Array.isArray(flatDenied)
+          ? { deniedAreas: flatDenied }
+          : undefined;
     throw new CloudApiError({
       statusCode: res.status,
       code: errObj?.code ?? `HTTP_${res.status}`,
@@ -310,6 +327,7 @@ async function requestJson<T>(
       retryable: errObj?.retryable,
       currentRevision: errObj?.currentRevision,
       traceId,
+      details,
     });
   }
 
@@ -432,6 +450,31 @@ export async function pushWorkspace(
       token: session.token,
       idempotent: true,
       body: { state, expectedRevision, action },
+      baseUrl,
+      fetchImpl,
+    },
+  );
+  return parseServerWorkspaceWrite(raw, session.tenant.id);
+}
+
+/**
+ * U-01: server-side product approval. The body is strictly `{expectedRevision}`;
+ * the `{revision, updatedAt, state}` response is validated (U-13) before any
+ * caller may apply it. Errors surface as CloudApiError / WorkspaceRejectedError.
+ */
+export async function approveProductOnServer(
+  session: CloudSession,
+  productId: string,
+  expectedRevision: number,
+  baseUrl = "",
+  fetchImpl?: typeof fetch,
+): Promise<ServerWorkspaceWrite> {
+  const raw = await requestJson<unknown>(
+    `/api/v1/tenants/${encodeURIComponent(session.tenant.id)}/catalog/products/${encodeURIComponent(productId)}/approve`,
+    {
+      method: "POST",
+      token: session.token,
+      body: { expectedRevision },
       baseUrl,
       fetchImpl,
     },

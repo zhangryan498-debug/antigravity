@@ -51,7 +51,14 @@ import {
   restoreRelease,
   revertRestoreBackup,
 } from "./domain/releaseHistory";
-import { approveProductInCloud } from "./domain/cloudApproval";
+import {
+  APPROVED_BUT_LOCAL_SAVE_FAILED_MESSAGE,
+  approveProductInCloud,
+  cloudSessionIdentity,
+  isSameCloudSession,
+  syncComparableJson,
+} from "./domain/cloudApproval";
+import { attemptSave } from "./domain/saveOutcome";
 import {
   archiveProducts,
   bulkApprove,
@@ -371,12 +378,41 @@ function App() {
     cloudRequestGuard.noteSession(saved);
     return saved;
   });
+  // U-01 round 2: the session in effect NOW (not a render closure). Updated
+  // synchronously on every change so a late response can compare against it.
+  const cloudSessionRef = useRef<CloudSession | null>(cloudSession);
   const handleCloudSessionChange = (next: CloudSession | null) => {
     // U-13: invalidate requests of the old session before anything re-renders.
     cloudRequestGuard.noteSession(next);
+    cloudSessionRef.current = next;
     setCloudSession(next);
     if (next) saveCloudSession(next);
     else clearCloudSession();
+  };
+  // U-01 round 2: last server workspace seen for a session, as
+  // syncComparableJson. Shared by the cloud page (unsynced badge) and the
+  // catalog approve (which must not run on unsynced local edits).
+  const [serverSnapshot, setServerSnapshot] = useState<{
+    key: string;
+    json: string;
+  } | null>(null);
+  const serverSnapshotRef = useRef(serverSnapshot);
+  const storeServerSnapshot = (
+    session: CloudSession | null,
+    serverState: StudioState | null,
+  ) => {
+    const next =
+      session && serverState
+        ? { key: cloudSessionIdentity(session), json: syncComparableJson(serverState) }
+        : null;
+    serverSnapshotRef.current = next;
+    setServerSnapshot(next);
+  };
+  const serverSnapshotFor = (session: CloudSession | null) => {
+    const snap = serverSnapshotRef.current;
+    return session && snap && snap.key === cloudSessionIdentity(session)
+      ? snap.json
+      : "";
   };
   const [mobileNav, setMobileNav] = useState(false);
   const [toast, setToast] = useState("");
@@ -1410,23 +1446,43 @@ function App() {
               onApproveCloud={
                 cloudSession
                   ? async (id) => {
-                      const session = cloudSession;
+                      const started = cloudSessionRef.current;
+                      if (!started) return { kind: "discarded" };
                       const res = await approveProductInCloud(
-                        session,
+                        started,
                         studio,
                         id,
+                        { serverSnapshot: serverSnapshotFor(started) || undefined },
                       );
-                      if (res.kind === "error") return res;
-                      if (res.kind === "applied") {
-                        handleCloudSessionChange({
-                          ...session,
-                          revision: res.revision,
-                        });
-                        commit(res.state);
-                        showToast(
-                          `商品已在云端审核通过（服务端版本 r${res.revision}）`,
-                        );
+                      // Defect 1: the session may have logged out or switched
+                      // tenant while the request was in flight. Compare with
+                      // the CURRENT session; on mismatch drop everything.
+                      const current = cloudSessionRef.current;
+                      if (!current || !isSameCloudSession(started, current)) {
+                        return { kind: "discarded" };
                       }
+                      if (res.serverState) {
+                        storeServerSnapshot(current, res.serverState);
+                      }
+                      if (res.kind !== "applied") return res;
+                      handleCloudSessionChange({
+                        ...current,
+                        revision: res.revision,
+                      });
+                      // Defect 3: persist first; a failed local save is never
+                      // reported as success and leaves the page unchanged.
+                      const next = stampOnboardingMeta(res.state);
+                      const saved = attemptSave(() => saveState(next));
+                      if (!saved.ok) {
+                        return {
+                          kind: "error",
+                          message: APPROVED_BUT_LOCAL_SAVE_FAILED_MESSAGE,
+                        };
+                      }
+                      setStudio(next);
+                      showToast(
+                        `商品已在云端审核通过（服务端版本 r${res.revision}）`,
+                      );
                       return res;
                     }
                   : undefined
@@ -1489,6 +1545,16 @@ function App() {
               localState={studio}
               session={cloudSession}
               onSessionChange={handleCloudSessionChange}
+              serverSnapshot={
+                cloudSession &&
+                serverSnapshot &&
+                serverSnapshot.key === cloudSessionIdentity(cloudSession)
+                  ? serverSnapshot.json
+                  : ""
+              }
+              onServerSnapshot={(state) =>
+                storeServerSnapshot(cloudSessionRef.current, state)
+              }
               onApplyServerState={(nextState, _rev, msg) => {
                 commit(nextState);
                 showToast(msg);
@@ -1798,6 +1864,9 @@ function App() {
                       // U-13: responses still in flight belong to the old session.
                       cloudRequestGuard.noteSession(null);
                       const ticket = cloudRequestGuard.begin();
+                      // U-01 round 2: requests in flight belong to the session
+                      // being closed; mark it gone before awaiting logout.
+                      cloudSessionRef.current = null;
                       try {
                         await logoutSession(cloudSession.token);
                       } catch {

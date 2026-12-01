@@ -49,6 +49,7 @@ import {
   StaleCloudResponseError,
   type CloudRequestTicket,
 } from "./domain/cloudRequestGuard";
+import { hasUnsyncedLocalChanges } from "./domain/cloudApproval";
 import { downloadShopifyCsvFile, exportShopifyCsv } from "./domain/shopifyCsv";
 
 const ROLE_LABELS: Record<Role, string> = {
@@ -106,10 +107,15 @@ export function CloudWorkbench({
   onSessionChange,
   onApplyServerState,
   onToast,
+  serverSnapshot,
+  onServerSnapshot,
 }: {
   localState: StudioState;
   session: CloudSession | null;
   onSessionChange: (next: CloudSession | null) => void;
+  /** U-01 round 2: last server workspace (syncComparableJson), owned by App. */
+  serverSnapshot: string;
+  onServerSnapshot: (serverState: StudioState | null) => void;
   onApplyServerState: (
     nextState: StudioState,
     revision: number,
@@ -129,7 +135,6 @@ export function CloudWorkbench({
     sug: SuggestionRecord;
     message: string;
   } | null>(null);
-  const [serverSnapshotJson, setServerSnapshotJson] = useState<string>("");
 
   // Auth form states
   const [authMode, setAuthMode] = useState<"login" | "register">("login");
@@ -252,7 +257,7 @@ export function CloudWorkbench({
       ]);
       // Session moved on (logout / token / tenant / unmount): drop it.
       if (!isLive(ticket)) return;
-      setServerSnapshotJson(JSON.stringify(ws.state));
+      onServerSnapshot(ws.state);
       setBudget(b);
       setSuggestions(sugs.suggestions);
       setAuditLogs(logs.logs);
@@ -300,7 +305,7 @@ export function CloudWorkbench({
       setShopifyMappings([]);
       setShopifyWebhooks([]);
       setConflictState(null);
-      setServerSnapshotJson("");
+      onServerSnapshot(null);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [session?.token, session?.tenant.id]);
@@ -403,7 +408,7 @@ export function CloudWorkbench({
       ensureLive(ticket);
       const nextSession = { ...session, revision: res.revision };
       onSessionChange(nextSession);
-      setServerSnapshotJson(JSON.stringify(res.state));
+      onServerSnapshot(res.state);
       onApplyServerState(
         res.state,
         res.revision,
@@ -429,7 +434,7 @@ export function CloudWorkbench({
       ensureLive(ticket);
       const nextSession = { ...session, revision: ws.revision };
       onSessionChange(nextSession);
-      setServerSnapshotJson(JSON.stringify(ws.state));
+      onServerSnapshot(ws.state);
       onApplyServerState(
         ws.state,
         ws.revision,
@@ -463,7 +468,7 @@ export function CloudWorkbench({
       ensureLive(ticket);
       const nextSession = { ...session, revision: res.revision };
       onSessionChange(nextSession);
-      setServerSnapshotJson(JSON.stringify(res.state));
+      onServerSnapshot(res.state);
       await refreshTenantResources(nextSession);
       ensureLive(ticket);
       onToast(`已同步到服务端版本 r${res.revision}`);
@@ -600,7 +605,7 @@ export function CloudWorkbench({
         }
         activeSession = { ...session, revision: verifiedWs.revision };
         onSessionChange(activeSession);
-        setServerSnapshotJson(JSON.stringify(verifiedWs.state));
+        onServerSnapshot(verifiedWs.state);
         setRevokeConflictPrompt(null);
         onApplyServerState(
           verifiedWs.state,
@@ -719,7 +724,7 @@ export function CloudWorkbench({
       ensureLive(ticket);
       const nextSession = { ...session, revision: res.workspace.revision };
       onSessionChange(nextSession);
-      setServerSnapshotJson(JSON.stringify(res.workspace.state));
+      onServerSnapshot(res.workspace.state);
       setShopifyMappings(res.mappings);
       onApplyServerState(
         res.workspace.state,
@@ -805,7 +810,7 @@ export function CloudWorkbench({
       ensureLive(ticket);
       const nextSession = { ...session, revision: res.workspace.revision };
       onSessionChange(nextSession);
-      setServerSnapshotJson(JSON.stringify(res.workspace.state));
+      onServerSnapshot(res.workspace.state);
       setShopifyMappings(res.mappings);
       onApplyServerState(
         res.workspace.state,
@@ -833,7 +838,7 @@ export function CloudWorkbench({
       ensureLive(ticket);
       const nextSession = { ...session, revision: res.workspace.revision };
       onSessionChange(nextSession);
-      setServerSnapshotJson(JSON.stringify(res.workspace.state));
+      onServerSnapshot(res.workspace.state);
       onApplyServerState(
         res.workspace.state,
         res.workspace.revision,
@@ -887,7 +892,7 @@ export function CloudWorkbench({
       ensureLive(ticket);
       const nextSession = { ...session, revision: res.workspace.revision };
       onSessionChange(nextSession);
-      setServerSnapshotJson(JSON.stringify(res.workspace.state));
+      onServerSnapshot(res.workspace.state);
       setScheduler(res.config);
       onApplyServerState(
         res.workspace.state,
@@ -952,10 +957,11 @@ export function CloudWorkbench({
   const canRunAutomation = Boolean(
     session?.permissions.includes("automation:run"),
   );
+  // U-01 round 2: same comparison the catalog approve uses.
   const hasUnsyncedLocalDiff = Boolean(
     session &&
-      serverSnapshotJson &&
-      serverSnapshotJson !== JSON.stringify(localState),
+      serverSnapshot &&
+      hasUnsyncedLocalChanges(localState, serverSnapshot),
   );
   const conflictMappings = shopifyMappings.filter(
     (m) => m.syncStatus === "conflict" && m.conflict,

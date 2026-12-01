@@ -4,6 +4,7 @@ import {
   APPROVAL_MESSAGES,
   approvalErrorMessage,
   approveProductInCloud,
+  syncComparableJson,
 } from "./cloudApproval";
 import { createSeed } from "./seed";
 import { approveProduct } from "./store";
@@ -128,6 +129,7 @@ describe("U-01 approveProductInCloud", () => {
     const serverState = approveProduct(local, "p-ceramic");
     const calls: Call[] = [];
     const res = await approveProductInCloud(session, local, "p-ceramic", {
+      serverSnapshot: syncComparableJson(local),
       fetchImpl: stubFetch(
         200,
         { revision: 5, updatedAt: "2026-12-02T00:00:00Z", state: serverState },
@@ -153,6 +155,7 @@ describe("U-01 approveProductInCloud", () => {
 
   it("rejects a schema-invalid response and applies nothing", async () => {
     const res = await approveProductInCloud(session, createSeed(), "p-ceramic", {
+      serverSnapshot: syncComparableJson(createSeed()),
       fetchImpl: stubFetch(200, { revision: 5, state: { products: 1 } }, []),
     });
     expect(res.kind).toBe("error");
@@ -171,6 +174,7 @@ describe("U-01 approveProductInCloud", () => {
 
   it("server error carries details.deniedAreas into the message", async () => {
     const res = await approveProductInCloud(session, createSeed(), "p-ceramic", {
+      serverSnapshot: syncComparableJson(createSeed()),
       fetchImpl: stubFetch(
         403,
         {
@@ -191,6 +195,7 @@ describe("U-01 approveProductInCloud", () => {
 
   it("flat error.deniedAreas (HttpError shape) is also named", async () => {
     const res = await approveProductInCloud(session, createSeed(), "p-ceramic", {
+      serverSnapshot: syncComparableJson(createSeed()),
       fetchImpl: stubFetch(
         403,
         {

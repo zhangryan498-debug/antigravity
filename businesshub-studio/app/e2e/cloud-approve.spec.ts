@@ -11,7 +11,8 @@ import { test, expect, type Page, type Route } from "@playwright/test";
 
 const KEY = "businesshub-studio:v1";
 const APPROVE_ROUTE = "**/api/v1/tenants/*/catalog/products/*/approve";
-const PRODUCT = "Form 01 Ceramic Set";
+/** p-ceramic in the server seed; the catalog shows server data after a pull. */
+const PRODUCT = "Kuro Pour-Over Set";
 const PRODUCT_ID = "p-ceramic";
 
 async function registerTenantAndOpenCatalog(page: Page) {
@@ -35,6 +36,10 @@ async function registerTenantAndOpenCatalog(page: Page) {
   await page.getByRole("button", { name: "创建租户并登录" }).click();
   await expect(page.locator(".demo-banner")).toContainText("U01 Tenant");
   await expect(page.getByTestId("cloud-revision-badge")).toHaveText("r1");
+  // U-01 round 2: approve needs local == server, so pull the workspace first.
+  await page.getByRole("button", { name: "从服务端拉取最新工作区" }).click();
+  await expect(page.getByText("已拉取服务端工作区版本 r1")).toBeVisible();
+  await expect(page.getByTestId("unsynced-diff-badge")).toHaveCount(0);
   await page
     .getByRole("navigation", { name: "主导航" })
     .getByRole("button", { name: /商品/ })

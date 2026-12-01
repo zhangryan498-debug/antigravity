@@ -1,6 +1,7 @@
 import {
   approveProductOnServer,
   CloudApiError,
+  fetchWorkspace,
   type CloudSession,
 } from "./cloudClient";
 import type { StudioState } from "./model";
@@ -84,25 +85,119 @@ export function approvalErrorMessage(err: unknown): string {
   }
 }
 
+/** U-01 round 2: local edits not yet on the server block the approve request. */
+export const UNSYNCED_LOCAL_CHANGES_MESSAGE =
+  "审核未发送：本地有尚未同步到服务端的改动。请先到「云端与 AI」同步当前改动或拉取服务端工作区，再审核；本地改动已保留";
+
+/** U-01 round 2 (U-11 rule): never report success after a failed local save. */
+export const APPROVED_BUT_LOCAL_SAVE_FAILED_MESSAGE =
+  "商品已在云端审核通过，但本地保存失败，当前页面未更新。请到「云端与 AI」重新拉取服务端工作区";
+
+/** Token + tenant: a response belongs to the session with the same identity. */
+export function cloudSessionIdentity(session: {
+  token: string;
+  tenant: { id: string };
+}): string {
+  return `${session.token}\u0000${session.tenant.id}`;
+}
+
+/**
+ * U-01 round 2: true only when `current` is non-null and has the same token and
+ * tenant as the session the request was started for.
+ */
+export function isSameCloudSession(
+  started: { token: string; tenant: { id: string } },
+  current: { token: string; tenant: { id: string } } | null,
+): boolean {
+  return (
+    current !== null &&
+    cloudSessionIdentity(current) === cloudSessionIdentity(started)
+  );
+}
+
+/** Stable JSON (sorted keys, undefined dropped) so key order never counts as a change. */
+function stableJson(value: unknown): string {
+  if (Array.isArray(value)) {
+    return `[${value.map((v) => (v === undefined ? "null" : stableJson(v))).join(",")}]`;
+  }
+  if (value && typeof value === "object") {
+    const entries = Object.keys(value as Record<string, unknown>)
+      .sort()
+      .filter((k) => (value as Record<string, unknown>)[k] !== undefined)
+      .map(
+        (k) =>
+          `${JSON.stringify(k)}:${stableJson((value as Record<string, unknown>)[k])}`,
+      );
+    return `{${entries.join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "null";
+}
+
+/**
+ * The part of a workspace that counts for "is local in sync with the server".
+ * `onboarding` is client-side UI metadata stamped on every local commit, so it
+ * is left out; everything else must match.
+ */
+export function syncComparableJson(state: StudioState): string {
+  const { onboarding: _onboarding, ...rest } = state;
+  return stableJson(rest);
+}
+
+/** True when the local workspace differs from the last server snapshot. */
+export function hasUnsyncedLocalChanges(
+  local: StudioState,
+  serverSnapshot: string,
+): boolean {
+  return syncComparableJson(local) !== serverSnapshot;
+}
+
 export type CloudApprovalResult =
   | { kind: "noop" }
   | { kind: "applied"; state: StudioState; revision: number }
-  | { kind: "error"; message: string };
+  | { kind: "error"; message: string }
+  /** The session changed while the request was in flight; nothing applied, nothing shown. */
+  | { kind: "discarded" };
 
 /**
  * Approves one product on the server. A product already `ready` locally is a
- * no-op (no request). On success the validated server state and revision are
- * returned for the caller to apply; on any failure nothing is applied.
+ * no-op (no request). If the local workspace differs from the last server
+ * snapshot (`deps.serverSnapshot`, from {@link syncComparableJson}; fetched
+ * from the server when unknown) NO approve request is sent. On success the
+ * validated server state and revision are returned for the caller to apply;
+ * on any failure nothing is applied. `serverState` carries the newest server
+ * workspace this call saw, so the caller can update its snapshot.
  */
 export async function approveProductInCloud(
   session: CloudSession,
   state: StudioState,
   productId: string,
-  deps: { baseUrl?: string; fetchImpl?: typeof fetch } = {},
-): Promise<CloudApprovalResult> {
+  deps: {
+    baseUrl?: string;
+    fetchImpl?: typeof fetch;
+    serverSnapshot?: string;
+  } = {},
+): Promise<CloudApprovalResult & { serverState?: StudioState }> {
   const product = state.products.find((p) => p.id === productId);
   if (product?.status === "ready") return { kind: "noop" };
+  let serverState: StudioState | undefined;
   try {
+    let snapshot = deps.serverSnapshot;
+    if (!snapshot) {
+      const current = await fetchWorkspace(
+        session,
+        deps.baseUrl,
+        deps.fetchImpl,
+      );
+      serverState = current.state;
+      snapshot = syncComparableJson(current.state);
+    }
+    if (hasUnsyncedLocalChanges(state, snapshot)) {
+      return {
+        kind: "error",
+        message: UNSYNCED_LOCAL_CHANGES_MESSAGE,
+        serverState,
+      };
+    }
     const ws = await approveProductOnServer(
       session,
       productId,
@@ -110,8 +205,13 @@ export async function approveProductInCloud(
       deps.baseUrl,
       deps.fetchImpl,
     );
-    return { kind: "applied", state: ws.state, revision: ws.revision };
+    return {
+      kind: "applied",
+      state: ws.state,
+      revision: ws.revision,
+      serverState: ws.state,
+    };
   } catch (err) {
-    return { kind: "error", message: approvalErrorMessage(err) };
+    return { kind: "error", message: approvalErrorMessage(err), serverState };
   }
 }

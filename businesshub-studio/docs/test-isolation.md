@@ -9,6 +9,17 @@ build before running, so HTTP entrypoint tests cannot use stale `dist` output.
 Child failures retain their exit status and stop subsequent steps. No dependency
 versions or lockfiles change.
 
+Before replacing HOME, the runner resolves Playwright's browser installation path.
+It passes only that runtime path to the child: Linux uses `XDG_CACHE_HOME` or
+`~/.cache`, macOS uses `~/Library/Caches`, and Windows uses `LOCALAPPDATA` or
+`~/AppData/Local`, each with `ms-playwright`. Explicit `PLAYWRIGHT_BROWSERS_PATH`
+overrides (including relative paths and `0` for package-local browsers) and its
+npm configuration equivalents retain their meaning. Relative overrides resolve
+against the original `INIT_CWD` or working directory before the runner changes it.
+The original HOME, XDG cache settings, credentials and database settings are not
+passed through. Synthetic cross-platform tests compare the resulting directory
+with the installed Playwright resolver without launching other-platform browsers.
+
 Both Vitest configurations disable env-file loading and do not evaluate the
 development Vite configuration. Their explicit include patterns preserve the
 domain/server suites and include isolated app regression tests.
@@ -32,3 +43,6 @@ and proves the original listener still responds. Synthetic developer config is
 created only in a temporary directory and checked unchanged. Runtime/environment
 tests use synthetic settings; no real service, credentials or existing database
 is used. All tooling fixtures run through `test:tooling` in the unified gate.
+TypeScript configuration regressions use the installed Vite config loader, so
+they do not require Node's native type stripping. They also preserve the separate
+`m1-test` (43181) and `m1-check` (43180) proxies.

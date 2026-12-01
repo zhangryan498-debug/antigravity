@@ -6,8 +6,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import normal from '../app/playwright.config.ts';
-import vite from '../app/vite.config.ts';
+import { loadConfigFromFile } from '../app/node_modules/vite/dist/node/index.js';
+
+// Use the installed TypeScript loader, including on Node 22.5 without native TS support.
+const load = async (file, mode) => (await loadConfigFromFile(
+  { mode, command: 'serve' }, fileURLToPath(new URL(file, import.meta.url)),
+)).config;
+const normal = await load('../app/playwright.config.ts', 'm1-test');
 
 test('normal browsers refuse backend reuse and use ports separate from development and the gate', () => {
   assert.equal(normal.webServer[0].reuseExistingServer, false);
@@ -29,7 +34,7 @@ test('normal test mode ignores synthetic developer files and proxy overrides wit
   try {
     await writeFile(file, bytes);
     process.chdir(root);
-    const config = vite({ mode: 'm1-test', command: 'serve' });
+    const config = await load('../app/vite.config.ts', 'm1-test');
     assert.equal(config.envDir, false);
     assert.equal(config.server.proxy['/api'].target, 'http://127.0.0.1:43181');
     assert.equal(await readFile(file, 'utf8'), bytes);
@@ -37,6 +42,12 @@ test('normal test mode ignores synthetic developer files and proxy overrides wit
     process.chdir(previous);
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test('gate mode retains its separate fixed proxy and ignores developer files', async () => {
+  const config = await load('../app/vite.config.ts', 'm1-check');
+  assert.equal(config.envDir, false);
+  assert.equal(config.server.proxy['/api'].target, 'http://127.0.0.1:43180');
 });
 
 test('an occupied fixture backend is rejected and its original listener survives', async () => {

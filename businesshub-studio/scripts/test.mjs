@@ -1,15 +1,24 @@
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { homedir, tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkEnvironment } from './check.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 
 export function testEnvironment(source, home) {
+  // Resolve before replacing HOME; pass a browser path, not the user's cache environment.
+  const browserPath = source.PLAYWRIGHT_BROWSERS_PATH
+    ?? source.npm_config_playwright_browsers_path ?? source.npm_package_config_playwright_browsers_path;
+  const originalHome = (process.platform === 'win32' ? source.USERPROFILE : source.HOME) || homedir();
+  const cache = process.platform === 'linux' ? source.XDG_CACHE_HOME || join(originalHome, '.cache')
+    : process.platform === 'darwin' ? join(originalHome, 'Library', 'Caches')
+      : source.LOCALAPPDATA || join(originalHome, 'AppData', 'Local');
   return {
     ...checkEnvironment(source), HOME: home, USERPROFILE: home,
+    PLAYWRIGHT_BROWSERS_PATH: browserPath === '0' ? '0'
+      : resolve(source.INIT_CWD || process.cwd(), browserPath || join(cache, 'ms-playwright')),
     NODE_ENV: 'test', DATABASE_URL: '',
     VITE_API_PROXY_TARGET: 'http://127.0.0.1:43181',
   };

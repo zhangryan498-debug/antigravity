@@ -1,0 +1,194 @@
+{
+  "schemaVersion": 1,
+  "products": [
+    {
+      "id": "p-review",
+      "name": "Synthetic Review Mug",
+      "sku": "SYN-REV-001",
+      "category": "Tableware",
+      "priceCents": 2400,
+      "compareAtCents": 3000,
+      "stock": 12,
+      "description": "A synthetic ceramic mug used only by contract fixtures.",
+      "seoTitle": "Synthetic Review Mug | Fixture",
+      "externalUrl": "https://example.test/p-review",
+      "media": [
+        {
+          "id": "m-1",
+          "alt": "Synthetic mug on a plain background",
+          "order": 0,
+          "mime": "image/webp",
+          "bytes": 20480,
+          "width": 800,
+          "height": 600
+        }
+      ],
+      "status": "review",
+      "updatedAt": "2026-01-01T00:00:00.000Z",
+      "palette": "stone"
+    },
+    {
+      "id": "p-ready",
+      "name": "Synthetic Ready Lamp",
+      "sku": "SYN-RDY-002",
+      "category": "Lighting",
+      "priceCents": 9900,
+      "stock": 5,
+      "description": "A synthetic desk lamp used only by contract fixtures.",
+      "seoTitle": "Synthetic Ready Lamp | Fixture",
+      "status": "ready",
+      "updatedAt": "2026-01-01T00:00:00.000Z",
+      "palette": "sand"
+    },
+    {
+      "id": "p-draft",
+      "name": "Synthetic Draft Tote",
+      "sku": "SYN-DFT-003",
+      "category": "Carry",
+      "priceCents": 5600,
+      "stock": 0,
+      "description": "",
+      "seoTitle": "",
+      "status": "draft",
+      "updatedAt": "2026-01-01T00:00:00.000Z",
+      "palette": "sage"
+    },
+    {
+      "id": "p-arch",
+      "name": "Synthetic Archived Candle",
+      "sku": "SYN-ARC-004",
+      "category": "Home Fragrance",
+      "priceCents": 1800,
+      "stock": 2,
+      "description": "A synthetic archived candle used only by contract fixtures.",
+      "seoTitle": "Synthetic Archived Candle | Fixture",
+      "status": "archived",
+      "updatedAt": "2026-01-01T00:00:00.000Z",
+      "palette": "clay"
+    }
+  ],
+  "site": {
+    "brand": "Synthetic Atelier",
+    "template": "atelier",
+    "kicker": "FIXTURE / SMALL BATCH",
+    "headline": "Synthetic objects for contract tests.",
+    "description": "A synthetic storefront draft used only by shared contract fixtures.",
+    "cta": "Browse fixtures",
+    "generated": false,
+    "productIds": ["p-review", "p-ready"],
+    "radiusStyle": "soft",
+    "density": "balanced",
+    "trustBadges": ["Small batch", "Synthetic"],
+    "brandStory": "A short synthetic brand story for compatibility coverage.",
+    "faqItems": [
+      { "q": "Is this real?", "a": "No. This is a synthetic fixture." }
+    ],
+    "shippingPolicy": "Synthetic shipping policy text.",
+    "externalStoreUrl": "https://example.test/store"
+  },
+  "workflows": [
+    {
+      "id": "stock",
+      "name": "Synthetic stock check",
+      "description": "Fixture workflow for low stock.",
+      "enabled": true,
+      "config": { "lowStockThreshold": 5, "autoRunOnChange": true, "intervalMinutes": 30 }
+    },
+    {
+      "id": "content",
+      "name": "Synthetic content check",
+      "description": "Fixture workflow for missing content.",
+      "enabled": true,
+      "config": { "autoRunOnChange": false }
+    },
+    {
+      "id": "readiness",
+      "name": "Synthetic readiness check",
+      "description": "Fixture workflow for publish readiness.",
+      "enabled": false
+    }
+  ],
+  "tasks": [
+    {
+      "id": "t-1",
+      "title": "Synthetic restock task",
+      "source": "fixture",
+      "state": "todo",
+      "priority": "high",
+      "dedupeKey": "stock:p-draft",
+      "assignee": "Fixture Operator",
+      "dueAt": "2026-01-02T00:00:00.000Z",
+      "description": "Synthetic task description.",
+      "linkedProductId": "p-draft",
+      "linkedView": "products",
+      "autoResolvedAt": "2026-01-01T00:00:00.000Z"
+    }
+  ],
+  "runs": [
+    {
+      "id": "run-1",
+      "workflowId": "stock",
+      "title": "Synthetic stock run",
+      "createdAt": "2026-01-01T00:00:00.000Z",
+      "createdTasks": 1,
+      "finishedAt": "2026-01-01T00:01:00.000Z",
+      "status": "success",
+      "scannedCount": 4,
+      "dedupedCount": 1,
+      "failedCount": 0,
+      "taskIds": ["t-1"],
+      "triggerSource": "manual"
+    }
+  ],
+  "releases": [
+    {
+      "id": "release-1",
+      "version": 1,
+      "createdAt": "2026-01-01T00:00:00.000Z",
+      "site": {
+        "brand": "Synthetic Atelier",
+        "template": "atelier",
+        "kicker": "FIXTURE / RELEASE 1",
+        "headline": "Synthetic released headline.",
+        "description": "Synthetic released description.",
+        "cta": "Browse fixtures",
+        "generated": true,
+        "productIds": ["p-ready"]
+      },
+      "products": [
+        {
+          "id": "p-ready",
+          "name": "Synthetic Ready Lamp",
+          "sku": "SYN-RDY-002",
+          "category": "Lighting",
+          "priceCents": 9900,
+          "stock": 5,
+          "description": "A synthetic desk lamp used only by contract fixtures.",
+          "seoTitle": "Synthetic Ready Lamp | Fixture",
+          "status": "ready",
+          "updatedAt": "2026-01-01T00:00:00.000Z",
+          "palette": "sand"
+        }
+      ]
+    }
+  ],
+  "restoreBackup": {
+    "savedAt": "2026-01-01T00:00:00.000Z",
+    "targetVersion": 1,
+    "site": {
+      "brand": "Synthetic Atelier",
+      "template": "atelier",
+      "kicker": "FIXTURE / BACKUP",
+      "headline": "Synthetic backup headline.",
+      "description": "Synthetic backup description.",
+      "cta": "Browse fixtures",
+      "generated": true,
+      "productIds": ["p-ready"]
+    }
+  },
+  "onboarding": {
+    "seenAt": "2026-01-01T00:00:00.000Z",
+    "dismissedAt": "2026-01-01T00:00:00.000Z",
+    "completedAt": "2026-01-01T00:00:00.000Z"
+  }
+}

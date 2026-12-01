@@ -377,15 +377,19 @@ export function CloudWorkbench({
     setBusy("logout");
     // Responses still in flight belong to the session being closed.
     cloudRequestGuard.noteSession(null);
+    // Taken after noteSession(null): a session set while logout is in flight
+    // (e.g. another logout plus a new login) makes this ticket stale.
+    const ticket = beginRequest();
     try {
       await logoutSession(session.token);
     } catch {
       // ignore
-    } finally {
-      onSessionChange(null);
-      setBusy("");
-      onToast("已断开服务端会话，当前浏览器本地数据保持完整");
     }
+    // A newer session exists: this late logout must not touch it.
+    if (!cloudRequestGuard.isCurrent(ticket.guard)) return;
+    onSessionChange(null);
+    if (isLive(ticket)) setBusy("");
+    onToast("已断开服务端会话，当前浏览器本地数据保持完整");
   };
 
   const handleMigratePush = async () => {

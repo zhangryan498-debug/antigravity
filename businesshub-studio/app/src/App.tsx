@@ -1755,11 +1755,14 @@ function App() {
                       setActivePopover(null);
                       // U-13: responses still in flight belong to the old session.
                       cloudRequestGuard.noteSession(null);
+                      const ticket = cloudRequestGuard.begin();
                       try {
                         await logoutSession(cloudSession.token);
                       } catch {
                         // ignore
                       }
+                      // A newer session exists: this late logout must not touch it.
+                      if (!cloudRequestGuard.isCurrent(ticket)) return;
                       handleCloudSessionChange(null);
                       showToast("已安全退出云端租户会话");
                     }}

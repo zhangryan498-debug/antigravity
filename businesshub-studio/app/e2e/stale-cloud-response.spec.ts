@@ -129,6 +129,95 @@ function gateWorkspace(
 /** Give the app time to (wrongly) react to the released response. */
 const settle = (page: Page) => page.waitForTimeout(600);
 
+/**
+ * Hold the response of the first POST /auth/logout until release(). The
+ * server has already revoked the token; only the answer to the app is late.
+ */
+function gateFirstLogout(page: Page) {
+  let release!: () => void;
+  let hit!: () => void;
+  let done!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  const hitP = new Promise<void>((r) => (hit = r));
+  const doneP = new Promise<void>((r) => (done = r));
+  let used = false;
+  const ready = page.route("**/api/v1/auth/logout", async (route) => {
+    if (used) return route.fallback();
+    used = true;
+    const resp = await route.fetch();
+    hit();
+    await gate;
+    await route.fulfill({ response: resp });
+    done();
+  });
+  return { ready, hit: hitP, release: () => release(), done: doneP };
+}
+
+const cloudPageLogout = (page: Page) =>
+  page.getByRole("button", { name: "断开云端会话" }).click();
+
+async function topBarLogout(page: Page) {
+  await page.getByRole("button", { name: "打开账户菜单" }).click();
+  await page
+    .getByTestId("account-popover")
+    .getByRole("button", { name: "退出云端会话（保留本地数据）" })
+    .click();
+}
+
+/** On the cloud page, logged out: log in again with the same account. */
+async function loginAgain(page: Page, oldToken: string, email: string) {
+  await nav(page, "云端与 AI");
+  await expect(page.getByRole("tab", { name: "登录已有租户" })).toBeVisible();
+  expect(await savedSession(page)).toBeNull();
+  await page.getByRole("tab", { name: "登录已有租户" }).click();
+  await page.getByLabel("邮箱账号").fill(email);
+  await page.getByLabel("登录密码（至少 8 位）").fill("FixturePass!2026");
+  await page.getByRole("button", { name: "登录服务端" }).click();
+  await expect(page.getByTestId("cloud-revision-badge")).toBeVisible();
+  const s = await savedSession(page);
+  expect(s?.token).toBeTruthy();
+  expect(s!.token).not.toBe(oldToken);
+  return s!;
+}
+
+/**
+ * Logout #1 (via `first`) is held; logout #2 (via `second`) completes; the
+ * user logs in again; then logout #1's response arrives. The new session,
+ * its tenant and the local workspace must be unchanged.
+ */
+async function lateLogoutKeepsNewSession(
+  page: Page,
+  first: (page: Page) => Promise<void>,
+  second: (page: Page) => Promise<void>,
+) {
+  const pageErrors: string[] = [];
+  page.on("pageerror", (e) => pageErrors.push(e.message));
+  const { session: s1, email } = await registerTenant(page);
+  const gate = gateFirstLogout(page);
+  await gate.ready;
+
+  await first(page);
+  await gate.hit;
+  await nav(page, "云端与 AI");
+  await second(page);
+  const s2 = await loginAgain(page, s1.token, email);
+  const localBefore = await page.evaluate((k) => localStorage.getItem(k), KEY);
+
+  gate.release();
+  await gate.done;
+  await settle(page);
+
+  const after = await savedSession(page);
+  expect(after?.token).toBe(s2.token);
+  expect(after?.tenant.id).toBe(s2.tenant.id);
+  await expect(page.getByTestId("cloud-revision-badge")).toBeVisible();
+  await expect(page.getByRole("tab", { name: "登录已有租户" })).toHaveCount(0);
+  expect(await page.evaluate((k) => localStorage.getItem(k), KEY)).toBe(
+    localBefore,
+  );
+  expect(pageErrors).toEqual([]);
+}
+
 test.describe("U-13 stale cloud responses never touch state", () => {
   test("(a) delayed refresh that resolves after logout keeps the session logged out", async ({
     page,
@@ -227,5 +316,23 @@ test.describe("U-13 stale cloud responses never touch state", () => {
     expect((await savedSession(page))?.token).toBe(s2.token);
     await expect(page.getByTestId("cloud-revision-badge")).toBeVisible();
     await expect(page.locator("body")).not.toContainText("服务端会话已过期");
+  });
+
+  test("(d) a delayed first logout does not clear the session made after a second logout", async ({
+    page,
+  }) => {
+    await lateLogoutKeepsNewSession(page, cloudPageLogout, cloudPageLogout);
+  });
+
+  test("(e1) delayed cloud-page logout vs top-bar logout and re-login", async ({
+    page,
+  }) => {
+    await lateLogoutKeepsNewSession(page, cloudPageLogout, topBarLogout);
+  });
+
+  test("(e2) delayed top-bar logout vs cloud-page logout and re-login", async ({
+    page,
+  }) => {
+    await lateLogoutKeepsNewSession(page, topBarLogout, cloudPageLogout);
   });
 });

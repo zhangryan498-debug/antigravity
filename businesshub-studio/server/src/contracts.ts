@@ -163,6 +163,14 @@ export const stateSchema = z.object({
 });
 export type StudioState = z.infer<typeof stateSchema>;
 
+export const workspaceResponseSchema = z.object({
+  tenantId: z.string().min(1),
+  revision: z.number().int().positive(),
+  updatedAt: z.string(),
+  state: stateSchema,
+});
+export type WorkspaceResponse = z.infer<typeof workspaceResponseSchema>;
+
 export const backupEnvelopeSchema = z.object({
   format: z.literal("businesshub-backup-v1"),
   exportedAt: z.string(),
@@ -181,6 +189,10 @@ export const roleSchema = z.enum([
   "viewer",
 ]);
 export type Role = z.infer<typeof roleSchema>;
+
+// Membership creation requires a password; adding an existing user does not reset it.
+export const memberPasswordSchema = z.string().min(8).refine(value => value.trim().length > 0,
+  "密码不得全部为空白字符");
 
 export type Permission =
   | "workspace:read"

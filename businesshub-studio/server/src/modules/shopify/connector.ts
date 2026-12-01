@@ -1,9 +1,5 @@
 import {
-  createCipheriv,
-  createDecipheriv,
-  createHash,
   createHmac,
-  randomBytes,
   timingSafeEqual,
 } from "node:crypto";
 import {
@@ -15,45 +11,7 @@ import type {
   StudioState,
 } from "../../contracts.js";
 
-function deriveEncryptionKey(rawSecret?: string): Buffer {
-  const seed =
-    rawSecret?.trim() ||
-    process.env.SHOPIFY_TOKEN_SECRET?.trim() ||
-    "businesshub-dev-local-secret-do-not-use-in-prod";
-  return createHash("sha256").update(seed).digest();
-}
-
-export function encryptCredential(plaintext: string, rawSecret?: string): string {
-  const key = deriveEncryptionKey(rawSecret);
-  const iv = randomBytes(12);
-  const cipher = createCipheriv("aes-256-gcm", key, iv);
-  const encrypted = Buffer.concat([
-    cipher.update(plaintext, "utf8"),
-    cipher.final(),
-  ]);
-  const authTag = cipher.getAuthTag();
-  return `v1:${iv.toString("hex")}:${authTag.toString("hex")}:${encrypted.toString("hex")}`;
-}
-
-export function decryptCredential(ciphertext: string, rawSecret?: string): string {
-  const parts = ciphertext.split(":");
-  if (parts.length !== 4 || parts[0] !== "v1") {
-    throw new Error("凭据密文格式非法");
-  }
-  const [, ivHex, tagHex, dataHex] = parts;
-  const key = deriveEncryptionKey(rawSecret);
-  const decipher = createDecipheriv(
-    "aes-256-gcm",
-    key,
-    Buffer.from(ivHex, "hex"),
-  );
-  decipher.setAuthTag(Buffer.from(tagHex, "hex"));
-  const decrypted = Buffer.concat([
-    decipher.update(Buffer.from(dataHex, "hex")),
-    decipher.final(),
-  ]);
-  return decrypted.toString("utf8");
-}
+export { encryptCredential, decryptCredential } from "./credentials.js";
 
 export function maskToken(raw?: string): string {
   if (!raw) return "（沙箱模拟凭据）";

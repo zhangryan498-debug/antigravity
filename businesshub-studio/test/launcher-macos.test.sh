@@ -593,6 +593,48 @@ check $? "R17-1: still-live target after stop fails reap and is not retired (fak
 )
 check $? "R17-1: retire failure propagates out of reap (fake)"
 
+# Added finding (Role 1) fake: permanently-live owned child + REFUSED termination
+# => reap returns nonzero, exactly ONE stop call, registration RETAINED.
+(
+  IS_WIN=yes
+  TREG="$(mktemp)"; printf '424242 native old\n' > "$TREG"; REG="$TREG"
+  TC=0
+  alive() { return 0; }
+  controlled_live() { return 0; }
+  taskkill() { TC=$((TC + 1)); return 1; }
+  kill() { TC=$((TC + 1)); return 1; }
+  kind_of() { echo native; }
+  sleep() { :; }
+  if reap 424242; then rc=1; else rc=0; fi
+  if [ "$TC" -eq 1 ] && grep -q '^424242 ' "$TREG" 2>/dev/null && [ "$rc" -eq 0 ]; then rm -f "$TREG" 2>/dev/null; exit 0; fi
+  rm -f "$TREG" 2>/dev/null; exit 1
+)
+check $? "added: permanently-live owned child with refused stop fails reap, one stop call, record retained (fake)"
+
+# Added finding chain: the REAL reap failing on a permanently-live owned child
+# must make cleanup_test nonzero AND the whole-suite exit nonzero even when all
+# scenarios previously passed (FAIL=0); original scenario failures preserved.
+(
+  IS_WIN=yes
+  TREG="$(mktemp)"; printf '424242 native old\n' > "$TREG"; REG="$TREG"
+  WORK="$(mktemp -d)"; WORK_REAL="$(cd "$WORK" && pwd -P)"
+  alive() { return 0; }
+  controlled_live() { return 0; }
+  taskkill() { return 1; }
+  kind_of() { echo native; }
+  port_free() { return 0; }
+  RMC=0
+  remove_root() { RMC=$((RMC + 1)); return 0; }
+  sleep() { :; }
+  cleanup_test
+  c1=$CLEANUP_RC
+  suite_prior_success="$(combine_rc 0 "$c1")"
+  suite_prior_failure="$(combine_rc 2 "$c1")"
+  rm -f "$TREG" 2>/dev/null; rm -rf "$WORK" 2>/dev/null
+  [ "$c1" -eq 1 ] && [ "$RMC" -eq 0 ] && [ "$suite_prior_success" -eq 1 ] && [ "$suite_prior_failure" -eq 1 ]
+)
+check $? "added: real reap failure propagates to cleanup and suite exit incl. prior-success case (fake chain)"
+
 # R17-3 fakes: exit semantics + forced kill + missing signal must fail success.
 RT="$WORK/t-stuck"
 mkdir -p "$RT"

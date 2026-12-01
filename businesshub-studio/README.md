@@ -31,6 +31,25 @@
 
 ## 手动命令行启动与全量测试
 
+### M1 统一检查（SQLite 门禁）
+
+在 `businesshub-studio/` 目录运行：
+
+```bash
+npm --prefix app ci
+npm --prefix server ci
+npm --prefix app exec -- playwright install chromium
+npm --prefix app run check
+```
+
+`check` 按顺序运行 ESLint、工具链自检、前后端类型检查、前后端构建、全部领域/服务端测试和 Playwright 回归；任一步失败即返回非零退出码。ESLint 检查语法及常见逻辑错误，TypeScript 负责名称与声明校验；此阶段不强制重排现有代码格式。
+
+检查使用专属本机端口 `43178` / `43180`、独立内存 SQLite，拒绝复用已运行服务。检查子进程不继承数据库地址、外部服务凭据或 `NODE_OPTIONS`，Vite 的 `m1-check` 模式不读取开发者本地环境配置。占用检查端口时会失败，请释放对应测试实例后重跑。检查只生成可再生的构建和测试产物，不改写业务数据或源码。
+
+PostgreSQL 为实验性适配器，本命令的通过不代表 PostgreSQL 通过。GitHub `antigravity` 的 PR 检查配置位于仓库根目录 `.github/workflows/businesshub-check.yml`；M1 仅准备本地配置，不推送、不发布。
+
+工具链迁移：两端继续按锁文件执行 `npm ci`，原有依赖版本不变，应用新增固定版本的 ESLint 开发依赖。回滚时回退工具链提交并重新执行 `npm ci`；无需数据迁移。
+
 ```bash
 # 1. 后端编译、启动与集成安全门禁测试（7 大全链路集成测试）
 cd server

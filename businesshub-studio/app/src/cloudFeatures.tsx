@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   actOnSuggestion,
   batchGenerateSuggestions,
@@ -42,7 +42,10 @@ import {
   type SuggestionRecord,
   type SuggestionTarget,
 } from "./domain/cloudClient";
-import { buildMemberUpsertInput } from "./domain/memberForm";
+import {
+  buildMemberUpsertInput,
+  memberPasswordErrorFromApi,
+} from "./domain/memberForm";
 import { dateLabel, money, type StudioState } from "./domain/model";
 import { downloadShopifyCsvFile, exportShopifyCsv } from "./domain/shopifyCsv";
 
@@ -188,6 +191,7 @@ export function CloudWorkbench({
   // U-02: never pre-fill a credential; empty means "do not send a password".
   const [memberPassword, setMemberPassword] = useState("");
   const [memberPasswordError, setMemberPasswordError] = useState("");
+  const memberPasswordRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (
@@ -819,7 +823,13 @@ export function CloudWorkbench({
         `已将成员 ${res.member.email} 设为 ${ROLE_LABELS[res.member.role]}`,
       );
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : "成员权限设置失败");
+      const passwordError = memberPasswordErrorFromApi(err);
+      if (passwordError) {
+        setMemberPasswordError(passwordError);
+        memberPasswordRef.current?.focus();
+      } else {
+        setErrorBanner(err instanceof Error ? err.message : "成员权限设置失败");
+      }
     } finally {
       setBusy("");
     }
@@ -1948,6 +1958,7 @@ export function CloudWorkbench({
                   <label>
                     <span>初始密码（新成员适用）</span>
                     <input
+                      ref={memberPasswordRef}
                       type="password"
                       autoComplete="new-password"
                       value={memberPassword}

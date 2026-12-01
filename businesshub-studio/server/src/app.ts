@@ -37,6 +37,7 @@ import {
   ADAPTER_REGISTRY,
   DEFAULT_CLIENT_USER_AGENT,
   LlmSuggestionError,
+  AiRequestBudget,
   PROMPT_VERSION,
   runValidatedSuggestionGeneration,
   type ProviderEnvConfig,
@@ -412,6 +413,7 @@ export async function executeServerAutomationRun(opts: {
 }
 
 export function createBusinessHubServer(options: ServerOptions) {
+  const aiRequestBudget = new AiRequestBudget();
   const { repo } = options;
   const appEnv: AppEnv =
     options.appEnv ??
@@ -1411,6 +1413,8 @@ export function createBusinessHubServer(options: ServerOptions) {
                 tone: input.tone,
                 language: input.language,
                 fetchImpl: options.fetchImpl,
+                tenantId,
+                requestBudget: aiRequestBudget,
               },
             );
             await repo.recordAiAttempt({
@@ -1542,6 +1546,8 @@ export function createBusinessHubServer(options: ServerOptions) {
                     tone: input.tone,
                     language: input.language,
                     fetchImpl: options.fetchImpl,
+                    tenantId,
+                    requestBudget: aiRequestBudget,
                   },
                 );
                 await repo.recordAiAttempt({

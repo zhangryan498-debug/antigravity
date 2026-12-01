@@ -2636,7 +2636,8 @@ export function Builder({
 }: {
   state: StudioState;
   mediaVersion?: number;
-  onSave: (s: SiteDraft) => void;
+  /** Returns true only when the draft was generated and written locally (U-11). */
+  onSave: (s: SiteDraft) => boolean;
   onRelease: () => void;
   onRestoreRelease?: (
     releaseId: string,
@@ -2672,6 +2673,7 @@ export function Builder({
   const [exportBusy, setExportBusy] = useState(false);
   const [exportSuccess, setExportSuccess] = useState<string | null>(null);
   const [unsavedPrompt, setUnsavedPrompt] = useState(false);
+  const [unsavedSaveError, setUnsavedSaveError] = useState<string | null>(null);
   const exportTriggerRef = useRef<HTMLButtonElement>(null);
   const exportModalRef = useRef<HTMLDivElement>(null);
   const lastSiteJsonRef = useRef(JSON.stringify(state.site));
@@ -2825,7 +2827,14 @@ export function Builder({
   };
   const saveAndExport = () => {
     const savedSite = { ...pendingSite, generated: true };
-    onSave(savedSite);
+    // U-11：保存失败时保留提示框并显示错误，不继续导出。
+    if (!onSave(savedSite)) {
+      setUnsavedSaveError(
+        "保存失败：草稿未写入本地，已停止导出。请导出备份或清理浏览器空间后重试。",
+      );
+      return;
+    }
+    setUnsavedSaveError(null);
     setDraft(savedSite);
     setUnsavedPrompt(false);
     void openExportSummary({ ...state, site: savedSite });
@@ -2851,6 +2860,7 @@ export function Builder({
   const closeExport = () => {
     setExportOpen(false);
     setUnsavedPrompt(false);
+    setUnsavedSaveError(null);
     exportTriggerRef.current?.focus();
   };
   useEffect(() => {
@@ -2895,7 +2905,8 @@ export function Builder({
   const submit = () => {
     if (!selection.length) return;
     const savedSite = { ...draft, generated: true, productIds: selection };
-    onSave(savedSite);
+    // U-11：保存失败（错误已由 App 提示）时不更新草稿，保持未保存状态。
+    if (!onSave(savedSite)) return;
     setDraft(savedSite);
   };
   return (
@@ -3710,7 +3721,8 @@ export function Builder({
               ...pendingSite,
               generated: true,
             };
-            onSave(savedSite);
+            // U-11：保存失败（错误已由 App 提示）时不继续恢复流程。
+            if (!onSave(savedSite)) return;
             setDraft(savedSite);
             initiateRestore(target, { ...state, site: savedSite });
           }}
@@ -3797,6 +3809,15 @@ export function Builder({
           >
             <h2>先保存草稿</h2>
             <p>当前草稿有未保存改动。静态导出以已保存草稿为准，请先保存后再导出。</p>
+            {unsavedSaveError && (
+              <p
+                className="import-error"
+                role="alert"
+                data-testid="export-unsaved-error"
+              >
+                {unsavedSaveError}
+              </p>
+            )}
             <div className="modal-actions">
               <button
                 className="button button-secondary"

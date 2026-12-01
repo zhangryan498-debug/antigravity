@@ -852,6 +852,10 @@ textarea {
 .demo-banner > p { flex: 1; }
 .demo-banner > button { flex: 0 0 auto; padding: 5px 7px; border-radius: 5px; white-space: nowrap; }
 .demo-banner > button:hover { background: #e5e8ff; }
+/* U-12 / D5: local-image label + supporting sentence beside the usage pill */
+.demo-banner > .media-local-note { display: flex; flex: 0 1 300px; flex-direction: column; align-items: flex-start; gap: 3px; min-width: 0; }
+.media-local-note .media-usage-pill { max-width: 100%; white-space: normal; }
+.media-local-sentence { color: #5e659d; font-size: 10px; line-height: 1.45; white-space: normal; overflow-wrap: anywhere; }
 .button { min-height: 38px; font-size: 13px; }
 .metric-card { min-height: 174px; }
 .metric-label { font-size: 13px; }
@@ -1052,6 +1056,7 @@ textarea {
   .demo-banner { flex-wrap: wrap; padding: 11px; gap: 7px; }
   .demo-banner > p { flex-basis: calc(100% - 25px); }
   .demo-banner > button { margin-left: 21px; }
+  .demo-banner > .media-local-note { flex-basis: 100%; margin-left: 21px; }
   .product-toolbar > input { width: 100%; margin-bottom: 12px; }
   .builder-inspector .inspector-content { grid-template-columns: 1fr; }
   .site-canvas-wrap { justify-content: flex-start; }
@@ -2305,3 +2310,11 @@ textarea {
     white-space: normal;
   }
 }
+
+/* U-11: error toast (save failures) */
+.toast.toast-error { border-color: #e3b7b1; }
+.toast.toast-error .toast-icon { color: #8c3a32; background: #fdf1f0; }
+/* U-02: inline field hint / error inside cloud forms */
+.field-hint { margin: 0; font-size: 12px; font-weight: 400; color: var(--ink-600, #57534a); }
+.field-error { margin: 0; font-size: 12px; font-weight: 500; color: #8c3a32; }
+.cloud-form-grid input[aria-invalid="true"] { border-color: #b0453b; outline-color: #b0453b; }

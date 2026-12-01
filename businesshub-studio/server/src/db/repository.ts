@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import pg from "pg";
 import {
   createDefaultStudioSeed,
+  memberPasswordSchema,
   stateSchema,
   type ProductStatus,
   type Role,
@@ -83,6 +84,15 @@ export class VersionConflictError extends Error {
     super(`版本冲突：服务端当前版本为 v${currentRevision}，请先拉取最新数据后再提交`);
     this.currentRevision = currentRevision;
   }
+}
+
+export class MemberPasswordRequiredError extends Error {
+  constructor() { super("新成员必须设置至少 8 位的初始密码"); }
+}
+
+function newMemberPassword(password?: string): string {
+  if (password === undefined) throw new MemberPasswordRequiredError();
+  return memberPasswordSchema.parse(password);
 }
 
 export function hashPassword(password: string): string {
@@ -168,7 +178,7 @@ export interface Repository {
   getIdempotencyRecord(
     tenantId: string,
     idemKey: string,
-  ): Promise<{ statusCode: number; response: unknown } | null>;
+  ): Promise<{ method: string; path: string; statusCode: number; response: unknown } | null>;
   saveIdempotencyRecord(input: {
     tenantId: string;
     idemKey: string;
@@ -707,7 +717,7 @@ export class SqliteRepository implements Repository {
         .prepare(
           "INSERT INTO users (id, email, display_name, password_hash, created_at) VALUES (?, ?, ?, ?, ?)",
         )
-        .run(userId, email, displayName, hashPassword(input.password || "ChangeMe123!"), now);
+        .run(userId, email, displayName, hashPassword(newMemberPassword(input.password)), now);
     } else {
       userId = String(userRow.id);
       displayName = String(userRow.display_name);
@@ -820,11 +830,13 @@ export class SqliteRepository implements Repository {
   async getIdempotencyRecord(tenantId: string, idemKey: string) {
     const row = this.db
       .prepare(
-        "SELECT status_code, response_json FROM idempotency_keys WHERE tenant_id = ? AND idem_key = ?",
+        "SELECT method, path, status_code, response_json FROM idempotency_keys WHERE tenant_id = ? AND idem_key = ?",
       )
       .get(tenantId, idemKey) as Record<string, unknown> | undefined;
     if (!row) return null;
     return {
+      method: String(row.method),
+      path: String(row.path),
       statusCode: Number(row.status_code),
       response: JSON.parse(String(row.response_json)),
     };
@@ -1629,7 +1641,7 @@ export class PostgresRepository implements Repository {
       displayName = input.displayName?.trim() || email.split("@")[0];
       await this.pool.query(
         "INSERT INTO users (id, email, display_name, password_hash, created_at) VALUES ($1, $2, $3, $4, $5)",
-        [userId, email, displayName, hashPassword(input.password || "ChangeMe123!"), now],
+        [userId, email, displayName, hashPassword(newMemberPassword(input.password)), now],
       );
     } else {
       userId = String(uRes.rows[0].id);
@@ -1740,11 +1752,11 @@ export class PostgresRepository implements Repository {
 
   async getIdempotencyRecord(tenantId: string, idemKey: string) {
     const res = await this.pool.query(
-      "SELECT status_code, response_json FROM idempotency_keys WHERE tenant_id = $1 AND idem_key = $2",
+      "SELECT method, path, status_code, response_json FROM idempotency_keys WHERE tenant_id = $1 AND idem_key = $2",
       [tenantId, idemKey],
     );
     return res.rows[0]
-      ? { statusCode: Number(res.rows[0].status_code), response: res.rows[0].response_json }
+      ? { method: String(res.rows[0].method), path: String(res.rows[0].path), statusCode: Number(res.rows[0].status_code), response: res.rows[0].response_json }
       : null;
   }
 

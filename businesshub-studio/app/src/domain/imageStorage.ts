@@ -8,8 +8,44 @@ export const IMAGE_DB_NAME = "businesshub-media:v1";
 export const IMAGE_DB_VERSION = 1;
 export const IMAGE_STORE_NAME = "blobs";
 
-/** §5.6：孤儿 blob 保留 24 小时后再清理，防误删刚上传未保存的图片。 */
-export const ORPHAN_GRACE_MS = 24 * 60 * 60 * 1000;
+/** §5.6 / D2d：孤儿 blob 保留 90 天后再清理，防误删未保存或待恢复的图片。 */
+export const ORPHAN_GRACE_MS = 90 * 24 * 60 * 60 * 1000;
+
+/** U-12 / D5: label shown next to local image usage (Art Director, final). */
+export const IMAGES_STAY_LOCAL_LABEL = "Images stay on this device";
+
+/** U-12 / D5: supporting sentence shown with the label (Art Director, final). */
+export const IMAGES_STAY_LOCAL_SENTENCE =
+  "Images are not uploaded to the cloud workspace, synced to other devices, or in JSON backups. Keep originals to re-upload on another device.";
+
+export type StartupBootKind = "ok" | "empty" | "corrupt" | "legacy";
+
+/**
+ * U-12: orphan cleanup must never run while local data is corrupt/legacy or a
+ * recovery is pending — the referenced-ID set would come from a fallback
+ * state, so recoverable images would look like orphans.
+ */
+export function shouldRunStartupOrphanCleanup(opts: {
+  bootKind: StartupBootKind;
+  recoveryPending: boolean;
+}): boolean {
+  if (opts.recoveryPending) return false;
+  return opts.bootKind === "ok" || opts.bootKind === "empty";
+}
+
+/** Runs the one-off start-up orphan cleanup only when it is safe to do so. */
+export async function runStartupOrphanCleanup(
+  storage: Pick<ImageStorageAdapter, "cleanupOrphans">,
+  opts: {
+    bootKind: StartupBootKind;
+    recoveryPending: boolean;
+    referencedIds: ReadonlySet<string>;
+    now?: number;
+  },
+): Promise<string[]> {
+  if (!shouldRunStartupOrphanCleanup(opts)) return [];
+  return storage.cleanupOrphans(opts.referencedIds, opts.now);
+}
 
 export interface StoredImageRecord {
   id: string;

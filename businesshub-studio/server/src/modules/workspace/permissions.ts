@@ -49,8 +49,7 @@ export function authorizeWorkspaceChange(role: Role, current: StudioState, next:
   const siteChanged = !isDeepStrictEqual(current.site, next.site);
   if (siteChanged) required.add("site:write");
   if (addedCount > 0) required.add("release:publish");
-  if (!isDeepStrictEqual(current.restoreBackup, next.restoreBackup) ||
-      (siteChanged && current.releases.some(release => isDeepStrictEqual(release.site, next.site)))) {
+  if (!isDeepStrictEqual(current.restoreBackup, next.restoreBackup)) {
     required.add("release:rollback");
   }
   if (!isDeepStrictEqual(current.workflows, next.workflows) || !isDeepStrictEqual(current.runs, next.runs)) {

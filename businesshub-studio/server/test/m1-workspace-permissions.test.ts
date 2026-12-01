@@ -76,7 +76,7 @@ describe("M1 U-01 semantic workspace authorization", () => {
     { name: "site edit", allowed: siteWriters, mutate: s => { s.site.headline = "Edited headline"; } },
     { name: "newest-first publish", allowed: publishers, mutate: s => { s.releases.unshift({ ...clone(s.releases[0]), id: "release-3", version: 3, site: clone(s.site) }); } },
     { name: "rollback backup marker", allowed: managers, mutate: s => { s.restoreBackup = { savedAt: "2026-01-01", targetVersion: 1, site: clone(s.site) }; } },
-    { name: "rollback without action label or backup", allowed: managers, mutate: s => { s.site = clone(s.releases[1].site); } },
+    { name: "site content matching a historical release", allowed: siteWriters, mutate: s => { s.site = clone(s.releases[1].site); } },
     { name: "workflow edit", allowed: publishers, mutate: s => { s.workflows[0].enabled = false; } },
     { name: "run edit", allowed: publishers, mutate: s => { s.runs.push({ id: "run", workflowId: "stock", title: "Run", createdAt: "2026-01-01", createdTasks: 0 }); } },
     { name: "task edit", allowed: writers, mutate: s => { s.tasks[0].state = "done"; } },
@@ -95,12 +95,48 @@ describe("M1 U-01 semantic workspace authorization", () => {
           expect((await response.json()).state).toEqual(state);
           expect((await repo.getWorkspace(tenantId)).revision).toBe(initial.revision + 1);
         } else {
-          expect((await response.json()).error.code).toBe("PERMISSION_DENIED");
+          const error = (await response.json()).error;
+          expect(error.code).toBe("PERMISSION_DENIED");
+          if (testCase.name === "rollback backup marker" && writers.includes(role)) {
+            expect(error.details.deniedAreas).toContain("release:rollback");
+          }
           expect(await repo.getWorkspace(tenantId)).toEqual(initial);
           expect(counts()).toEqual(beforeCounts);
         }
       });
     }
+  }
+
+  for (const role of ["editor", "operator"] as const) {
+    it(`${role}: can undo own site edit after publishing`, async () => {
+      const published = clone(initial.state);
+      published.releases.unshift({
+        ...clone(published.releases[0]), id: "release-3", version: 3, site: clone(published.site),
+      });
+      const publishResponse = await request("/workspace", "PUT", {
+        expectedRevision: initial.revision, state: published,
+      });
+      expect(publishResponse.status).toBe(200);
+      const publishResult = await publishResponse.json();
+
+      await asRole(role);
+      const edited = clone(published);
+      edited.site.headline = "Edited after publishing";
+      const editResponse = await request("/workspace", "PUT", {
+        expectedRevision: publishResult.revision, state: edited,
+      });
+      expect(editResponse.status).toBe(200);
+      const editResult = await editResponse.json();
+
+      const undoResponse = await request("/workspace", "PUT", {
+        expectedRevision: editResult.revision, state: published,
+      });
+      expect(undoResponse.status).toBe(200);
+      const undoResult = await undoResponse.json();
+      expect(undoResult.state).toEqual(published);
+      expect(undoResult.revision).toBe(initial.revision + 3);
+      expect((await repo.getWorkspace(tenantId)).state).toEqual(published);
+    });
   }
 
   for (const change of ["rewrite", "remove", "reorder", "append-at-end"] as const) {

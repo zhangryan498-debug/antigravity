@@ -2305,3 +2305,7 @@ textarea {
     white-space: normal;
   }
 }
+
+/* U-11: error toast (save failures) */
+.toast.toast-error { border-color: #e3b7b1; }
+.toast.toast-error .toast-icon { color: #8c3a32; background: #fdf1f0; }

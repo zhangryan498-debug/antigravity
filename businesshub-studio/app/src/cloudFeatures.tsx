@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   actOnSuggestion,
   batchGenerateSuggestions,
@@ -43,6 +43,7 @@ import {
   type SuggestionTarget,
 } from "./domain/cloudClient";
 import { dateLabel, money, type StudioState } from "./domain/model";
+import { WorkspaceRejectedError } from "./domain/serverWorkspace";
 import { downloadShopifyCsvFile, exportShopifyCsv } from "./domain/shopifyCsv";
 
 const ROLE_LABELS: Record<Role, string> = {
@@ -208,6 +209,20 @@ export function CloudWorkbench({
     }
   };
 
+  // U-13: tenant of the session currently shown. A server workspace fetched
+  // for another tenant (the session switched while the request was in flight)
+  // must never replace local state.
+  const activeTenantIdRef = useRef<string | undefined>(session?.tenant.id);
+  activeTenantIdRef.current = session?.tenant.id;
+  const assertStillActiveTenant = (requested: CloudSession) => {
+    if (activeTenantIdRef.current !== requested.tenant.id) {
+      throw new WorkspaceRejectedError(
+        "tenant",
+        "请求期间会话已切换租户，未应用该响应",
+      );
+    }
+  };
+
   const refreshTenantResources = async (activeSession: CloudSession) => {
     try {
       const [ws, b, sugs, logs, shp, sched] = await Promise.all([
@@ -218,6 +233,13 @@ export function CloudWorkbench({
         fetchShopifyState(activeSession),
         fetchSchedulerConfigApi(activeSession),
       ]);
+      // Session moved on (logout / other tenant): drop this stale refresh.
+      if (
+        activeTenantIdRef.current !== undefined &&
+        activeTenantIdRef.current !== activeSession.tenant.id
+      ) {
+        return;
+      }
       setServerSnapshotJson(JSON.stringify(ws.state));
       setBudget(b);
       setSuggestions(sugs.suggestions);
@@ -243,6 +265,8 @@ export function CloudWorkbench({
       if (err instanceof CloudApiError && err.statusCode === 401) {
         onSessionChange(null);
         setErrorBanner("服务端会话已过期，请重新连接租户会话。");
+      } else if (err instanceof WorkspaceRejectedError) {
+        setErrorBanner(err.message);
       }
     }
   };
@@ -343,6 +367,7 @@ export function CloudWorkbench({
     setConflictState(null);
     try {
       const res = await migrateLocalBackupToServer(session, localState);
+      assertStillActiveTenant(session);
       const nextSession = { ...session, revision: res.revision };
       onSessionChange(nextSession);
       setServerSnapshotJson(JSON.stringify(res.state));
@@ -366,6 +391,7 @@ export function CloudWorkbench({
     setConflictState(null);
     try {
       const ws = await fetchWorkspace(session);
+      assertStillActiveTenant(session);
       const nextSession = { ...session, revision: ws.revision };
       onSessionChange(nextSession);
       setServerSnapshotJson(JSON.stringify(ws.state));
@@ -397,6 +423,7 @@ export function CloudWorkbench({
         expectedRev,
         "workspace.v1.synced_from_ui",
       );
+      assertStillActiveTenant(session);
       const nextSession = { ...session, revision: res.revision };
       onSessionChange(nextSession);
       setServerSnapshotJson(JSON.stringify(res.state));
@@ -510,6 +537,7 @@ export function CloudWorkbench({
           ...session,
           revision: res.workspace.revision,
         });
+        assertStillActiveTenant(session);
         const actualVal = readTargetValueFromState(
           verifiedWs.state,
           sug.target,
@@ -626,6 +654,7 @@ export function CloudWorkbench({
     setErrorBanner("");
     try {
       const res = await pullShopifyCatalogApi(session);
+      assertStillActiveTenant(session);
       const nextSession = { ...session, revision: res.workspace.revision };
       onSessionChange(nextSession);
       setServerSnapshotJson(JSON.stringify(res.workspace.state));
@@ -702,6 +731,7 @@ export function CloudWorkbench({
         localProductId,
         strategy,
       );
+      assertStillActiveTenant(session);
       const nextSession = { ...session, revision: res.workspace.revision };
       onSessionChange(nextSession);
       setServerSnapshotJson(JSON.stringify(res.workspace.state));
@@ -727,6 +757,7 @@ export function CloudWorkbench({
     setErrorBanner("");
     try {
       const res = await retryShopifyWebhookJobApi(session, jobId);
+      assertStillActiveTenant(session);
       const nextSession = { ...session, revision: res.workspace.revision };
       onSessionChange(nextSession);
       setServerSnapshotJson(JSON.stringify(res.workspace.state));
@@ -775,6 +806,7 @@ export function CloudWorkbench({
     setErrorBanner("");
     try {
       const res = await triggerServerAutomationNowApi(session);
+      assertStillActiveTenant(session);
       const nextSession = { ...session, revision: res.workspace.revision };
       onSessionChange(nextSession);
       setServerSnapshotJson(JSON.stringify(res.workspace.state));

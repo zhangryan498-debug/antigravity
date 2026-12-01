@@ -79,17 +79,10 @@ init_env_file() {
   fi
 }
 
-# 运行时由 Node 自己加载 .env（--env-file），绝不在 shell 中 source 密钥文件，也不打印其内容
-node_env_args() {
-  local root="$1"
-  if [ -f "$root/server/.env" ]; then
-    echo "--env-file=$root/server/.env"
-  fi
-}
-
 # 按锁文件安装依赖（npm ci，与 Windows 启动器一致）；失败码原样向上传递
 install_deps() {
   local root="$1"
+  echo "🟢 npm 版本: $(npm -v)"
   echo "📦 正在按锁文件安装后端服务依赖 (server)..."
   (cd "$root/server" && npm ci --ignore-scripts --no-audit) || return $?
   echo "📦 正在按锁文件安装前端页面依赖 (app)..."
@@ -103,7 +96,7 @@ port_in_use() {
     const net = require('net');
     const s = net.createServer();
     s.once('error', () => process.exit(0));
-    s.once('listening', () => s.close(() => process.exit(1)));
+    s.once('listening', () => process.exit(1));
     s.listen($port, '127.0.0.1');
   " 2>/dev/null
 }
@@ -130,6 +123,13 @@ remember_pid() {
 kill_own_tree() {
   local pid="$1"
   kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+  # 兜底：仅递归收割自己的后代进程（pgrep -P 只列亲生子），绝不枚举无关进程
+  if command -v pgrep >/dev/null 2>&1; then
+    local kid
+    for kid in $(pgrep -P "$pid" 2>/dev/null || true); do
+      kill_own_tree "$kid"
+    done
+  fi
 }
 
 cleanup() {
@@ -157,10 +157,15 @@ wait_url() {
   return 1
 }
 
+# 运行时由 Node 自己加载 .env（--env-file），绝不在 shell 中 source 密钥文件，也不打印其内容。
+# 参数整体加引号：项目路径含空格时 --env-file 仍是一个完整参数（不被词分割）。
 start_server() {
   local root="$1"
-  # shellcheck disable=SC2046
-  (cd "$root/server" && PORT=4180 HOST=127.0.0.1 exec node $(node_env_args "$root") dist/index.js) &
+  if [ -f "$root/server/.env" ]; then
+    (cd "$root/server" && PORT=4180 HOST=127.0.0.1 exec node --env-file="$root/server/.env" dist/index.js) &
+  else
+    (cd "$root/server" && PORT=4180 HOST=127.0.0.1 exec node dist/index.js) &
+  fi
   remember_pid $!
 }
 
@@ -206,12 +211,13 @@ main() {
   echo "========================================================"
   echo "🚀 BusinessHub Studio v0.3.0 全栈工作台启动器"
   echo "📂 项目目录: $ROOT_DIR"
-  echo "🟢 Node 版本: $(node -v) | npm 版本: $(npm -v)"
+  echo "🟢 Node 版本: $(node -v)"
   echo "========================================================"
 
+  # 先确认端口空闲：拒绝启动时绝不初始化配置、绝不重装正在被占用的服务依赖
+  require_ports_free || { pause_on_exit; exit 1; }
   init_env_file "$ROOT_DIR"
   install_deps "$ROOT_DIR" || fail "依赖安装失败（npm ci），请检查网络连接与锁文件后重试。" $?
-  require_ports_free || { pause_on_exit; exit 1; }
 
   trap cleanup INT TERM EXIT
   # 让每个后台服务自成进程组，清理时只杀自己的组

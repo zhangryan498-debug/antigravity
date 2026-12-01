@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   actOnSuggestion,
   batchGenerateSuggestions,
@@ -42,6 +42,10 @@ import {
   type SuggestionRecord,
   type SuggestionTarget,
 } from "./domain/cloudClient";
+import {
+  buildMemberUpsertInput,
+  memberPasswordErrorFromApi,
+} from "./domain/memberForm";
 import { dateLabel, money, type StudioState } from "./domain/model";
 import { downloadShopifyCsvFile, exportShopifyCsv } from "./domain/shopifyCsv";
 
@@ -184,7 +188,10 @@ export function CloudWorkbench({
   // Member management form
   const [memberEmail, setMemberEmail] = useState("");
   const [memberRole, setMemberRole] = useState<Role>("editor");
-  const [memberPassword, setMemberPassword] = useState("MemberPass!2026");
+  // U-02: never pre-fill a credential; empty means "do not send a password".
+  const [memberPassword, setMemberPassword] = useState("");
+  const [memberPasswordError, setMemberPasswordError] = useState("");
+  const memberPasswordRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (
@@ -794,22 +801,35 @@ export function CloudWorkbench({
 
   const handleAddMember = async (e: FormEvent) => {
     e.preventDefault();
-    if (!session || !memberEmail.trim()) return;
+    if (!session) return;
+    const built = buildMemberUpsertInput({
+      email: memberEmail,
+      role: memberRole,
+      password: memberPassword,
+    });
+    if (!built.ok) {
+      if (built.field === "password") setMemberPasswordError(built.error);
+      return;
+    }
+    setMemberPasswordError("");
     setBusy("member");
     setErrorBanner("");
     try {
-      const res = await upsertMember(session, {
-        email: memberEmail.trim(),
-        role: memberRole,
-        password: memberPassword,
-      });
+      const res = await upsertMember(session, built.input);
       setMemberEmail("");
+      setMemberPassword("");
       await refreshTenantResources(session);
       onToast(
         `已将成员 ${res.member.email} 设为 ${ROLE_LABELS[res.member.role]}`,
       );
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : "成员权限设置失败");
+      const passwordError = memberPasswordErrorFromApi(err);
+      if (passwordError) {
+        setMemberPasswordError(passwordError);
+        memberPasswordRef.current?.focus();
+      } else {
+        setErrorBanner(err instanceof Error ? err.message : "成员权限设置失败");
+      }
     } finally {
       setBusy("");
     }
@@ -1938,11 +1958,37 @@ export function CloudWorkbench({
                   <label>
                     <span>初始密码（新成员适用）</span>
                     <input
+                      ref={memberPasswordRef}
                       type="password"
-                      minLength={8}
+                      autoComplete="new-password"
                       value={memberPassword}
-                      onChange={(e) => setMemberPassword(e.target.value)}
+                      aria-invalid={memberPasswordError ? true : undefined}
+                      aria-describedby={
+                        memberPasswordError
+                          ? "member-password-hint member-password-error"
+                          : "member-password-hint"
+                      }
+                      onChange={(e) => {
+                        setMemberPassword(e.target.value);
+                        if (memberPasswordError) setMemberPasswordError("");
+                      }}
                     />
+                    <small
+                      id="member-password-hint"
+                      className="field-hint"
+                      data-testid="member-password-hint"
+                    >
+                      仅在创建新账号时使用；已有成员保留原密码，可留空。
+                    </small>
+                    {memberPasswordError && (
+                      <small
+                        id="member-password-error"
+                        className="field-error"
+                        role="alert"
+                      >
+                        {memberPasswordError}
+                      </small>
+                    )}
                   </label>
                   <div className="cloud-form-actions">
                     <button

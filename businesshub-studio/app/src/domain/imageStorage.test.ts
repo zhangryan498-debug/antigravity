@@ -5,6 +5,8 @@ import {
   ImageQuotaError,
   ORPHAN_GRACE_MS,
   createIndexedDbImageStorage,
+  runStartupOrphanCleanup,
+  shouldRunStartupOrphanCleanup,
   type StoredImageRecord,
 } from "./imageStorage";
 
@@ -170,19 +172,74 @@ describe("N2 imageStorage (IndexedDB businesshub-media:v1, AC-N2-4, §5.6)", () 
     }
   });
 
-  it("respects 24h orphan grace window and cleans up only expired unreferenced blobs (§5.6)", async () => {
+  it("respects 90-day orphan grace window and cleans up only expired unreferenced blobs (§5.6, D2d)", async () => {
     installMockIndexedDB();
     const storage = createIndexedDbImageStorage();
     const now = 1_700_000_000_000;
+    const DAY = 24 * 60 * 60 * 1000;
 
-    await storage.put(makeRecord("referenced", now - ORPHAN_GRACE_MS * 2));
+    expect(ORPHAN_GRACE_MS).toBe(90 * DAY);
+    await storage.put(makeRecord("referenced", now - 400 * DAY));
     await storage.put(makeRecord("recent-orphan", now - 60_000));
-    await storage.put(makeRecord("expired-orphan", now - ORPHAN_GRACE_MS - 1000));
+    await storage.put(makeRecord("orphan-89d", now - 89 * DAY));
+    await storage.put(makeRecord("orphan-91d", now - 91 * DAY));
 
     const removed = await storage.cleanupOrphans(new Set(["referenced"]), now);
-    expect(removed).toEqual(["expired-orphan"]);
+    expect(removed).toEqual(["orphan-91d"]);
     expect(await storage.get("referenced")).not.toBeNull();
     expect(await storage.get("recent-orphan")).not.toBeNull();
-    expect(await storage.get("expired-orphan")).toBeNull();
+    expect(await storage.get("orphan-89d")).not.toBeNull();
+    expect(await storage.get("orphan-91d")).toBeNull();
+  });
+});
+
+describe("U-12 start-up orphan cleanup gate", () => {
+  const DAY = 24 * 60 * 60 * 1000;
+  const now = 1_700_000_000_000;
+
+  it.each(["corrupt", "legacy"] as const)(
+    "%s boot deletes nothing, even very old unreferenced blobs",
+    async (bootKind) => {
+      installMockIndexedDB();
+      const storage = createIndexedDbImageStorage();
+      await storage.put(makeRecord("recoverable", now - 400 * DAY));
+      const removed = await runStartupOrphanCleanup(storage, {
+        bootKind,
+        recoveryPending: true,
+        referencedIds: new Set(),
+        now,
+      });
+      expect(removed).toEqual([]);
+      expect(await storage.get("recoverable")).not.toBeNull();
+    },
+  );
+
+  it("does not run while a recovery is pending, whatever the boot kind", () => {
+    expect(
+      shouldRunStartupOrphanCleanup({ bootKind: "ok", recoveryPending: true }),
+    ).toBe(false);
+    expect(
+      shouldRunStartupOrphanCleanup({ bootKind: "ok", recoveryPending: false }),
+    ).toBe(true);
+    expect(
+      shouldRunStartupOrphanCleanup({
+        bootKind: "empty",
+        recoveryPending: false,
+      }),
+    ).toBe(true);
+  });
+
+  it("ok boot still cleans 91-day orphans and keeps 89-day ones", async () => {
+    installMockIndexedDB();
+    const storage = createIndexedDbImageStorage();
+    await storage.put(makeRecord("orphan-89d", now - 89 * DAY));
+    await storage.put(makeRecord("orphan-91d", now - 91 * DAY));
+    const removed = await runStartupOrphanCleanup(storage, {
+      bootKind: "ok",
+      recoveryPending: false,
+      referencedIds: new Set(),
+      now,
+    });
+    expect(removed).toEqual(["orphan-91d"]);
   });
 });

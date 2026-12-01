@@ -66,8 +66,13 @@ import {
   serializeBackup,
   type StorageInspection,
 } from "./domain/backup";
-import { defaultImageStorage } from "./domain/imageStorage";
 import { attemptSave } from "./domain/saveOutcome";
+import {
+  defaultImageStorage,
+  IMAGES_STAY_LOCAL_LABEL,
+  IMAGES_STAY_LOCAL_SENTENCE,
+  runStartupOrphanCleanup,
+} from "./domain/imageStorage";
 import { formatBytesMB } from "./domain/productImages";
 import { createSeed } from "./domain/seed";
 import {
@@ -419,7 +424,7 @@ function App() {
     title: string;
     taskIds: string[];
   } | null>(null);
-  // N2 本地图片（#41）：本地图片总占用（D-N2-6）与刷新信号；启动时执行一次 24h 孤儿清理（§5.6）。
+  // N2 本地图片（#41）：本地图片总占用（D-N2-6）与刷新信号；启动时执行一次 90 天孤儿清理（§5.6 / D2d，损坏/旧版启动跳过）。
   const [mediaBytes, setMediaBytes] = useState(0);
   const [mediaVersion, setMediaVersion] = useState(0);
   const [catalogPreset, setCatalogPreset] = useState<{
@@ -473,8 +478,13 @@ function App() {
   };
   useEffect(() => {
     refreshMediaBytes();
-    void defaultImageStorage
-      .cleanupOrphans(collectReferencedMediaIds(studio))
+    // U-12：损坏/旧版启动或待恢复时绝不清理孤儿图片（引用集合来自兜底状态）。
+    const bootNeedsRecovery = boot.kind === "corrupt" || boot.kind === "legacy";
+    void runStartupOrphanCleanup(defaultImageStorage, {
+      bootKind: boot.kind,
+      recoveryPending: bootNeedsRecovery && !recovered,
+      referencedIds: collectReferencedMediaIds(studio),
+    })
       .then((removed) => {
         if (removed.length > 0) refreshMediaBytes();
       })
@@ -1351,9 +1361,20 @@ function App() {
                 </>
               )}
             </p>
-            <span className="media-usage-pill" data-testid="media-usage-pill">
-              本地图片占用约 {formatBytesMB(mediaBytes)} MB
-            </span>
+            <div className="media-local-note" data-testid="media-local-note">
+              <span className="media-usage-pill" data-testid="media-usage-pill">
+                本地图片占用约 {formatBytesMB(mediaBytes)} MB ·{" "}
+                <span data-testid="images-local-label">
+                  {IMAGES_STAY_LOCAL_LABEL}
+                </span>
+              </span>
+              <small
+                className="media-local-sentence"
+                data-testid="images-local-sentence"
+              >
+                {IMAGES_STAY_LOCAL_SENTENCE}
+              </small>
+            </div>
             <button onClick={onExportBackup}>导出备份</button>
             <button onClick={() => fileRef.current?.click()}>导入备份</button>
             <button onClick={() => setResetOpen(true)}>重置演示数据</button>

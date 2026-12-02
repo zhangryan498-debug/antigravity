@@ -23,7 +23,7 @@
 ## 环境要求与一键启动
 
 - **Node.js >= 22.5.0**（Intel / Apple Silicon macOS、Linux 或 Windows；已兼容 Node 22 / 24 / 26）
-- **macOS 一键启动**：解压后直接双击根目录下的 `start-businesshub.command`（若 macOS 首次拦截下载脚本，在终端执行一次 `xattr -cr start-businesshub.command && chmod +x start-businesshub.command` 后即可随时双击启动）。
+- **macOS 一键启动**：解压后直接双击根目录下的 `start-businesshub.command`（若 macOS 首次拦截下载脚本，在终端执行一次 `xattr -cr start-businesshub.command && chmod +x start-businesshub.command` 后即可随时双击启动）。 The macOS launcher now matches the Windows one: Node >= 22.5.0 gate, `npm ci --ignore-scripts --no-audit` lockfile installs on every start, runtime `node --env-file` loading of `server/.env` (never shell-sourced, never printed), a clear nonzero exit when port 4180/4173 is already occupied (it never kills unrelated processes), and shutdown limited to its own process groups. Bash fixture suite: `bash test/launcher-macos.test.sh` (the fixtures do not exercise macOS hardware itself).
 
 - **Windows 一键启动**：双击根目录的 start-businesshub.cmd。启动器按锁文件安装当前平台依赖并加载 server/.env。打开 http://127.0.0.1:4173 使用工作台，关闭两个窗口停止服务。
 

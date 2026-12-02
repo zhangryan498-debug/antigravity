@@ -1,0 +1,1182 @@
+#!/bin/sh
+# U-17 launcher parity fixtures (safe harness). Runs under bash-compatible sh
+# (Git for Windows usr/bin/sh.exe is bash); macOS hardware is NOT exercised here.
+# Only synthetic values and shims: no real installs, no credentials, and no
+# foreign process is ever signalled.
+#
+# Ownership model (R17-1): a PID is actionable ONLY while it is BOTH recorded as
+# fixture-owned AND its LIVE identity is verified at the moment of the operation:
+#   native = Windows PID from a pidfile, bound to its Win32_Process CreationDate;
+#   shell  = cygwin PID of the launcher job, bound to the Windows PID discovered
+#            from its unique fixture-root command line PLUS that CreationDate;
+#   job    = a direct child this session spawned and still holds (wait-ed here),
+#            never signalled by the harness.
+# A recycled PID fails the identity comparison and is refused (zero signals).
+# Known-ended ownership is retired, never signalled. reap/retire/removal errors
+# propagate (R17-4); cleanup failures are combined with scenario failures.
+set -u
+# MSYS/Git-for-Windows sh started from cmd lacks coreutils on PATH.
+export PATH="/usr/bin:/bin:$PATH"
+if ! type -P sleep >/dev/null 2>&1; then
+  sleep() { read -t "$1" -r _ < /dev/zero || true; }
+fi
+if ! type -P chmod >/dev/null 2>&1; then
+  chmod() { :; }
+fi
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+LAUNCHER="${LAUNCHER:-$HERE/../start-businesshub.command}"
+SH="${SH:-${BASH:-sh}}"
+REAL_NODE="$(command -v node)"
+WORK="$(mktemp -d)"
+WORK_REAL="$(cd "$WORK" && pwd -P)"
+REG="$WORK/owned.pids"
+: > "$REG"
+PASS=0
+FAIL=0
+CLEANUP_RC=0
+IS_WIN=no
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) IS_WIN=yes ;; esac
+PS_BIN="$(printf '%s' "${SYSTEMROOT:-C:\\Windows}" | tr '\\' '/')/System32/WindowsPowerShell/v1.0/powershell.exe"
+# A requested graceful shutdown traps TERM and ends in `wait`; bash reports the
+# interrupted wait as 128+SIGTERM. Any other code is NOT a requested clean stop.
+EXPECTED_SHUTDOWN_CODE=143
+# Verify liveness/identity prerequisites BEFORE any owned process is started.
+# A missing tool must fail the suite, never be read as "process ended".
+if [ "$IS_WIN" = yes ]; then
+  command -v tasklist >/dev/null 2>&1 || { echo "FAIL: prerequisite tasklist unavailable"; exit 1; }
+  [ -x "$PS_BIN" ] || { echo "FAIL: prerequisite powershell unavailable"; exit 1; }
+fi
+command -v node >/dev/null 2>&1 || { echo "FAIL: prerequisite node unavailable"; exit 1; }
+
+ok()  { echo "PASS: $1"; PASS=$((PASS + 1)); }
+bad() { echo "FAIL: $1"; FAIL=$((FAIL + 1)); }
+check() { if [ "$1" -eq 0 ]; then ok "$2"; else bad "$2"; fi; }
+
+# --- host-correct live identity ---------------------------------------------
+# Creation timestamp of a LIVE process, or empty when absent. Never a signal.
+proc_creation() {
+  valid_pid "${1:-}" || return 1
+  if [ "$IS_WIN" = yes ]; then
+    "$PS_BIN" -NoProfile -NonInteractive -Command \
+      "(Get-CimInstance Win32_Process -Filter 'ProcessId=$1').CreationDate.ToString('o')" 2>/dev/null
+  else
+    ps -o lstart= -p "$1" 2>/dev/null
+  fi
+}
+# Windows PID of the launcher shell for THIS fixture root (unique temp path), or empty.
+launcher_winpid() {
+  root="${1:-}"
+  [ -n "$root" ] || return 1
+  if [ "$IS_WIN" = yes ]; then
+    "$PS_BIN" -NoProfile -NonInteractive -Command \
+      "Get-CimInstance Win32_Process | Where-Object { \$_.CommandLine -like '*$root*start-businesshub.command*' } | Select-Object -First 1 -ExpandProperty ProcessId" 2>/dev/null
+  else
+    pgrep -f "$root.*start-businesshub.command" 2>/dev/null | head -n 1
+  fi
+}
+
+valid_pid() { case "${1:-}" in ''|*[!0-9]*) return 1 ;; esac; [ "$1" -gt 1 ]; }
+# Registry line: "<pid> <kind> <identity>". Ownership record alone is NOT enough.
+owned() { valid_pid "${1:-}" || return 1; grep -q "^$1 " "$REG" 2>/dev/null; }
+own() {
+  valid_pid "${1:-}" || return 1
+  grep -q "^$1 " "$REG" 2>/dev/null || printf '%s %s %s\n' "$1" "$2" "${3:-}" >> "$REG"
+}
+kind_of() { awk -v p="${1:-}" '$1==p{print $2; exit}' "$REG" 2>/dev/null; }
+ident_of() { awk -v p="${1:-}" '$1==p{sub(/^[^ ]+ [^ ]+ /,""); print; exit}' "$REG" 2>/dev/null; }
+# Retire completed ownership. Errors are NOT suppressed: a failed retire is a
+# cleanup failure, never a silent success.
+retire() {
+  valid_pid "${1:-}" || return 1
+  [ -n "${REG:-}" ] && [ -f "${REG:-}" ] || return 0
+  grep -v "^$1 " "$REG" > "$REG.tmp"; grc=$?; [ "$grc" -le 1 ] || return 1
+  mv "$REG.tmp" "$REG" || { rm -f "$REG.tmp" 2>/dev/null; return 1; }
+  return 0
+}
+# Liveness only (host-correct). Used for bounded waits, never to authorise a kill.
+alive() {
+  valid_pid "${1:-}" || return 1
+  owned "$1" || return 1
+  if [ "$IS_WIN" = yes ] && [ "$(kind_of "$1")" = native ]; then
+    command -v tasklist >/dev/null 2>&1 || return 2
+    tl="$(tasklist //FI "PID eq $1" //NH //FO CSV 2>/dev/null)"; trc=$?
+    [ "$trc" -eq 0 ] || return 2
+    case "$tl" in *"\"node.exe\",\"$1\""*) return 0 ;; *) return 1 ;; esac
+  else
+    kill -0 "$1" 2>/dev/null
+  fi
+}
+# Verified LIVE identity: liveness PLUS a bound identity that a recycled PID
+# cannot reproduce. This is the ONLY gate authorising termination.
+controlled_live() {
+  valid_pid "${1:-}" || return 1
+  owned "$1" || return 1
+  k="$(kind_of "$1")"; id="$(ident_of "$1")"
+  case "$k" in
+    job)
+      # Direct child held by this session (wait-ed here); never signalled.
+      kill -0 "$1" 2>/dev/null ;;
+    native)
+      alive "$1" || return 1
+      [ -n "$id" ] || return 1
+      [ "$(proc_creation "$1")" = "$id" ] ;;
+    shell)
+      kill -0 "$1" 2>/dev/null || return 1
+      [ -n "$id" ] || return 1
+      if [ "$IS_WIN" = yes ]; then
+        w="${id%%|*}"; rest="${id#*|}"; cr="${rest%%|*}"; lroot="${rest#*|}"
+        valid_pid "$w" || return 1
+        [ "$(launcher_winpid "$lroot")" = "$w" ] || return 1
+        [ "$(proc_creation "$w")" = "$cr" ]
+      else
+        [ "$(proc_creation "$1")" = "$id" ]
+      fi ;;
+    *) return 1 ;;
+  esac
+}
+# R17-1: known-ended => retire, ZERO termination calls. Alive-but-unverified =>
+# refuse (return 1) without signalling or retiring. Live+verified => stop, await,
+# retire; a still-live target or a failed stop/retire returns 1.
+reap() {
+  valid_pid "${1:-}" || return 1
+  owned "$1" || return 1
+  alive "$1"; arc=$?
+  if [ "$arc" -eq 2 ]; then return 1; fi
+  if [ "$arc" -ne 0 ]; then
+    retire "$1" || return 1
+    return 0
+  fi
+  controlled_live "$1" || return 1
+  if [ "$IS_WIN" = yes ] && [ "$(kind_of "$1")" = native ]; then
+    controlled_live "$1" || return 1
+    taskkill //PID "$1" //T //F >/dev/null 2>&1 || return 1
+  else
+    kill -TERM "$1" 2>/dev/null || return 1
+    i=0
+    while [ "$i" -lt 10 ] && alive "$1"; do sleep 0.2; i=$((i + 1)); done
+    if alive "$1"; then
+      # R17-1: revalidate immediately before escalation; a recycled PID must
+      # never receive KILL nor be retired as cleaned.
+      controlled_live "$1" || return 1
+      kill -KILL "$1" 2>/dev/null || return 1
+    fi
+  fi
+  i=0
+  while [ "$i" -lt 10 ]; do alive "$1"; a=$?; [ "$a" -eq 0 ] || break; sleep 0.2; i=$((i + 1)); done
+  alive "$1"; a=$?
+  if [ "$a" -ne 1 ]; then return 1; fi
+  retire "$1" || return 1
+  return 0
+}
+reap_pidfile() {
+  [ -f "$1" ] || return 1
+  p="$(cat "$1" 2>/dev/null || echo '')"
+  valid_pid "$p" || return 1
+  owned "$p" || return 1
+  reap "$p"
+}
+# Optional pidfiles: absent = nothing to clean (not a failure); present but
+# unreapable = a real cleanup failure, never blanket-ignored.
+reap_optional() {
+  [ -f "$1" ] || return 0
+  reap_pidfile "$1" || { bad "cleanup: owned pidfile present but reap failed: $1"; return 1; }
+}
+# R17-4: removal is bounded to the RESOLVED fixture-owned temporary root only.
+# Unowned/arbitrary paths are refused WITHOUT invoking rm (no destructive test).
+remove_root() {
+  root="${1:-}"
+  [ -n "$root" ] || return 1
+  [ -d "$root" ] || return 0
+  phys="$(cd "$root" 2>/dev/null && pwd -P)" || return 1
+  [ -n "${WORK_REAL:-}" ] || return 1
+  case "$phys" in
+    "$WORK_REAL"|"$WORK_REAL"/*) : ;;
+    *) return 1 ;;
+  esac
+  i=0
+  while [ "$i" -lt 5 ]; do
+    rm -rf "$root" 2>/dev/null
+    [ ! -d "$root" ] && return 0
+    sleep 0.2; i=$((i + 1))
+  done
+  [ ! -d "$root" ] && return 0
+  return 1
+}
+# R17-4: exit-code combiner preserves scenario failures AND cleanup failures.
+combine_rc() { if [ "${1:-0}" -ne 0 ] || [ "${2:-0}" -ne 0 ]; then echo 1; else echo 0; fi; }
+cleanup_test() {
+  CLEANUP_RC=0
+  reap_failed=0
+  if [ -f "$REG" ]; then
+    while read -r p k id; do
+      valid_pid "$p" || continue
+      owned "$p" || continue
+      reap "$p" || { CLEANUP_RC=1; reap_failed=1; }
+    done < "$REG"
+  fi
+  # Await release of owned ports (bounded). On timeout WITHHOLD removal.
+  i=0; ports_free=0
+  while [ "$i" -lt 10 ]; do
+    if port_free 4180 && port_free 4173 && port_free 4199; then ports_free=1; break; fi
+    sleep 0.2; i=$((i + 1))
+  done
+  if [ "$ports_free" -ne 1 ]; then
+    CLEANUP_RC=1
+    echo "CLEANUP: FAIL owned ports not released; root removal withheld"
+  elif [ "$reap_failed" -ne 0 ]; then
+    echo "CLEANUP: FAIL reap error; root removal withheld"
+  else
+    remove_root "$WORK" || CLEANUP_RC=1
+  fi
+  if [ "$CLEANUP_RC" -ne 0 ]; then
+    echo "CLEANUP: FAIL (rc=$CLEANUP_RC) fixture root not fully released/removed"
+  fi
+}
+trap cleanup_test EXIT
+
+port_free() {
+  "$REAL_NODE" -e "const s=require('net').createServer();s.once('error',()=>process.exit(1));s.once('listening',()=>process.exit(0));s.listen($1,'127.0.0.1')" 2>/dev/null
+}
+
+make_shims() {
+  bin="$1"
+  mkdir -p "$bin"
+  cat > "$bin/npm" <<EOF
+#!/bin/sh
+echo "NPMARGV: \$*" >> "\$BH_FIX_NPMLOG"
+case "\$1" in
+  ci|install) exit "\${BH_FIX_NPM_EXIT:-0}" ;;
+  -v|--version) echo "11.20.0"; exit 0 ;;
+  run)
+    case "\$2" in
+      build) exit 0 ;;
+      start) exec "$REAL_NODE" dist/index.js ;;
+      dev) exec ./node_modules/.bin/vite --host 127.0.0.1 --port 4173 --strictPort ;;
+      *) exit 0 ;;
+    esac ;;
+  start) exec "$REAL_NODE" dist/index.js ;;
+esac
+exit 0
+EOF
+  cat > "$bin/lsof" <<EOF
+#!/bin/sh
+case "\$*" in
+  *tcp:4180*) cat "\$BH_FIX_PID4180" 2>/dev/null ;;
+  *tcp:4173*) cat "\$BH_FIX_PID4173" 2>/dev/null ;;
+esac
+exit 0
+EOF
+  cat > "$bin/node" <<EOF
+#!/bin/sh
+if [ "\$1" = "-p" ] && [ "\$2" = "process.versions.node" ]; then echo "22.4.0"; exit 0; fi
+if [ "\$1" = "-p" ] && [ "\$2" = "process.versions.node.split('.')[0]" ]; then echo "22"; exit 0; fi
+if [ -n "\${BH_FIX_NODEARGV:-}" ]; then ( IFS='|'; printf 'NODEARGV: %s\n' "\$*" >> "\$BH_FIX_NODEARGV" ); fi
+exec "$REAL_NODE" "\$@"
+EOF
+  if ! type -P sleep >/dev/null 2>&1; then
+    cat > "$bin/sleep" <<'EOF'
+#!/bin/sh
+read -t "$1" -r _ < /dev/zero || true
+EOF
+  fi
+  if ! type -P chmod >/dev/null 2>&1; then
+    cat > "$bin/chmod" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+  fi
+  chmod +x "$bin/npm" "$bin/lsof" "$bin/node" 2>/dev/null || true
+  [ -f "$bin/sleep" ] && chmod +x "$bin/sleep" 2>/dev/null || true
+  [ -f "$bin/chmod" ] && chmod +x "$bin/chmod" 2>/dev/null || true
+}
+
+# with_env: yes = .env + .env.example; example = .env.example only (init path);
+# no = NEITHER file (truly absent config, R17-2).
+make_fixture() {
+  root="$1"; with_env="$2"
+  mkdir -p "$root/app/node_modules/.bin" "$root/server/dist"
+  printf '{"name":"fixture-app","version":"0.0.0","private":true}\n' > "$root/app/package.json"
+  printf '{"name":"fixture-server","version":"0.0.0","private":true,"scripts":{"build":"node -e \\"\\"","start":"node dist/index.js"}}\n' > "$root/server/package.json"
+  cat > "$root/server/dist/index.js" <<'EOF'
+const http = require('http');
+const fs = require('fs');
+const { spawn } = require('child_process');
+console.log('ENVLOAD=' + (process.env.BH_FIX_MARKER || 'missing'));
+if (process.env.BH_FIX_SRV_PIDFILE) fs.writeFileSync(process.env.BH_FIX_SRV_PIDFILE, String(process.pid));
+// A real child process: proves cleanup reaps the whole owned tree, not just parents.
+const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+if (process.env.BH_FIX_CHILD_PIDFILE) fs.writeFileSync(process.env.BH_FIX_CHILD_PIDFILE, String(child.pid));
+const srv = http.createServer((q, r) => r.end('ok'));
+srv.listen(Number(process.env.PORT || 4180), '127.0.0.1');
+// A well-behaved server forwards shutdown to its own child when signalled.
+process.on('SIGTERM', () => {
+  try { child.kill('SIGTERM'); } catch (e) {}
+  srv.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 500).unref();
+});
+EOF
+  cat > "$root/app/node_modules/.bin/vite" <<'EOF'
+#!/bin/sh
+exec node -e "const http=require('http');const fs=require('fs');if(process.env.BH_FIX_APP_PIDFILE)fs.writeFileSync(process.env.BH_FIX_APP_PIDFILE,String(process.pid));http.createServer((q,r)=>r.end('ok')).listen(4173,'127.0.0.1')"
+EOF
+  chmod +x "$root/app/node_modules/.bin/vite"
+  if [ "$with_env" = yes ]; then
+    printf 'BH_FIX_MARKER=loaded-ok\nBH_FIX_INJECT=$(touch %s/pwned)\n' "$root" > "$root/server/.env"
+    printf 'BH_FIX_EXAMPLE=placeholder\n' > "$root/server/.env.example"
+  elif [ "$with_env" = example ]; then
+    printf 'BH_FIX_MARKER=from-example\nBH_FIX_EXAMPLE=placeholder\n' > "$root/server/.env.example"
+  fi
+  cp "$LAUNCHER" "$root/start-businesshub.command"
+  chmod +x "$root/start-businesshub.command"
+}
+
+start_sentinel() {
+  port="$1"; pidfile="$2"
+  BH_FIX_SENT_PF="$pidfile" "$REAL_NODE" -e "const fs=require('fs');require('http').createServer((q,r)=>r.end('sentinel')).listen($port,'127.0.0.1',()=>fs.writeFileSync(process.env.BH_FIX_SENT_PF,String(process.pid)))" &
+  j=$!
+  i=0
+  while [ "$i" -lt 40 ]; do [ -f "$pidfile" ] && break; sleep 0.1; i=$((i + 1)); done
+  if [ -f "$pidfile" ]; then
+    p="$(cat "$pidfile")"
+    own "$p" native "$(proc_creation "$p")"
+  fi
+}
+
+check_started() {
+  root="$1"; svc="$2"
+  f="$root/$svc.pid"
+  res=no
+  if [ -f "$f" ]; then
+    p="$(cat "$f" 2>/dev/null || echo '')"
+    if valid_pid "$p"; then
+      own "$p" native "$(proc_creation "$p")"
+      if alive "$p"; then res=yes; fi
+    fi
+  fi
+  echo "$res" > "$root/started_$svc"
+}
+
+run_launcher() {
+  root="$1"; log="$2"; use_node_shim="${3:-no}"
+  bin="$root/.shims"
+  if [ "$use_node_shim" != yes ]; then
+    mkdir -p "$root/.realbin"
+    cat > "$root/.realbin/node" <<EOF
+#!/bin/sh
+if [ -n "\${BH_FIX_NODEARGV:-}" ]; then ( IFS='|'; printf 'NODEARGV: %s\n' "\$*" >> "\$BH_FIX_NODEARGV" ); fi
+exec "$REAL_NODE" "\$@"
+EOF
+    chmod +x "$root/.realbin/node"
+    path="$root/.realbin:$bin:$PATH"
+  else
+    path="$bin:$PATH"
+  fi
+  (
+    export PATH="$path"
+    export BH_FIX_NPMLOG="$root/npm.log"
+    export BH_FIX_NODEARGV="$root/node.argv"
+    export BH_FIX_PID4180="$root/pid4180"
+    export BH_FIX_PID4173="$root/pid4173"
+    export BH_FIX_SRV_PIDFILE="$root/srv.pid"
+    export BH_FIX_APP_PIDFILE="$root/app.pid"
+    export BH_FIX_CHILD_PIDFILE="$root/child.pid"
+    export BH_FIX_NPM_EXIT="${BH_FIX_NPM_EXIT:-0}"
+    "$SH" "$root/start-businesshub.command" > "$log" 2>&1 < /dev/null &
+    echo $! > "$root/launcher.pid"
+    wait $!
+    echo $? > "$root/launcher.code"
+  ) &
+  runner=$!
+  # runner is a direct child HELD by this session (wait-ed below); never signalled.
+  own "$runner" job held
+  i=0
+  while [ "$i" -lt 8 ]; do [ -f "$root/launcher.pid" ] && break; sleep 0.1; i=$((i + 1)); done
+  lpid="$(cat "$root/launcher.pid" 2>/dev/null || echo '')"
+  if valid_pid "$lpid"; then
+    # R17-1: store the identity representation THIS host actually validates.
+    sid=""
+    if [ "$IS_WIN" = yes ]; then
+      w="$(launcher_winpid "$root")"
+      if valid_pid "$w"; then sid="$w|$(proc_creation "$w")|$root"; fi
+    else
+      sid="$(proc_creation "$lpid")"
+    fi
+    if [ -n "$sid" ]; then own "$lpid" shell "$sid"; fi
+  fi
+  i=0
+  while [ "$i" -lt 60 ]; do
+    if [ -f "$root/launcher.code" ]; then break; fi
+    if grep -q '已成功启动' "$log" 2>/dev/null; then break; fi
+    sleep 0.25
+    i=$((i + 1))
+  done
+  sleep 0.5
+  # Proof of REAL startup while services are alive, before asking launcher to exit.
+  check_started "$root" srv
+  check_started "$root" app
+  check_started "$root" child
+  echo no > "$root/forced"
+  echo none > "$root/launcher.signal"
+  # R17-3: signal the launcher ONLY through a still-controlled, verified-live identity.
+  if valid_pid "$lpid" && owned "$lpid" && controlled_live "$lpid"; then
+    if kill -TERM "$lpid" 2>/dev/null; then echo sent > "$root/launcher.signal"; fi
+  else
+    echo refused > "$root/launcher.signal"
+  fi
+  i=0
+  while [ "$i" -lt 40 ] && alive "$runner"; do sleep 0.25; i=$((i + 1)); done
+  if alive "$runner"; then
+    # Timeout: forced fallback. This must NOT count as launcher success.
+    echo yes > "$root/forced"
+    if valid_pid "$lpid" && owned "$lpid" && controlled_live "$lpid"; then kill -KILL "$lpid" 2>/dev/null || true; fi
+    i=0
+    while [ "$i" -lt 20 ] && alive "$runner"; do sleep 0.25; i=$((i + 1)); done
+  fi
+  # R17-3: never enter an unbounded wait while the runner is still live.
+  block_rc=0
+  if alive "$runner"; then
+    echo yes > "$root/runner_timeout"
+    echo no > "$root/runner_completed"
+    block_rc=1
+  else
+    echo no > "$root/runner_timeout"
+    wait "$runner"; wrc=$?
+    printf '%s\n' "$wrc" > "$root/runner.waitrc"
+    # R17-4: the runner job ends in `echo $? > launcher.code`, so its SUCCESSFUL
+    # wait status is 0; the launcher's own shutdown code (143) is separate
+    # evidence in launcher.code. ANY nonzero runner wait (1/2/127/143) is failed
+    # completion: no successful stopped/retired markers, ownership retained,
+    # scenario and whole-suite exit nonzero.
+    if [ "$wrc" -ne 0 ]; then
+      echo no > "$root/runner_completed"
+      block_rc=1
+    else
+      echo yes > "$root/runner_completed"
+    fi
+  fi
+  # R17-4: completion evidence BEFORE retirement (alive() needs the registry).
+  if [ "$(cat "$root/runner_completed" 2>/dev/null)" = yes ] && ! alive "$runner"; then
+    echo yes > "$root/runner_stopped"
+  else
+    echo no > "$root/runner_stopped"
+    block_rc=1
+  fi
+  if [ "$(cat "$root/runner_completed" 2>/dev/null)" = yes ]; then
+    if retire "$runner"; then echo yes > "$root/runner_retired"; else echo no > "$root/runner_retired"; block_rc=1; fi
+  else
+    echo no > "$root/runner_retired"
+  fi
+  [ "$block_rc" -eq 0 ]
+  # Grace period: the LAUNCHER's own cleanup must stop its trees before any
+  # fixture fallback reap happens.
+  i=0
+  left=1
+  while [ "$i" -lt 16 ]; do
+    left=0
+    for svc in srv app child; do
+      f="$root/$svc.pid"
+      if [ -f "$f" ]; then
+        p="$(cat "$f" 2>/dev/null || echo '')"
+        if valid_pid "$p" && owned "$p" && alive "$p"; then left=1; fi
+      fi
+    done
+    if [ "$left" -eq 0 ]; then break; fi
+    sleep 0.3
+    i=$((i + 1))
+  done
+  if [ "$left" -eq 0 ]; then echo yes > "$root/cleaned_by_launcher"; else echo no > "$root/cleaned_by_launcher"; fi
+  # R17-3/R17-4: control-flow failures are scenario failures, never silent.
+  rc=0
+  [ "$(cat "$root/runner_completed" 2>/dev/null)" = yes ] || rc=1
+  [ "$(cat "$root/runner_retired" 2>/dev/null)" = yes ] || rc=1
+  lcode="$(cat "$root/launcher.code" 2>/dev/null || echo '')"
+  case "$lcode" in ''|*[!0-9]*) rc=1 ;; esac
+  return "$rc"
+}
+
+# R17-3: genuine success = services+child started, banner reached, a REQUESTED
+# graceful shutdown (signal sent) whose recorded exit equals the expected
+# interrupted-wait code, job stopped WITHOUT forced kill, and the launcher's own
+# cleanup removed descendants before any fixture fallback.
+launcher_success() {
+  root="$1"
+  for svc in srv app child; do
+    [ "$(cat "$root/started_$svc" 2>/dev/null)" = yes ] || return 1
+  done
+  grep -q '已成功启动' "$root/run.log" 2>/dev/null || return 1
+  [ "$(cat "$root/launcher.signal" 2>/dev/null)" = sent ] || return 1
+  code="$(cat "$root/launcher.code" 2>/dev/null || echo '')"
+  case "$code" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$code" -eq "$EXPECTED_SHUTDOWN_CODE" ] || return 1
+  [ "$(cat "$root/forced" 2>/dev/null)" = no ] || return 1
+  [ "$(cat "$root/runner_stopped" 2>/dev/null)" = yes ] || return 1
+  [ "$(cat "$root/runner_retired" 2>/dev/null)" = yes ] || return 1
+  [ "$(cat "$root/cleaned_by_launcher" 2>/dev/null)" = yes ] || return 1
+  return 0
+}
+
+echo "== U-17 launcher fixtures against: $LAUNCHER"
+echo "== shell: $SH win=$IS_WIN"
+
+# --- static contracts -------------------------------------------------------
+"$SH" -n "$LAUNCHER" 2>/dev/null
+check $? "launcher parses under sh -n"
+if grep -q 'kill $OLD' "$LAUNCHER"; then rc=1; else rc=0; fi
+check $rc "launcher contains no lsof-pid kill of port occupants"
+if grep -q 'BASH_SOURCE' "$LAUNCHER" && "$SH" -c 'source "$1" >/dev/null 2>&1; type find_root >/dev/null 2>&1' _ "$LAUNCHER"; then rc=0; else rc=1; fi
+check $rc "launcher is sourceable for fixtures without auto-running main"
+PL="$(grep -n 'require_ports_free ||' "$LAUNCHER" | head -n 1 | cut -d: -f1)"
+EL="$(grep -n 'init_env_file "$ROOT_DIR"' "$LAUNCHER" | head -n 1 | cut -d: -f1)"
+IL="$(grep -n 'install_deps "$ROOT_DIR" ||' "$LAUNCHER" | head -n 1 | cut -d: -f1)"
+if [ -n "$PL" ] && [ -n "$EL" ] && [ -n "$IL" ] && [ "$PL" -lt "$EL" ] && [ "$PL" -lt "$IL" ]; then rc=0; else rc=1; fi
+check $rc "launcher checks ports before config init AND before installing"
+
+# Runtime ownership regressions: execute the launcher's registration and cleanup
+# with synthetic job-table/stop functions. No real process is signalled.
+for JOB_CASE in live ended reused unknown; do
+  (
+    source "$LAUNCHER"
+    ACTIVE_JOBS=424242; JOBS_RC=0; STOPS=0; SIGNALS=0
+    jobs() { printf '%s\n' "$ACTIVE_JOBS"; return "$JOBS_RC"; }
+    kill() { case "$1" in -0) [ "$JOB_CASE" != ended ] ;; *) SIGNALS=$((SIGNALS + 1)); return 1 ;; esac; }
+    kill_own_tree() { [ "$1" = 424242 ] || return 1; STOPS=$((STOPS + 1)); }
+    remember_pid 424242
+    [ "$BH_OWN_PIDS" = ' 424242' ] || exit 1
+    EXPECTED=0
+    case "$JOB_CASE" in
+      live) EXPECTED=1 ;;
+      ended) ACTIVE_JOBS='' ;;
+      reused) ACTIVE_JOBS=999999 ;;
+      unknown) JOBS_RC=1 ;;
+    esac
+    cleanup >/dev/null
+    [ "$STOPS" -eq "$EXPECTED" ] && [ "$SIGNALS" -eq 0 ] && [ -z "$BH_OWN_PIDS" ] || exit 1
+    cleanup >/dev/null
+    [ "$STOPS" -eq "$EXPECTED" ] && [ "$SIGNALS" -eq 0 ]
+  )
+  check $? "runtime ownership: $JOB_CASE stop request count, stale records cleared, repeat cleanup safe (fake)"
+done
+(
+  source "$LAUNCHER"
+  # An unrelated running job or an unreadable table cannot establish ownership.
+  jobs() { echo 999999; }
+  remember_pid 424242
+  [ -z "$BH_OWN_PIDS" ] || exit 1
+  jobs() { echo 424242; return 1; }
+  remember_pid 424242
+  [ -z "$BH_OWN_PIDS" ]
+)
+check $? "runtime ownership: unconfirmed job registration skipped (fake)"
+
+# --- harness discipline self-tests (no unsafe fallback anywhere) -------------
+if alive "" || alive 0 || alive 999999; then rc=1; else rc=0; fi
+check $rc "harness alive() rejects empty/zero/unowned PIDs"
+NREG="$(wc -l < "$REG")"
+if reap "" || reap 0 || reap 999999; then rc=1; else rc=0; fi
+check $rc "harness reap() rejects empty/zero/unowned PIDs without signalling"
+if [ "$(wc -l < "$REG")" -eq "$NREG" ]; then rc=0; else rc=1; fi
+check $rc "harness registry unchanged by rejected reap attempts"
+
+# R17-1 fake: known-ended owned PID => ZERO termination calls (mirrors supervisor probe).
+(
+  IS_WIN=yes
+  TREG="$(mktemp)"; printf '424242 native old\n' > "$TREG"; REG="$TREG"
+  TC=0
+  alive() { return 1; }
+  taskkill() { TC=$((TC + 1)); }
+  kill() { TC=$((TC + 1)); }
+  kind_of() { echo native; }
+  sleep() { :; }
+  reap 424242
+  rm -f "$TREG" 2>/dev/null
+  [ "$TC" -eq 0 ]
+)
+check $? "R17-1: known-ended owned PID causes zero termination calls (fake)"
+
+# R17-1 fake: controlled LIVE timeout => stopped AND retired from registry.
+(
+  IS_WIN=yes
+  TREG="$(mktemp)"; printf '424242 native old\n' > "$TREG"; REG="$TREG"
+  TC=0; LIVE=1
+  alive() { [ "$LIVE" -eq 1 ]; }
+  controlled_live() { [ "$LIVE" -eq 1 ]; }
+  taskkill() { TC=$((TC + 1)); LIVE=0; }
+  kind_of() { echo native; }
+  sleep() { :; }
+  reap 424242
+  if [ "$TC" -ge 1 ] && ! grep -q '^424242 ' "$TREG" 2>/dev/null; then rm -f "$TREG" 2>/dev/null; exit 0; fi
+  rm -f "$TREG" 2>/dev/null; exit 1
+)
+check $? "R17-1: controlled live timeout is stopped AND reaped/retired (fake)"
+
+# R17-1 fake: invalid/unowned IDs => zero signals.
+(
+  TC=0
+  taskkill() { TC=$((TC + 1)); }
+  kill() { TC=$((TC + 1)); }
+  reap "" >/dev/null 2>&1; reap 0 >/dev/null 2>&1; reap 999999 >/dev/null 2>&1
+  [ "$TC" -eq 0 ]
+)
+check $? "R17-1: invalid/unowned IDs cause zero termination calls (fake)"
+
+# R17-1 fake: RECYCLED native PID (live but creation mismatch) => refuse, zero signals, keep record.
+(
+  IS_WIN=yes
+  TREG="$(mktemp)"; printf '424242 native CREATION-A\n' > "$TREG"; REG="$TREG"
+  TC=0
+  alive() { return 0; }
+  proc_creation() { echo "CREATION-B"; }
+  taskkill() { TC=$((TC + 1)); }
+  kill() { TC=$((TC + 1)); }
+  kind_of() { echo native; }
+  ident_of() { echo "CREATION-A"; }
+  sleep() { :; }
+  if reap 424242; then rc=1; else rc=0; fi
+  if [ "$TC" -eq 0 ] && grep -q '^424242 ' "$TREG" 2>/dev/null && [ "$rc" -eq 0 ]; then rm -f "$TREG" 2>/dev/null; exit 0; fi
+  rm -f "$TREG" 2>/dev/null; exit 1
+)
+check $? "R17-1: recycled native PID (identity mismatch) refused with zero signals (fake)"
+
+# R17-1 fake: RECYCLED launcher shell PID (Windows pid/creation mismatch) => refuse, zero signals.
+(
+  IS_WIN=yes
+  TREG="$(mktemp)"; printf '777 shell 888|CREATION-A|/tmp/root\n' > "$TREG"; REG="$TREG"
+  TC=0
+  kill() { case "$1" in -0) return 0 ;; *) TC=$((TC + 1)); return 0 ;; esac; }
+  launcher_winpid() { echo 999; }
+  proc_creation() { echo "CREATION-A"; }
+  kind_of() { echo shell; }
+  ident_of() { echo "888|CREATION-A|/tmp/root"; }
+  sleep() { :; }
+  if reap 777; then rc=1; else rc=0; fi
+  if [ "$TC" -eq 0 ] && grep -q '^777 ' "$TREG" 2>/dev/null && [ "$rc" -eq 0 ]; then rm -f "$TREG" 2>/dev/null; exit 0; fi
+  rm -f "$TREG" 2>/dev/null; exit 1
+)
+check $? "R17-1: recycled launcher shell PID refused with zero signals (fake)"
+
+# R17-1 fake: target STILL LIVE after stop => reap fails, record NOT retired.
+(
+  IS_WIN=yes
+  TREG="$(mktemp)"; printf '424242 native old\n' > "$TREG"; REG="$TREG"
+  TC=0
+  alive() { return 0; }
+  controlled_live() { return 0; }
+  taskkill() { TC=$((TC + 1)); }
+  kind_of() { echo native; }
+  sleep() { :; }
+  if reap 424242; then rc=1; else rc=0; fi
+  if [ "$TC" -ge 1 ] && grep -q '^424242 ' "$TREG" 2>/dev/null && [ "$rc" -eq 0 ]; then rm -f "$TREG" 2>/dev/null; exit 0; fi
+  rm -f "$TREG" 2>/dev/null; exit 1
+)
+check $? "R17-1: still-live target after stop fails reap and is not retired (fake)"
+
+# R17-1 fake: retire failure propagates (not suppressed) even for known-ended.
+(
+  TREG="$(mktemp)"; printf '424242 native old\n' > "$TREG"; REG="$TREG"
+  alive() { return 1; }
+  retire() { return 1; }
+  if reap 424242; then exit 1; else exit 0; fi
+)
+check $? "R17-1: retire failure propagates out of reap (fake)"
+
+# Added finding (Role 1) fake: permanently-live owned child + REFUSED termination
+# => reap returns nonzero, exactly ONE stop call, registration RETAINED.
+(
+  IS_WIN=yes
+  TREG="$(mktemp)"; printf '424242 native old\n' > "$TREG"; REG="$TREG"
+  TC=0
+  alive() { return 0; }
+  controlled_live() { return 0; }
+  taskkill() { TC=$((TC + 1)); return 1; }
+  kill() { TC=$((TC + 1)); return 1; }
+  kind_of() { echo native; }
+  sleep() { :; }
+  if reap 424242; then rc=1; else rc=0; fi
+  if [ "$TC" -eq 1 ] && grep -q '^424242 ' "$TREG" 2>/dev/null && [ "$rc" -eq 0 ]; then rm -f "$TREG" 2>/dev/null; exit 0; fi
+  rm -f "$TREG" 2>/dev/null; exit 1
+)
+check $? "added: permanently-live owned child with refused stop fails reap, one stop call, record retained (fake)"
+
+# Added finding chain: the REAL reap failing on a permanently-live owned child
+# must make cleanup_test nonzero AND the whole-suite exit nonzero even when all
+# scenarios previously passed (FAIL=0); original scenario failures preserved.
+(
+  IS_WIN=yes
+  TREG="$(mktemp)"; printf '424242 native old\n' > "$TREG"; REG="$TREG"
+  WORK="$(mktemp -d)"; WORK_REAL="$(cd "$WORK" && pwd -P)"
+  alive() { return 0; }
+  controlled_live() { return 0; }
+  taskkill() { return 1; }
+  kind_of() { echo native; }
+  port_free() { return 0; }
+  RMC=0
+  remove_root() { RMC=$((RMC + 1)); return 0; }
+  sleep() { :; }
+  cleanup_test
+  c1=$CLEANUP_RC
+  suite_prior_success="$(combine_rc 0 "$c1")"
+  suite_prior_failure="$(combine_rc 2 "$c1")"
+  rm -f "$TREG" 2>/dev/null; rm -rf "$WORK" 2>/dev/null
+  [ "$c1" -eq 1 ] && [ "$RMC" -eq 0 ] && [ "$suite_prior_success" -eq 1 ] && [ "$suite_prior_failure" -eq 1 ]
+)
+check $? "added: real reap failure propagates to cleanup and suite exit incl. prior-success case (fake chain)"
+
+# R17-3 fakes: exit semantics + forced kill + missing signal must fail success.
+RT="$WORK/t-stuck"
+mkdir -p "$RT"
+printf '已成功启动\n' > "$RT/run.log"
+for svc in srv app child; do echo yes > "$RT/started_$svc"; done
+echo no > "$RT/forced"; echo yes > "$RT/runner_stopped"; echo yes > "$RT/cleaned_by_launcher"; echo yes > "$RT/runner_retired"
+echo sent > "$RT/launcher.signal"
+if launcher_success "$RT"; then rc=1; else rc=0; fi
+check $rc "R17-3: missing launcher exit fails success evaluation (fake)"
+echo 'abc' > "$RT/launcher.code"
+if launcher_success "$RT"; then rc=1; else rc=0; fi
+check $rc "R17-3: malformed launcher exit fails success evaluation (fake)"
+echo 999 > "$RT/launcher.code"
+if launcher_success "$RT"; then rc=1; else rc=0; fi
+check $rc "R17-3: out-of-range launcher exit 999 fails success evaluation (fake)"
+echo 1 > "$RT/launcher.code"
+if launcher_success "$RT"; then rc=1; else rc=0; fi
+check $rc "R17-3: unexpected error exit 1 fails success evaluation (fake)"
+echo 0 > "$RT/launcher.code"
+if launcher_success "$RT"; then rc=1; else rc=0; fi
+check $rc "R17-3: exit 0 without interrupted-wait semantics fails requested-shutdown evaluation (fake)"
+echo "$EXPECTED_SHUTDOWN_CODE" > "$RT/launcher.code"; echo yes > "$RT/forced"
+if launcher_success "$RT"; then rc=1; else rc=0; fi
+check $rc "R17-3: forced fallback kill cannot count as launcher success (fake)"
+echo no > "$RT/forced"; echo refused > "$RT/launcher.signal"
+if launcher_success "$RT"; then rc=1; else rc=0; fi
+check $rc "R17-3: refused/absent shutdown signal cannot count as success (fake)"
+echo sent > "$RT/launcher.signal"
+if launcher_success "$RT"; then rc=0; else rc=1; fi
+check $rc "R17-3: expected exit + sent signal + stopped job + launcher-cleaned trees passes (fake)"
+
+# R17-4 fakes: exit-code propagation.
+if [ "$(combine_rc 0 0)" -eq 0 ]; then rc=0; else rc=1; fi
+check $rc "R17-4: clean scenarios + clean cleanup => exit 0 (fake)"
+if [ "$(combine_rc 2 0)" -eq 1 ]; then rc=0; else rc=1; fi
+check $rc "R17-4: scenario failure preserved when cleanup clean (fake)"
+if [ "$(combine_rc 0 1)" -eq 1 ]; then rc=0; else rc=1; fi
+check $rc "R17-4: cleanup failure nonzero when scenarios clean (fake)"
+if [ "$(combine_rc 2 1)" -eq 1 ]; then rc=0; else rc=1; fi
+check $rc "R17-4: combined scenario+cleanup failure nonzero (fake)"
+
+# R17-4 fakes: remove_root refuses arbitrary/unowned paths WITHOUT invoking rm.
+(
+  RC=0
+  rm() { RC=$((RC + 1)); }
+  if remove_root "" || remove_root "/" || remove_root "/etc" || remove_root "$HOME"; then rc=1; else rc=0; fi
+  [ "$RC" -eq 0 ] && [ "$rc" -eq 0 ]
+)
+check $? "R17-4: remove_root refuses empty/root/unowned paths with zero rm calls (fake)"
+RD_TMP="$WORK/own-refused"; mkdir -p "$RD_TMP"
+( rm() { return 1; }; if remove_root "$RD_TMP"; then exit 1; else exit 0; fi )
+check $? "R17-4: persistent removal failure on owned root is detected (fake rm)"
+rm -rf "$RD_TMP" 2>/dev/null
+RD_TMP2="$WORK/own-ok"; mkdir -p "$RD_TMP2"
+if remove_root "$RD_TMP2"; then rc=0; else rc=1; fi
+check $rc "R17-4: successful cleanup removes only its own root (fake)"
+if [ ! -d "$RD_TMP2" ]; then rc=0; else rc=1; fi
+check $rc "R17-4: own root actually gone after successful removal (fake)"
+
+# R17-4 fakes: cleanup WIRING — port-release timeout sets CLEANUP_RC and WITHHOLDS removal.
+(
+  REG="$(mktemp)"; : > "$REG"
+  WORK="$(mktemp -d)"; WORK_REAL="$(cd "$WORK" && pwd -P)"
+  RMC=0
+  port_free() { return 1; }
+  remove_root() { RMC=$((RMC + 1)); return 0; }
+  sleep() { :; }
+  cleanup_test
+  [ "$CLEANUP_RC" -eq 1 ] && [ "$RMC" -eq 0 ]
+)
+check $? "R17-4: port-release timeout sets CLEANUP_RC and withholds root removal (fake wiring)"
+
+# R17-4 fakes: cleanup WIRING — reap failure sets CLEANUP_RC and WITHHOLDS removal.
+(
+  REG="$(mktemp)"; printf '424242 native old\n' > "$REG"
+  WORK="$(mktemp -d)"; WORK_REAL="$(cd "$WORK" && pwd -P)"
+  RMC=0
+  reap() { return 1; }
+  port_free() { return 0; }
+  remove_root() { RMC=$((RMC + 1)); return 0; }
+  cleanup_test
+  [ "$CLEANUP_RC" -eq 1 ] && [ "$RMC" -eq 0 ]
+)
+check $? "R17-4: reap failure sets CLEANUP_RC and withholds root removal (fake wiring)"
+
+# R17-4 fakes: cleanup WIRING — removal failure sets CLEANUP_RC; scenario failure preserved.
+(
+  REG="$(mktemp)"; : > "$REG"
+  WORK="$(mktemp -d)"; WORK_REAL="$(cd "$WORK" && pwd -P)"
+  port_free() { return 0; }
+  remove_root() { return 1; }
+  cleanup_test
+  [ "$CLEANUP_RC" -eq 1 ] && [ "$(combine_rc 3 "$CLEANUP_RC")" -eq 1 ]
+)
+check $? "R17-4: removal failure sets CLEANUP_RC and preserves scenario failure (fake wiring)"
+
+# R17-1 fake: failing liveness tool => alive=2 (failure), reap refuses, zero signals.
+(
+  IS_WIN=yes
+  TREG="$(mktemp)"; printf '424242 native old\n' > "$TREG"; REG="$TREG"
+  TC=0
+  kind_of() { echo native; }
+  tasklist() { return 127; }
+  taskkill() { TC=$((TC + 1)); }
+  kill() { TC=$((TC + 1)); }
+  alive 424242; a=$?
+  if reap 424242; then r=0; else r=1; fi
+  rm -f "$TREG" 2>/dev/null
+  [ "$a" -eq 2 ] && [ "$r" -eq 1 ] && [ "$TC" -eq 0 ]
+)
+check $? "R17-1: failing liveness tool is a failure not ended; reap refuses (fake)"
+
+# R17-4 fake: remove_root with unset owned root refuses with zero rm calls.
+(
+  RC=0
+  rm() { RC=$((RC + 1)); }
+  WORK_REAL=""
+  if remove_root "$HOME"; then r=0; else r=1; fi
+  [ "$RC" -eq 0 ] && [ "$r" -eq 1 ]
+)
+check $? "R17-4: remove_root refuses when owned root unset, zero rm (fake)"
+
+# R17-4 fake: absent optional pidfile is skipped, not a failure.
+(
+  OF="$(mktemp -d)/missing.pid"
+  if reap_optional "$OF"; then r=0; else r=1; fi
+  [ "$r" -eq 0 ]
+)
+check $? "R17-4: absent optional pidfile skipped not failed (fake)"
+
+# R17-1 fake: non-Windows registration stores the creation string and the SAME
+# live process validates (host-consistent representation).
+(
+  IS_WIN=no
+  TREG="$(mktemp)"; : > "$TREG"; REG="$TREG"
+  proc_creation() { echo 'Tue Dec 1 22:00:00 2026'; }
+  kill() { case "$1" in -0) return 0 ;; *) return 1 ;; esac; }
+  own 777 shell "$(proc_creation 777)"
+  if controlled_live 777; then r=0; else r=1; fi
+  rm -f "$TREG" 2>/dev/null
+  [ "$r" -eq 0 ]
+)
+check $? "R17-1: non-Windows registration identity validates same live process (fake)"
+
+# R17-1 fake: Windows registration validates, then a CHANGED identity refuses
+# with zero terminating signals.
+(
+  IS_WIN=yes
+  TREG="$(mktemp)"; : > "$TREG"; REG="$TREG"
+  TC=0
+  launcher_winpid() { echo 888; }
+  proc_creation() { echo CREATION-A; }
+  kill() { case "$1" in -0) return 0 ;; *) TC=$((TC + 1)); return 0 ;; esac; }
+  own 777 shell "888|CREATION-A|/tmp/root"
+  if controlled_live 777; then r1=0; else r1=1; fi
+  proc_creation() { echo CREATION-B; }
+  if controlled_live 777; then r2=0; else r2=1; fi
+  rm -f "$TREG" 2>/dev/null
+  [ "$r1" -eq 0 ] && [ "$r2" -eq 1 ] && [ "$TC" -eq 0 ]
+)
+check $? "R17-1: Windows registration validates then changed identity refuses, zero signals (fake)"
+
+# R17-1 fake: identity REUSED between TERM and escalation => one TERM, zero
+# KILL, reap nonzero, record retained (mirrors supervisor escalation probe).
+(
+  IS_WIN=no
+  TREG="$(mktemp)"; printf '424242 native ORIGINAL\n' > "$TREG"; REG="$TREG"
+  TC=0; CREATION=ORIGINAL
+  alive() { return 0; }
+  kind_of() { echo native; }
+  ident_of() { echo ORIGINAL; }
+  proc_creation() { echo "$CREATION"; }
+  kill() { case "$1" in -0) return 0 ;; -TERM) TC=$((TC + 1)); CREATION=REUSED; return 0 ;; -KILL) TC=$((TC + 100)); return 0 ;; esac; return 0; }
+  sleep() { :; }
+  if reap 424242; then rc=1; else rc=0; fi
+  if [ "$TC" -eq 1 ] && [ "$rc" -eq 0 ] && grep -q '^424242 ' "$TREG" 2>/dev/null; then rm -f "$TREG" 2>/dev/null; exit 0; fi
+  rm -f "$TREG" 2>/dev/null; exit 1
+)
+check $? "R17-1: reused identity before escalation gets TERM only, no KILL, not retired (fake)"
+
+# R17-3 fake: ACTUAL run_launcher with permanently-live runner and REFUSED
+# fallback must finish bounded, never wait while live, and return nonzero.
+(
+  TREG="$(mktemp)"; : > "$TREG"; REG="$TREG"
+  RT2="$(mktemp -d)"
+  printf '#!/bin/sh\nexit 0\n' > "$RT2/start-businesshub.command"
+  SH=sh
+  alive() { return 0; }
+  controlled_live() { return 1; }
+  sleep() { :; }
+  WAITED=0
+  wait() { WAITED=$((WAITED + 1)); return 1; }
+  launcher_winpid() { echo ''; }
+  proc_creation() { echo ''; }
+  run_launcher "$RT2" "$RT2/run.log" no; rrc=$?
+  to="$(cat "$RT2/runner_timeout" 2>/dev/null)"
+  rr="$(cat "$RT2/runner_retired" 2>/dev/null)"
+  kept=no; grep -q ' job ' "$TREG" 2>/dev/null && kept=yes
+  rm -rf "$RT2" 2>/dev/null; rm -f "$TREG" 2>/dev/null
+  [ "$rrc" -ne 0 ] && [ "$WAITED" -eq 0 ] && [ "$to" = yes ] && [ "$rr" = no ] && [ "$kept" = yes ]
+)
+check $? "R17-3: stuck runner + refused fallback finishes bounded, no live wait, nonzero (fake run_launcher)"
+
+# R17-3 fake: same but fallback kill FAILS => still bounded nonzero, no wait.
+(
+  TREG="$(mktemp)"; : > "$TREG"; REG="$TREG"
+  RT2="$(mktemp -d)"
+  printf '#!/bin/sh\nexit 0\n' > "$RT2/start-businesshub.command"
+  SH=sh
+  alive() { return 0; }
+  controlled_live() { return 0; }
+  sleep() { :; }
+  WAITED=0
+  wait() { WAITED=$((WAITED + 1)); return 1; }
+  kill() { case "$1" in -0) return 0 ;; *) return 1 ;; esac; }
+  launcher_winpid() { echo ''; }
+  proc_creation() { echo ''; }
+  run_launcher "$RT2" "$RT2/run.log" no; rrc=$?
+  to="$(cat "$RT2/runner_timeout" 2>/dev/null)"
+  rm -rf "$RT2" 2>/dev/null; rm -f "$TREG" 2>/dev/null
+  [ "$rrc" -ne 0 ] && [ "$WAITED" -eq 0 ] && [ "$to" = yes ]
+)
+check $? "R17-3: stuck runner + failed fallback kill finishes bounded nonzero (fake run_launcher)"
+
+# R17-4 fake: ACTUAL run_launcher retirement failure propagates to cleanup and
+# whole-suite exit, ownership retained, removal withheld.
+(
+  TREG="$(mktemp)"; : > "$TREG"; REG="$TREG"
+  RT2="$(mktemp -d)"
+  printf '#!/bin/sh\nexit 0\n' > "$RT2/start-businesshub.command"
+  SH=sh
+  alive() { return 1; }
+  wait() { return 0; }
+  retire() { return 1; }
+  sleep() { :; }
+  launcher_winpid() { echo ''; }
+  proc_creation() { echo ''; }
+  run_launcher "$RT2" "$RT2/run.log" no; rrc=$?
+  rr="$(cat "$RT2/runner_retired" 2>/dev/null)"
+  rs="$(cat "$RT2/runner_stopped" 2>/dev/null)"
+  kept=no; grep -q ' job ' "$TREG" 2>/dev/null && kept=yes
+  WORK="$RT2"; WORK_REAL="$(cd "$RT2" && pwd -P)"
+  RMC=0
+  port_free() { return 0; }
+  remove_root() { RMC=$((RMC + 1)); return 0; }
+  cleanup_test
+  c1=$CLEANUP_RC
+  s1="$(combine_rc 0 "$c1")"; s2="$(combine_rc 2 "$c1")"
+  rm -rf "$RT2" 2>/dev/null; rm -f "$TREG" 2>/dev/null
+  [ "$rrc" -ne 0 ] && [ "$rr" = no ] && [ "$rs" = yes ] && [ "$kept" = yes ] && [ "$c1" -eq 1 ] && [ "$RMC" -eq 0 ] && [ "$s1" -eq 1 ] && [ "$s2" -eq 1 ]
+)
+check $? "R17-4: runner retire failure propagates through cleanup and suite exit (fake run_launcher)"
+
+# R17-4 fake: ACTUAL runner wait-status matrix (0 control + 1/2/127/143) through
+# completion, scenario result, cleanup and whole-suite exit wiring. The runner
+# job's successful wait status is 0; launcher shutdown 143 lives in launcher.code.
+for WST in 0 1 2 127 143; do
+  (
+    TREG="$(mktemp)"; : > "$TREG"; REG="$TREG"
+    RT2="$(mktemp -d)"
+    printf '#!/bin/sh\nexit 0\n' > "$RT2/start-businesshub.command"
+    SH=sh
+    alive() { return 1; }
+    wait() { return "$WST"; }
+    sleep() { :; }
+    launcher_winpid() { echo ''; }
+    proc_creation() { echo ''; }
+    run_launcher "$RT2" "$RT2/run.log" no; rrc=$?
+    if [ "$rrc" -ne 0 ]; then FAIL=$((FAIL + 1)); fi
+    rs="$(cat "$RT2/runner_stopped" 2>/dev/null)"
+    rr="$(cat "$RT2/runner_retired" 2>/dev/null)"
+    cw="$(cat "$RT2/runner_completed" 2>/dev/null)"
+    WORK="$RT2"; WORK_REAL="$(cd "$RT2" && pwd -P)"
+    port_free() { return 0; }
+    remove_root() { return 0; }
+    cleanup_test
+    c1=$CLEANUP_RC
+    s1="$(combine_rc "$FAIL" "$c1")"
+    rm -rf "$RT2" 2>/dev/null; rm -f "$TREG" 2>/dev/null
+    if [ "$WST" -eq 0 ]; then
+      [ "$rrc" -eq 0 ] && [ "$cw" = yes ] && [ "$rs" = yes ] && [ "$rr" = yes ] && [ "$s1" -eq 0 ]
+    else
+      [ "$rrc" -ne 0 ] && [ "$cw" = no ] && [ "$rs" = no ] && [ "$rr" = no ] && [ "$s1" -eq 1 ]
+    fi
+  )
+  check $? "R17-4: runner wait $WST propagates through completion/scenario/cleanup/suite (fake)"
+done
+# --- fake-only gate: run ownership/cleanup fakes WITHOUT executable scenarios --
+if [ -n "${BH_FIX_FAKE_ONLY:-}" ]; then
+  echo "== FAKE-ONLY RESULT: pass=$PASS fail=$FAIL"
+  trap - EXIT
+  cleanup_test
+  rc="$(combine_rc "$FAIL" "$CLEANUP_RC")"
+  echo "== FAKE-ONLY EXIT: $rc (scenario_fail=$FAIL cleanup_rc=$CLEANUP_RC)"
+  exit "$rc"
+fi
+# --- scenario A: ports occupied by foreign (fixture-owned) sentinels ---------
+RA="$WORK/a"
+make_fixture "$RA" no
+make_shims "$RA/.shims"
+start_sentinel 4180 "$RA/pid4180"
+start_sentinel 4173 "$RA/pid4173"
+S1="$(cat "$RA/pid4180" 2>/dev/null || echo '')"
+S2="$(cat "$RA/pid4173" 2>/dev/null || echo '')"
+run_launcher "$RA" "$RA/run.log" no || bad "A: runner control flow failed (timeout/retire/missing exit)"
+if alive "$S1" && alive "$S2"; then rc=0; else rc=1; fi
+check $rc "A: foreign port occupants survive launcher run"
+if grep -q '占用' "$RA/run.log" 2>/dev/null && [ "$(cat "$RA/launcher.code" 2>/dev/null || echo 0)" -ne 0 ]; then rc=0; else rc=1; fi
+check $rc "A: occupied port refuses with clear nonzero exit"
+if [ -f "$RA/npm.log" ]; then rc=1; else rc=0; fi
+check $rc "A: no install attempted while ports occupied"
+if [ -f "$RA/server/.env" ]; then rc=1; else rc=0; fi
+check $rc "A: no config initialization while ports occupied"
+reap_pidfile "$RA/pid4180" || bad "A: sentinel 4180 pidfile invalid"
+reap_pidfile "$RA/pid4173" || bad "A: sentinel 4173 pidfile invalid"
+sleep 0.3
+if port_free 4180 && port_free 4173; then rc=0; else rc=1; fi
+check $rc "A: fixture reaps only its own sentinels, leaving free ports for B"
+
+# --- scenario B: free ports, no-space path, config present -------------------
+RB="$WORK/b"
+make_fixture "$RB" yes
+make_shims "$RB/.shims"
+run_launcher "$RB" "$RB/run.log" no || bad "B: runner control flow failed (timeout/retire/missing exit)"
+if grep -q 'ci --ignore-scripts --no-audit' "$RB/npm.log" 2>/dev/null && ! grep -q '^NPMARGV: install' "$RB/npm.log" 2>/dev/null; then rc=0; else rc=1; fi
+check $rc "B: dependencies installed with npm ci lockfile flags (not npm install)"
+for svc in srv app child; do
+  if [ "$(cat "$RB/started_$svc" 2>/dev/null)" = yes ]; then rc=0; else rc=1; fi
+  check $rc "B: synthetic $svc really started (pid file present, owned, alive)"
+done
+if launcher_success "$RB"; then rc=0; else rc=1; fi
+check $rc "B: expected graceful exit + sent signal + job stopped + own trees cleaned before fallback"
+if grep -q 'ENVLOAD=loaded-ok' "$RB/run.log" 2>/dev/null; then rc=0; else rc=1; fi
+check $rc "B: server/.env loaded at runtime by node (--env-file), value visible to server"
+if grep -q '^NODEARGV: --env-file=.*|dist/index.js$' "$RB/node.argv" 2>/dev/null && [ "$(grep -c -- '--env-file=' "$RB/node.argv" 2>/dev/null)" -eq 1 ]; then rc=0; else rc=1; fi
+check $rc "B: recorded Node argv has exactly one quoted --env-file argument"
+if [ ! -f "$RB/pwned" ]; then rc=0; else rc=1; fi
+check $rc "B: .env values never executed by shell (no sourcing side effect)"
+if port_free 4180 && port_free 4173; then rc=0; else rc=1; fi
+check $rc "B: ports released after launcher shutdown"
+for svc in srv app child; do reap_optional "$RB/$svc.pid"; done
+
+# --- scenario C: space path, config present ----------------------------------
+RC="$WORK/c space/fixture root"
+make_fixture "$RC" yes
+make_shims "$RC/.shims"
+run_launcher "$RC" "$RC/run.log" no || bad "C: runner control flow failed (timeout/retire/missing exit)"
+if [ "$(cat "$RC/started_srv" 2>/dev/null)" = yes ]; then rc=0; else rc=1; fi
+check $rc "C: space-path root starts server (env-file argument not split)"
+if grep -q 'ENVLOAD=loaded-ok' "$RC/run.log" 2>/dev/null; then rc=0; else rc=1; fi
+check $rc "C: space-path .env loaded as ONE --env-file argument"
+if grep -q 'c space/fixture root/server/.env|dist/index.js' "$RC/node.argv" 2>/dev/null && [ "$(grep -c -- '--env-file=' "$RC/node.argv" 2>/dev/null)" -eq 1 ]; then rc=0; else rc=1; fi
+check $rc "C: space-path env-file is a single intact argument in recorded argv"
+if launcher_success "$RC"; then rc=0; else rc=1; fi
+check $rc "C: space-path expected exit + sent signal + job stopped + own trees cleaned before fallback"
+for svc in srv app child; do reap_optional "$RC/$svc.pid"; done
+
+# --- scenario D: no-space path, truly absent config (R17-2) ------------------
+RD="$WORK/d"
+make_fixture "$RD" no
+make_shims "$RD/.shims"
+run_launcher "$RD" "$RD/run.log" no || bad "D: runner control flow failed (timeout/retire/missing exit)"
+if [ "$(cat "$RD/started_srv" 2>/dev/null)" = yes ]; then rc=0; else rc=1; fi
+check $rc "D: plain path without .env still starts server"
+if grep -q 'ENVLOAD=missing' "$RD/run.log" 2>/dev/null; then rc=0; else rc=1; fi
+check $rc "D: no .env means no --env-file argument and no crash"
+if [ ! -f "$RD/server/.env" ] && [ ! -f "$RD/server/.env.example" ]; then rc=0; else rc=1; fi
+check $rc "D: neither .env nor .env.example exists (truly absent config)"
+if grep -q '^NODEARGV: dist/index.js$' "$RD/node.argv" 2>/dev/null && ! grep -q -- '--env-file' "$RD/node.argv" 2>/dev/null; then rc=0; else rc=1; fi
+check $rc "D: recorded Node argv is only dist/index.js (no env-file, no config created)"
+if launcher_success "$RD"; then rc=0; else rc=1; fi
+check $rc "D: plain-path no-config expected exit + sent signal + job stopped + cleaned before fallback"
+for svc in srv app child; do reap_optional "$RD/$svc.pid"; done
+
+# --- scenario E: space path, truly absent config (R17-2) ---------------------
+RE="$WORK/e space/fixture root"
+make_fixture "$RE" no
+make_shims "$RE/.shims"
+run_launcher "$RE" "$RE/run.log" no || bad "E: runner control flow failed (timeout/retire/missing exit)"
+if [ "$(cat "$RE/started_srv" 2>/dev/null)" = yes ]; then rc=0; else rc=1; fi
+check $rc "E: space-path root without .env still starts server"
+if grep -q 'ENVLOAD=missing' "$RE/run.log" 2>/dev/null; then rc=0; else rc=1; fi
+check $rc "E: space-path no .env means no --env-file argument and no crash"
+if [ ! -f "$RE/server/.env" ] && [ ! -f "$RE/server/.env.example" ]; then rc=0; else rc=1; fi
+check $rc "E: space-path neither .env nor .env.example exists (truly absent config)"
+if grep -q '^NODEARGV: dist/index.js$' "$RE/node.argv" 2>/dev/null && ! grep -q -- '--env-file' "$RE/node.argv" 2>/dev/null; then rc=0; else rc=1; fi
+check $rc "E: space-path recorded Node argv is only dist/index.js (no env-file)"
+if launcher_success "$RE"; then rc=0; else rc=1; fi
+check $rc "E: space-path no-config expected exit + sent signal + job stopped + cleaned before fallback"
+for svc in srv app child; do reap_optional "$RE/$svc.pid"; done
+
+# --- scenario I: initialization from .env.example only (R17-2 separate) ------
+RI="$WORK/i"
+make_fixture "$RI" example
+make_shims "$RI/.shims"
+run_launcher "$RI" "$RI/run.log" no || bad "I: runner control flow failed (timeout/retire/missing exit)"
+if [ -f "$RI/server/.env" ] && grep -q 'BH_FIX_MARKER=from-example' "$RI/server/.env" 2>/dev/null; then rc=0; else rc=1; fi
+check $rc "I: launcher initialized server/.env from .env.example"
+if grep -q 'ENVLOAD=from-example' "$RI/run.log" 2>/dev/null; then rc=0; else rc=1; fi
+check $rc "I: initialized config loaded at runtime by node (--env-file)"
+if grep -q '^NODEARGV: --env-file=.*|dist/index.js$' "$RI/node.argv" 2>/dev/null; then rc=0; else rc=1; fi
+check $rc "I: initialized config passed as one --env-file argument"
+if launcher_success "$RI"; then rc=0; else rc=1; fi
+check $rc "I: initialization expected exit + sent signal + job stopped + cleaned before fallback"
+for svc in srv app child; do reap_optional "$RI/$svc.pid"; done
+
+# --- scenario F: locked-install failure propagates ---------------------------
+RF="$WORK/f"
+make_fixture "$RF" yes
+make_shims "$RF/.shims"
+BH_FIX_NPM_EXIT=7 run_launcher "$RF" "$RF/run.log" no || bad "F: runner control flow failed (timeout/retire/missing exit)"
+if [ "$(cat "$RF/launcher.code" 2>/dev/null || echo 0)" -eq 7 ]; then rc=0; else rc=1; fi
+check $rc "F: npm ci exit 7 propagates as launcher exit 7"
+if [ "$(cat "$RF/started_srv" 2>/dev/null)" = no ]; then rc=0; else rc=1; fi
+check $rc "F: no service started after locked-install failure"
+for svc in srv app child; do reap_optional "$RF/$svc.pid"; done
+
+# --- scenario G: Node 22.4 must be rejected (>=22.5 gate) --------------------
+RG="$WORK/g"
+make_fixture "$RG" yes
+make_shims "$RG/.shims"
+run_launcher "$RG" "$RG/run.log" yes || bad "G: runner control flow failed (timeout/retire/missing exit)"
+if grep -q '22.5' "$RG/run.log" 2>/dev/null && [ "$(cat "$RG/launcher.code" 2>/dev/null || echo 0)" -ne 0 ]; then rc=0; else rc=1; fi
+check $rc "G: Node 22.4 rejected with >=22.5 message and nonzero exit"
+if [ -f "$RG/npm.log" ]; then rc=1; else rc=0; fi
+check $rc "G: no install attempted when Node gate fails"
+for svc in srv app child; do reap_optional "$RG/$svc.pid"; done
+
+# --- scenario H: unrelated fixture sentinel survives own-tree cleanup --------
+RH="$WORK/h"
+make_fixture "$RH" yes
+make_shims "$RH/.shims"
+start_sentinel 4199 "$RH/pid4199"
+S3="$(cat "$RH/pid4199" 2>/dev/null || echo '')"
+run_launcher "$RH" "$RH/run.log" no || bad "H: runner control flow failed (timeout/retire/missing exit)"
+if launcher_success "$RH"; then rc=0; else rc=1; fi
+check $rc "H: launcher stopped its own trees with expected exit before fallback"
+if alive "$S3"; then rc=0; else rc=1; fi
+check $rc "H: unrelated fixture-owned sentinel on 4199 survives shutdown"
+if port_free 4180 && port_free 4173; then rc=0; else rc=1; fi
+check $rc "H: owned ports released while unrelated sentinel keeps listening"
+reap_pidfile "$RH/pid4199" || bad "H: sentinel 4199 pidfile invalid"
+
+# Preserve per-scenario logs for evidence when asked (never inside the repo).
+if [ -n "${BH_FIX_ARTIFACTS:-}" ]; then
+  mkdir -p "$BH_FIX_ARTIFACTS"
+  find "$WORK" -type f \( -name 'run.log' -o -name 'npm.log' -o -name 'node.argv' -o -name 'launcher.code' -o -name 'launcher.signal' -o -name 'forced' -o -name 'runner_stopped' -o -name 'started_*' -o -name 'cleaned_by_launcher' -o -name 'srv.pid' -o -name 'app.pid' -o -name 'child.pid' -o -name 'owned.pids' \) | while read -r f; do
+    rel="${f#"$WORK"/}"
+    cp "$f" "$BH_FIX_ARTIFACTS/$(printf '%s' "$rel" | tr '/ ' '__')"
+  done
+fi
+echo "== RESULT: pass=$PASS fail=$FAIL"
+# R17-4: explicit cleanup with propagated failure; preserve scenario failures.
+trap - EXIT
+cleanup_test
+rc="$(combine_rc "$FAIL" "$CLEANUP_RC")"
+echo "== EXIT: $rc (scenario_fail=$FAIL cleanup_rc=$CLEANUP_RC)"
+exit "$rc"

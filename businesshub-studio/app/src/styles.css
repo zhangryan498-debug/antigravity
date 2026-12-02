@@ -632,9 +632,13 @@ textarea {
 .updated-cell { color: var(--ink-500) !important; }
 .table-more { width: 28px; height: 28px; }
 .empty-state { display: flex; min-height: 250px; flex-direction: column; align-items: center; justify-content: center; padding: 30px; text-align: center; }
-.empty-state > span { display: grid; width: 42px; height: 42px; place-items: center; border-radius: 12px; color: var(--ink-500); background: var(--ink-100); }
-.empty-state h3 { margin: 12px 0 4px; color: var(--ink-800); font-size: 14px; }
-.empty-state p { margin: 0 0 12px; color: var(--ink-500); font-size: 11px; }
+.empty-state > span, .empty-state-icon { display: grid; width: 40px; height: 40px; place-items: center; border-radius: var(--radius-lg); color: var(--ink-600); background: var(--ink-100); }
+.empty-state-icon svg { width: 20px; height: 20px; }
+.empty-state h3, .empty-state-title { display: block; margin: 12px 0 4px; color: var(--ink-800); font-size: 14px; font-weight: 600; }
+.empty-state-title:first-child { margin-top: 0; }
+.empty-state p, .empty-state-description { margin: 0 0 12px; color: var(--ink-600); font-size: 12px; line-height: 1.6; }
+.empty-state-compact { min-height: 0; padding: 14px 4px; align-items: flex-start; text-align: left; }
+.empty-state-compact .empty-state-title { font-size: 13px; }
 .table-footer { display: flex; min-height: 58px; align-items: center; justify-content: space-between; padding: 0 19px; border-top: 1px solid var(--line); color: var(--ink-500); font-size: 10px; }
 .pagination { display: flex; gap: 4px; }
 .pagination button { display: grid; width: 27px; height: 27px; place-items: center; border: 1px solid transparent; border-radius: 6px; color: var(--ink-500); background: transparent; font-size: 10px; }
@@ -811,7 +815,7 @@ textarea {
 .run-detail-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
 .run-detail-actions .button { min-height: 28px; font-size: 10px; }
 .run-limit-note { color: var(--ink-500); font-size: 9px; font-weight: 400; }
-.run-empty { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; }
+.run-empty { display: flex; flex-direction: column; align-items: center; gap: 10px; }
 .run-empty p { margin: 0; }
 .run-error-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 14px; padding: 12px 14px; border: 1px solid var(--red); border-radius: 10px; background: var(--red-soft); }
 .run-error-copy { display: flex; min-width: 0; flex-direction: column; gap: 2px; }
@@ -1159,8 +1163,8 @@ textarea {
 .selection-row input { width: 15px; height: 15px; flex: 0 0 auto; accent-color: var(--indigo); }
 .selection-row .selection-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .selection-row .selection-sku { color: var(--ink-500); font-family: 'DM Mono', monospace; font-size: 9px; }
-.selection-empty { margin: 0 12px; padding: 12px; border: 1px dashed var(--line-strong); border-radius: 8px; background: var(--surface); color: var(--ink-600); font-size: 10px; line-height: 1.6; }
-.selection-empty strong { display: block; color: var(--ink-800); font-size: 11px; }
+.selection-empty { margin: 0 12px; padding: 12px; border: 1px dashed var(--line-strong); border-radius: 8px; background: var(--surface); color: var(--ink-600); font-size: 12px; line-height: 1.6; }
+.selection-empty .empty-state-title { margin: 0; }
 .selection-empty p { margin: 4px 0 9px; }
 .selection-empty .button { min-height: 30px; padding: 0 10px; font-size: 10px; }
 .pending-list { display: grid; margin: 9px 0 0; padding: 0; gap: 4px; list-style: none; }
@@ -1225,8 +1229,8 @@ textarea {
 .kanban-actions { display: flex; flex-wrap: wrap; margin-top: auto; padding-top: 9px; gap: 6px; }
 .kanban-action { min-width: 44px; min-height: 44px; padding: 0 12px; border: 1px solid var(--line-strong); border-radius: 7px; color: var(--ink-700); background: var(--surface); font-size: 11px; font-weight: 600; }
 .kanban-action:hover { border-color: #aab9c9; color: var(--ink-900); background: var(--ink-100); }
-.kanban-empty { padding: 14px 4px; text-align: center; }
-.kanban-empty p { margin: 0 0 8px; color: var(--ink-500); font-size: 11px; }
+.kanban-empty { padding: 14px 4px; align-items: center; text-align: center; }
+.kanban-empty .empty-state-title { margin: 0 0 8px; }
 .field-error { display: block; margin-top: 4px; color: #a5303b; font-size: 11px; font-weight: 400; }
 .form-modal .field-label input[aria-invalid="true"],
 .form-modal .field-label textarea[aria-invalid="true"] { border-color: var(--red); }
@@ -1251,10 +1255,10 @@ textarea {
 .health-formula { margin: 10px 0 0; padding: 8px 10px; border-radius: 6px; color: var(--ink-600); background: var(--surface-soft); font-size: 9px; line-height: 1.6; }
 .health-empty { padding: 18px 0 6px; }
 .health-empty strong { display: block; color: var(--ink-800); font-size: 13px; }
-.health-empty p { max-width: 460px; margin: 5px 0 11px; color: var(--ink-600); font-size: 11px; line-height: 1.6; }
+.health-empty p { max-width: 460px; margin: 5px 0 11px; color: var(--ink-600); font-size: 12px; line-height: 1.6; }
 .health-empty .button { min-height: 32px; font-size: 11px; }
 .quick-note { margin: 10px 0 0; color: var(--ink-500); font-size: 9px; line-height: 1.6; }
-.activity-empty { padding: 22px 2px; color: var(--ink-500); font-size: 11px; line-height: 1.7; }
+.activity-empty { padding: 22px 2px; color: var(--ink-500); font-size: 12px; line-height: 1.7; }
 @media (max-width: 800px) {
   .health-components { grid-template-columns: 1fr; gap: 9px; }
   .health-empty .button, .plan-card button { min-height: 44px; }

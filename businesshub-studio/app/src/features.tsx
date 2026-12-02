@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { EmptyState } from "./EmptyState";
 import { createPortal } from "react-dom";
 import {
   productInputSchema,
@@ -1404,45 +1405,49 @@ export function Catalog({
           </table>
           {!list.length &&
             (state.products.every((p) => p.status === "archived") ? (
-              <div
-                className="empty-state"
-                role="status"
-                data-testid="catalog-empty"
-              >
-                <p>还没有商品。先添加一件商品，才能生成站点。</p>
-                <button
-                  type="button"
-                  className="button button-primary"
-                  onClick={() => openEditor("new", false)}
-                >
-                  ＋ 新增商品
-                </button>
-              </div>
+              <EmptyState
+                testId="catalog-empty"
+                icon="package"
+                title="还没有商品。"
+                description="先添加一件商品，才能生成站点。"
+                action={
+                  <button
+                    type="button"
+                    className="button button-primary"
+                    onClick={() => openEditor("new", false)}
+                  >
+                    ＋ 新增商品
+                  </button>
+                }
+              />
             ) : (
-              <div
-                className="empty-state"
-                role="status"
-                data-testid="catalog-no-match"
-              >
-                <p>
-                  没有匹配商品。当前筛选：
-                  {status === "all"
-                    ? "全部"
-                    : (statusLabels[status as keyof typeof statusLabels] ??
-                      status)}
-                  {query ? ` / 关键字「${query}」` : ""}。
-                </p>
-                <button
-                  type="button"
-                  className="button button-primary"
-                  onClick={() => {
-                    setStatus("all");
-                    setQuery("");
-                  }}
-                >
-                  清除筛选
-                </button>
-              </div>
+              <EmptyState
+                testId="catalog-no-match"
+                icon="package"
+                title="没有匹配商品。"
+                description={
+                  <>
+                    当前筛选：
+                    {status === "all"
+                      ? "全部"
+                      : (statusLabels[status as keyof typeof statusLabels] ??
+                        status)}
+                    {query ? ` / 关键字「${query}」` : ""}。
+                  </>
+                }
+                action={
+                  <button
+                    type="button"
+                    className="button button-primary"
+                    onClick={() => {
+                      setStatus("all");
+                      setQuery("");
+                    }}
+                  >
+                    清除筛选
+                  </button>
+                }
+              />
             ))}
         </div>
         <div className="table-footer">
@@ -3053,42 +3058,46 @@ export function Builder({
               </ul>
             </>
           ) : (
-            <div className="selection-empty" role="status">
-              <strong>还没有已审核商品</strong>
-              <p>
-                需要至少 1 件已审核商品才能生成草稿。站点只能使用已审核商品，请到「商品」页完成审核后再回到本页选择。
-              </p>
-              <button
-                type="button"
-                className="button button-primary"
-                style={{ marginBottom: 8 }}
-                onClick={() => onNavigateProducts?.({ status: "review" })}
-              >
-                去审核商品
-              </button>
-              {pendingProducts.length > 0 && (
-                <>
-                  <button
-                    type="button"
-                    className="button button-secondary"
-                    aria-expanded={showPending}
-                    onClick={() => setShowPending((v) => !v)}
-                  >
-                    查看待审核商品（{pendingProducts.length} 件）
-                  </button>
-                  {showPending && (
-                    <ul className="pending-list">
-                      {pendingProducts.map((p) => (
-                        <li key={p.id}>
-                          <strong>{p.name}</strong>
-                          <span>{p.sku}</span>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                </>
-              )}
-            </div>
+            <EmptyState
+              compact
+              className="selection-empty"
+              title="还没有已审核商品"
+              description="需要至少 1 件已审核商品才能生成草稿。站点只能使用已审核商品，请到「商品」页完成审核后再回到本页选择。"
+              action={
+                <button
+                  type="button"
+                  className="button button-primary"
+                  style={{ marginBottom: 8 }}
+                  onClick={() => onNavigateProducts?.({ status: "review" })}
+                >
+                  去审核商品
+                </button>
+              }
+              extra={
+                pendingProducts.length > 0 && (
+                  <>
+                    <button
+                      type="button"
+                      className="button button-secondary"
+                      aria-expanded={showPending}
+                      onClick={() => setShowPending((v) => !v)}
+                    >
+                      查看待审核商品（{pendingProducts.length} 件）
+                    </button>
+                    {showPending && (
+                      <ul className="pending-list">
+                        {pendingProducts.map((p) => (
+                          <li key={p.id}>
+                            <strong>{p.name}</strong>
+                            <span>{p.sku}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </>
+                )
+              }
+            />
           )}
           <div className="ai-tip">
             首版使用确定性模板，不调用 AI，也不虚构商品材质和认证。
@@ -3415,29 +3424,31 @@ export function Builder({
         </div>
 
         {state.releases.length === 0 ? (
-          <div
-            className="empty-state release-empty"
-            role="status"
-            data-testid="release-empty"
-          >
-            <p>还没有保存过本地版本快照。先生成草稿并保存首个快照，即可随时对比和恢复。</p>
-            <button
-              type="button"
-              className="button button-primary"
-              onClick={() => {
-                if (state.site.generated && selectedProducts.length > 0) {
-                  setCheck(true);
-                } else if (selection.length > 0) {
-                  submit();
-                  setCheck(true);
-                } else {
-                  onNavigateProducts?.({ status: "review" });
-                }
-              }}
-            >
-              去保存首个快照
-            </button>
-          </div>
+          <EmptyState
+            className="release-empty"
+            icon="layers"
+            testId="release-empty"
+            title="还没有保存过本地版本快照。"
+            description="先生成草稿并保存首个快照，即可随时对比和恢复。"
+            action={
+              <button
+                type="button"
+                className="button button-primary"
+                onClick={() => {
+                  if (state.site.generated && selectedProducts.length > 0) {
+                    setCheck(true);
+                  } else if (selection.length > 0) {
+                    submit();
+                    setCheck(true);
+                  } else {
+                    onNavigateProducts?.({ status: "review" });
+                  }
+                }}
+              >
+                去保存首个快照
+              </button>
+            }
+          />
         ) : (
           <div className="release-history-body">
             <ul className="release-list" aria-label="本地版本快照列表">
@@ -4076,19 +4087,22 @@ export function Flows({
             </span>
           </div>
           {!state.runs.length ? (
-            <div className="empty-state run-empty">
-              <p>暂无记录，运行一个流程开始。</p>
-              {firstEnabled ? (
-                <button
-                  className="button button-primary"
-                  onClick={() => triggerRun(firstEnabled.id)}
-                >
-                  运行「{firstEnabled.name}」
-                </button>
-              ) : (
-                <p>启用一个流程后即可运行。</p>
-              )}
-            </div>
+            <EmptyState
+              className="run-empty"
+              icon="repeat"
+              title="暂无记录，运行一个流程开始。"
+              description={firstEnabled ? undefined : "启用一个流程后即可运行。"}
+              action={
+                firstEnabled ? (
+                  <button
+                    className="button button-primary"
+                    onClick={() => triggerRun(firstEnabled.id)}
+                  >
+                    运行「{firstEnabled.name}」
+                  </button>
+                ) : undefined
+              }
+            />
           ) : (
             state.runs.slice(0, RUNS_DISPLAY_LIMIT).map((r) => {
               const failed = r.status === "failed";
@@ -4436,17 +4450,21 @@ export function Board({
                   );
                 })}
                 {list.length === 0 && (
-                  <div className="kanban-empty">
-                    <p>暂无{taskStateLabels[s]}任务</p>
-                    <button
-                      type="button"
-                      className="kanban-add"
-                      aria-label={`＋ 新建任务（${taskStateLabels[s]}列）`}
-                      onClick={() => setModal({ mode: "create" })}
-                    >
-                      ＋ 新建任务
-                    </button>
-                  </div>
+                  <EmptyState
+                    compact
+                    className="kanban-empty"
+                    title={`暂无${taskStateLabels[s]}任务`}
+                    action={
+                      <button
+                        type="button"
+                        className="kanban-add"
+                        aria-label={`＋ 新建任务（${taskStateLabels[s]}列）`}
+                        onClick={() => setModal({ mode: "create" })}
+                      >
+                        ＋ 新建任务
+                      </button>
+                    }
+                  />
                 )}
               </div>
             </section>

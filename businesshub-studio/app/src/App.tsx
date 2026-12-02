@@ -6,6 +6,7 @@ import {
   InteractiveStorefrontCanvas,
 } from "./features";
 import { CloudWorkbench } from "./cloudFeatures";
+import { EmptyState } from "./EmptyState";
 import {
   clearCloudSession,
   loadSavedCloudSession,
@@ -2633,18 +2634,20 @@ function Overview({
               <p className="health-formula">{data.health.formula}</p>
             </>
           ) : (
-            <div className="health-empty" role="status">
-              <strong>还没有商品数据</strong>
-              <p>
-                健康度由商品内容完整度、审核完成率、库存和站点草稿计算，先添加商品才能得到分数。
-              </p>
-              <button
-                className="button button-secondary"
-                onClick={() => onNavigate("products")}
-              >
-                去添加商品
-              </button>
-            </div>
+            <EmptyState
+              compact
+              className="health-empty"
+              title="还没有商品数据"
+              description="健康度由商品内容完整度、审核完成率、库存和站点草稿计算，先添加商品才能得到分数。"
+              action={
+                <button
+                  className="button button-secondary"
+                  onClick={() => onNavigate("products")}
+                >
+                  去添加商品
+                </button>
+              }
+            />
           )}
           {data.suggestion && (
             <div className="insight-box">
@@ -2901,9 +2904,12 @@ function Overview({
               ))}
             </div>
           ) : (
-            <div className="activity-empty" role="status">
-              还没有本地操作记录。生成站点草稿或试运行一条自动化后，这里会显示最近动作。
-            </div>
+            <EmptyState
+              compact
+              className="activity-empty"
+              title="还没有本地操作记录。"
+              description="生成站点草稿或试运行一条自动化后，这里会显示最近动作。"
+            />
           )}
         </div>
         <div className="card tasks-card">

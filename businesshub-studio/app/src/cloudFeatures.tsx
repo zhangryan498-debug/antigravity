@@ -1,4 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
+import { EmptyState } from "./EmptyState";
 import {
   actOnSuggestion,
   batchGenerateSuggestions,
@@ -1965,7 +1966,7 @@ export function CloudWorkbench({
                 </div>
               </div>
               {auditLogs.length === 0 ? (
-                <p className="cloud-muted-note">暂无审计记录</p>
+                <EmptyState compact className="audit-empty" title="暂无审计记录" />
               ) : (
                 <div className="audit-log-list">
                   {auditLogs.slice(0, 12).map((log) => (

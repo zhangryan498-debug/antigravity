@@ -145,8 +145,14 @@ input:focus-visible,
 textarea:focus-visible,
 select:focus-visible,
 [tabindex]:focus-visible {
-  outline: 3px solid rgba(87, 121, 223, .28);
+  /* VS-A11Y-02: solid 2px ring, --indigo is 6.00:1 on #fff */
+  outline: 2px solid var(--indigo);
   outline-offset: 2px;
+}
+
+/* VS-A11Y-02: on the dark sidebar the ring uses --nav-focus */
+.sidebar :focus-visible {
+  outline-color: var(--nav-focus);
 }
 
 input,
@@ -168,14 +174,17 @@ select:hover {
 input:focus,
 textarea:focus,
 select:focus {
-  border-color: #7386dc;
-  box-shadow: 0 0 0 3px rgba(83, 99, 206, .12);
+  /* VS-A11Y-02 replacement for the outline: --indigo border (6.00:1)
+     thickened to 2px by an inner ring, plus the soft halo */
+  border-color: var(--indigo);
+  box-shadow: 0 0 0 1px var(--indigo), 0 0 0 4px var(--focus-halo);
   outline: 0;
 }
 
 input::placeholder,
 textarea::placeholder {
-  color: var(--ink-400);
+  /* VS-COLOR-03 / VS-A11Y-01: 4.79:1 on #fff, 4.58:1 on --surface-soft */
+  color: var(--ink-placeholder);
 }
 
 textarea {

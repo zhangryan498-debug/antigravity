@@ -1922,7 +1922,7 @@ function App() {
           >
             <div className="form-modal-head">
               <div>
-                <div className="eyebrow">BUSINESSHUB STUDIO GUIDE</div>
+                <div className="eyebrow">工作台指南</div>
                 <h2>全链路运营操作与静态门面部署指南</h2>
               </div>
               <button
@@ -2046,7 +2046,7 @@ function App() {
           >
             <div className="form-modal-head">
               <div>
-                <div className="eyebrow">LIVE INTERACTIVE STOREFRONT PREVIEW</div>
+                <div className="eyebrow">本地交互预览</div>
                 <h2>
                   {studio.site.brand} ·{" "}
                   {studio.site.generated ? "已保存草稿门面预览" : "实时选品门面预览"}
@@ -2524,7 +2524,7 @@ function Overview({
   return (
     <>
       <PageHeader
-        eyebrow="LOCAL WORKSPACE / ATELIER NOMA"
+        eyebrow="本地工作区"
         title="早上好，Miko"
         description="这里是 Atelier Noma 的本地状态：所有数字都来自当前浏览器的数据，未连接线上服务。"
       >
@@ -2565,7 +2565,7 @@ function Overview({
         <div className="card health-card">
           <div className="card-heading">
             <div>
-              <div className="eyebrow">LOCAL HEALTH</div>
+              <div className="eyebrow">本地健康评估</div>
               <h2>站点健康度（本地计算）</h2>
             </div>
             <button className="ghost-button" onClick={() => onNavigate("site")}>
@@ -2679,7 +2679,7 @@ function Overview({
           >
             <div className="card-heading">
               <div>
-                <div className="eyebrow">QUICK START</div>
+                <div className="eyebrow">快速上手</div>
                 <h2 id="quick-card-heading" ref={headingRef} tabIndex={-1}>
                   本地准备已完成
                 </h2>
@@ -2738,7 +2738,7 @@ function Overview({
           >
             <div className="card-heading">
               <div>
-                <div className="eyebrow">QUICK START</div>
+                <div className="eyebrow">快速上手</div>
                 <h2 id="quick-card-heading" ref={headingRef} tabIndex={-1}>
                   上手进度 {data.progress.done} / {data.progress.total}
                 </h2>
@@ -2790,7 +2790,7 @@ function Overview({
           >
             <div className="card-heading">
               <div>
-                <div className="eyebrow">QUICK START</div>
+                <div className="eyebrow">快速上手</div>
                 <h2 id="quick-card-heading" ref={headingRef} tabIndex={-1}>
                   {initialCollapsed ? "继续你的工作" : "开始使用"}
                 </h2>
@@ -2858,7 +2858,7 @@ function Overview({
         <div className="card activity-card">
           <div className="card-heading">
             <div>
-              <div className="eyebrow">RECENT ACTIVITY</div>
+              <div className="eyebrow">操作记录</div>
               <h2>最近动态</h2>
             </div>
             <button
@@ -2894,7 +2894,7 @@ function Overview({
         <div className="card tasks-card">
           <div className="card-heading">
             <div>
-              <div className="eyebrow">YOUR TASKS</div>
+              <div className="eyebrow">待办概览</div>
               <h2>我的任务</h2>
             </div>
             <span className="task-count">

@@ -1060,7 +1060,7 @@ export function Catalog({
     <>
       <div className="page-header">
         <div>
-          <div className="eyebrow">CATALOG / SINGLE SOURCE OF TRUTH</div>
+          <div className="eyebrow">商品目录 · 唯一事实源</div>
           <h1>商品</h1>
           <p>维护商品事实，审核内容，再准备发布。</p>
         </div>
@@ -2855,7 +2855,7 @@ export function Builder({
     <>
       <div className="page-header">
         <div>
-          <div className="eyebrow">STOREFRONT / DRAFT STUDIO</div>
+          <div className="eyebrow">站点门面 · 本地草稿工坊</div>
           <h1>生成你的品牌站点</h1>
           <p>模板驱动生成 · 本地预览 · 人工审核后保存快照</p>
         </div>
@@ -3403,7 +3403,7 @@ export function Builder({
       >
         <div className="card-heading release-history-head">
           <div>
-            <div className="eyebrow">LOCAL SNAPSHOT HISTORY</div>
+            <div className="eyebrow">本地快照记录</div>
             <h2 id="release-history-heading">本地版本历史与差异恢复</h2>
             <p className="release-limit-note">
               最多保留 {RELEASES_STORAGE_LIMIT} 份本地快照（超出自动淘汰最旧版本，恢复保护副本不占配额；大目录≥
@@ -3920,7 +3920,7 @@ export function Flows({
     <>
       <div className="page-header">
         <div>
-          <div className="eyebrow">OPERATIONS / CONTROLLABLE RULE ENGINE</div>
+          <div className="eyebrow">运营流程 · 可控规则引擎</div>
           <h1>运营自动化</h1>
           <p>
             手动试运行即实际执行，将创建任务；同时支持自定义阈值、变更自动巡检、修复后自动核销与云端后台定时轮询。
@@ -4283,7 +4283,7 @@ export function Board({
     <>
       <div className="page-header">
         <div>
-          <div className="eyebrow">TEAM / TASK BOARD</div>
+          <div className="eyebrow">团队协作 · 任务看板</div>
           <h1>任务</h1>
           <p>
             用卡片上的按钮显式推进状态：待处理 → 进行中 →

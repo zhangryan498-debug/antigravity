@@ -851,7 +851,7 @@ export function CloudWorkbench({
       <div className="page-header">
         <div>
           <div className="eyebrow">
-            DUAL-TRACK MONOLITH · MULTI-LLM · SHOPIFY CONNECTOR
+            双轨 · 多模型 · Shopify
           </div>
           <h1>云端同步、AI 内容与外部渠道连接器</h1>
           <p>
@@ -889,7 +889,7 @@ export function CloudWorkbench({
       >
         <div className="card-heading">
           <div>
-            <div className="eyebrow">SERVER &amp; PROVIDER ADAPTERS</div>
+            <div className="eyebrow">服务端与模型接口</div>
             <h2>模块化单体与三方大模型网关状态</h2>
           </div>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
@@ -1131,7 +1131,7 @@ export function CloudWorkbench({
           <section className="card cloud-sync-card" aria-label="双轨工作区同步">
             <div className="card-heading">
               <div>
-                <div className="eyebrow">ACTIVE TENANT WORKSPACE</div>
+                <div className="eyebrow">已连接云端租户</div>
                 <h2>
                   {session.tenant.name}（<code>{session.tenant.slug}</code>）
                 </h2>

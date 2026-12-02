@@ -1,0 +1,12 @@
+﻿{
+    "failed":  0,
+    "toolingPassed":  35,
+    "postgresMockCheckedSeparately":  true,
+    "e2ePassed":  127,
+    "command":  "npm --prefix app run check",
+    "appPassed":  405,
+    "serverPassed":  448,
+    "externalProviderCalls":  0,
+    "exitCode":  0,
+    "serverSkipped":  1
+}

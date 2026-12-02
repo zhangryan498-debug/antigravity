@@ -34,8 +34,34 @@ export type TenantRecord = {
   status: string;
   dailyBudgetUsdMicros: number;
   aiCircuitOpen: boolean;
+  defaultModel?: string;
   createdAt: string;
 };
+
+export type AiModelPreferenceScope = {
+  tenantId: string;
+  userId: string;
+  provider: string;
+  region: string;
+};
+export type AiModelSelection = { modelId: string; displayName: string };
+export type AiModelPreference = AiModelPreferenceScope & AiModelSelection;
+export type AiModelAcceptance = AiModelPreferenceScope & { model?: AiModelSelection };
+
+export class AiModelAcceptanceError extends Error {
+  constructor(readonly code: "MEMBERSHIP_REQUIRED" | "AI_CIRCUIT_OPEN" | "BUDGET_EXCEEDED") { super(code); }
+}
+
+function validateModelAcceptance(input: AiModelAcceptance): void {
+  for (const value of [input.tenantId, input.userId, input.provider, input.region]) {
+    if (typeof value !== "string" || !value.trim()) throw new Error("Invalid model preference scope");
+  }
+  if (input.model !== undefined && (!input.model ||
+      typeof input.model.modelId !== "string" || !input.model.modelId.trim() ||
+      typeof input.model.displayName !== "string" || !input.model.displayName.trim())) {
+    throw new Error("Invalid model preference selection");
+  }
+}
 
 export type MembershipRecord = {
   id: string;
@@ -163,6 +189,12 @@ export interface Repository {
     role: Role;
   }): Promise<{ userId: string; email: string; displayName: string; role: Role }>;
   getTenant(tenantId: string): Promise<TenantRecord | null>;
+  removeMembership(tenantId: string, userId: string): Promise<void>;
+  getAiModelPreference(scope: AiModelPreferenceScope): Promise<AiModelPreference | null>;
+  // Call once per single or whole batch after authorization and model eligibility validation.
+  // Start transport only after this transaction commits; never resolve a model from a stored pin.
+  acceptAiModelPreference(input: AiModelAcceptance): Promise<void>;
+  setTenantDefaultModel(tenantId: string, model: string | undefined): Promise<void>;
   updateTenantBudget(
     tenantId: string,
     patch: { dailyBudgetUsdMicros?: number; aiCircuitOpen?: boolean },
@@ -295,6 +327,7 @@ export class SqliteRepository implements Repository {
       status: String(row.status),
       dailyBudgetUsdMicros: Number(row.daily_budget_usd_micros),
       aiCircuitOpen: Boolean(row.ai_circuit_open),
+      ...(row.default_model == null ? {} : { defaultModel: String(row.default_model) }),
       createdAt: String(row.created_at),
     };
   }
@@ -538,6 +571,46 @@ export class SqliteRepository implements Repository {
       )
       .run(`mbr_${randomBytes(8).toString("hex")}`, input.tenantId, userId, input.role, now);
     return { userId, email, displayName, role: input.role };
+  }
+
+  async removeMembership(tenantId: string, userId: string): Promise<void> {
+    this.db.prepare("DELETE FROM memberships WHERE tenant_id = ? AND user_id = ?").run(tenantId, userId);
+  }
+
+  async getAiModelPreference(scope: AiModelPreferenceScope): Promise<AiModelPreference | null> {
+    const row = this.db.prepare("SELECT model_id, display_name FROM ai_model_preferences WHERE tenant_id = ? AND user_id = ? AND provider = ? AND region = ?")
+      .get(scope.tenantId, scope.userId, scope.provider, scope.region);
+    return row ? { ...scope, modelId: String(row.model_id), displayName: String(row.display_name) } : null;
+  }
+
+  async setTenantDefaultModel(tenantId: string, model: string | undefined): Promise<void> {
+    if (model !== undefined && (typeof model !== "string" || !model.trim())) throw new Error("Invalid default model");
+    this.db.prepare("UPDATE tenants SET default_model = ? WHERE id = ?").run(model ?? null, tenantId);
+  }
+
+  async acceptAiModelPreference(input: AiModelAcceptance): Promise<void> {
+    validateModelAcceptance(input);
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const tenant = this.db.prepare("SELECT t.* FROM tenants t JOIN memberships m ON m.tenant_id = t.id WHERE t.id = ? AND m.user_id = ? AND m.status = 'active' AND t.status = 'active'")
+        .get(input.tenantId, input.userId);
+      if (!tenant) throw new AiModelAcceptanceError("MEMBERSHIP_REQUIRED");
+      if (tenant.ai_circuit_open) throw new AiModelAcceptanceError("AI_CIRCUIT_OPEN");
+      const spend = this.db.prepare("SELECT COALESCE(SUM(estimated_usd_micros), 0) AS total FROM ai_attempts WHERE tenant_id = ? AND created_at >= ?")
+        .get(input.tenantId, new Date().toISOString().slice(0, 10) + "T00:00:00.000Z");
+      if (Number(spend?.total) >= Number(tenant.daily_budget_usd_micros)) throw new AiModelAcceptanceError("BUDGET_EXCEEDED");
+      if (input.model !== undefined) {
+        this.db.prepare("INSERT INTO ai_model_preferences (tenant_id, user_id, provider, region, model_id, display_name) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (tenant_id, user_id, provider, region) DO UPDATE SET model_id = excluded.model_id, display_name = excluded.display_name")
+          .run(input.tenantId, input.userId, input.provider, input.region, input.model.modelId, input.model.displayName);
+      } else {
+        this.db.prepare("DELETE FROM ai_model_preferences WHERE tenant_id = ? AND user_id = ? AND provider = ? AND region = ?")
+          .run(input.tenantId, input.userId, input.provider, input.region);
+      }
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   async getTenant(tenantId: string): Promise<TenantRecord | null> {
@@ -1261,6 +1334,7 @@ export class PostgresRepository implements Repository {
       status: String(row.status),
       dailyBudgetUsdMicros: Number(row.daily_budget_usd_micros),
       aiCircuitOpen: Boolean(row.ai_circuit_open),
+      ...(row.default_model == null ? {} : { defaultModel: String(row.default_model) }),
       createdAt: new Date(String(row.created_at)).toISOString(),
     };
   }
@@ -1462,6 +1536,50 @@ export class PostgresRepository implements Repository {
       [`mbr_${randomBytes(8).toString("hex")}`, input.tenantId, userId, input.role, now],
     );
     return { userId, email, displayName, role: input.role };
+  }
+
+  async removeMembership(tenantId: string, userId: string): Promise<void> {
+    await this.pool.query("DELETE FROM memberships WHERE tenant_id = $1 AND user_id = $2", [tenantId, userId]);
+  }
+
+  async getAiModelPreference(scope: AiModelPreferenceScope): Promise<AiModelPreference | null> {
+    const result = await this.pool.query("SELECT model_id, display_name FROM ai_model_preferences WHERE tenant_id = $1 AND user_id = $2 AND provider = $3 AND region = $4",
+      [scope.tenantId, scope.userId, scope.provider, scope.region]);
+    const row = result.rows[0];
+    return row ? { ...scope, modelId: String(row.model_id), displayName: String(row.display_name) } : null;
+  }
+
+  async setTenantDefaultModel(tenantId: string, model: string | undefined): Promise<void> {
+    if (model !== undefined && (typeof model !== "string" || !model.trim())) throw new Error("Invalid default model");
+    await this.pool.query("UPDATE tenants SET default_model = $1 WHERE id = $2", [model ?? null, tenantId]);
+  }
+
+  async acceptAiModelPreference(input: AiModelAcceptance): Promise<void> {
+    validateModelAcceptance(input);
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      // Lock membership and tenant even for a reset of an absent preference.
+      const result = await client.query("SELECT t.* FROM tenants t JOIN memberships m ON m.tenant_id = t.id WHERE t.id = $1 AND m.user_id = $2 AND m.status = 'active' AND t.status = 'active' FOR UPDATE OF t, m",
+        [input.tenantId, input.userId]);
+      const tenant = result.rows[0];
+      if (!tenant) throw new AiModelAcceptanceError("MEMBERSHIP_REQUIRED");
+      if (tenant.ai_circuit_open) throw new AiModelAcceptanceError("AI_CIRCUIT_OPEN");
+      const spend = await client.query("SELECT COALESCE(SUM(estimated_usd_micros), 0) AS total FROM ai_attempts WHERE tenant_id = $1 AND created_at >= $2",
+        [input.tenantId, new Date().toISOString().slice(0, 10) + "T00:00:00.000Z"]);
+      if (Number(spend.rows[0].total) >= Number(tenant.daily_budget_usd_micros)) throw new AiModelAcceptanceError("BUDGET_EXCEEDED");
+      if (input.model !== undefined) {
+        await client.query("INSERT INTO ai_model_preferences (tenant_id, user_id, provider, region, model_id, display_name) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (tenant_id, user_id, provider, region) DO UPDATE SET model_id = EXCLUDED.model_id, display_name = EXCLUDED.display_name",
+          [input.tenantId, input.userId, input.provider, input.region, input.model.modelId, input.model.displayName]);
+      } else {
+        await client.query("DELETE FROM ai_model_preferences WHERE tenant_id = $1 AND user_id = $2 AND provider = $3 AND region = $4",
+          [input.tenantId, input.userId, input.provider, input.region]);
+      }
+      await client.query("COMMIT");
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally { client.release(); }
   }
 
   async getTenant(tenantId: string): Promise<TenantRecord | null> {

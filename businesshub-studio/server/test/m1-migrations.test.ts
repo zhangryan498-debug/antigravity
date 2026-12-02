@@ -12,11 +12,11 @@ describe('U-A2 atomic migration and backup recovery', () => {
     try {
       expect(() => migrateSqlite(db, [
         ...sqliteMigrations,
-        { version: 3, name: 'synthetic-failure', sql: 'CREATE TABLE fixture_partial (id TEXT); SELECT * FROM fixture_missing;' },
+        { version: sqliteMigrations.length + 1, name: 'synthetic-failure', sql: 'CREATE TABLE fixture_partial (id TEXT); SELECT * FROM fixture_missing;' },
       ])).toThrow();
       expect(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all()).toEqual([]);
       migrateSqlite(db);
-      expect(db.prepare('SELECT COUNT(*) AS n FROM schema_migrations').get()?.n).toBe(2);
+      expect(db.prepare('SELECT COUNT(*) AS n FROM schema_migrations').get()?.n).toBe(sqliteMigrations.length);
       expect(db.prepare("SELECT name FROM sqlite_master WHERE name='fixture_partial'").get()).toBeUndefined();
       expect(db.prepare('PRAGMA foreign_keys').get()?.foreign_keys).toBe(1);
     } finally { db.close(); }
@@ -29,7 +29,7 @@ describe('U-A2 atomic migration and backup recovery', () => {
       const before = db.prepare('SELECT * FROM schema_migrations ORDER BY version').all();
       db.exec("INSERT INTO users VALUES ('fixture', 'fixture@example.invalid', 'Fixture', 'synthetic', '2026-01-01')");
       expect(() => migrateSqlite(db, [...sqliteMigrations,
-        { version: 3, name: 'synthetic-later-failure', sql: 'UPDATE users SET display_name=\'changed\'; SELECT * FROM fixture_missing;' },
+        { version: sqliteMigrations.length + 1, name: 'synthetic-later-failure', sql: 'UPDATE users SET display_name=\'changed\'; SELECT * FROM fixture_missing;' },
       ])).toThrow();
       expect(db.prepare('SELECT * FROM schema_migrations ORDER BY version').all()).toEqual(before);
       expect(db.prepare('SELECT display_name FROM users').get()?.display_name).toBe('Fixture');
@@ -74,7 +74,7 @@ describe('U-A2 atomic migration and backup recovery', () => {
         expect(verify.prepare('SELECT name, sql FROM sqlite_master ORDER BY name').all()).toEqual(schema);
       } finally { verify.close(); }
       migrateSqlite(db);
-      expect(db.prepare('SELECT COUNT(*) AS n FROM schema_migrations').get()?.n).toBe(2);
+      expect(db.prepare('SELECT COUNT(*) AS n FROM schema_migrations').get()?.n).toBe(sqliteMigrations.length);
       db.close();
       open = false;
       // Stop the upgraded writer, then restore its database from the verified backup.

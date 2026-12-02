@@ -1,0 +1,63 @@
+import { z } from "zod";
+import type { AiModelSelection } from "../../db/repository.js";
+import type { TenantAiModelContext } from "./models.js";
+
+// Hosts are selected by provider/region, never by a request or credential prefix.
+const officialRoutes = [
+  { provider: "openai", region: "global", baseUrl: "https://api.openai.com/v1", model: "gpt-4o-mini", modelEnv: "OPENAI_MODEL", baseEnv: "OPENAI_BASE_URL" },
+  { provider: "anthropic", region: "global", baseUrl: "https://api.anthropic.com", model: "claude-3-5-haiku-latest", modelEnv: "ANTHROPIC_MODEL", baseEnv: "ANTHROPIC_BASE_URL" },
+  { provider: "gemini", region: "global", baseUrl: "https://generativelanguage.googleapis.com/v1beta", model: "gemini-2.5-flash", modelEnv: "GEMINI_MODEL", baseEnv: "GEMINI_BASE_URL" },
+  { provider: "bailian", region: "cn-beijing", baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwen3.8-max", modelEnv: "BAILIAN_MODEL", baseEnv: "BAILIAN_BASE_URL" },
+  { provider: "bailian", region: "ap-southeast-1", baseUrl: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", model: "qwen3.8-max", modelEnv: "BAILIAN_MODEL", baseEnv: "BAILIAN_BASE_URL" },
+] as const;
+
+export type QualifiedModelList = {
+  provider: string;
+  region: string;
+  models: readonly AiModelSelection[];
+};
+
+// No integration has the required qualification evidence yet. Do not infer
+// eligibility from an adapter's default, configured key, or a discovery call.
+const qualifiedModels: readonly QualifiedModelList[] = [];
+export type AiModelConfiguration = Readonly<Record<string, TenantAiModelContext & { baseUrl: string }>>;
+
+/** Pure startup assembly; only caller-supplied configuration is inspected. */
+export function readAiModelConfiguration(
+  env: Record<string, string | undefined>,
+  catalog: readonly QualifiedModelList[] = qualifiedModels,
+): AiModelConfiguration {
+  const raw = env.AI_TENANT_ROUTES;
+  if (raw === undefined) return {};
+  const schema = z.record(z.string().min(1).max(200), z.object({
+    provider: z.string().min(1).max(100), region: z.string().min(1).max(100),
+  }).strict());
+  let input: z.infer<typeof schema>;
+  try {
+    if (raw.length > 65_536) throw new Error();
+    input = schema.parse(JSON.parse(raw));
+  } catch {
+    throw new Error("AI_CONFIGURATION_INVALID: Invalid tenant route configuration");
+  }
+  const contexts: Record<string, TenantAiModelContext & { baseUrl: string }> = Object.create(null);
+  for (const [tenantId, selection] of Object.entries(input)) {
+    const route = officialRoutes.find(item => item.provider === selection.provider && item.region === selection.region);
+    if (!route) continue;
+    const configuredBase = env[route.baseEnv]?.trim().replace(/\/+$/, "");
+    // Preserve legacy server settings; an unofficial path is unsupported here,
+    // never silently replaced with a different host or a plan host.
+    if (configuredBase && configuredBase !== route.baseUrl) continue;
+    contexts[tenantId] = {
+      provider: route.provider, region: route.region, baseUrl: route.baseUrl,
+      serverModel: env[route.modelEnv]?.trim() || route.model,
+      eligibleModels: route.provider === "bailian" ? [] :
+        (catalog.find(item => item.provider === route.provider && item.region === route.region)?.models ?? [])
+          .map(({ modelId, displayName }) => ({ modelId, displayName })),
+    };
+  }
+  return contexts;
+}
+
+export function resolveTenantAiModelContext(configuration: AiModelConfiguration, tenantId: string): TenantAiModelContext | undefined {
+  return Object.hasOwn(configuration, tenantId) ? configuration[tenantId] : undefined;
+}

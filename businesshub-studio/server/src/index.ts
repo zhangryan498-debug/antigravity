@@ -2,7 +2,7 @@ import { resolve } from "node:path";
 import { createBusinessHubServer, executeServerAutomationRun, type AppEnv } from "./app.js";
 import { PostgresRepository, SqliteRepository, type Repository } from "./db/repository.js";
 import { readShopifyConfig, validateCredentialKeys } from "./modules/shopify/credentials.js";
-import { readRateLimitConfig } from "./startup-config.js";
+import { readAiStartupConfig, readRateLimitConfig } from "./startup-config.js";
 
 const PORT = Number(process.env.PORT || 4180);
 const HOST = process.env.HOST || "127.0.0.1";
@@ -12,6 +12,7 @@ const APP_ENV: AppEnv =
     : "development";
 
 async function main() {
+  const aiConfig = readAiStartupConfig(process.env);
   const shopifyConfig = readShopifyConfig(process.env);
   // Fail before opening a database when production explicitly enables real Shopify.
   if (APP_ENV === "production" && shopifyConfig.realShopifyEnabled) validateCredentialKeys(shopifyConfig.tokenEncryptionKeys);
@@ -32,7 +33,7 @@ async function main() {
   }
 
   const server = createBusinessHubServer({
-    repo, appEnv: APP_ENV, ...shopifyConfig, ...readRateLimitConfig(process.env, APP_ENV),
+    repo, appEnv: APP_ENV, ...shopifyConfig, ...aiConfig, ...readRateLimitConfig(process.env, APP_ENV),
   });
   server.listen(PORT, HOST, () => {
     console.log(

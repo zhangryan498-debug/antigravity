@@ -1,4 +1,9 @@
 import type { AppEnv, ServerOptions } from "./app.js";
+import { readAiModelConfiguration } from "./modules/ai/configuration.js";
+
+export function readAiStartupConfig(env: NodeJS.ProcessEnv): Pick<ServerOptions, "aiModelConfiguration"> {
+  return { aiModelConfiguration: readAiModelConfiguration(env) };
+}
 
 function positiveSafeInteger(raw: string | undefined): number | undefined {
   const text = raw?.trim();

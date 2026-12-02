@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { readAiModels, type TenantAiModelContext } from "./modules/ai/models.js";
+import { resolveTenantAiModelContext, type AiModelConfiguration } from "./modules/ai/configuration.js";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { z } from "zod";
 import { outboundClient, OutboundRequestError, type OutboundClient } from "./modules/outbound.js";
@@ -61,6 +62,7 @@ export type ServerOptions = {
   appEnv?: AppEnv;
   providerConfig?: ProviderEnvConfig;
   aiModelContexts?: Readonly<Record<string, TenantAiModelContext>>;
+  aiModelConfiguration?: AiModelConfiguration;
   fetchImpl?: typeof fetch;
   outboundClient?: OutboundClient;
   corsOrigin?: string;
@@ -1318,7 +1320,9 @@ export function createBusinessHubServer(options: ServerOptions) {
           const { session } = await requireTenantAccess(req, tenantId,
             method === "GET" ? "ai:generate" : "tenant:manage");
           if (url.search) throw new HttpError(422, "INVALID_AI_CONTEXT", "模型上下文由服务器确定");
-          const context = options.aiModelContexts?.[tenantId];
+          const context = options.aiModelConfiguration === undefined
+            ? options.aiModelContexts?.[tenantId]
+            : resolveTenantAiModelContext(options.aiModelConfiguration, tenantId);
           if (!context) throw new HttpError(409, "LLM_ROUTE_UNSUPPORTED", "当前租户尚未配置受支持的模型路径");
           if (method === "PATCH") {
             const parsed = z.object({ defaultModel: z.string().min(1).max(200).nullable() }).strict()

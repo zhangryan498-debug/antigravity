@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createBusinessHubServer } from "../src/app.js";
 import { SqliteRepository } from "../src/db/repository.js";
 import { readAiStartupConfig } from "../src/startup-config.js";
+import type { QualifiedModelList } from "../src/modules/ai/configuration.js";
 import { resolveTenantAiCredential } from "../src/modules/ai/settings.js";
 
 const closes: Array<() => Promise<void>> = [];
@@ -14,7 +15,7 @@ afterEach(async () => { for (const close of closes.splice(0).reverse()) await cl
 const model = { modelId: "synthetic-1", displayName: "Synthetic One" };
 const catalog = [{ provider: "openai", region: "global", models: [model] }];
 
-async function fixture(withKeys = true) {
+async function fixture(withKeys = true, models: readonly QualifiedModelList[] = catalog, serverModel?: string) {
   const dir = mkdtempSync(join(tmpdir(), "b2-s2b-"));
   closes.push(async () => { rmSync(dir, { recursive: true, force: true }); });
   const path = join(dir, "settings.sqlite");
@@ -23,7 +24,7 @@ async function fixture(withKeys = true) {
   const b = await repo.registerUserWithTenant({ email: "b@settings.invalid", password: "synthetic-password", displayName: "B", tenantName: "B" });
   await repo.upsertMemberRole({ tenantId: a.tenant.id, email: b.user.email, role: "editor" });
   const tokens = { a: await repo.createSession(a.user.id, a.tenant.id), b: await repo.createSession(b.user.id, b.tenant.id) };
-  const env = { AI_TENANT_ROUTES: JSON.stringify({ [b.tenant.id]: { provider: "anthropic", region: "global" } }),
+  const env = { AI_TENANT_ROUTES: JSON.stringify({ [a.tenant.id]: { provider: "openai", region: "global" }, [b.tenant.id]: { provider: "anthropic", region: "global" } }), OPENAI_MODEL: serverModel,
     ...(withKeys ? { AI_CREDENTIAL_KEYS: JSON.stringify({ "1": randomBytes(32).toString("hex") }) } : {}) };
   const transport = vi.fn(async () => { throw new Error("External traffic forbidden"); });
   const nativeFetch = globalThis.fetch;
@@ -32,7 +33,7 @@ async function fixture(withKeys = true) {
     if (new URL(String(url)).hostname !== "127.0.0.1") { external(); throw new Error("External traffic forbidden"); }
     return nativeFetch(url, init);
   });
-  let server = createBusinessHubServer({ repo, ...readAiStartupConfig(env, catalog), fetchImpl: transport, providerConfig: {} });
+  let server = createBusinessHubServer({ repo, ...readAiStartupConfig(env, models), fetchImpl: transport, providerConfig: {} });
   const start = async () => { await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve)); };
   const stop = () => new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections(); });
   await start();
@@ -44,12 +45,57 @@ async function fixture(withKeys = true) {
     });
     return { status: response.status, body: await response.json() };
   };
-  return { a, b, env, request, transport, external, get repo() { return repo; }, path,
+  return { a, b, env, tokens, request, transport, external, get repo() { return repo; }, path,
     restart: async () => { await stop(); await repo.close(); repo = new SqliteRepository(path);
-      server = createBusinessHubServer({ repo, ...readAiStartupConfig(env, catalog), fetchImpl: transport, providerConfig: {} }); await start(); } };
+      server = createBusinessHubServer({ repo, ...readAiStartupConfig(env, models), fetchImpl: transport, providerConfig: {} }); await start(); } };
 }
 
 describe("B2 S2b normal HTTP settings and encrypted SQLite restart (offline)", () => {
+  it.each([false, true])("keeps the configured server default through credential-only save and restart (builtin eligible: %s)", async includeBuiltin => {
+    const configured = { modelId: "configured-fixture", displayName: "Configured fixture" };
+    const models = [{ provider: "openai", region: "global", models: [configured,
+      ...(includeBuiltin ? [{ modelId: "gpt-4o-mini", displayName: "Builtin fixture" }] : [])] }];
+    const f = await fixture(true, models, configured.modelId);
+    const expected = { effectiveDefault: { ...configured, source: "server" }, defaultUnavailable: false };
+    const before = await f.request(); expect(before.status).toBe(200); expect(before.body).toMatchObject(expected);
+    const saved = await f.request({ provider: "openai", region: "global", apiKey: randomBytes(24).toString("hex") });
+    expect(saved.status).toBe(200); expect(saved.body).toMatchObject(expected);
+    expect(await f.repo.getTenantDefaultModel(f.a.tenant.id)).toBeUndefined();
+    await f.restart();
+    const after = await f.request(); expect(after.status).toBe(200); expect(after.body).toMatchObject(expected);
+    expect(await f.repo.getTenantDefaultModel(f.a.tenant.id)).toBeUndefined();
+    expect(f.transport).not.toHaveBeenCalled(); expect(f.external).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("rejects an old-route admin write after a new route commits (persisted old route: %s)", async persisted => {
+    const other = { modelId: "synthetic-anthropic", displayName: "Synthetic Anthropic" };
+    const f = await fixture(true, [...catalog, { provider: "anthropic", region: "global", models: [other] }], model.modelId);
+    if (persisted) expect((await f.request({ provider: "openai", region: "global", apiKey: randomBytes(24).toString("hex") })).status).toBe(200);
+    await f.repo.upsertMemberRole({ tenantId: f.a.tenant.id, email: f.b.user.email, role: "admin" });
+    f.tokens.b = await f.repo.createSession(f.b.user.id, f.a.tenant.id);
+    let release!: () => void;
+    let reached!: () => void;
+    const paused = new Promise<void>(resolve => { reached = resolve; });
+    const resume = new Promise<void>(resolve => { release = resolve; });
+    const original = f.repo.setTenantDefaultModel.bind(f.repo);
+    vi.spyOn(f.repo, "setTenantDefaultModel").mockImplementationOnce(async (...args) => {
+      reached(); await resume; return original(...args);
+    });
+    const stale = f.request({ defaultModel: model.modelId });
+    await paused;
+    try {
+      const changed = await f.request({ provider: "anthropic", region: "global", apiKey: randomBytes(24).toString("hex"), defaultModel: other.modelId }, "b");
+      expect(changed.status).toBe(200); expect(changed.body.effectiveDefault).toEqual({ ...other, source: "tenant" });
+    } finally { release(); }
+    const rejected = await stale;
+    expect(rejected.status).toBe(409); expect(rejected.body.error.code).toBe("LLM_ROUTE_CHANGED");
+    expect((await f.repo.getTenantAiSettings(f.a.tenant.id))?.provider).toBe("anthropic");
+    expect(await f.repo.getTenantDefaultModel(f.a.tenant.id)).toBe(other.modelId);
+    expect((await f.request({ defaultModel: other.modelId })).status).toBe(200);
+    expect((await f.request()).body.effectiveDefault).toEqual({ ...other, source: "tenant" });
+    expect(f.transport).not.toHaveBeenCalled(); expect(f.external).not.toHaveBeenCalled();
+  });
+
   it.each(["ordinary", "token-plan"])("persists and resolves %s shape equally without plaintext readback or external calls", async shape => {
     const f = await fixture();
     const key = `${shape === "ordinary" ? "sk-" : "sk-sp-"}${randomBytes(24).toString("hex")}`;

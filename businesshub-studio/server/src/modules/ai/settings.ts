@@ -1,6 +1,6 @@
 import { decryptCredential, encryptCredential, validateCredentialKeys, type CredentialKeys } from "../shopify/credentials.js";
 import type { Repository, StoredTenantAiSettings } from "../../db/repository.js";
-import { configuredAiRoute, resolveTenantAiModelContext, type AiModelConfiguration, type QualifiedModelList } from "./configuration.js";
+import { configuredAiRoute, resolveTenantAiModelContext, type AiModelConfiguration, type AiRouteConfiguration, type QualifiedModelList } from "./configuration.js";
 
 export class AiSettingsError extends Error {
   constructor(readonly code: string) { super(code); }
@@ -33,10 +33,10 @@ export async function resolveTenantAiCredential(repo: Repository, tenantId: stri
 }
 
 export async function readTenantAiContext(repo: Repository, tenantId: string, configuration: AiModelConfiguration,
-  catalog?: readonly QualifiedModelList[]) {
+  catalog?: readonly QualifiedModelList[], routes?: AiRouteConfiguration) {
   const settings = await repo.getTenantAiSettings(tenantId);
-  return settings ? configuredAiRoute(settings.provider, settings.region, catalog)
-    : resolveTenantAiModelContext(configuration, tenantId);
+  return { settings, context: settings ? configuredAiRoute(settings.provider, settings.region, catalog, routes)
+    : resolveTenantAiModelContext(configuration, tenantId) };
 }
 
 export function maskedAiCredential(settings: StoredTenantAiSettings | null) {

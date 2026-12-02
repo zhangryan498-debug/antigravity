@@ -1,9 +1,9 @@
 import type { AppEnv, ServerOptions } from "./app.js";
-import { readAiModelConfiguration, type QualifiedModelList } from "./modules/ai/configuration.js";
+import { readAiModelConfiguration, readAiRouteConfiguration, type QualifiedModelList } from "./modules/ai/configuration.js";
 import { readAiCredentialKeys } from "./modules/ai/settings.js";
 
-export function readAiStartupConfig(env: NodeJS.ProcessEnv, catalog?: readonly QualifiedModelList[]): Pick<ServerOptions, "aiModelConfiguration" | "aiCredentialKeys" | "aiQualifiedModels"> {
-  return { aiModelConfiguration: readAiModelConfiguration(env, catalog), aiCredentialKeys: readAiCredentialKeys(env), aiQualifiedModels: catalog };
+export function readAiStartupConfig(env: NodeJS.ProcessEnv, catalog?: readonly QualifiedModelList[]): Pick<ServerOptions, "aiModelConfiguration" | "aiCredentialKeys" | "aiQualifiedModels" | "aiConfiguredRoutes"> {
+  return { aiConfiguredRoutes: readAiRouteConfiguration(env, catalog), aiModelConfiguration: readAiModelConfiguration(env, catalog), aiCredentialKeys: readAiCredentialKeys(env), aiQualifiedModels: catalog };
 }
 
 function positiveSafeInteger(raw: string | undefined): number | undefined {

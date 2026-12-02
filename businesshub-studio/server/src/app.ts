@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { readAiModels, type TenantAiModelContext } from "./modules/ai/models.js";
 import { AiSettingsError, maskedAiCredential, readTenantAiContext, sealAiCredential } from "./modules/ai/settings.js";
-import { configuredAiRoute, type QualifiedModelList, type AiModelConfiguration } from "./modules/ai/configuration.js";
+import { configuredAiRoute, type QualifiedModelList, type AiModelConfiguration, type AiRouteConfiguration } from "./modules/ai/configuration.js";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { z } from "zod";
 import { outboundClient, OutboundRequestError, type OutboundClient } from "./modules/outbound.js";
@@ -64,6 +64,7 @@ export type ServerOptions = {
   providerConfig?: ProviderEnvConfig;
   aiModelContexts?: Readonly<Record<string, TenantAiModelContext>>;
   aiModelConfiguration?: AiModelConfiguration;
+  aiConfiguredRoutes?: AiRouteConfiguration;
   aiCredentialKeys?: CredentialKeys;
   aiQualifiedModels?: readonly QualifiedModelList[];
   fetchImpl?: typeof fetch;
@@ -1323,9 +1324,10 @@ export function createBusinessHubServer(options: ServerOptions) {
           const { session } = await requireTenantAccess(req, tenantId,
             method === "GET" && subPath === "/ai/models" ? "ai:generate" : "tenant:manage");
           if (url.search) throw new HttpError(422, "INVALID_AI_CONTEXT", "Model context is server-owned");
-          let context = options.aiModelConfiguration === undefined
-            ? options.aiModelContexts?.[tenantId]
-            : await readTenantAiContext(repo, tenantId, options.aiModelConfiguration, options.aiQualifiedModels);
+          const current = options.aiModelConfiguration === undefined
+            ? { context: options.aiModelContexts?.[tenantId], settings: await repo.getTenantAiSettings(tenantId) }
+            : await readTenantAiContext(repo, tenantId, options.aiModelConfiguration, options.aiQualifiedModels, options.aiConfiguredRoutes);
+          let context = current.context;
           if (method === "PATCH") {
             const parsed = z.union([
               z.object({ defaultModel: z.string().min(1).max(200).nullable() }).strict(),
@@ -1336,7 +1338,7 @@ export function createBusinessHubServer(options: ServerOptions) {
             // Do not echo arbitrary request fields or credentials in validation errors.
             if (!parsed.success) throw new HttpError(422, "VALIDATION_FAILED", "Invalid model settings");
             const input = parsed.data;
-            if ("provider" in input) context = configuredAiRoute(input.provider, input.region, options.aiQualifiedModels);
+            if ("provider" in input) context = configuredAiRoute(input.provider, input.region, options.aiQualifiedModels, options.aiConfiguredRoutes);
             if (!context) throw new HttpError(409, "LLM_ROUTE_UNSUPPORTED", "Tenant model route is unsupported");
             const model = input.defaultModel;
             if (model !== undefined && model !== null && (context.provider === "bailian" ||
@@ -1346,7 +1348,9 @@ export function createBusinessHubServer(options: ServerOptions) {
             if ("provider" in input) {
               const encryptedCredential = sealAiCredential(tenantId, context.provider, context.region, input.apiKey, options.aiCredentialKeys);
               await repo.saveTenantAiSettings(tenantId, { provider: context.provider, region: context.region, encryptedCredential }, model);
-            } else await repo.setTenantDefaultModel(tenantId, model ?? undefined);
+            } else if (!await repo.setTenantDefaultModel(tenantId, model ?? undefined, current.settings)) {
+              throw new HttpError(409, "LLM_ROUTE_CHANGED", "Tenant model route changed; reload settings");
+            }
           }
           if (!context) throw new HttpError(409, "LLM_ROUTE_UNSUPPORTED", "Tenant model route is unsupported");
           const payload = await readAiModels(repo, tenantId, session.user.id, context);

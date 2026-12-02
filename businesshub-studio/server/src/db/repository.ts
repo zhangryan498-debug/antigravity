@@ -199,7 +199,7 @@ export interface Repository {
   getTenantAiSettings(tenantId: string): Promise<StoredTenantAiSettings | null>;
   saveTenantAiSettings(tenantId: string, settings: StoredTenantAiSettings, defaultModel?: string | null): Promise<void>;
   getTenantDefaultModel(tenantId: string): Promise<string | undefined>;
-  setTenantDefaultModel(tenantId: string, model: string | undefined): Promise<void>;
+  setTenantDefaultModel(tenantId: string, model: string | undefined, expectedRoute?: Pick<StoredTenantAiSettings, "provider" | "region"> | null): Promise<boolean>;
   updateTenantBudget(
     tenantId: string,
     patch: { dailyBudgetUsdMicros?: number; aiCircuitOpen?: boolean },
@@ -618,9 +618,15 @@ export class SqliteRepository implements Repository {
     return row ? { ...scope, modelId: String(row.model_id), displayName: String(row.display_name) } : null;
   }
 
-  async setTenantDefaultModel(tenantId: string, model: string | undefined): Promise<void> {
+  async setTenantDefaultModel(tenantId: string, model: string | undefined, expectedRoute?: Pick<StoredTenantAiSettings, "provider" | "region"> | null): Promise<boolean> {
     if (model !== undefined && (typeof model !== "string" || !model.trim())) throw new Error("Invalid default model");
-    this.db.prepare("UPDATE tenants SET default_model = ? WHERE id = ?").run(model ?? null, tenantId);
+    if (expectedRoute === undefined) {
+      return this.db.prepare("UPDATE tenants SET default_model = ? WHERE id = ?").run(model ?? null, tenantId).changes > 0;
+    }
+    return this.db.prepare(`UPDATE tenants SET default_model = ? WHERE id = ? AND (
+      (? IS NULL AND NOT EXISTS (SELECT 1 FROM tenant_ai_settings WHERE tenant_id = tenants.id)) OR
+      EXISTS (SELECT 1 FROM tenant_ai_settings WHERE tenant_id = tenants.id AND provider = ? AND region = ?))`)
+      .run(model ?? null, tenantId, expectedRoute?.provider ?? null, expectedRoute?.provider ?? null, expectedRoute?.region ?? null).changes > 0;
   }
 
   async acceptAiModelPreference(input: AiModelAcceptance): Promise<void> {
@@ -1597,6 +1603,7 @@ export class PostgresRepository implements Repository {
     const client = await this.pool.connect();
     try {
       await client.query("BEGIN");
+      await client.query("SELECT id FROM tenants WHERE id = $1 FOR UPDATE", [tenantId]);
       await client.query("INSERT INTO tenant_ai_settings (tenant_id, provider, region, encrypted_credential) VALUES ($1, $2, $3, $4) ON CONFLICT (tenant_id) DO UPDATE SET provider = excluded.provider, region = excluded.region, encrypted_credential = excluded.encrypted_credential",
         [tenantId, settings.provider, settings.region, settings.encryptedCredential]);
       if (defaultModel !== undefined) await client.query("UPDATE tenants SET default_model = $1 WHERE id = $2", [defaultModel, tenantId]);
@@ -1618,9 +1625,23 @@ export class PostgresRepository implements Repository {
     return row ? { ...scope, modelId: String(row.model_id), displayName: String(row.display_name) } : null;
   }
 
-  async setTenantDefaultModel(tenantId: string, model: string | undefined): Promise<void> {
+  async setTenantDefaultModel(tenantId: string, model: string | undefined, expectedRoute?: Pick<StoredTenantAiSettings, "provider" | "region"> | null): Promise<boolean> {
     if (model !== undefined && (typeof model !== "string" || !model.trim())) throw new Error("Invalid default model");
-    await this.pool.query("UPDATE tenants SET default_model = $1 WHERE id = $2", [model ?? null, tenantId]);
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      // Serialize with provider/default updates before checking the current route.
+      await client.query("SELECT id FROM tenants WHERE id = $1 FOR UPDATE", [tenantId]);
+      const result = expectedRoute === undefined
+        ? await client.query("UPDATE tenants SET default_model = $1 WHERE id = $2", [model ?? null, tenantId])
+        : await client.query(`UPDATE tenants SET default_model = $1 WHERE id = $2 AND (
+          ($3::text IS NULL AND NOT EXISTS (SELECT 1 FROM tenant_ai_settings WHERE tenant_id = tenants.id)) OR
+          EXISTS (SELECT 1 FROM tenant_ai_settings WHERE tenant_id = tenants.id AND provider = $3 AND region = $4))`,
+        [model ?? null, tenantId, expectedRoute?.provider ?? null, expectedRoute?.region ?? null]);
+      await client.query("COMMIT");
+      return (result.rowCount ?? 0) > 0;
+    } catch (error) { await client.query("ROLLBACK"); throw error; }
+    finally { client.release(); }
   }
 
   async acceptAiModelPreference(input: AiModelAcceptance): Promise<void> {

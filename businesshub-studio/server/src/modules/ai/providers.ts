@@ -298,16 +298,44 @@ function verifiedModelIdentity(returned: unknown, requested: string): string {
   return returned;
 }
 
-async function readProviderJson(response: Response) {
-  try { return await response.json(); }
+function invalidProviderOutput(): never {
+  throw new LlmSuggestionError("OUTPUT_SCHEMA_INVALID", "Upstream response structure or usage is invalid; result rejected", false, 502);
+}
+
+function responseRecord(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) invalidProviderOutput();
+  return value as Record<string, unknown>;
+}
+
+function responseObjects(value: unknown): Record<string, unknown>[] {
+  if (!Array.isArray(value) || !value.length) invalidProviderOutput();
+  return value.map(responseRecord);
+}
+
+function responseText(value: unknown): string {
+  if (typeof value !== "string") invalidProviderOutput();
+  return value;
+}
+
+function responseTokens(usage: unknown, field: string, fallback: number): number {
+  const value = usage === undefined ? undefined : responseRecord(usage)[field];
+  if (value === undefined) return fallback;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) invalidProviderOutput();
+  return value;
+}
+
+async function readProviderJson(response: Response): Promise<Record<string, unknown>> {
+  let body: unknown;
+  try { body = await response.json(); }
   catch { throw new LlmSuggestionError("OUTPUT_SCHEMA_INVALID", "Upstream response is not valid JSON; result rejected", false, 502); }
+  return responseRecord(body);
 }
 
 function configuredModel(provider: Exclude<LlmProviderId, "auto">, cfg: ProviderEnvConfig): string {
   if (provider === "openai") return cfg.openaiModel?.trim() || "gpt-4o-mini";
   if (provider === "anthropic") return cfg.anthropicModel?.trim() || "claude-3-5-haiku-latest";
   if (provider === "gemini") return cfg.geminiModel?.trim() || "gemini-2.5-flash";
-  return "mock-local-v1";
+  return "editorial-local-v1";
 }
 
 function estimateMicros(
@@ -315,10 +343,12 @@ function estimateMicros(
   outputTokens: number,
   ratePer1kMicros = 600,
 ): number {
-  return Math.max(
+  const result = Math.max(
     1,
     Math.round(((inputTokens + outputTokens * 3) / 1000) * ratePer1kMicros),
   );
+  if (!Number.isSafeInteger(result)) invalidProviderOutput();
+  return result;
 }
 
 // ===== Adapter 1: OpenAI =====
@@ -373,20 +403,14 @@ export const openAiAdapter: LlmProviderAdapter = {
         502,
       );
     }
-    const body = (await readProviderJson(resp)) as {
-      model?: unknown;
-      choices?: Array<{ message?: { content?: string } }>;
-      usage?: { prompt_tokens?: number; completion_tokens?: number };
-    };
-    const text = body.choices?.[0]?.message?.content ?? "";
-    const inputTokens =
-      body.usage?.prompt_tokens ??
-      Math.ceil((systemPrompt.length + userPrompt.length) / 3);
-    const outputTokens =
-      body.usage?.completion_tokens ?? Math.ceil(text.length / 3);
+    const body = await readProviderJson(resp);
+    const actualModel = verifiedModelIdentity(body.model, model);
+    const text = responseText(responseRecord(responseObjects(body.choices)[0].message).content);
+    const inputTokens = responseTokens(body.usage, "prompt_tokens", Math.ceil((systemPrompt.length + userPrompt.length) / 3));
+    const outputTokens = responseTokens(body.usage, "completion_tokens", Math.ceil(text.length / 3));
     return {
       provider: "openai",
-      model: verifiedModelIdentity(body?.model, model),
+      model: actualModel,
       rawObject: parseJsonObjectFromText(text),
       inputTokens,
       outputTokens,
@@ -445,23 +469,15 @@ export const anthropicAdapter: LlmProviderAdapter = {
         502,
       );
     }
-    const body = (await readProviderJson(resp)) as {
-      model?: unknown;
-      content?: Array<{ type?: string; text?: string }>;
-      usage?: { input_tokens?: number; output_tokens?: number };
-    };
-    const text =
-      body.content?.find((c) => c.type === "text")?.text ??
-      body.content?.[0]?.text ??
-      "";
-    const inputTokens =
-      body.usage?.input_tokens ??
-      Math.ceil((systemPrompt.length + userPrompt.length) / 3);
-    const outputTokens =
-      body.usage?.output_tokens ?? Math.ceil(text.length / 3);
+    const body = await readProviderJson(resp);
+    const actualModel = verifiedModelIdentity(body.model, model);
+    const content = responseObjects(body.content);
+    const text = responseText((content.find(c => c.type === "text") ?? content[0]).text);
+    const inputTokens = responseTokens(body.usage, "input_tokens", Math.ceil((systemPrompt.length + userPrompt.length) / 3));
+    const outputTokens = responseTokens(body.usage, "output_tokens", Math.ceil(text.length / 3));
     return {
       provider: "anthropic",
-      model: verifiedModelIdentity(body?.model, model),
+      model: actualModel,
       rawObject: parseJsonObjectFromText(text),
       inputTokens,
       outputTokens,
@@ -523,25 +539,15 @@ export const geminiAdapter: LlmProviderAdapter = {
         502,
       );
     }
-    const body = (await readProviderJson(resp)) as {
-      modelVersion?: unknown;
-      candidates?: Array<{
-        content?: { parts?: Array<{ text?: string }> };
-      }>;
-      usageMetadata?: {
-        promptTokenCount?: number;
-        candidatesTokenCount?: number;
-      };
-    };
-    const text = body.candidates?.[0]?.content?.parts?.[0]?.text ?? "";
-    const inputTokens =
-      body.usageMetadata?.promptTokenCount ??
-      Math.ceil((systemPrompt.length + userPrompt.length) / 3);
-    const outputTokens =
-      body.usageMetadata?.candidatesTokenCount ?? Math.ceil(text.length / 3);
+    const body = await readProviderJson(resp);
+    const actualModel = verifiedModelIdentity(body.modelVersion, model);
+    const content = responseRecord(responseObjects(body.candidates)[0].content);
+    const text = responseText(responseObjects(content.parts)[0].text);
+    const inputTokens = responseTokens(body.usageMetadata, "promptTokenCount", Math.ceil((systemPrompt.length + userPrompt.length) / 3));
+    const outputTokens = responseTokens(body.usageMetadata, "candidatesTokenCount", Math.ceil(text.length / 3));
     return {
       provider: "gemini",
-      model: verifiedModelIdentity(body?.modelVersion, model),
+      model: actualModel,
       rawObject: parseJsonObjectFromText(text),
       inputTokens,
       outputTokens,
@@ -605,7 +611,7 @@ export const mockAdapter: LlmProviderAdapter = {
 
     return {
       provider: "mock",
-      model: "editorial-local-v1",
+      model: configuredModel("mock", cfg),
       rawObject: { content, rationale },
       inputTokens: 80,
       outputTokens: Math.max(12, content.length),
@@ -681,6 +687,7 @@ export async function runValidatedSuggestionGeneration(
   const key = `${target.kind}.${target.field}`;
   const maxChars = TARGET_FIELD_MAX_LENGTH[key] ?? 600;
   const adapter = selectProviderAdapter(requestedProvider, cfg);
+  const attempt = { provider: adapter.id, model: configuredModel(adapter.id, cfg) };
   const release = adapter.id !== "mock" ? (opts.requestBudget ?? defaultRequestBudget).reserve(opts.tenantId) : undefined;
   try {
     await opts.beforeGenerate?.();
@@ -705,7 +712,7 @@ export async function runValidatedSuggestionGeneration(
     if (!parsed.success) {
       throw new LlmSuggestionError(
         "OUTPUT_SCHEMA_INVALID",
-        `模型返回结构未通过严格 Schema 校验：${parsed.error.issues[0]?.message ?? "包含未授权字段或空内容"}`,
+        "模型返回结构未通过严格 Schema 校验，已拒绝入库",
         true,
         502,
       );
@@ -730,7 +737,7 @@ export async function runValidatedSuggestionGeneration(
       estimatedUsdMicros: raw.estimatedUsdMicros,
     };
   } catch (err) {
-    if (err instanceof LlmSuggestionError) err.attempt = { provider: adapter.id, model: configuredModel(adapter.id, cfg) };
+    if (err instanceof LlmSuggestionError) err.attempt = attempt;
     throw err;
   }
 }

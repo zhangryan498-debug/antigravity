@@ -14,8 +14,9 @@ afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await c
 const first = { modelId: "synthetic-first", displayName: "First fixture" };
 const second = { modelId: "synthetic-second", displayName: "Second fixture" };
 const paths = ["/suggestions/generate", "/suggestions/batch-generate"];
+const providers = ["openai", "anthropic", "gemini"] as const;
 
-async function fixture(shape = "ordinary") {
+async function fixture(shape = "ordinary", provider: typeof providers[number] = "openai") {
   const dir = await mkdtemp(join(tmpdir(), "b3-acceptance-"));
   cleanup.push(() => rm(dir, { recursive: true, force: true }));
   const dbPath = join(dir, "acceptance.sqlite");
@@ -23,27 +24,31 @@ async function fixture(shape = "ordinary") {
   cleanup.push(() => repo.close());
   const { user, tenant } = await repo.registerUserWithTenant({ email: "b3@fixture.invalid", password: "synthetic-password", displayName: "B3", tenantName: "B3" });
   const token = await repo.createSession(user.id, tenant.id);
-  const scope = { tenantId: tenant.id, userId: user.id, provider: "openai", region: "global" };
+  const scope = { tenantId: tenant.id, userId: user.id, provider, region: "global" };
   const ws = await repo.getWorkspace(tenant.id);
   for (const product of ws.state.products) { product.description = ""; product.seoTitle = ""; }
   await repo.saveWorkspace({ tenantId: tenant.id, state: ws.state, actorId: user.id, eventType: "fixture", traceId: "fixture" });
   const key = `${shape === "ordinary" ? "sk-" : "sk-sp-"}${randomBytes(24).toString("hex")}`;
-  const startup = readAiStartupConfig({ OPENAI_MODEL: first.modelId,
-    AI_TENANT_ROUTES: JSON.stringify({ [tenant.id]: { provider: "openai", region: "global" } }),
+  const startup = readAiStartupConfig({ [provider.toUpperCase() + "_MODEL"]: first.modelId,
+    AI_TENANT_ROUTES: JSON.stringify({ [tenant.id]: { provider, region: "global" } }),
     AI_CREDENTIAL_KEYS: JSON.stringify({ "1": randomBytes(32).toString("hex") }) },
-  [{ provider: "openai", region: "global", models: [first, second] }]);
+  [{ provider, region: "global", models: [first, second] }]);
   const models: string[] = [];
   let deny = 0;
   let identity: "exact" | "missing" | "mismatch" = "exact";
+  let responseBody: ((model: string) => unknown) | undefined;
   let onCall: (() => Promise<void>) | undefined;
   const transport = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
-    expect(String(url)).toBe("https://api.openai.com/v1/chat/completions");
-    expect(new Headers(init?.headers).get("Authorization") === `Bearer ${key}`).toBe(true);
-    const body = JSON.parse(String(init?.body)); models.push(body.model);
+    const body = JSON.parse(String(init?.body));
+    const model = provider === "gemini" ? decodeURIComponent(String(url).split("/models/")[1].split(":")[0]) : body.model;
+    expect(String(url)).toBe(provider === "openai" ? "https://api.openai.com/v1/chat/completions" : provider === "anthropic" ? "https://api.anthropic.com/v1/messages" : `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`);
+    expect(new Headers(init?.headers).get(provider === "openai" ? "Authorization" : provider === "anthropic" ? "x-api-key" : "x-goog-api-key") === (provider === "openai" ? `Bearer ${key}` : key)).toBe(true);
+    models.push(model);
     const pin = await repo.getAiModelPreference(scope);
-    expect(pin?.modelId ?? null).toBe(body.model === second.modelId ? second.modelId : null);
+    expect(pin?.modelId ?? null).toBe(model === second.modelId ? second.modelId : null);
     await onCall?.();
-    return deny ? new Response("denied", { status: deny }) : Response.json({ ...(identity === "missing" ? {} : { model: identity === "mismatch" ? "untrusted-identity" : body.model }),
+    if (responseBody) return Response.json(responseBody(model));
+    return deny ? new Response("denied", { status: deny }) : Response.json({ ...(identity === "missing" ? {} : { model: identity === "mismatch" ? "untrusted-identity" : model }),
       choices: [{ message: { content: JSON.stringify({ content: "Fixture result", rationale: "Fixture" }) } }],
       usage: { prompt_tokens: 10, completion_tokens: 5 } });
   });
@@ -65,16 +70,51 @@ async function fixture(shape = "ordinary") {
     expect(JSON.stringify(payload).includes(key)).toBe(false);
     return { status: response.status, body: payload };
   };
-  expect((await request("/ai/settings", { provider: "openai", region: "global", apiKey: key })).status).toBe(200);
+  expect((await request("/ai/settings", { provider, region: "global", apiKey: key })).status).toBe(200);
   expect(transport).not.toHaveBeenCalled();
   const input = (path: string, model?: unknown) => ({ ...(path === paths[0] ? { target: { kind: "site", field: "headline" } } : { maxProducts: 1 }),
     ...(model === undefined ? {} : { model }) });
   return { repo, dbPath, scope, tenant, transport, models, request, input, set deny(value: number) { deny = value; },
     set identity(value: "exact" | "missing" | "mismatch") { identity = value; },
+    set responseBody(value: (model: string) => unknown) { responseBody = value; },
     set onCall(value: (() => Promise<void>) | undefined) { onCall = value; } };
 }
 
 describe("B3 authenticated acceptance and captured generation (offline)", () => {
+  const failures = ["null-envelope", "array-envelope", "primitive-envelope", "missing-identity", "mismatched-identity", "malformed-content", "non-string-content", "non-numeric-usage", "negative-usage"];
+  it.each(providers.flatMap(provider => paths.flatMap(path => [true, false].flatMap(explicit => failures.map(failure => ({ provider, path, explicit, failure }))))))(
+    "SQLite attributes one safe 502: $provider $path explicit=$explicit $failure", async ({ provider, path, explicit, failure }) => {
+      const f = await fixture("ordinary", provider);
+      await f.repo.acceptAiModelPreference({ ...f.scope, model: explicit ? first : second });
+      f.responseBody = model => {
+        if (failure === "null-envelope") return null;
+        if (failure === "array-envelope") return [];
+        if (failure === "primitive-envelope") return "untrusted-upstream-content";
+        const text = failure === "non-string-content" ? 123 : JSON.stringify({ content: "Fixture result", rationale: "Fixture" });
+        const usage = failure === "non-numeric-usage" ? {} : failure === "negative-usage" ? -1 : 10;
+        const identityValue = failure === "missing-identity" ? undefined : failure === "mismatched-identity" ? "untrusted-upstream-content" : model;
+        return provider === "openai" ? { model: identityValue, choices: failure === "malformed-content" ? [null] : [{ message: { content: text } }], usage: { prompt_tokens: usage, completion_tokens: 5 } }
+          : provider === "anthropic" ? { model: identityValue, content: failure === "malformed-content" ? [null] : [{ type: "text", text }], usage: { input_tokens: usage, output_tokens: 5 } }
+            : { modelVersion: identityValue, candidates: failure === "malformed-content" ? [null] : [{ content: { parts: [{ text }] } }], usageMetadata: { promptTokenCount: usage, candidatesTokenCount: 5 } };
+      };
+      const response = await f.request(path, f.input(path, explicit ? second.modelId : undefined));
+      const code = failure.endsWith("identity") ? "PROVIDER_IDENTITY_INVALID" : "OUTPUT_SCHEMA_INVALID";
+      expect(response.status).toBe(502); expect(response.body.error.code).toBe(code);
+      expect(response.body.suggestion).toBeUndefined(); expect(response.body.suggestions).toBeUndefined();
+      expect(JSON.stringify(response.body)).not.toContain("untrusted-upstream-content");
+      const reopened = new SqliteRepository(f.dbPath);
+      try {
+        expect(await reopened.getAiModelPreference(f.scope)).toEqual(explicit ? { ...f.scope, ...second } : null);
+        expect(await reopened.listSuggestions(f.tenant.id, 50)).toHaveLength(0);
+        const rows = reopened.db.prepare("SELECT provider, model, status, error_code, input_tokens, output_tokens, estimated_usd_micros FROM ai_attempts WHERE tenant_id = ?").all(f.tenant.id);
+        expect(rows).toHaveLength(1);
+        expect({ ...rows[0] }).toEqual({ provider, model: explicit ? second.modelId : first.modelId, status: "failed", error_code: code, input_tokens: 0, output_tokens: 0, estimated_usd_micros: 0 });
+        console.log(JSON.stringify({ scope: "sqlite-attribution", provider, path, explicit, failure, status: response.status, stubCalls: f.transport.mock.calls.length, pin: explicit ? second.modelId : null, rows, suggestions: 0, externalCalls: 0 }));
+      } finally { await reopened.close(); }
+      expect(f.transport).toHaveBeenCalledTimes(1);
+      expect(f.models).toEqual([explicit ? second.modelId : first.modelId]);
+    });
+
   it.each(["ordinary", "token-plan"])("accepts %s credentials equally for single, batch, remembered pin and reset", async shape => {
     const f = await fixture(shape);
     for (const path of paths) {

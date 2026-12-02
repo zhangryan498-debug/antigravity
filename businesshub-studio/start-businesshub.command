@@ -114,26 +114,48 @@ install_deps() {
   (cd "$root/app" && npm ci --ignore-scripts --no-audit) || return $?
 }
 
-# 端口占用探测：只读绑定测试，不枚举、不终止任何进程
+# 查询所有地址和协议族的监听者；只有明确的无匹配结果才视为空闲。
+# 返回 0=占用，1=空闲，2=探测失败；绝不向查询到的 PID 发送信号。
 port_in_use() {
-  local port="$1"
-  node -e "
-    const net = require('net');
-    const s = net.createServer();
-    s.once('error', () => process.exit(0));
-    s.once('listening', () => process.exit(1));
-    s.listen($port, '127.0.0.1');
-  " 2>/dev/null
+  local port="$1" probe status result=2 pid
+  command -v lsof >/dev/null 2>&1 || return 2
+  probe="$(mktemp -d)" || return 2
+  # Only the command body can replace 2, after both captures opened successfully.
+  status=2
+  {
+    lsof -nP -iTCP:"$port" -sTCP:LISTEN -t >&3 2>&4
+    status=$?
+  } 2>/dev/null 3> "$probe/pids" 4> "$probe/errors"
+  if [ ! -s "$probe/errors" ]; then
+    if [ "$status" -eq 1 ] && [ ! -s "$probe/pids" ]; then
+      result=1
+    elif [ "$status" -eq 0 ] && [ -s "$probe/pids" ] &&
+         LC_ALL=C tr -d '0-9\n' < "$probe/pids" > "$probe/invalid" && [ ! -s "$probe/invalid" ]; then
+      result=0
+      while IFS= read -r pid || [ -n "$pid" ]; do
+        case "$pid" in ''|*[!0-9]*) result=2; break ;; esac
+        case "$pid" in *[1-9]*) ;; *) result=2; break ;; esac
+      done < "$probe/pids"
+    fi
+  fi
+  rm -f "$probe/pids" "$probe/errors" "$probe/invalid" && rmdir "$probe" || return 2
+  return "$result"
 }
 
 # 端口被无关进程占用时明确报错退出，绝不 kill 无关进程
 require_ports_free() {
-  local port
+  local port status
   for port in 4180 4173; do
-    if port_in_use "$port"; then
-      echo "❌ 端口 $port 已被其他进程占用。本启动器不会终止无关进程；请先自行停止占用该端口的程序后重试。"
-      return 1
-    fi
+    port_in_use "$port"; status=$?
+    case "$status" in
+      0)
+        echo "❌ 端口 $port 已被其他进程占用。本启动器不会终止无关进程；请先自行停止占用该端口的程序后重试。"
+        return 1 ;;
+      1) ;;
+      *)
+        echo "❌ 端口 $port 探测失败，无法确认端口空闲。请检查 lsof 后重试。"
+        return 1 ;;
+    esac
   done
   return 0
 }
@@ -183,10 +205,13 @@ cleanup() {
 wait_url() {
   local url="$1"
   local retries="${2:-40}"
+  local pid="${3:-}"
   local i=0
   while [ "$i" -lt "$retries" ]; do
+    own_job_running "$pid" || return 1
     if node -e "fetch('$url').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))" 2>/dev/null; then
-      return 0
+      own_job_running "$pid"
+      return $?
     fi
     sleep 0.5
     i=$((i + 1))
@@ -213,7 +238,7 @@ start_app() {
 }
 
 main() {
-  local ROOT_DIR
+  local ROOT_DIR server_pid app_pid
   ROOT_DIR="$(find_root)" || {
     echo "========================================================"
     echo "❌ 未找到 businesshub-studio 项目目录。"
@@ -258,15 +283,20 @@ main() {
   echo "⚙️  正在编译并启动双轨后端服务 (http://127.0.0.1:4180)..."
   (cd "$ROOT_DIR/server" && npm run build) || fail "后端编译失败，请检查上方输出日志。"
   start_server "$ROOT_DIR"
-  if ! wait_url "http://127.0.0.1:4180/api/v1/health" 40; then
-    fail "后端服务启动超时，请检查上方输出日志。"
+  server_pid=$!
+  if ! wait_url "http://127.0.0.1:4180/api/v1/health" 40 "$server_pid"; then
+    fail "后端服务启动失败或超时，请检查上方输出日志。"
   fi
 
   echo "🎨 正在启动前端可视化工作台 (http://127.0.0.1:4173)..."
   start_app "$ROOT_DIR"
-  if ! wait_url "http://127.0.0.1:4173" 40; then
-    fail "前端服务启动超时，请检查上方输出日志。"
+  app_pid=$!
+  if ! wait_url "http://127.0.0.1:4173" 40 "$app_pid"; then
+    fail "前端服务启动失败或超时，请检查上方输出日志。"
   fi
+
+  own_job_running "$server_pid" || fail "后端服务已退出，启动失败。"
+  own_job_running "$app_pid" || fail "前端服务已退出，启动失败。"
 
   echo ""
   echo "========================================================"

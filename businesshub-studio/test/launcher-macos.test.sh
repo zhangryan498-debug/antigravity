@@ -259,13 +259,30 @@ case "\$1" in
 esac
 exit 0
 EOF
-  cat > "$bin/lsof" <<EOF
+  cat > "$bin/lsof" <<'EOF'
 #!/bin/sh
-case "\$*" in
-  *tcp:4180*) cat "\$BH_FIX_PID4180" 2>/dev/null ;;
-  *tcp:4173*) cat "\$BH_FIX_PID4173" 2>/dev/null ;;
+if [ -n "${BH_FIX_LSOF_CALLS:-}" ]; then echo called >> "$BH_FIX_LSOF_CALLS"; fi
+case "$*" in
+  '-nP -iTCP:4180 -sTCP:LISTEN -t') pidfile="$BH_FIX_PID4180" ;;
+  '-nP -iTCP:4173 -sTCP:LISTEN -t') pidfile="$BH_FIX_PID4173" ;;
+  *) echo 'unexpected lsof arguments' >&2; exit 2 ;;
 esac
-exit 0
+case "${BH_FIX_LSOF_MODE:-normal}" in
+  diagnostic) echo 'lsof diagnostic' >&2; exit 1 ;;
+  diagnostic-pid) echo 123; echo 'lsof diagnostic' >&2; exit 0 ;;
+  whitespace-diagnostic) printf '\n' >&2; exit 1 ;;
+  malformed) echo 'not-a-pid'; exit 0 ;;
+  mixed) printf '123\ninvalid\n'; exit 0 ;;
+  blank-row) printf '123\n\n'; exit 0 ;;
+  zero) echo 0; exit 0 ;;
+  empty-success) exit 0 ;;
+  unexpected-status) exit 2 ;;
+  output-no-match) echo 123; exit 1 ;;
+  nul) printf '12\0003\n'; exit 0 ;;
+  multiple) printf '123\n456\n'; exit 0 ;;
+esac
+if [ -s "$pidfile" ]; then cat "$pidfile"; exit $?; fi
+exit 1
 EOF
   cat > "$bin/node" <<EOF
 #!/bin/sh
@@ -332,8 +349,8 @@ EOF
 }
 
 start_sentinel() {
-  port="$1"; pidfile="$2"
-  BH_FIX_SENT_PF="$pidfile" "$REAL_NODE" -e "const fs=require('fs');require('http').createServer((q,r)=>r.end('sentinel')).listen($port,'127.0.0.1',()=>fs.writeFileSync(process.env.BH_FIX_SENT_PF,String(process.pid)))" &
+  port="$1"; pidfile="$2"; host="${3:-127.0.0.1}"; ipv6_only="${4:-false}"
+  BH_FIX_SENT_PF="$pidfile" "$REAL_NODE" -e "const fs=require('fs');require('http').createServer((q,r)=>r.end('sentinel')).listen({port:$port,host:'$host',ipv6Only:$ipv6_only},()=>fs.writeFileSync(process.env.BH_FIX_SENT_PF,String(process.pid)))" &
   j=$!
   i=0
   while [ "$i" -lt 40 ]; do [ -f "$pidfile" ] && break; sleep 0.1; i=$((i + 1)); done
@@ -547,6 +564,68 @@ EL="$(grep -n 'init_env_file "$ROOT_DIR"' "$LAUNCHER" | head -n 1 | cut -d: -f1)
 IL="$(grep -n 'install_deps "$ROOT_DIR" ||' "$LAUNCHER" | head -n 1 | cut -d: -f1)"
 if [ -n "$PL" ] && [ -n "$EL" ] && [ -n "$IL" ] && [ "$PL" -lt "$EL" ] && [ "$PL" -lt "$IL" ]; then rc=0; else rc=1; fi
 check $rc "launcher checks ports before config init AND before installing"
+
+# A foreign HTTP 200 cannot make an exited startup job ready (no ports used).
+readiness_exit_case() (
+  readiness_case="$1"; readiness_root="$2"
+  . "${3:-$LAUNCHER}"
+  find_root() { printf '%s\n' "$readiness_root"; }
+  load_node_paths() { :; }
+  node_version_ok() { return 0; }
+  require_ports_free() { return 0; }
+  init_env_file() { :; }
+  install_deps() { :; }
+  npm() { return 0; }
+  pause_on_exit() { :; }
+  open() { :; }
+  xdg-open() { :; }
+  node() {
+    case "$1" in
+      -v) echo v26.0.0 ;;
+      -e) echo HTTP_200 >> "$readiness_root/events" ;;
+    esac
+    return 0
+  }
+  start_server() {
+    if [ "$readiness_case" = server ]; then
+      (exit 1) &
+      readiness_failed=$!
+      remember_pid "$readiness_failed"
+      wait "$readiness_failed"; echo "FAILED_JOB_EXIT=$?" >> "$readiness_root/events"
+    else
+      (sleep 30) &
+      readiness_backend=$!
+      remember_pid "$readiness_backend"
+    fi
+  }
+  start_app() {
+    echo FRONTEND_CALLED >> "$readiness_root/events"
+    (exit 1) &
+    readiness_failed=$!
+    remember_pid "$readiness_failed"
+    wait "$readiness_failed"; echo "FAILED_JOB_EXIT=$?" >> "$readiness_root/events"
+    # Release only the held test backend so the old launcher also finishes.
+    if [ -n "${readiness_backend:-}" ]; then cleanup; wait "$readiness_backend" || true; fi
+  }
+  node -e 'fetch("fixture-http-200")'
+  main
+)
+for READINESS_CASE in server app; do
+  READINESS_ROOT="$WORK/ready-$READINESS_CASE"
+  mkdir -p "$READINESS_ROOT/server"
+  readiness_exit_case "$READINESS_CASE" "$READINESS_ROOT" > "$READINESS_ROOT/run.log" 2>&1 < /dev/null
+  READINESS_CODE=$?
+  [ "$READINESS_CODE" -eq 1 ]; check $? "readiness $READINESS_CASE: exited own job refuses startup with exit 1"
+  grep -q '^FAILED_JOB_EXIT=1$' "$READINESS_ROOT/events"; check $? "readiness $READINESS_CASE: actual own child exited 1"
+  grep -q '^HTTP_200$' "$READINESS_ROOT/events"; check $? "readiness $READINESS_CASE: foreign HTTP remains 200"
+  ! grep -q '已成功启动' "$READINESS_ROOT/run.log"; check $? "readiness $READINESS_CASE: no success banner"
+  if [ "$READINESS_CASE" = server ]; then
+    ! grep -q '^FRONTEND_CALLED$' "$READINESS_ROOT/events"
+  else
+    grep -q '^FRONTEND_CALLED$' "$READINESS_ROOT/events"
+  fi
+  check $? "readiness $READINESS_CASE: frontend only reached after live backend"
+done
 
 # Runtime ownership regressions: execute the launcher's registration and cleanup
 # with synthetic job-table/stop functions. No real process is signalled.
@@ -1267,6 +1346,99 @@ reap_pidfile "$RA/pid4173" || bad "A: sentinel 4173 pidfile invalid"
 sleep 0.3
 if port_free 4180 && port_free 4173; then rc=0; else rc=1; fi
 check $rc "A: fixture reaps only its own sentinels, leaving free ports for B"
+
+# O1: synchronous main proves refusal before config, install, or services.
+o1_refusal() (
+  export PATH="$O1/.shims:$PATH" HOME="$O1/.home"
+  export BH_FIX_NPMLOG="$O1/npm.log" BH_FIX_NODEARGV="$O1/node.argv"
+  export BH_FIX_PID4180="$O1/pid4180" BH_FIX_PID4173="$O1/pid4173"
+  export BH_FIX_LSOF_CALLS="$O1/lsof.calls"
+  mkdir -p "$HOME"
+  "$SH" -c '
+    . "$1"
+    SCRIPT_DIR="$(cd "$(dirname "$1")" && pwd)"
+    case "$BH_FIX_LSOF_MODE" in
+      capture-stdout|capture-stderr)
+        set -C
+        mktemp() {
+          local capture
+          capture="$(command mktemp "$@")" || return 1
+          case "$BH_FIX_LSOF_MODE" in
+            capture-stdout) : > "$capture/pids" ;;
+            capture-stderr) : > "$capture/errors" ;;
+          esac
+          printf "%s\n" "$capture"
+        } ;;
+    esac
+    if [ "$BH_FIX_LSOF_MODE" = missing ]; then
+      command() {
+        if [ "$1" = -v ] && [ "$2" = lsof ]; then return 1; fi
+        builtin command "$@"
+      }
+    fi
+    if [ "${BH_FIX_INTERNAL:-no}" = yes ]; then port_in_use 4180; else main; fi
+  ' _ "$O1/start-businesshub.command" > "$O1/${BH_FIX_INTERNAL:-run}.log" 2>&1 < /dev/null
+)
+o1_fixture() {
+  # Refusal cases leave the same pristine fixture reusable; keep paths short.
+  O1="$WORK/o"
+  rm -f "$O1/lsof.calls" "$O1/pid4180" "$O1/pid4173"
+  [ ! -f "$O1/start-businesshub.command" ] || return 0
+  make_fixture "$O1" example
+  make_shims "$O1/.shims"
+  printf '#!/bin/sh\nexec "%s" "$@"\n' "$REAL_NODE" > "$O1/.shims/node"
+  chmod +x "$O1/.shims/node"
+  remove_root "$O1/app/node_modules" || bad "O1: remove fixture app dependencies"
+}
+o1_assert_refusal() {
+  label="$1"; expected="$2"; code="$3"
+  [ "$code" -eq 1 ]; check $? "O1 $label: exit=1"
+  grep -q "$expected" "$O1/run.log"; check $? "O1 $label: clear refusal message"
+  [ ! -e "$O1/server/.env" ]; check $? "O1 $label: no config initialization"
+  [ ! -e "$O1/server/node_modules" ] && [ ! -e "$O1/app/node_modules" ] && [ ! -e "$O1/npm.log" ]
+  check $? "O1 $label: no install or dependency directories"
+  ! grep -Eq '已成功启动|正在编译并启动|正在启动前端' "$O1/run.log"
+  check $? "O1 $label: no services or success banner"
+  if [ -n "${BH_FIX_ARTIFACTS:-}" ]; then
+    mkdir -p "$BH_FIX_ARTIFACTS"
+    cp "$O1/run.log" "$BH_FIX_ARTIFACTS/o1-$label-run.log"
+  fi
+}
+# Keep byte/open regressions ahead of the slower real-listener matrix.
+for O1_MODE in capture-stdout capture-stderr nul multiple; do
+  o1_fixture "$O1_MODE"
+  BH_FIX_LSOF_MODE="$O1_MODE" BH_FIX_INTERNAL=yes o1_refusal; O1_CODE=$?
+  O1_EXPECTED=2; O1_MESSAGE='探测失败'
+  if [ "$O1_MODE" = multiple ]; then O1_EXPECTED=0; O1_MESSAGE='占用'; fi
+  [ "$O1_CODE" -eq "$O1_EXPECTED" ]; check $? "O1 $O1_MODE: internal result=$O1_EXPECTED"
+  BH_FIX_LSOF_MODE="$O1_MODE" o1_refusal; O1_CODE=$?
+  o1_assert_refusal "$O1_MODE" "$O1_MESSAGE" "$O1_CODE"
+  case "$O1_MODE" in
+    capture-*) [ ! -e "$O1/lsof.calls" ]; check $? "O1 $O1_MODE: lsof never called" ;;
+  esac
+done
+for O1_PORT in 4180 4173; do
+  for O1_ADDRESS in ipv4-wildcard ipv6-wildcard ipv4-loopback ipv6-only-wildcard; do
+    case "$O1_ADDRESS" in
+      ipv4-wildcard) O1_HOST=0.0.0.0; O1_ONLY=false ;;
+      ipv4-loopback) O1_HOST=127.0.0.1; O1_ONLY=false ;;
+      ipv6-wildcard) O1_HOST=::; O1_ONLY=false ;;
+      ipv6-only-wildcard) O1_HOST=::; O1_ONLY=true ;;
+    esac
+    o1_fixture "$O1_PORT-$O1_ADDRESS"
+    start_sentinel "$O1_PORT" "$O1/pid$O1_PORT" "$O1_HOST" "$O1_ONLY"
+    O1_PID="$(cat "$O1/pid$O1_PORT" 2>/dev/null)"
+    BH_FIX_LSOF_MODE=normal o1_refusal; O1_CODE=$?
+    o1_assert_refusal "$O1_PORT $O1_ADDRESS" '占用' "$O1_CODE"
+    controlled_live "$O1_PID"; check $? "O1 $O1_PORT $O1_ADDRESS: original occupant identity alive"
+    reap_pidfile "$O1/pid$O1_PORT" || bad "O1 $O1_PORT $O1_ADDRESS: owned sentinel cleanup"
+  done
+done
+for O1_MODE in missing diagnostic diagnostic-pid whitespace-diagnostic malformed mixed blank-row zero empty-success unexpected-status output-no-match; do
+  o1_fixture "$O1_MODE"
+  BH_FIX_LSOF_MODE="$O1_MODE" o1_refusal; O1_CODE=$?
+  o1_assert_refusal "$O1_MODE" '探测失败' "$O1_CODE"
+done
 
 # --- scenario B: free ports, no-space path, config present -------------------
 RB="$WORK/b"

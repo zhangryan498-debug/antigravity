@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { BusyLabel, SkeletonRegion } from "./AsyncFeedback";
 import { EmptyState } from "./EmptyState";
 import { createPortal } from "react-dom";
 import {
@@ -779,6 +780,8 @@ export function Catalog({
   const [liveStatus, setLiveStatus] = useState("");
   const [localMediaTick, setLocalMediaTick] = useState(0);
   const [inlineAiBusy, setInlineAiBusy] = useState<"" | "description" | "seoTitle">("");
+  // WS1 P1-4: synchronous lock so back-to-back clicks fire at most 1 request.
+  const inlineAiBusyRef = useRef<"" | "description" | "seoTitle">("");
   const [inlineAiPreview, setInlineAiPreview] = useState<{
     field: "description" | "seoTitle";
     content: string;
@@ -1810,7 +1813,10 @@ export function Catalog({
                     type="button"
                     className="button button-secondary"
                     disabled={Boolean(inlineAiBusy)}
+                    aria-busy={inlineAiBusy === field ? "true" : undefined}
                     onClick={async () => {
+                      if (inlineAiBusyRef.current) return;
+                      inlineAiBusyRef.current = field;
                       const formEl = editFormRef.current;
                       const curName =
                         (
@@ -1828,6 +1834,7 @@ export function Catalog({
                         )?.value.trim() ||
                         product?.category ||
                         "日常选品";
+                      setError("");
                       setInlineAiBusy(field);
                       try {
                         if (cloudSession && editing && editing !== "new") {
@@ -1866,19 +1873,25 @@ export function Catalog({
                             : "生成候选文案失败",
                         );
                       } finally {
+                        inlineAiBusyRef.current = "";
                         setInlineAiBusy("");
                       }
                     }}
                   >
-                    {inlineAiBusy === field
-                      ? "生成中…"
-                      : field === "description"
-                        ? "生成详情描述建议"
-                        : "生成 SEO 标题建议"}
+                    <BusyLabel
+                      busy={inlineAiBusy === field}
+                      idle={
+                        field === "description"
+                          ? "生成详情描述建议"
+                          : "生成 SEO 标题建议"
+                      }
+                      active="生成中…"
+                    />
                   </button>
                 ))}
               </div>
-              {inlineAiPreview && (
+              {inlineAiBusy && <SkeletonRegion className="inline-ai-pending" />}
+              {!inlineAiBusy && inlineAiPreview && (
                 <div className="inline-ai-preview" role="region" aria-label="AI 候选草稿预览">
                   <div className="inline-ai-preview-meta">
                     <strong>

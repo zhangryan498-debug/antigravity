@@ -1154,6 +1154,27 @@ textarea {
   }
 }
 
+/* ── WS1 P1-4 async feedback (VS-MOTION-03/04, VS-A11Y-04, VS-COLOR-01) ─── */
+/* Fixed-width label swap: both labels share one cell; inactive = sizer. */
+.busy-label { display: inline-grid; align-items: center; justify-items: center; min-width: 0; }
+.busy-label > span { grid-area: 1 / 1; }
+.busy-label > [aria-hidden="true"] { visibility: hidden; }
+/* Busy region: opaque --surface so skeleton contrast is measured on white. */
+.async-pending { display: block; margin-top: 10px; padding: 12px; border-radius: var(--radius-sm); background: var(--surface); }
+.skeleton-stack { display: grid; gap: 8px; }
+/* Fill oscillates --line-control (>= 3.25:1) <-> --ink-500 (>= 5.02:1);
+   opacity stays 1 at every keyframe. Colour-only, token-only. */
+[data-skeleton] { display: block; height: 10px; width: 100%; border-radius: var(--radius-sm); background-color: var(--line-control); opacity: 1; animation: skeleton-pulse 1.4s var(--ease-standard) infinite; }
+.skeleton-stack > [data-skeleton]:nth-child(2) { width: 82%; }
+.skeleton-stack > [data-skeleton]:nth-child(3) { width: 64%; }
+@keyframes skeleton-pulse {
+  0%, 100% { background-color: var(--line-control); }
+  50% { background-color: var(--ink-500); }
+}
+@media (prefers-reduced-motion: reduce) {
+  [data-skeleton] { animation: none; background-color: var(--line-control); }
+}
+
 /* ── Site selection (O1) ─────────────────────────────────────────────────── */
 .selection-toolbar { display: flex; align-items: center; justify-content: space-between; padding: 0 12px 8px 16px; gap: 8px; color: var(--ink-500); font-size: 10px; }
 .selection-toolbar > span { font-variant-numeric: tabular-nums; }

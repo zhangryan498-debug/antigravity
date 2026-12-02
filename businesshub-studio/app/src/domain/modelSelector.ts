@@ -57,8 +57,15 @@ const DEFAULT_SELECTION: Selection = { kind: "default" };
 const sameSelection = (a: Selection, b: Selection): boolean =>
   a.kind === b.kind && (a.kind === "default" || (b.kind === "model" && a.id === b.id));
 
-/** A submission waiting for its acknowledgement or rejection. */
-type PendingSubmission = { id: number; readSeqAtSubmit: number };
+/**
+ * A submission waiting for its acknowledgement or rejection. `uid` is
+ * internal and strictly monotonic per tuple, so two submissions never share
+ * one even when a caller reuses a `submissionId`.
+ */
+type PendingSubmission = { uid: number; id: number; readSeqAtSubmit: number };
+
+/** A submission retired with an unknown outcome: the server may have committed it. */
+type UnknownOutcome = { uid: number; id: number };
 
 type Entry = {
   /** The tuple this entry belongs to; used for scoped rereads. */
@@ -89,21 +96,23 @@ type Entry = {
   pending: ReadonlyArray<PendingSubmission>;
   /** Next ID for a submission registered without an explicit `submissionId`. */
   nextSubmissionId: number;
+  /** Next internal `uid` for a pending submission (starts at 1). */
+  nextUid: number;
   /**
    * An acknowledgement the client cannot order against other submissions
    * or reads (an earlier one was acknowledged, another is still pending, a
-   * read applied since it was submitted, or the tuple is uncertain), so its
+   * read applied since it was submitted, or an unknown outcome is open), so its
    * preset is not submittable until its scoped reread resolves.
    */
   confirming: boolean;
   /**
-   * A submission failed with an unknown outcome: the server may have
-   * committed it. Survives load errors and context switches; only a read
-   * issued after the failure (`seq > uncertainAfterSeq`) clears it.
+   * Submissions retired with an unknown outcome: the server may have
+   * committed any of them, possibly after a later ordinary read snapshotted
+   * the row. Survives load errors, context switches and ordinary reads; only
+   * a latest successful qualified reconciliation read (`reconcileCurrent`,
+   * or `reloadCurrent` with `reconcile`) removes the outcomes it covers.
    */
-  uncertain: boolean;
-  /** `state.seq` when the last unknown outcome was recorded. */
-  uncertainAfterSeq: number;
+  unknown: ReadonlyArray<UnknownOutcome>;
   labels: Record<string, string>;
 };
 
@@ -117,7 +126,12 @@ export type SelectorState = {
   lockedBatches: Record<string, string>;
 };
 
-export type LoadToken = { key: string; seq: number };
+/**
+ * `reconciles`: internal `uid`s of unknown outcomes that a qualified
+ * reconciliation read covers. Omitted on ordinary reads, which never clear
+ * an unknown outcome.
+ */
+export type LoadToken = { key: string; seq: number; reconciles?: ReadonlyArray<number> };
 /** The only side effect this module asks for. There is no write effect. */
 export type SelectorEffect = { type: "load"; token: LoadToken; context: ModelContext };
 export type SelectorStep = { state: SelectorState; effects: SelectorEffect[] };
@@ -169,11 +183,17 @@ function withEntry(state: SelectorState, key: string, entry: Entry): SelectorSta
   return { ...state, entries: { ...state.entries, [key]: entry } };
 }
 
-function issueLoad(state: SelectorState, key: string, context: ModelContext): SelectorStep {
+function issueLoad(
+  state: SelectorState,
+  key: string,
+  context: ModelContext,
+  reconciles?: ReadonlyArray<number>,
+): SelectorStep {
   const seq = state.seq + 1;
+  const token: LoadToken = reconciles === undefined ? { key, seq } : { key, seq, reconciles };
   return {
     state: { ...state, seq, latestLoad: { ...state.latestLoad, [key]: seq } },
-    effects: [{ type: "load", token: { key, seq }, context }],
+    effects: [{ type: "load", token, context }],
   };
 }
 
@@ -182,7 +202,8 @@ export function enterContext(state: SelectorState, context: ModelContext): Selec
   const key = contextKey(context);
   if (state.mode === "cli") return { state: { ...state, current: key }, effects: [] };
   const previous = state.entries[key];
-  // `pending` and `uncertain` carry over: only a later read reconciles them.
+  // `pending` and `unknown` carry over. This is an ordinary read: it never
+  // clears an unknown outcome (only a qualified reconciliation read does).
   const entry: Entry = previous
     ? { ...previous, status: "loading", draft: previous.committed, draftExplicit: false, confirming: false }
     : {
@@ -198,21 +219,54 @@ export function enterContext(state: SelectorState, context: ModelContext): Selec
         acknowledged: false,
         pending: [],
         nextSubmissionId: 1,
+        nextUid: 1,
         confirming: false,
-        uncertain: false,
-        uncertainAfterSeq: 0,
+        unknown: [],
         labels: {},
       };
   return issueLoad(withEntry({ ...state, current: key }, key, entry), key, context);
 }
 
-/** Reload the current context, for example when the list may have changed. */
-export function reloadCurrent(state: SelectorState, context: ModelContext): SelectorStep {
+/**
+ * Reload the current context, for example when the list may have changed.
+ * Without `options.reconcile` this is an ordinary read: it never clears an
+ * unknown outcome, because a read started after a client timeout can still
+ * snapshot the row before the server commits. Pass `reconcile` only after
+ * server processing of the timed-out submission(s) has settled: `true`
+ * covers every unknown outcome recorded when the read is issued; an array of
+ * `submissionId`s covers only those already recorded as unknown, so an ID
+ * that is not yet unknown is never pre-cleared.
+ */
+export function reloadCurrent(
+  state: SelectorState,
+  context: ModelContext,
+  options?: { reconcile?: boolean | ReadonlyArray<number> },
+): SelectorStep {
   const key = contextKey(context);
-  if (state.mode === "cli" || key !== state.current || !state.entries[key]) {
+  const entry = state.entries[key];
+  if (state.mode === "cli" || key !== state.current || !entry) {
     return { state, effects: [] };
   }
-  return issueLoad(state, key, context);
+  const reconcile = options?.reconcile;
+  let reconciles: ReadonlyArray<number> | undefined;
+  if (reconcile === true) reconciles = entry.unknown.map((u) => u.uid);
+  else if (typeof reconcile === "object") {
+    reconciles = entry.unknown.filter((u) => reconcile.includes(u.id)).map((u) => u.uid);
+  }
+  return issueLoad(state, key, context, reconciles);
+}
+
+/**
+ * A qualified reconciliation read (CF-6). Issue it only after server
+ * processing for the timed-out submission(s) has settled. Without
+ * `settledSubmissionIds` it covers every unknown outcome on the current tuple.
+ */
+export function reconcileCurrent(
+  state: SelectorState,
+  context: ModelContext,
+  settledSubmissionIds?: ReadonlyArray<number>,
+): SelectorStep {
+  return reloadCurrent(state, context, { reconcile: settledSubmissionIds ?? true });
 }
 
 /**
@@ -243,6 +297,7 @@ export function loadSucceeded(
       : DEFAULT_SELECTION;
   // A list change after render never silently replaces an explicit pick.
   const keepDraft = entry.draftExplicit && entry.draft !== null;
+  const reconciles = token.reconciles;
   return withEntry(state, token.key, {
     ...entry,
     status: "ready",
@@ -252,8 +307,10 @@ export function loadSucceeded(
     draftExplicit: keepDraft,
     appliedReadSeq: token.seq,
     confirming: false,
-    // A read issued before an unknown outcome cannot reconcile it.
-    uncertain: entry.uncertain && token.seq <= entry.uncertainAfterSeq,
+    // Only a qualified reconciliation read clears unknown outcomes, and only
+    // those it covered when it was issued; an ordinary read clears none.
+    unknown:
+      reconciles === undefined ? entry.unknown : entry.unknown.filter((u) => !reconciles.includes(u.uid)),
     labels,
   });
 }
@@ -316,7 +373,7 @@ function retirePending(
   const minSeq = Math.min(...pending.map((p) => p.readSeqAtSubmit));
   const [next, ...others] = tail;
   return {
-    retired: { id: head.id, readSeqAtSubmit: minSeq },
+    retired: { uid: head.uid, id: head.id, readSeqAtSubmit: minSeq },
     rest: next === undefined ? [] : [{ ...next, readSeqAtSubmit: minSeq }, ...others],
   };
 }
@@ -336,7 +393,7 @@ function retirePending(
  * - The client cannot order an acknowledgement against other submissions or
  *   reads for the same tuple: when an earlier one was already acknowledged,
  *   another submission is still pending, a B2 read applied since this one
- *   was submitted, the tuple is uncertain, or this callback was already
+ *   was submitted, an unknown outcome is open, or this callback was already
  *   retired, its preset is not submittable until the scoped reread resolves
  *   (`blockedBy: "confirming"`).
  *
@@ -360,7 +417,10 @@ export function generationAccepted(
     ? entry.appliedReadSeq > retirement.retired.readSeqAtSubmit
     : submittedRevision !== undefined && entry.appliedReadSeq > entry.revisionReadSeq;
   const unordered =
-    entry.acknowledged || nextPending.length > 0 || readSinceSubmit || entry.uncertain || alreadyRetired;
+    entry.acknowledged || nextPending.length > 0 || readSinceSubmit || entry.unknown.length > 0 || alreadyRetired;
+  // A late 2xx for a submission already retired as unknown proves that one
+  // committed, so its scoped reread covers it, and only it.
+  const lateUnknown = alreadyRetired ? entry.unknown.find((u) => u.id === submissionId) : undefined;
   const committed: Selection =
     request.model === undefined ? DEFAULT_SELECTION : { kind: "model", id: request.model };
   const editedSinceSubmit =
@@ -381,7 +441,7 @@ export function generationAccepted(
   });
   // Not current: re-entering that context always issues a fresh read.
   if (!isCurrent) return { state: next, effects: [] };
-  return issueLoad(next, key, entry.context);
+  return issueLoad(next, key, entry.context, lateUnknown ? [lateUnknown.uid] : undefined);
 }
 
 /**
@@ -395,8 +455,9 @@ export function generationSubmitted(state: SelectorState, key: string, submissio
   const id = submissionId ?? entry.nextSubmissionId;
   return withEntry(state, key, {
     ...entry,
-    pending: [...entry.pending, { id, readSeqAtSubmit: entry.appliedReadSeq }],
+    pending: [...entry.pending, { uid: entry.nextUid, id, readSeqAtSubmit: entry.appliedReadSeq }],
     nextSubmissionId: Math.max(entry.nextSubmissionId, id) + 1,
+    nextUid: entry.nextUid + 1,
   });
 }
 
@@ -404,8 +465,8 @@ export function generationSubmitted(state: SelectorState, key: string, submissio
  * A submission from `key` failed without an acknowledgement. Every such path
  * must call this once. `"refused"` only for a definite pre-acceptance
  * refusal; `"unknown"` for any failure where the server may have committed
- * it: presets then stay blocked until a read issued after this call
- * resolves. A callback already retired, or with nothing pending, is a no-op.
+ * it: presets then stay blocked until a qualified reconciliation
+ * read covering it resolves; ordinary reads never clear it. A callback already retired, or with nothing pending, is a no-op.
  */
 export function generationRejected(
   state: SelectorState,
@@ -417,12 +478,11 @@ export function generationRejected(
   if (state.mode === "cli" || !entry) return state;
   const retirement = retirePending(entry.pending, submissionId);
   if (retirement === null) return state;
-  const unknown = outcome === "unknown";
+  const { uid, id } = retirement.retired;
   return withEntry(state, key, {
     ...entry,
     pending: retirement.rest,
-    uncertain: unknown || entry.uncertain,
-    uncertainAfterSeq: unknown ? Math.max(entry.uncertainAfterSeq, state.seq) : entry.uncertainAfterSeq,
+    unknown: outcome === "unknown" ? [...entry.unknown, { uid, id }] : entry.unknown,
   });
 }
 
@@ -521,10 +581,10 @@ export function deriveSelectorView(state: SelectorState): SelectorView {
   // An unordered acknowledgement's preset waits for its scoped reread; no
   // preset is offered while this tuple has a submission pending (it will
   // supersede whatever a read returns) or an unknown outcome not yet
-  // reconciled by a later read. Reads may clear `confirming`, never
+  // covered by a qualified reconciliation read. Reads may clear `confirming`, never
   // `pending`. An explicit pick in the open form is the user's own and
   // stays submittable.
-  const presetUnconfirmed = entry.confirming || entry.pending.length > 0 || entry.uncertain;
+  const presetUnconfirmed = entry.confirming || entry.pending.length > 0 || entry.unknown.length > 0;
   if (blockedBy === null && presetUnconfirmed && !entry.draftExplicit) {
     blockedBy = "confirming";
   }

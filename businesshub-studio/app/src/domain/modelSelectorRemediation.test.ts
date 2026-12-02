@@ -427,7 +427,7 @@ describe("A1r2 F2-S1 round 5 remediation", () => {
     expect(reblocked.blockedBy).toBe("confirming");
 
     // (d) a reconciling read issued after the failure restores the server row.
-    const reconcile = reloadCurrent(s, ctxA);
+    const reconcile = reloadCurrent(s, ctxA, { reconcile: [id] });
     s = loadSucceeded(reconcile.state, tokenOf(reconcile), serverA({ rememberedModel: "a-2" }));
     const reconciled = view(openForm(s));
     expect(reconciled.canSubmit).toBe(true);
@@ -442,5 +442,102 @@ describe("A1r2 F2-S1 round 5 remediation", () => {
     const get = reloadCurrent(r, ctxA);
     r = openForm(loadSucceeded(get.state, tokenOf(get), serverA()));
     expect(requestOf(r)).toEqual({});
+  });
+
+  // Round 7: Role 1's round 6 item (review-f2-s1-role1-r6.md; round-6-outcome-f2-s1.md item 1).
+  // A client timeout before the server commits: an ordinary read issued after
+  // the timeout can still snapshot the pre-commit row, so it never unlocks presets.
+  function reenterA(state: SelectorState): SelectorStep {
+    const toB = enterContext(state, ctxB);
+    return enterContext(loadSucceeded(toB.state, tokenOf(toB), serverB()), ctxA);
+  }
+
+  function expectPresetBlocked(state: SelectorState): void {
+    const reopened = view(openForm(state));
+    expect(reopened.canSubmit).toBe(false);
+    expect(reopened.blockedBy).toBe("confirming");
+    expect(reopened.request).toBeNull();
+  }
+
+  it("R10c no pin: a timed-out a-2 committing after an ordinary re-entry read keeps {} blocked until reconciled", () => {
+    const id = 27;
+    let s = loaded(init(), ctxA, serverA()); // no pin
+    s = selectModel(s, "a-2");
+    s = generationSubmitted(s, keyA, id);
+    s = generationRejected(s, keyA, "unknown", id); // client timeout; server acceptance still running
+    expectPresetBlocked(s);
+
+    // ctxB -> ctxA: the automatic read snapshots the row before a-2 commits.
+    const reentry = reenterA(s);
+    s = loadSucceeded(reentry.state, tokenOf(reentry), serverA()); // rememberedModel: null
+    expectPresetBlocked(s);
+
+    // An ordinary 2-argument reload is not a reconciliation either.
+    const ordinary = reloadCurrent(s, ctxA);
+    s = loadSucceeded(ordinary.state, tokenOf(ordinary), serverA());
+    expectPresetBlocked(s);
+
+    // An explicit eligible pick stays submittable.
+    const picked = view(selectModel(openForm(s), "a-1"));
+    expect(picked.canSubmit).toBe(true);
+    expect(picked.request).toEqual({ model: "a-1" });
+
+    // The qualified reconciliation read restores the committed pin.
+    const reconcile = reloadCurrent(s, ctxA, { reconcile: [id] });
+    s = loadSucceeded(reconcile.state, tokenOf(reconcile), serverA({ rememberedModel: "a-2" }));
+    const reconciled = view(openForm(s));
+    expect(reconciled.canSubmit).toBe(true);
+    expect(reconciled.blockedBy).toBeNull();
+    expect(reconciled.request).toEqual({ model: "a-2" });
+  });
+
+  it("R10d pin a-2: a timed-out reset committing after an ordinary re-entry read keeps the pin blocked until every unknown is reconciled", () => {
+    const id = 28;
+    let s = loaded(init(), ctxA, serverA({ rememberedModel: "a-2" }));
+    s = resetToTenantDefault(s);
+    expect(requestOf(s)).toEqual({});
+    s = generationSubmitted(s, keyA, id);
+    s = generationRejected(s, keyA, "unknown", id); // client timeout; server acceptance still running
+    expectPresetBlocked(s);
+
+    // ctxB -> ctxA: the automatic read snapshots the pin before the reset commits.
+    const reentry = reenterA(s);
+    s = loadSucceeded(reentry.state, tokenOf(reentry), serverA({ rememberedModel: "a-2" }));
+    expectPresetBlocked(s);
+
+    const ordinary = reloadCurrent(s, ctxA);
+    s = loadSucceeded(ordinary.state, tokenOf(ordinary), serverA({ rememberedModel: "a-2" }));
+    expectPresetBlocked(s);
+
+    // An explicit eligible pick (the default) stays submittable.
+    const picked = view(resetToTenantDefault(openForm(s)));
+    expect(picked.canSubmit).toBe(true);
+    expect(picked.request).toEqual({});
+
+    // The qualified reconciliation read restores the committed reset.
+    const reconcile = reloadCurrent(s, ctxA, { reconcile: [id] });
+    s = loadSucceeded(reconcile.state, tokenOf(reconcile), serverA());
+    const reconciled = view(openForm(s));
+    expect(reconciled.canSubmit).toBe(true);
+    expect(reconciled.blockedBy).toBeNull();
+    expect(reconciled.request).toEqual({});
+
+    // Partial coverage: reconciling 27 while 28 is also unknown keeps presets blocked.
+    let p = loaded(init(), ctxA, serverA());
+    p = selectModel(p, "a-2");
+    p = generationSubmitted(p, keyA, 27);
+    p = generationRejected(p, keyA, "unknown", 27);
+    p = resetToTenantDefault(p);
+    p = generationSubmitted(p, keyA, 28);
+    p = generationRejected(p, keyA, "unknown", 28);
+    const only27 = reloadCurrent(p, ctxA, { reconcile: [27] });
+    p = loadSucceeded(only27.state, tokenOf(only27), serverA({ rememberedModel: "a-2" }));
+    expectPresetBlocked(p);
+    const then28 = reloadCurrent(p, ctxA, { reconcile: [28] });
+    p = loadSucceeded(then28.state, tokenOf(then28), serverA());
+    const settled = view(openForm(p));
+    expect(settled.canSubmit).toBe(true);
+    expect(settled.blockedBy).toBeNull();
+    expect(settled.request).toEqual({});
   });
 });

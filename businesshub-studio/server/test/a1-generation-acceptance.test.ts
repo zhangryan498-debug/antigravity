@@ -1,3 +1,7 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { AiRequestBudget } from "../src/modules/ai/providers.js";
 import { randomBytes } from "node:crypto";
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -12,7 +16,10 @@ const second = { modelId: "synthetic-second", displayName: "Second fixture" };
 const paths = ["/suggestions/generate", "/suggestions/batch-generate"];
 
 async function fixture(shape = "ordinary") {
-  const repo = new SqliteRepository();
+  const dir = await mkdtemp(join(tmpdir(), "b3-acceptance-"));
+  cleanup.push(() => rm(dir, { recursive: true, force: true }));
+  const dbPath = join(dir, "acceptance.sqlite");
+  const repo = new SqliteRepository(dbPath);
   cleanup.push(() => repo.close());
   const { user, tenant } = await repo.registerUserWithTenant({ email: "b3@fixture.invalid", password: "synthetic-password", displayName: "B3", tenantName: "B3" });
   const token = await repo.createSession(user.id, tenant.id);
@@ -26,7 +33,7 @@ async function fixture(shape = "ordinary") {
     AI_CREDENTIAL_KEYS: JSON.stringify({ "1": randomBytes(32).toString("hex") }) },
   [{ provider: "openai", region: "global", models: [first, second] }]);
   const models: string[] = [];
-  let deny = false;
+  let deny = 0;
   let onCall: (() => Promise<void>) | undefined;
   const transport = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
     expect(String(url)).toBe("https://api.openai.com/v1/chat/completions");
@@ -35,7 +42,7 @@ async function fixture(shape = "ordinary") {
     const pin = await repo.getAiModelPreference(scope);
     expect(pin?.modelId ?? null).toBe(body.model === second.modelId ? second.modelId : null);
     await onCall?.();
-    return deny ? new Response("denied", { status: 403 }) : Response.json({ model: body.model,
+    return deny ? new Response("denied", { status: deny }) : Response.json({ model: body.model,
       choices: [{ message: { content: JSON.stringify({ content: "Fixture result", rationale: "Fixture" }) } }],
       usage: { prompt_tokens: 10, completion_tokens: 5 } });
   });
@@ -61,7 +68,7 @@ async function fixture(shape = "ordinary") {
   expect(transport).not.toHaveBeenCalled();
   const input = (path: string, model?: unknown) => ({ ...(path === paths[0] ? { target: { kind: "site", field: "headline" } } : { maxProducts: 1 }),
     ...(model === undefined ? {} : { model }) });
-  return { repo, scope, tenant, transport, models, request, input, set deny(value: boolean) { deny = value; },
+  return { repo, dbPath, scope, tenant, transport, models, request, input, set deny(value: number) { deny = value; },
     set onCall(value: (() => Promise<void>) | undefined) { onCall = value; } };
 }
 
@@ -115,38 +122,111 @@ describe("B3 authenticated acceptance and captured generation (offline)", () => 
     expect(attempt).not.toHaveBeenCalled(); expect(f.transport).not.toHaveBeenCalled();
   });
 
-  it.each(paths)("rolls back a real SQLite transaction on commit failure and sends no transport at %s", async path => {
+  it.each(paths.flatMap(path => [true, false].map(explicit => ({ path, explicit }))))("rolls back SQLite and reuses the last slot: $path explicit=$explicit", async ({ path, explicit }) => {
     const f = await fixture();
-    await f.repo.acceptAiModelPreference({ ...f.scope, model: first });
+    await f.repo.acceptAiModelPreference({ ...f.scope, model: second });
+    const budget = new AiRequestBudget();
+    for (let i = 0; i < 59; i++) budget.consume(f.tenant.id);
+    const reserve = budget.reserve.bind(budget);
+    vi.spyOn(AiRequestBudget.prototype, "reserve").mockImplementation(reserve);
+    const attempt = vi.spyOn(f.repo, "recordAiAttempt");
     const exec = f.repo.db.exec.bind(f.repo.db);
     const statements: string[] = [];
     const fault = vi.spyOn(f.repo.db, "exec").mockImplementation(sql => {
       statements.push(sql); if (sql === "COMMIT") throw new Error("Synthetic commit fault"); exec(sql);
     });
-    expect((await f.request(path, f.input(path, second.modelId))).status).toBe(500);
+    expect((await f.request(path, f.input(path, explicit ? first.modelId : undefined))).status).toBe(500);
     fault.mockRestore();
     expect(statements).toEqual(["BEGIN IMMEDIATE", "COMMIT", "ROLLBACK"]);
-    expect(await f.repo.getAiModelPreference(f.scope)).toEqual({ ...f.scope, ...first });
+    expect(f.repo.db.isTransaction).toBe(false);
+    const reopened = new SqliteRepository(f.dbPath);
+    try { expect(await reopened.getAiModelPreference(f.scope)).toEqual({ ...f.scope, ...second }); } finally { await reopened.close(); }
+    expect(await f.repo.getAiModelPreference(f.scope)).toEqual({ ...f.scope, ...second });
     expect(await f.repo.getTodayAiSpendMicros(f.tenant.id)).toBe(0);
-    expect(f.transport).not.toHaveBeenCalled();
+    expect(attempt).not.toHaveBeenCalled(); expect(f.transport).not.toHaveBeenCalled();
+    expect((await f.request(path, { ...f.input(path), fields: ["description"] })).status).toBe(201);
+    expect(f.transport).toHaveBeenCalledTimes(1);
+    expect(() => reserve(f.tenant.id)).toThrow("limit reached");
   });
 
-  it.each(paths)("preserves the accepted pin after upstream denial with no substitute at %s", async path => {
-    const f = await fixture(); f.deny = true;
-    const response = await f.request(path, f.input(path, second.modelId));
+  it.each(["tenant", "global"].flatMap(limit => paths.flatMap(path => [true, false].map(explicit => ({ limit, path, explicit })))))("rejects local $limit 429 before acceptance: $path explicit=$explicit", async ({ limit, path, explicit }) => {
+    const f = await fixture();
+    await f.repo.acceptAiModelPreference({ ...f.scope, model: first });
+    const budget = new AiRequestBudget();
+    const reserve = budget.reserve.bind(budget);
+    if (limit === "tenant") for (let i = 0; i < 59; i++) budget.consume(f.tenant.id);
+    else for (let i = 0; i < 1023; i++) budget.consume(`occupied-${i}`);
+    const freeOne = reserve(limit === "tenant" ? f.tenant.id : "last-occupied");
+    vi.spyOn(AiRequestBudget.prototype, "reserve").mockImplementation(reserve);
+    const accept = vi.spyOn(f.repo, "acceptAiModelPreference");
+    const attempt = vi.spyOn(f.repo, "recordAiAttempt");
+    const response = await f.request(path, f.input(path, explicit ? second.modelId : undefined));
+    expect(response.status).toBe(429); expect(response.body.error.code).toBe("PROVIDER_RATE_LIMITED");
+    expect(await f.repo.getAiModelPreference(f.scope)).toEqual({ ...f.scope, ...first });
+    expect(await f.repo.getTodayAiSpendMicros(f.tenant.id)).toBe(0);
+    expect(accept).not.toHaveBeenCalled(); expect(attempt).not.toHaveBeenCalled(); expect(f.transport).not.toHaveBeenCalled();
+    freeOne();
+    expect(() => reserve(f.tenant.id)).not.toThrow();
+    expect(() => reserve(limit === "tenant" ? f.tenant.id : "new-tenant")).toThrow();
+  });
+
+  it("releases only its reservation, once, and never deletes a replacement window", () => {
+    const budget = new AiRequestBudget();
+    const release = budget.reserve("concurrent");
+    budget.consume("concurrent"); release(); release();
+    for (let i = 1; i < 60; i++) budget.consume("concurrent");
+    expect(() => budget.consume("concurrent")).toThrow("limit reached");
+    const now = Date.now(); const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    const stale = budget.reserve("expired"); clock.mockReturnValue(now + 60_001);
+    budget.consume("expired"); stale();
+    for (let i = 1; i < 60; i++) budget.consume("expired");
+    expect(() => budget.consume("expired")).toThrow("limit reached");
+  });
+
+  it.each([403, 429, 503].flatMap(status => paths.flatMap(path => [true, false].map(explicit => ({ status, path, explicit })))))("preserves acceptance after upstream $status: $path explicit=$explicit", async ({ status, path, explicit }) => {
+    const f = await fixture(); f.deny = status;
+    await f.repo.acceptAiModelPreference({ ...f.scope, model: first });
+    const response = await f.request(path, f.input(path, explicit ? second.modelId : undefined));
     expect(response.status).toBe(502); expect(response.body.error.code).toBe("PROVIDER_HTTP_ERROR");
     expect(response.body.suggestion).toBeUndefined(); expect(response.body.suggestions).toBeUndefined();
-    expect(await f.repo.getAiModelPreference(f.scope)).toEqual({ ...f.scope, ...second });
+    expect(await f.repo.getAiModelPreference(f.scope)).toEqual(explicit ? { ...f.scope, ...second } : null);
     expect(f.transport).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves no-op batch acceptance without a request reservation", async () => {
+    const f = await fixture();
+    const ws = await f.repo.getWorkspace(f.tenant.id);
+    for (const product of ws.state.products) { product.description = "filled"; product.seoTitle = "filled"; }
+    await f.repo.saveWorkspace({ tenantId: f.tenant.id, state: ws.state, actorId: f.scope.userId, eventType: "fixture", traceId: "fixture" });
+    const accept = vi.spyOn(f.repo, "acceptAiModelPreference");
+    const reserve = vi.spyOn(AiRequestBudget.prototype, "reserve");
+    expect((await f.request(paths[1], { model: second.modelId })).status).toBe(201);
+    expect(await f.repo.getAiModelPreference(f.scope)).toEqual({ ...f.scope, ...second });
+    expect(accept).toHaveBeenCalledTimes(1); expect(reserve).not.toHaveBeenCalled(); expect(f.transport).not.toHaveBeenCalled();
+  });
+
+  it("keeps acceptance when a later batch item fails", async () => {
+    const f = await fixture();
+    const accept = vi.spyOn(f.repo, "acceptAiModelPreference");
+    const reserve = vi.spyOn(AiRequestBudget.prototype, "reserve");
+    f.onCall = async () => { if (f.models.length === 2) f.deny = 503; };
+    const response = await f.request(paths[1], { maxProducts: 2, model: second.modelId });
+    expect(response.status).toBe(502);
+    expect(await f.repo.getAiModelPreference(f.scope)).toEqual({ ...f.scope, ...second });
+    expect(f.transport).toHaveBeenCalledTimes(2); expect(reserve).toHaveBeenCalledTimes(2);
+    expect(accept).toHaveBeenCalledTimes(1);
+    expect(await f.repo.listSuggestions(f.tenant.id, 50)).toHaveLength(1);
   });
 
   it("captures one model and performs one preference operation while the batch default changes", async () => {
     const f = await fixture();
     const accept = vi.spyOn(f.repo, "acceptAiModelPreference");
     const settings = vi.spyOn(f.repo, "saveTenantAiSettings");
+    const reserve = vi.spyOn(AiRequestBudget.prototype, "reserve");
     f.onCall = async () => { await f.repo.setTenantDefaultModel(f.tenant.id, second.modelId); };
     expect((await f.request(paths[1], { maxProducts: 2 })).status).toBe(201);
     expect(f.models.length).toBeGreaterThan(1); expect(new Set(f.models)).toEqual(new Set([first.modelId]));
     expect(accept).toHaveBeenCalledTimes(1); expect(settings).not.toHaveBeenCalled();
+    expect(reserve).toHaveBeenCalledTimes(f.transport.mock.calls.length);
   });
 });

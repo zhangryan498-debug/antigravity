@@ -84,25 +84,39 @@ function resolveUserAgent(cfg: ProviderEnvConfig): string {
   return cfg.userAgent?.trim() || DEFAULT_CLIENT_USER_AGENT;
 }
 
+export class AiRequestBudgetError extends LlmSuggestionError {}
+
 // Implementation default, shared across providers and single/batch entrypoints.
 export class AiRequestBudget {
   private readonly buckets = new Map<string, { count: number; resetAt: number }>();
 
   consume(tenantId: string): void {
+    this.reserve(tenantId);
+  }
+
+  reserve(tenantId: string): () => void {
     const now = Date.now();
     let bucket = this.buckets.get(tenantId);
     if (!bucket || bucket.resetAt <= now) {
       for (const [key, value] of this.buckets) if (value.resetAt <= now) this.buckets.delete(key);
       if (!tenantId || this.buckets.size >= 1024) {
-        throw new LlmSuggestionError("PROVIDER_RATE_LIMITED", "Model request budget is unavailable", true, 429);
+        throw new AiRequestBudgetError("PROVIDER_RATE_LIMITED", "Model request budget is unavailable", true, 429);
       }
       bucket = { count: 0, resetAt: now + 60_000 };
       this.buckets.set(tenantId, bucket);
     }
     if (bucket.count >= 60) {
-      throw new LlmSuggestionError("PROVIDER_RATE_LIMITED", "Model request limit reached; retry later", true, 429);
+      throw new AiRequestBudgetError("PROVIDER_RATE_LIMITED", "Model request limit reached; retry later", true, 429);
     }
     bucket.count++;
+    const reservedBucket = bucket;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      reservedBucket.count--;
+      if (reservedBucket.count === 0 && this.buckets.get(tenantId) === reservedBucket) this.buckets.delete(tenantId);
+    };
   }
 }
 const defaultRequestBudget = new AiRequestBudget();
@@ -625,6 +639,7 @@ export async function runValidatedSuggestionGeneration(
   opts: {
     tenantId: string;
     requestBudget?: AiRequestBudget;
+    beforeGenerate?: () => Promise<void>;
     tone?: string;
     language?: string;
     fetchImpl?: typeof fetch;
@@ -641,7 +656,13 @@ export async function runValidatedSuggestionGeneration(
   const key = `${target.kind}.${target.field}`;
   const maxChars = TARGET_FIELD_MAX_LENGTH[key] ?? 600;
   const adapter = selectProviderAdapter(requestedProvider, cfg);
-  if (adapter.id !== "mock") (opts.requestBudget ?? defaultRequestBudget).consume(opts.tenantId);
+  const release = adapter.id !== "mock" ? (opts.requestBudget ?? defaultRequestBudget).reserve(opts.tenantId) : undefined;
+  try {
+    await opts.beforeGenerate?.();
+  } catch (err) {
+    release?.();
+    throw err;
+  }
   const raw = await adapter.generate(
     {
       target,

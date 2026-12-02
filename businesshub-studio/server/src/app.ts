@@ -43,6 +43,7 @@ import {
   DEFAULT_CLIENT_USER_AGENT,
   LlmSuggestionError,
   AiRequestBudget,
+  AiRequestBudgetError,
   PROMPT_VERSION,
   runValidatedSuggestionGeneration,
   buildSafePrompts,
@@ -1456,7 +1457,6 @@ export function createBusinessHubServer(options: ServerOptions) {
           const ws = await repo.getWorkspace(tenantId);
           const selected = await prepareAiGeneration(repo, tenantId, session.user.id, input, getProviderConfig(), options);
           buildSafePrompts({ target: input.target, state: ws.state, maxChars: 1 });
-          if (selected.acceptance) await repo.acceptAiModelPreference(selected.acceptance);
           try {
             const gen = await runValidatedSuggestionGeneration(
               selected.provider,
@@ -1469,6 +1469,7 @@ export function createBusinessHubServer(options: ServerOptions) {
                 fetchImpl: options.fetchImpl,
                 tenantId,
                 requestBudget: aiRequestBudget,
+                beforeGenerate: async () => { if (selected.acceptance) await repo.acceptAiModelPreference(selected.acceptance); },
               },
             );
             await repo.recordAiAttempt({
@@ -1526,7 +1527,7 @@ export function createBusinessHubServer(options: ServerOptions) {
             return;
           } catch (err) {
             if (err instanceof LlmSuggestionError) {
-              await repo.recordAiAttempt({
+              if (!(err instanceof AiRequestBudgetError)) await repo.recordAiAttempt({
                 tenantId,
                 provider: input.provider,
                 model: "unknown",
@@ -1574,7 +1575,11 @@ export function createBusinessHubServer(options: ServerOptions) {
           const created: Suggestion[] = [];
           let skippedCount = 0;
           const selected = await prepareAiGeneration(repo, tenantId, session.user.id, input, getProviderConfig(), options);
-          if (selected.acceptance) await repo.acceptAiModelPreference(selected.acceptance);
+          if (selected.acceptance && await repo.getTodayAiSpendMicros(tenantId) >= tenant.dailyBudgetUsdMicros) {
+            throw new HttpError(429, "BUDGET_EXCEEDED", "已达到租户今日 AI 成本上限");
+          }
+          if (!candidates.length && selected.acceptance) await repo.acceptAiModelPreference(selected.acceptance);
+          let accepted = false;
 
           for (const prod of candidates) {
             for (const field of input.fields) {
@@ -1604,6 +1609,11 @@ export function createBusinessHubServer(options: ServerOptions) {
                     fetchImpl: options.fetchImpl,
                     tenantId,
                     requestBudget: aiRequestBudget,
+                    beforeGenerate: async () => {
+                      if (accepted) return;
+                      if (selected.acceptance) await repo.acceptAiModelPreference(selected.acceptance);
+                      accepted = true;
+                    },
                   },
                 );
                 await repo.recordAiAttempt({
@@ -1634,7 +1644,7 @@ export function createBusinessHubServer(options: ServerOptions) {
                 created.push(sug);
               } catch (err) {
                 if (err instanceof LlmSuggestionError) {
-                  await repo.recordAiAttempt({
+                  if (!(err instanceof AiRequestBudgetError)) await repo.recordAiAttempt({
                     tenantId,
                     provider: input.provider,
                     model: "unknown",

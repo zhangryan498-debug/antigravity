@@ -1408,7 +1408,7 @@ export function Catalog({
               <EmptyState
                 testId="catalog-empty"
                 icon="package"
-                title="还没有商品。"
+                title="还没有商品"
                 description="先添加一件商品，才能生成站点。"
                 action={
                   <button
@@ -1424,17 +1424,14 @@ export function Catalog({
               <EmptyState
                 testId="catalog-no-match"
                 icon="package"
-                title="没有匹配商品。"
-                description={
-                  <>
-                    当前筛选：
-                    {status === "all"
-                      ? "全部"
-                      : (statusLabels[status as keyof typeof statusLabels] ??
-                        status)}
-                    {query ? ` / 关键字「${query}」` : ""}。
-                  </>
-                }
+                title="没有匹配商品"
+                description={noMatchGuidance(
+                  status === "all"
+                    ? "全部"
+                    : (statusLabels[status as keyof typeof statusLabels] ??
+                        status),
+                  query,
+                )}
                 action={
                   <button
                     type="button"
@@ -3062,7 +3059,7 @@ export function Builder({
               compact
               className="selection-empty"
               title="还没有已审核商品"
-              description="需要至少 1 件已审核商品才能生成草稿。站点只能使用已审核商品，请到「商品」页完成审核后再回到本页选择。"
+              description="需要至少 1 件已审核商品才能生成草稿，请先到「商品」页完成审核后再选择。"
               action={
                 <button
                   type="button"
@@ -3428,7 +3425,7 @@ export function Builder({
             className="release-empty"
             icon="layers"
             testId="release-empty"
-            title="还没有保存过本地版本快照。"
+            title="还没有保存过本地版本快照"
             description="先生成草稿并保存首个快照，即可随时对比和恢复。"
             action={
               <button
@@ -3883,6 +3880,26 @@ function runAbsoluteTime(iso: string | undefined): string {
 // 旧记录缺可选计数时显示「—」，不伪填 0（规格 §3）。
 const runCount = (v: number | undefined) => (v === undefined ? "—" : String(v));
 
+// WS1 slice 10b (P1-3 #4): echo at most 12 code points of the search query
+// so the guidance line stays inside VS-COPY-04's 12–42 range (copy.md §2.2).
+const NO_MATCH_QUERY_PREVIEW_CODEPOINTS = 12;
+function noMatchGuidance(statusLabel: string, query: string): string {
+  if (query === "") return `当前筛选：${statusLabel}，请调整条件或清除筛选。`;
+  const codepoints = Array.from(query);
+  const queryPreview =
+    codepoints.length > NO_MATCH_QUERY_PREVIEW_CODEPOINTS
+      ? `${codepoints.slice(0, NO_MATCH_QUERY_PREVIEW_CODEPOINTS).join("")}…`
+      : query;
+  return `当前筛选：${statusLabel} / 关键字「${queryPreview}」，请调整条件或清除筛选。`;
+}
+
+// WS1 slice 10b (P1-3 #7a): only the 3 seed workflow names fit VS-COPY-03;
+// custom or blank imported names fall back to 运行巡检 (copy.md §2.4).
+const CANONICAL_WORKFLOW_NAMES = new Set(["低库存检查", "商品内容检查", "发布就绪检查"]);
+function runEnabledCta(name: string): string {
+  return CANONICAL_WORKFLOW_NAMES.has(name) ? `运行「${name}」` : "运行巡检";
+}
+
 export function Flows({
   state,
   onRun,
@@ -3893,6 +3910,7 @@ export function Flows({
   runError,
   onDismissRunError,
   onOpenTasks,
+  onImportBackup,
 }: {
   state: StudioState;
   onRun: (id: string) => void;
@@ -3906,6 +3924,8 @@ export function Flows({
   runError: { runId: string; workflowId: string; reason: string } | null;
   onDismissRunError: () => void;
   onOpenTasks: (run: Run) => void;
+  /** Opens App's existing backup file picker (same flow as the topbar 导入备份). */
+  onImportBackup?: () => void;
 }) {
   const currentThreshold = getLowStockThreshold(state);
   const [thresholdInput, setThresholdInput] = useState<string>(
@@ -4061,6 +4081,7 @@ export function Flows({
               <div className="automation-row-btns">
                 <button
                   className="button button-secondary"
+                  data-paused-toggle={f.enabled ? undefined : ""}
                   onClick={() => onToggle(f.id)}
                 >
                   {f.enabled ? "暂停" : "启用"}
@@ -4090,17 +4111,47 @@ export function Flows({
             <EmptyState
               className="run-empty"
               icon="repeat"
-              title="暂无记录，运行一个流程开始。"
-              description={firstEnabled ? undefined : "启用一个流程后即可运行。"}
+              title="暂无运行记录"
+              description={
+                firstEnabled
+                  ? "运行一个已启用流程开始巡检，这里会记录每次执行结果与生成任务。"
+                  : state.workflows.length > 0
+                    ? "先启用一个自动化流程后即可运行，这里会记录每次执行结果。"
+                    : "当前没有可用自动化流程，导入含流程的备份后即可运行并记录结果。"
+              }
               action={
                 firstEnabled ? (
                   <button
+                    type="button"
                     className="button button-primary"
                     onClick={() => triggerRun(firstEnabled.id)}
                   >
-                    运行「{firstEnabled.name}」
+                    {runEnabledCta(firstEnabled.name)}
                   </button>
-                ) : undefined
+                ) : state.workflows.length > 0 ? (
+                  <button
+                    type="button"
+                    className="button button-primary"
+                    onClick={() => {
+                      // 7b: hand focus to the first paused row's existing 启用 toggle.
+                      const toggle = document.querySelector<HTMLButtonElement>(
+                        "[data-paused-toggle]",
+                      );
+                      toggle?.scrollIntoView({ block: "center" });
+                      toggle?.focus();
+                    }}
+                  >
+                    选择流程
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="button button-primary"
+                    onClick={() => onImportBackup?.()}
+                  >
+                    导入备份
+                  </button>
+                )
               }
             />
           ) : (
@@ -4454,6 +4505,7 @@ export function Board({
                     compact
                     className="kanban-empty"
                     title={`暂无${taskStateLabels[s]}任务`}
+                    description="通过新建任务或自动化创建的任务均先进入待处理，推进卡片状态即可转入进行中或已完成。"
                     action={
                       <button
                         type="button"

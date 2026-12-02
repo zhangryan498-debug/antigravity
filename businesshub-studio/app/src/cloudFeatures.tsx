@@ -1966,7 +1966,12 @@ export function CloudWorkbench({
                 </div>
               </div>
               {auditLogs.length === 0 ? (
-                <EmptyState compact className="audit-empty" title="暂无审计记录" />
+                <EmptyState
+                  compact
+                  className="audit-empty"
+                  title="暂无审计记录"
+                  description="连接云端租户并执行成员变更、文案采纳或渠道同步后，这里会自动记录审计流水。"
+                />
               ) : (
                 <div className="audit-log-list">
                   {auditLogs.slice(0, 12).map((log) => (

@@ -1420,6 +1420,7 @@ function App() {
               runError={runError}
               onDismissRunError={() => setRunError(null)}
               onOpenTasks={openRunTasks}
+              onImportBackup={() => fileRef.current?.click()}
             />
           )}
           {view === "tasks" && (
@@ -2907,7 +2908,7 @@ function Overview({
             <EmptyState
               compact
               className="activity-empty"
-              title="还没有本地操作记录。"
+              title="还没有本地操作记录"
               description="生成站点草稿或试运行一条自动化后，这里会显示最近动作。"
             />
           )}

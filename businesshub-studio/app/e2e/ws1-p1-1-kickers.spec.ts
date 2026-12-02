@@ -102,7 +102,7 @@ test.describe("WS1 P1-1 kickers render copy.md Section 2 strings", () => {
     page,
   }) => {
     await page.goto("/");
-    await expectKicker(before(page.getByRole("heading", { level: 1, name: "早上好，Miko" })), "workspace");
+    await expectKicker(before(page.getByRole("main").getByRole("heading", { level: 1 })), "workspace");
     await expectKicker(before(page.getByRole("heading", { level: 2, name: "站点健康度（本地计算）" })), "health");
     await expectKicker(before(page.getByRole("heading", { level: 2, name: "最近动态" })), "activity");
     await expectKicker(before(page.getByRole("heading", { level: 2, name: "我的任务" })), "tasksCard");

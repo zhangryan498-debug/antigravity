@@ -65,8 +65,14 @@ type Entry = {
   /** An acknowledgement has already arrived for this tuple. */
   acknowledged: boolean;
   /**
-   * A later acknowledgement cannot be ordered against earlier ones by the
-   * client, so its preset is not submittable until its scoped reread resolves.
+   * Submissions from this tuple still waiting for an acknowledgement or a
+   * rejection (`generationSubmitted` / `generationRejected`). Local only.
+   */
+  outstanding: number;
+  /**
+   * An acknowledgement the client cannot order against other submissions
+   * (an earlier one was acknowledged, or another is still outstanding), so
+   * its preset is not submittable until its scoped reread resolves.
    */
   confirming: boolean;
   labels: Record<string, string>;
@@ -158,6 +164,7 @@ export function enterContext(state: SelectorState, context: ModelContext): Selec
         draftExplicit: false,
         revision: 0,
         acknowledged: false,
+        outstanding: 0,
         confirming: false,
         labels: {},
       };
@@ -254,12 +261,13 @@ export const resetToTenantDefault = (state: SelectorState): SelectorState =>
  *
  * - The open form keeps an explicit pick made after this submission
  *   (its revision moved on), even when that pick equals an earlier request.
- * - The client cannot order a second acknowledgement against earlier ones,
- *   so from the second acknowledgement on its preset is not submittable
+ * - The client cannot order an acknowledgement against other submissions
+ *   for the same tuple: when an earlier one was already acknowledged, or
+ *   another submission is still outstanding, its preset is not submittable
  *   until the scoped reread resolves (`blockedBy: "confirming"`).
  *
  * Without `submittedRevision` the draft is kept only when it differs from
- * `request`; F2-S2 must pass the revision.
+ * `request`; F2-S2 must pass the revision and call `generationSubmitted`.
  */
 export function generationAccepted(
   state: SelectorState,
@@ -269,6 +277,7 @@ export function generationAccepted(
 ): SelectorStep {
   const entry = state.entries[key];
   if (state.mode === "cli" || !entry) return { state, effects: [] };
+  const outstanding = Math.max(0, entry.outstanding - 1);
   const committed: Selection =
     request.model === undefined ? DEFAULT_SELECTION : { kind: "model", id: request.model };
   const editedSinceSubmit =
@@ -284,12 +293,27 @@ export function generationAccepted(
     draft: editedSinceSubmit ? entry.draft : committed,
     draftExplicit: editedSinceSubmit,
     acknowledged: true,
-    confirming: isCurrent && entry.acknowledged,
+    outstanding,
+    confirming: isCurrent && (entry.acknowledged || outstanding > 0),
   });
   // Not current: re-entering that context always issues a fresh read.
   if (!isCurrent) return { state: next, effects: [] };
   return issueLoad(next, key, entry.context);
 }
+
+function withOutstanding(state: SelectorState, key: string, delta: 1 | -1): SelectorState {
+  const entry = state.entries[key];
+  if (state.mode === "cli" || !entry) return state;
+  return withEntry(state, key, { ...entry, outstanding: Math.max(0, entry.outstanding + delta) });
+}
+
+/** A generation was sent from context `key`; call before its acknowledgement can arrive. */
+export const generationSubmitted = (state: SelectorState, key: string): SelectorState =>
+  withOutstanding(state, key, 1);
+
+/** A submission from `key` was refused or failed without an acknowledgement. */
+export const generationRejected = (state: SelectorState, key: string): SelectorState =>
+  withOutstanding(state, key, -1);
 
 /**
  * A running batch fixes its captured model for the context that started it.

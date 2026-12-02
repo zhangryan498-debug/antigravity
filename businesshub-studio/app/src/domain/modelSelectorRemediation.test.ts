@@ -8,6 +8,7 @@ import {
   deriveSelectorView,
   enterContext,
   generationAccepted,
+  generationSubmitted,
   initialSelectorState,
   loadSucceeded,
   lockBatch,
@@ -243,5 +244,49 @@ describe("A1r2 F2-S1 round 3 remediation", () => {
 
     s = loadSucceeded(s, tokenOf(lateAck), serverA()); // its reread: the reset is the last commit
     expect(requestOf(openForm(s))).toEqual({});
+  });
+});
+
+/** Records a submission; a no-op on revisions without `generationSubmitted` (fail-before runs). */
+function submit(state: SelectorState, key: string): SelectorState {
+  const fn = generationSubmitted as typeof generationSubmitted | undefined;
+  return fn ? fn(state, key) : state;
+}
+
+// Round 4: Role 2's round 3 item 1 (review-f2-s1-role2-r3.md, Remediation items 1).
+describe("A1r2 F2-S1 round 4 remediation", () => {
+  it("R7 an in-order acknowledgement with another submission outstanding never offers a submittable pin", () => {
+    let s = loaded(init(), ctxA, serverA());
+    s = selectModel(s, "a-2");
+    const pin = requestOf(s);
+    const pinRevision = view(s).formRevision;
+    s = submit(s, keyA);
+    s = resetToTenantDefault(s);
+    expect(requestOf(s)).toEqual({});
+    s = submit(s, keyA); // the reset is outstanding; its ack is still in transit
+
+    const pinAck = accept(s, keyA, pin, pinRevision);
+    s = openForm(pinAck.state);
+    const reopened = view(s);
+    expect(reopened.request).not.toEqual({ model: "a-2" });
+    expect(reopened.canSubmit).toBe(false);
+    expect(reopened.blockedBy).toBe("confirming");
+
+    s = loadSucceeded(s, tokenOf(pinAck), serverA()); // A2 reread: the reset committed last
+    expect(requestOf(openForm(s))).toEqual({});
+  });
+
+  it("R7b a single submission and its acknowledgement with nothing outstanding stays submittable", () => {
+    let s = loaded(init(), ctxA, serverA());
+    s = selectModel(s, "a-2");
+    const pin = requestOf(s);
+    const pinRevision = view(s).formRevision;
+    s = submit(s, keyA);
+
+    s = openForm(accept(s, keyA, pin, pinRevision).state);
+    const reopened = view(s);
+    expect(reopened.canSubmit).toBe(true);
+    expect(reopened.blockedBy).toBeNull();
+    expect(reopened.request).toEqual({ model: "a-2" });
   });
 });

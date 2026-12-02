@@ -58,12 +58,14 @@ export class LlmSuggestionError extends Error {
   readonly errorCode:
     | "PROVIDER_NOT_CONFIGURED"
     | "PROVIDER_HTTP_ERROR"
+    | "PROVIDER_IDENTITY_INVALID"
     | "PROVIDER_TIMEOUT"
     | "PROVIDER_BODY_TOO_LARGE"
     | "PROVIDER_RATE_LIMITED"
     | "OUTPUT_SCHEMA_INVALID"
     | "TARGET_NOT_FOUND"
     | "BUDGET_EXCEEDED";
+  attempt?: { provider: Exclude<LlmProviderId, "auto">; model: string };
   readonly retryable: boolean;
   readonly statusCode: number;
 
@@ -288,6 +290,26 @@ function parseJsonObjectFromText(rawText: string): unknown {
   }
 }
 
+// No inferred aliases or request echoes: snapshot mappings need their own evidence.
+function verifiedModelIdentity(returned: unknown, requested: string): string {
+  if (typeof returned !== "string" || returned !== requested) {
+    throw new LlmSuggestionError("PROVIDER_IDENTITY_INVALID", "Upstream model identity is missing or mismatched; result rejected", false, 502);
+  }
+  return returned;
+}
+
+async function readProviderJson(response: Response) {
+  try { return await response.json(); }
+  catch { throw new LlmSuggestionError("OUTPUT_SCHEMA_INVALID", "Upstream response is not valid JSON; result rejected", false, 502); }
+}
+
+function configuredModel(provider: Exclude<LlmProviderId, "auto">, cfg: ProviderEnvConfig): string {
+  if (provider === "openai") return cfg.openaiModel?.trim() || "gpt-4o-mini";
+  if (provider === "anthropic") return cfg.anthropicModel?.trim() || "claude-3-5-haiku-latest";
+  if (provider === "gemini") return cfg.geminiModel?.trim() || "gemini-2.5-flash";
+  return "mock-local-v1";
+}
+
 function estimateMicros(
   inputTokens: number,
   outputTokens: number,
@@ -316,7 +338,7 @@ export const openAiAdapter: LlmProviderAdapter = {
     const baseUrl = (
       cfg.openaiBaseUrl?.trim() || "https://api.openai.com/v1"
     ).replace(/\/+$/, "");
-    const model = cfg.openaiModel?.trim() || "gpt-4o-mini";
+    const model = configuredModel("openai", cfg);
     const { systemPrompt, userPrompt } = buildSafePrompts(ctx);
 
     const resp = await fetchWithTimeout(
@@ -351,7 +373,8 @@ export const openAiAdapter: LlmProviderAdapter = {
         502,
       );
     }
-    const body = (await resp.json()) as {
+    const body = (await readProviderJson(resp)) as {
+      model?: unknown;
       choices?: Array<{ message?: { content?: string } }>;
       usage?: { prompt_tokens?: number; completion_tokens?: number };
     };
@@ -363,7 +386,7 @@ export const openAiAdapter: LlmProviderAdapter = {
       body.usage?.completion_tokens ?? Math.ceil(text.length / 3);
     return {
       provider: "openai",
-      model,
+      model: verifiedModelIdentity(body?.model, model),
       rawObject: parseJsonObjectFromText(text),
       inputTokens,
       outputTokens,
@@ -389,7 +412,7 @@ export const anthropicAdapter: LlmProviderAdapter = {
     const baseUrl = (
       cfg.anthropicBaseUrl?.trim() || "https://api.anthropic.com"
     ).replace(/\/+$/, "");
-    const model = cfg.anthropicModel?.trim() || "claude-3-5-haiku-latest";
+    const model = configuredModel("anthropic", cfg);
     const { systemPrompt, userPrompt } = buildSafePrompts(ctx);
 
     const resp = await fetchWithTimeout(
@@ -422,7 +445,8 @@ export const anthropicAdapter: LlmProviderAdapter = {
         502,
       );
     }
-    const body = (await resp.json()) as {
+    const body = (await readProviderJson(resp)) as {
+      model?: unknown;
       content?: Array<{ type?: string; text?: string }>;
       usage?: { input_tokens?: number; output_tokens?: number };
     };
@@ -437,7 +461,7 @@ export const anthropicAdapter: LlmProviderAdapter = {
       body.usage?.output_tokens ?? Math.ceil(text.length / 3);
     return {
       provider: "anthropic",
-      model,
+      model: verifiedModelIdentity(body?.model, model),
       rawObject: parseJsonObjectFromText(text),
       inputTokens,
       outputTokens,
@@ -464,7 +488,7 @@ export const geminiAdapter: LlmProviderAdapter = {
       cfg.geminiBaseUrl?.trim() ||
       "https://generativelanguage.googleapis.com/v1beta"
     ).replace(/\/+$/, "");
-    const model = cfg.geminiModel?.trim() || "gemini-2.5-flash";
+    const model = configuredModel("gemini", cfg);
     const { systemPrompt, userPrompt } = buildSafePrompts(ctx);
 
     const url = `${baseUrl}/models/${encodeURIComponent(model)}:generateContent`;
@@ -499,7 +523,8 @@ export const geminiAdapter: LlmProviderAdapter = {
         502,
       );
     }
-    const body = (await resp.json()) as {
+    const body = (await readProviderJson(resp)) as {
+      modelVersion?: unknown;
       candidates?: Array<{
         content?: { parts?: Array<{ text?: string }> };
       }>;
@@ -516,7 +541,7 @@ export const geminiAdapter: LlmProviderAdapter = {
       body.usageMetadata?.candidatesTokenCount ?? Math.ceil(text.length / 3);
     return {
       provider: "gemini",
-      model,
+      model: verifiedModelIdentity(body?.modelVersion, model),
       rawObject: parseJsonObjectFromText(text),
       inputTokens,
       outputTokens,
@@ -663,44 +688,49 @@ export async function runValidatedSuggestionGeneration(
     release?.();
     throw err;
   }
-  const raw = await adapter.generate(
-    {
-      target,
-      state,
-      tone: opts?.tone,
-      language: opts?.language,
-      maxChars,
-    },
-    cfg,
-    opts?.fetchImpl,
-  );
-
-  const parsed = providerOutputSchema.safeParse(raw.rawObject);
-  if (!parsed.success) {
-    throw new LlmSuggestionError(
-      "OUTPUT_SCHEMA_INVALID",
-      `模型返回结构未通过严格 Schema 校验：${parsed.error.issues[0]?.message ?? "包含未授权字段或空内容"}`,
-      true,
-      502,
+  try {
+    const raw = await adapter.generate(
+      {
+        target,
+        state,
+        tone: opts?.tone,
+        language: opts?.language,
+        maxChars,
+      },
+      cfg,
+      opts?.fetchImpl,
     );
-  }
 
-  if (parsed.data.content.length > maxChars) {
-    throw new LlmSuggestionError(
-      "OUTPUT_SCHEMA_INVALID",
-      `模型生成字数（${parsed.data.content.length}）超出目标字段上限（${maxChars} 字），已拒绝入库`,
-      true,
-      502,
-    );
-  }
+    const parsed = providerOutputSchema.safeParse(raw.rawObject);
+    if (!parsed.success) {
+      throw new LlmSuggestionError(
+        "OUTPUT_SCHEMA_INVALID",
+        `模型返回结构未通过严格 Schema 校验：${parsed.error.issues[0]?.message ?? "包含未授权字段或空内容"}`,
+        true,
+        502,
+      );
+    }
 
-  return {
-    provider: raw.provider,
-    model: raw.model,
-    generatedBy: `${raw.provider}:${raw.model}`,
-    output: parsed.data,
-    inputTokens: raw.inputTokens,
-    outputTokens: raw.outputTokens,
-    estimatedUsdMicros: raw.estimatedUsdMicros,
-  };
+    if (parsed.data.content.length > maxChars) {
+      throw new LlmSuggestionError(
+        "OUTPUT_SCHEMA_INVALID",
+        `模型生成字数（${parsed.data.content.length}）超出目标字段上限（${maxChars} 字），已拒绝入库`,
+        true,
+        502,
+      );
+    }
+
+    return {
+      provider: raw.provider,
+      model: raw.model,
+      generatedBy: `${raw.provider}:${raw.model}`,
+      output: parsed.data,
+      inputTokens: raw.inputTokens,
+      outputTokens: raw.outputTokens,
+      estimatedUsdMicros: raw.estimatedUsdMicros,
+    };
+  } catch (err) {
+    if (err instanceof LlmSuggestionError) err.attempt = { provider: adapter.id, model: configuredModel(adapter.id, cfg) };
+    throw err;
+  }
 }

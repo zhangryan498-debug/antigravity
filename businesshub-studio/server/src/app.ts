@@ -1527,10 +1527,10 @@ export function createBusinessHubServer(options: ServerOptions) {
             return;
           } catch (err) {
             if (err instanceof LlmSuggestionError) {
-              if (!(err instanceof AiRequestBudgetError)) await repo.recordAiAttempt({
+              if (!(err instanceof AiRequestBudgetError) && err.attempt) await repo.recordAiAttempt({
                 tenantId,
-                provider: input.provider,
-                model: "unknown",
+                provider: err.attempt!.provider,
+                model: err.attempt!.model,
                 status: "failed",
                 errorCode: err.errorCode,
                 reason: err.message,
@@ -1644,10 +1644,10 @@ export function createBusinessHubServer(options: ServerOptions) {
                 created.push(sug);
               } catch (err) {
                 if (err instanceof LlmSuggestionError) {
-                  if (!(err instanceof AiRequestBudgetError)) await repo.recordAiAttempt({
+                  if (!(err instanceof AiRequestBudgetError) && err.attempt) await repo.recordAiAttempt({
                     tenantId,
-                    provider: input.provider,
-                    model: "unknown",
+                    provider: err.attempt!.provider,
+                    model: err.attempt!.model,
                     status: "failed",
                     errorCode: err.errorCode,
                     reason: err.message,

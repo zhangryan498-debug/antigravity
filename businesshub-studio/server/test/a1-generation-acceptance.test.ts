@@ -34,6 +34,7 @@ async function fixture(shape = "ordinary") {
   [{ provider: "openai", region: "global", models: [first, second] }]);
   const models: string[] = [];
   let deny = 0;
+  let identity: "exact" | "missing" | "mismatch" = "exact";
   let onCall: (() => Promise<void>) | undefined;
   const transport = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
     expect(String(url)).toBe("https://api.openai.com/v1/chat/completions");
@@ -42,7 +43,7 @@ async function fixture(shape = "ordinary") {
     const pin = await repo.getAiModelPreference(scope);
     expect(pin?.modelId ?? null).toBe(body.model === second.modelId ? second.modelId : null);
     await onCall?.();
-    return deny ? new Response("denied", { status: deny }) : Response.json({ model: body.model,
+    return deny ? new Response("denied", { status: deny }) : Response.json({ ...(identity === "missing" ? {} : { model: identity === "mismatch" ? "untrusted-identity" : body.model }),
       choices: [{ message: { content: JSON.stringify({ content: "Fixture result", rationale: "Fixture" }) } }],
       usage: { prompt_tokens: 10, completion_tokens: 5 } });
   });
@@ -69,6 +70,7 @@ async function fixture(shape = "ordinary") {
   const input = (path: string, model?: unknown) => ({ ...(path === paths[0] ? { target: { kind: "site", field: "headline" } } : { maxProducts: 1 }),
     ...(model === undefined ? {} : { model }) });
   return { repo, dbPath, scope, tenant, transport, models, request, input, set deny(value: number) { deny = value; },
+    set identity(value: "exact" | "missing" | "mismatch") { identity = value; },
     set onCall(value: (() => Promise<void>) | undefined) { onCall = value; } };
 }
 
@@ -185,11 +187,26 @@ describe("B3 authenticated acceptance and captured generation (offline)", () => 
 
   it.each([403, 429, 503].flatMap(status => paths.flatMap(path => [true, false].map(explicit => ({ status, path, explicit })))))("preserves acceptance after upstream $status: $path explicit=$explicit", async ({ status, path, explicit }) => {
     const f = await fixture(); f.deny = status;
+    const attempt = vi.spyOn(f.repo, "recordAiAttempt");
     await f.repo.acceptAiModelPreference({ ...f.scope, model: first });
     const response = await f.request(path, f.input(path, explicit ? second.modelId : undefined));
+    expect(attempt).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ provider: "openai", model: explicit ? second.modelId : first.modelId, status: "failed" }));
     expect(response.status).toBe(502); expect(response.body.error.code).toBe("PROVIDER_HTTP_ERROR");
     expect(response.body.suggestion).toBeUndefined(); expect(response.body.suggestions).toBeUndefined();
     expect(await f.repo.getAiModelPreference(f.scope)).toEqual(explicit ? { ...f.scope, ...second } : null);
+    expect(f.transport).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(paths.flatMap(path => ["ordinary", "token-plan"].flatMap(shape => ["missing", "mismatch"].map(identity => ({ path, shape, identity })))))("rejects $identity upstream identity at $path with $shape credential", async ({ path, shape, identity }) => {
+    const f = await fixture(shape); f.identity = identity as "missing" | "mismatch";
+    const attempt = vi.spyOn(f.repo, "recordAiAttempt");
+    const response = await f.request(path, f.input(path, second.modelId));
+    expect(response.status).toBe(502); expect(response.body.error.code).toBe("PROVIDER_IDENTITY_INVALID");
+    expect(response.body.suggestion).toBeUndefined(); expect(response.body.suggestions).toBeUndefined();
+    expect(await f.repo.listSuggestions(f.tenant.id, 50)).toHaveLength(0);
+    expect(await f.repo.getAiModelPreference(f.scope)).toEqual({ ...f.scope, ...second });
+    expect(attempt).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ provider: "openai", model: second.modelId, status: "failed", errorCode: "PROVIDER_IDENTITY_INVALID" }));
+    expect(JSON.stringify(response.body)).not.toContain("untrusted-identity");
     expect(f.transport).toHaveBeenCalledTimes(1);
   });
 

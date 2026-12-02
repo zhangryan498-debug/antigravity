@@ -39,7 +39,7 @@ load_node_paths() {
   # Preserve an explicit Node, including an unsupported version, for the gate.
   if command -v node >/dev/null 2>&1; then return 0; fi
 
-  local fallback
+  local fallback caller_path="$PATH"
   for fallback in /usr/local/bin /opt/homebrew/opt/node@22/bin /opt/homebrew/bin "$HOME/.volta/bin"; do
     if (export PATH="$PATH:$fallback"; node_version_ok && command -v npm >/dev/null 2>&1); then
       export PATH="$PATH:$fallback"
@@ -47,6 +47,13 @@ load_node_paths() {
     fi
   done
   export PATH="$PATH:/usr/local/bin:/opt/homebrew/opt/node@22/bin:/opt/homebrew/bin:$HOME/.volta/bin"
+  # A supported fallback Node may need npm from a different fallback directory.
+  for fallback in /usr/local/bin /opt/homebrew/opt/node@22/bin /opt/homebrew/bin "$HOME/.volta/bin"; do
+    if (export PATH="$caller_path:$fallback:$PATH"; node_version_ok && command -v npm >/dev/null 2>&1); then
+      export PATH="$caller_path:$fallback:$PATH"
+      return 0
+    fi
+  done
 
   if [ -s "$HOME/.nvm/nvm.sh" ]; then
     # shellcheck disable=SC1090

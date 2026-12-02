@@ -1091,6 +1091,67 @@ tool_case() (
       [ ! -f "$HOME/nvm-called" ] && [ ! -f "$HOME/fnm-called" ] ;;
   esac
 )
+# Split fallback tools must survive an installed NVM with an unsupported default.
+finder_split_case() (
+  mode="$1"
+  export HOME="$WORK/t10-finder-split-$mode" PATH=/usr/bin:/bin
+  mkdir -p "$HOME/.nvm"
+  . "$LAUNCHER"
+  for tool in nvm fnm npm; do : > "$HOME/$tool-called"; done
+  command() {
+    if [ "$1" = -v ]; then
+      case "$2" in
+        node|npm)
+          local dir IFS=:
+          for dir in $PATH; do
+            case "$dir/$2" in
+              /opt/homebrew/opt/node@22/bin/node)
+                [ "$mode" = old-shadow ] || continue
+                printf '%s/%s\n' "$dir" "$2"; return 0 ;;
+              /usr/local/bin/node|/opt/homebrew/bin/npm|"$HOME/.nvm/versions/node/v22.4.0/bin/node"|"$HOME/.nvm/versions/node/v22.4.0/bin/npm")
+                printf '%s/%s\n' "$dir" "$2"; return 0 ;;
+            esac
+          done
+          return 1 ;;
+        fnm) [ "$mode" = old-shadow ] && return 1; printf '%s/fnm\n' "$HOME"; return 0 ;;
+      esac
+    fi
+    builtin command "$@"
+  }
+  node() {
+    case "$(command -v node)" in
+      /usr/local/bin/node) if [ "$mode" = old-shadow ]; then echo 22.4.0; else echo 26.0.0; fi ;;
+      /opt/homebrew/opt/node@22/bin/node) echo 22.15.0 ;;
+      "$HOME/.nvm/versions/node/v22.4.0/bin/node") echo 22.4.0 ;;
+      *) return 127 ;;
+    esac
+  }
+  npm() { echo called >> "$HOME/npm-called"; return 99; }
+  fnm() { echo called >> "$HOME/fnm-called"; }
+  cat > "$HOME/.nvm/nvm.sh" <<'EOF'
+echo sourced >> "$HOME/nvm-called"
+export PATH="$HOME/.nvm/versions/node/v22.4.0/bin:$PATH"
+EOF
+  if [ "$mode" = old-shadow ]; then rm "$HOME/.nvm/nvm.sh"; fi
+  ! command -v node >/dev/null 2>&1 && ! command -v npm >/dev/null 2>&1 || exit 1
+  load_node_paths
+  resolved_node="$(command -v node)"; resolved_npm="$(command -v npm)"
+  node_version_ok; gate_rc=$?
+  nvm_calls="$(wc -l < "$HOME/nvm-called")"
+  fnm_calls="$(wc -l < "$HOME/fnm-called")"
+  npm_calls="$(wc -l < "$HOME/npm-called")"
+  expected_node=/usr/local/bin/node
+  if [ "$mode" = old-shadow ]; then expected_node=/opt/homebrew/opt/node@22/bin/node; fi
+  echo "T10 simulated Finder split $mode: node=$resolved_node npm=$resolved_npm version=$(node_version) gate_rc=$gate_rc nvm_calls=$nvm_calls fnm_calls=$fnm_calls npm_calls=$npm_calls"
+  [ "$resolved_node" = "$expected_node" ] &&
+  [ "$resolved_npm" = /opt/homebrew/bin/npm ] && [ "$gate_rc" -eq 0 ] &&
+  [ "$nvm_calls" -eq 0 ] && [ "$fnm_calls" -eq 0 ] && [ "$npm_calls" -eq 0 ]
+)
+finder_split_case supported-intel
+check $? "T10: split Finder fallbacks keep Intel Node / Homebrew npm before managers (zero calls)"
+finder_split_case old-shadow
+check $? "T10: split Finder fallbacks skip old Intel Node for Homebrew Node 22.15 / npm (zero calls)"
+
 # Virtual lookup tables exercise Finder paths without touching host directories.
 finder_case() (
   mode="$1"

@@ -38,10 +38,26 @@ async function fixture(productionCatalog = false, overrides: Record<string, stri
 }
 
 describe("B2 S2a normal startup configuration and HTTP reads (offline)", () => {
-  it("returns an unsupported-route error through HTTP without silently replacing a legacy custom host", async () => {
-    const f = await fixture(true, { OPENAI_BASE_URL: "https://synthetic.invalid/v1" });
-    const result = await f.request(); expect(result.status).toBe(409);
-    expect(result.body.error.code).toBe("LLM_ROUTE_UNSUPPORTED");
+  it.each(["https://synthetic.invalid/v1", "/", "///"])("rejects explicit unsupported base %s on HTTP reads and resets without losing the stored default", async base => {
+    const f = await fixture(true, { OPENAI_BASE_URL: base });
+    await f.repo.setTenantDefaultModel(f.a.tenant.id, second.modelId);
+    const write = vi.spyOn(f.repo, "setTenantDefaultModel");
+    const read = await f.request(); expect(read.status).toBe(409);
+    expect(read.body.error.code).toBe("LLM_ROUTE_UNSUPPORTED");
+    expect(await f.repo.getTenantDefaultModel(f.a.tenant.id)).toBe(second.modelId);
+    const reset = await f.request("/ai/settings", "PATCH", { defaultModel: null });
+    expect(reset.status).toBe(409); expect(reset.body.error.code).toBe("LLM_ROUTE_UNSUPPORTED");
+    expect(await f.repo.getTenantDefaultModel(f.a.tenant.id)).toBe(second.modelId);
+    expect(write).not.toHaveBeenCalled(); expect(f.transport).not.toHaveBeenCalled();
+  });
+
+  it.each([undefined, " \t ", " https://api.openai.com/v1/// "])("preserves supported HTTP reads and resets for base %s", async base => {
+    const f = await fixture(true, base === undefined ? {} : { OPENAI_BASE_URL: base });
+    await f.repo.setTenantDefaultModel(f.a.tenant.id, second.modelId);
+    expect((await f.request()).status).toBe(200);
+    expect(await f.repo.getTenantDefaultModel(f.a.tenant.id)).toBe(second.modelId);
+    expect((await f.request("/ai/settings", "PATCH", { defaultModel: null })).status).toBe(200);
+    expect(await f.repo.getTenantDefaultModel(f.a.tenant.id)).toBeUndefined();
     expect(f.transport).not.toHaveBeenCalled();
   });
 

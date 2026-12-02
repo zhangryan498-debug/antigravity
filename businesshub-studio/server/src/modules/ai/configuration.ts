@@ -43,10 +43,10 @@ export function readAiModelConfiguration(
   for (const [tenantId, selection] of Object.entries(input)) {
     const route = officialRoutes.find(item => item.provider === selection.provider && item.region === selection.region);
     if (!route) continue;
-    const configuredBase = env[route.baseEnv]?.trim().replace(/\/+$/, "");
+    const configuredBase = env[route.baseEnv]?.trim();
     // Preserve legacy server settings; an unofficial path is unsupported here,
     // never silently replaced with a different host or a plan host.
-    if (configuredBase && configuredBase !== route.baseUrl) continue;
+    if (configuredBase && configuredBase.replace(/\/+$/, "") !== route.baseUrl) continue;
     contexts[tenantId] = {
       provider: route.provider, region: route.region, baseUrl: route.baseUrl,
       serverModel: env[route.modelEnv]?.trim() || route.model,

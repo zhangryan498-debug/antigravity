@@ -518,7 +518,7 @@ export function CloudWorkbench({
           action === "accept" ? sug.content : (sug.previousValue ?? "");
         if (actualVal !== expectedVal) {
           throw new Error(
-            "P0-A 读回完整性校验未通过：服务端持久化文本与预期字节不一致，请刷新重试",
+            "文案变更读回校验未通过：服务端保存结果与预期内容不一致，本地数据未变更。请重新打开此页，在候选建议审核队列中核对状态。",
           );
         }
         activeSession = { ...session, revision: verifiedWs.revision };
@@ -1037,7 +1037,7 @@ export function CloudWorkbench({
         <section className="card cloud-auth-card" aria-label="租户连接与登录">
           <div className="card-heading">
             <div>
-              <div className="eyebrow">TENANT SESSION (G1 / G2 / G3)</div>
+              <div className="eyebrow">租户会话</div>
               <h2>连接商家租户工作区</h2>
             </div>
             {health?.demoSessionEnabled !== false && (
@@ -1200,9 +1200,7 @@ export function CloudWorkbench({
           >
             <div className="card-heading">
               <div>
-                <div className="eyebrow">
-                  P1-A EXTERNAL PLATFORM CONNECTOR · SHOPIFY
-                </div>
+                <div className="eyebrow">外部渠道 · Shopify</div>
                 <h2>Shopify 店铺双向同步连接器</h2>
                 <p className="cloud-muted-note">
                   支持真实 Shopify Custom App Token / OAuth 2.0 授权，或开启「沙箱模拟店铺」离线演练拉取、已审核商品推送、字段级冲突裁决与 Webhook 幂等重试。
@@ -1503,7 +1501,7 @@ export function CloudWorkbench({
           >
             <div className="card-heading">
               <div>
-                <div className="eyebrow">P1-B SERVER BACKGROUND SCHEDULER</div>
+                <div className="eyebrow">后台定时调度</div>
                 <h2>云端后台定时巡检与自动核销</h2>
                 <p className="cloud-muted-note">
                   脱离浏览器标签页存活的后端定时调度器：按设定周期自动扫描低库存与缺内容商品，并在库存或文案补齐后自动核销历史待办。
@@ -1623,9 +1621,7 @@ export function CloudWorkbench({
           >
             <div className="card-heading">
               <div>
-                <div className="eyebrow">
-                  N3 MULTI-PROVIDER COPYWRITING (P0-A VERIFIED REVERSIBLE)
-                </div>
+                <div className="eyebrow">多模型可逆文案</div>
                 <h2>AI 文案建议工作台（人工审核采纳制）</h2>
                 <p className="cloud-muted-note">
                   事实隔离与逐字节可逆承诺：AI 仅生成候选建议；采纳或撤销均经服务端二次读回逐字节校验，已审核商品采纳新文案后自动退回待审核复核，撤销后原样还原文本与原状态。
@@ -1903,7 +1899,7 @@ export function CloudWorkbench({
               <div className="card" aria-label="成员角色权限管理">
                 <div className="card-heading">
                   <div>
-                    <div className="eyebrow">RBAC MEMBERSHIPS (G3)</div>
+                    <div className="eyebrow">成员与权限</div>
                     <h2>添加或调整租户成员角色</h2>
                   </div>
                 </div>
@@ -1964,7 +1960,7 @@ export function CloudWorkbench({
             >
               <div className="card-heading">
                 <div>
-                  <div className="eyebrow">IMMUTABLE AUDIT LOGS (G4 / G9)</div>
+                  <div className="eyebrow">审计记录</div>
                   <h2>租户关键动作审计流（只增不可删改）</h2>
                 </div>
               </div>

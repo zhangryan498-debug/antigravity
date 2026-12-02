@@ -36,15 +36,33 @@ find_root() {
 
 # 2. 加载 macOS 常见 Node.js 路径（Intel /usr/local/bin、Apple Silicon /opt/homebrew/bin、Volta、NVM、fnm）
 load_node_paths() {
-  export PATH="/usr/local/bin:/opt/homebrew/opt/node@22/bin:/opt/homebrew/bin:$HOME/.volta/bin:$PATH"
+  # Preserve an explicit Node, including an unsupported version, for the gate.
+  if command -v node >/dev/null 2>&1; then return 0; fi
+
+  local fallback
+  for fallback in /usr/local/bin /opt/homebrew/opt/node@22/bin /opt/homebrew/bin "$HOME/.volta/bin"; do
+    if (export PATH="$PATH:$fallback"; node_version_ok && command -v npm >/dev/null 2>&1); then
+      export PATH="$PATH:$fallback"
+      return 0
+    fi
+  done
+  export PATH="$PATH:/usr/local/bin:/opt/homebrew/opt/node@22/bin:/opt/homebrew/bin:$HOME/.volta/bin"
 
   if [ -s "$HOME/.nvm/nvm.sh" ]; then
     # shellcheck disable=SC1090
     . "$HOME/.nvm/nvm.sh" >/dev/null 2>&1 || true
   fi
 
-  if command -v fnm >/dev/null 2>&1; then
+  if ! (node_version_ok && command -v npm >/dev/null 2>&1) && command -v fnm >/dev/null 2>&1; then
     eval "$(fnm env 2>/dev/null)" || true
+  fi
+
+  if ! (node_version_ok && command -v npm >/dev/null 2>&1) && [ -d "$HOME/.nvm/versions/node" ]; then
+    local latest
+    latest="$(find "$HOME/.nvm/versions/node" -maxdepth 1 -type d -name 'v2[2-9]*' | sort -V | tail -n 1)"
+    if [ -n "$latest" ] && [ -x "$latest/bin/node" ]; then
+      export PATH="$latest/bin:$PATH"
+    fi
   fi
 }
 
@@ -201,13 +219,6 @@ main() {
 
   load_node_paths
 
-  if ! node_version_ok && [ -d "$HOME/.nvm/versions/node" ]; then
-    LATEST_NVM_NODE="$(find "$HOME/.nvm/versions/node" -maxdepth 1 -type d -name 'v2[2-9]*' | sort -V | tail -n 1)"
-    if [ -n "$LATEST_NVM_NODE" ] && [ -x "$LATEST_NVM_NODE/bin/node" ]; then
-      export PATH="$LATEST_NVM_NODE/bin:$PATH"
-    fi
-  fi
-
   if ! node_version_ok; then
     echo "========================================================"
     echo "⚠️  需要 Node.js 22.5.0 或更高版本（当前检测到：$(node_version)）。"
@@ -219,6 +230,8 @@ main() {
     pause_on_exit
     exit 1
   fi
+
+  command -v npm >/dev/null 2>&1 || fail "未找到 npm，请重新安装包含 npm 的 Node.js。"
 
   echo "========================================================"
   echo "🚀 BusinessHub Studio v0.3.0 全栈工作台启动器"

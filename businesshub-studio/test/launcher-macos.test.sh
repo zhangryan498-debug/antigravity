@@ -360,6 +360,7 @@ check_started() {
 run_launcher() {
   root="$1"; log="$2"; use_node_shim="${3:-no}"
   bin="$root/.shims"
+  mkdir -p "$root/.home"
   if [ "$use_node_shim" != yes ]; then
     mkdir -p "$root/.realbin"
     cat > "$root/.realbin/node" <<EOF
@@ -372,8 +373,23 @@ EOF
   else
     path="$bin:$PATH"
   fi
+  # Only the explicit job-control fakes use exit-only launchers, never services.
+  # Every real scenario must prove executable shims before spawning a launcher.
+  if [ "${4:-real}" != job-control ]; then
+    expected_node="$root/.realbin/node"
+    [ "$use_node_shim" = yes ] && expected_node="$bin/node"
+    if [ ! -x "$bin/npm" ] || ! (
+      export PATH="$path" HOME="$root/.home"
+      "$SH" -c '. "$1"; load_node_paths; command -v node; command -v npm' _ "$root/start-businesshub.command" > "$root/tools.resolved"
+    ) || [ "$(cat "$root/tools.resolved")" != "$(printf '%s\n%s' "$expected_node" "$bin/npm")" ]; then
+      echo 'FAIL: fixture tool resolution (executable shim npm required; host npm refused)' > "$log"
+      echo 126 > "$root/launcher.code"
+      return 1
+    fi
+  fi
   (
     export PATH="$path"
+    export HOME="$root/.home"
     export BH_FIX_NPMLOG="$root/npm.log"
     export BH_FIX_NODEARGV="$root/node.argv"
     export BH_FIX_PID4180="$root/pid4180"
@@ -916,7 +932,7 @@ check $? "R17-1: reused identity before escalation gets TERM only, no KILL, not 
   wait() { WAITED=$((WAITED + 1)); return 1; }
   launcher_winpid() { echo ''; }
   proc_creation() { echo ''; }
-  run_launcher "$RT2" "$RT2/run.log" no; rrc=$?
+  run_launcher "$RT2" "$RT2/run.log" no job-control; rrc=$?
   to="$(cat "$RT2/runner_timeout" 2>/dev/null)"
   rr="$(cat "$RT2/runner_retired" 2>/dev/null)"
   kept=no; grep -q ' job ' "$TREG" 2>/dev/null && kept=yes
@@ -939,7 +955,7 @@ check $? "R17-3: stuck runner + refused fallback finishes bounded, no live wait,
   kill() { case "$1" in -0) return 0 ;; *) return 1 ;; esac; }
   launcher_winpid() { echo ''; }
   proc_creation() { echo ''; }
-  run_launcher "$RT2" "$RT2/run.log" no; rrc=$?
+  run_launcher "$RT2" "$RT2/run.log" no job-control; rrc=$?
   to="$(cat "$RT2/runner_timeout" 2>/dev/null)"
   rm -rf "$RT2" 2>/dev/null; rm -f "$TREG" 2>/dev/null
   [ "$rrc" -ne 0 ] && [ "$WAITED" -eq 0 ] && [ "$to" = yes ]
@@ -959,7 +975,7 @@ check $? "R17-3: stuck runner + failed fallback kill finishes bounded nonzero (f
   sleep() { :; }
   launcher_winpid() { echo ''; }
   proc_creation() { echo ''; }
-  run_launcher "$RT2" "$RT2/run.log" no; rrc=$?
+  run_launcher "$RT2" "$RT2/run.log" no job-control; rrc=$?
   rr="$(cat "$RT2/runner_retired" 2>/dev/null)"
   rs="$(cat "$RT2/runner_stopped" 2>/dev/null)"
   kept=no; grep -q ' job ' "$TREG" 2>/dev/null && kept=yes
@@ -989,7 +1005,7 @@ for WST in 0 1 2 127 143; do
     sleep() { :; }
     launcher_winpid() { echo ''; }
     proc_creation() { echo ''; }
-    run_launcher "$RT2" "$RT2/run.log" no; rrc=$?
+    run_launcher "$RT2" "$RT2/run.log" no job-control; rrc=$?
     if [ "$rrc" -ne 0 ]; then FAIL=$((FAIL + 1)); fi
     rs="$(cat "$RT2/runner_stopped" 2>/dev/null)"
     rr="$(cat "$RT2/runner_retired" 2>/dev/null)"
@@ -1018,6 +1034,156 @@ if [ -n "${BH_FIX_FAKE_ONLY:-}" ]; then
   echo "== FAKE-ONLY EXIT: $rc (scenario_fail=$FAIL cleanup_rc=$CLEANUP_RC)"
   exit "$rc"
 fi
+# --- T10: isolated tool resolution; production loader, no real npm calls ----
+# Each control owns its HOME. Absolute tool paths are asserted, not just logs.
+tool_case() (
+  mode="$1"
+  export HOME="$WORK/t10-$mode"
+  mkdir -p "$HOME/caller" "$HOME/.volta/bin" "$HOME/.nvm/versions/node/v26.0.0/bin"
+  export PATH="$HOME/caller:/usr/bin:/bin"
+  . "$LAUNCHER"
+  for dir in "$HOME/caller" "$HOME/.volta/bin" "$HOME/.nvm/versions/node/v26.0.0/bin"; do
+    printf '#!%s\necho 26.0.0\n' "$SH" > "$dir/node"
+    printf '#!%s\necho npm-called >> "%s/npm-called"\n' "$SH" "$HOME" > "$dir/npm"
+    chmod +x "$dir/node" "$dir/npm"
+  done
+  # Either manager would replace the pair if initialization ran.
+  mkdir -p "$HOME/.nvm"
+  printf 'echo sourced > "%s/nvm-called"\nexport PATH="%s/.nvm/versions/node/v26.0.0/bin:$PATH"\n' "$HOME" "$HOME" > "$HOME/.nvm/nvm.sh"
+  printf '#!%s\necho called > "%s/fnm-called"\necho export PATH="%s/.volta/bin:$PATH"\n' "$SH" "$HOME" "$HOME" > "$HOME/caller/fnm"
+  chmod +x "$HOME/caller/fnm"
+  case "$mode" in
+    caller|managers)
+      if [ "$mode" = caller ]; then rm "$HOME/.nvm/nvm.sh" "$HOME/caller/fnm"; fi
+      load_node_paths
+      [ "$(command -v node)" = "$HOME/caller/node" ] &&
+      [ "$(command -v npm)" = "$HOME/caller/npm" ] &&
+      [ ! -f "$HOME/nvm-called" ] && [ ! -f "$HOME/fnm-called" ] ;;
+    old)
+      printf '#!%s\necho 22.4.0\n' "$SH" > "$HOME/caller/node"
+      load_node_paths
+      [ "$(command -v node)" = "$HOME/caller/node" ] && ! node_version_ok &&
+      [ ! -f "$HOME/nvm-called" ] && [ ! -f "$HOME/fnm-called" ] && [ ! -f "$HOME/npm-called" ] ;;
+    finder)
+      # Fixed virtual layout: Intel 22.4 is executable but Homebrew 26 wins.
+      # Do not infer compatibility from host binaries or repeat loader logic.
+      finder_case old-homebrew ;;
+    missing)
+      # Synthetic absence also masks host-installed fallback binaries.
+      command() { case "$*" in '-v node'|'-v npm'|'-v fnm') return 1 ;; esac; builtin command "$@"; }
+      rm "$HOME/.nvm/nvm.sh"
+      export HOME="$HOME/empty"
+      mkdir -p "$HOME"
+      load_node_paths
+      [ "$(node_version)" = 0.0.0 ] && ! node_version_ok ;;
+    npm-missing)
+      rm "$HOME/caller/npm" "$HOME/.volta/bin/npm" "$HOME/.nvm/versions/node/v26.0.0/bin/npm"
+      # Mask host npm only; execute main's real version gate and error branch.
+      command() { case "$*" in '-v npm') return 1 ;; esac; builtin command "$@"; }
+      npm() { echo unexpected-npm > "$HOME/npm-called"; return 99; }
+      make_fixture "$HOME/project" no
+      SCRIPT_DIR="$HOME/project"
+      (main) > "$HOME/main.log" 2>&1 < /dev/null; main_rc=$?
+      [ "$main_rc" -ne 0 ] &&
+      [ "$(command -v node)" = "$HOME/caller/node" ] &&
+      grep -q '未找到 npm，请重新安装包含 npm 的 Node.js。' "$HOME/main.log" &&
+      [ ! -f "$HOME/npm-called" ] && [ ! -f "$HOME/project/server/.env" ] &&
+      [ ! -f "$HOME/nvm-called" ] && [ ! -f "$HOME/fnm-called" ] ;;
+  esac
+)
+# Virtual lookup tables exercise Finder paths without touching host directories.
+finder_case() (
+  mode="$1"
+  export HOME="$WORK/t10-finder-$mode" PATH=/usr/bin:/bin
+  mkdir -p "$HOME"
+  . "$LAUNCHER"
+  command() {
+    if [ "$1" = -v ]; then
+      case "$2" in
+        node|npm)
+          local dir IFS=:
+          for dir in $PATH; do
+            case "$dir" in
+              /usr/local/bin) case "$mode" in intel|old-fnm|old-nvm|old-homebrew|npm-volta|npm-fnm|npm-nvm) ;; *) continue ;; esac ;;
+              /opt/homebrew/opt/node@22/bin) [ "$mode" = apple22 ] || continue ;;
+              /opt/homebrew/bin) case "$mode" in apple|old-homebrew) ;; *) continue ;; esac ;;
+              "$HOME/.volta/bin") case "$mode" in volta|npm-volta) ;; *) continue ;; esac ;;
+              "$HOME/managed/bin") ;;
+              *) continue ;;
+            esac
+            # These layouts expose a supported Intel Node without npm.
+            if [ "$dir" = /usr/local/bin ] && [ "$2" = npm ]; then
+              case "$mode" in npm-*) continue ;; esac
+            fi
+            printf '%s/%s\n' "$dir" "$2"
+            return 0
+          done
+          return 1 ;;
+        fnm) case "$mode" in old-fnm|npm-fnm|npm-volta) ;; *) return 1 ;; esac; printf '%s/fnm\n' "$HOME"; return 0 ;;
+      esac
+    fi
+    builtin command "$@"
+  }
+  node() {
+    case "$(command -v node)" in
+      /usr/local/bin/node) case "$mode" in old-*) echo 22.4.0; return ;; esac ;;
+    esac
+    echo 26.0.0
+  }
+  npm() { echo unexpected > "$HOME/npm-called"; return 99; }
+  fnm() {
+    echo called > "$HOME/fnm-called"
+    printf 'export PATH="%s/managed/bin:$PATH"\n' "$HOME"
+  }
+  if [ "$mode" = old-nvm ] || [ "$mode" = npm-nvm ] || [ "$mode" = npm-volta ]; then
+    mkdir -p "$HOME/.nvm"
+    printf 'echo sourced > "%s/nvm-called"\nexport PATH="%s/managed/bin:$PATH"\n' "$HOME" "$HOME" > "$HOME/.nvm/nvm.sh"
+  fi
+  ! command -v node >/dev/null 2>&1 || exit 1
+  load_node_paths
+  case "$mode" in
+    intel) expected=/usr/local/bin ;;
+    apple22) expected=/opt/homebrew/opt/node@22/bin ;;
+    apple|old-homebrew) expected=/opt/homebrew/bin ;;
+    volta|npm-volta) expected="$HOME/.volta/bin" ;;
+    old-fnm|old-nvm|npm-fnm|npm-nvm) expected="$HOME/managed/bin" ;;
+  esac
+  echo "T10 simulated Finder $mode: node=$(command -v node) npm=$(command -v npm) version=$(node_version)"
+  [ "$(command -v node)" = "$expected/node" ] &&
+  [ "$(command -v npm)" = "$expected/npm" ] && node_version_ok &&
+  [ ! -f "$HOME/npm-called" ] || exit 1
+  case "$mode" in
+    old-fnm|npm-fnm) [ -f "$HOME/fnm-called" ] && [ ! -f "$HOME/nvm-called" ] ;;
+    old-nvm|npm-nvm) [ -f "$HOME/nvm-called" ] && [ ! -f "$HOME/fnm-called" ] ;;
+    *) [ ! -f "$HOME/fnm-called" ] && [ ! -f "$HOME/nvm-called" ] ;;
+  esac
+)
+for mode in intel apple22 apple volta old-homebrew old-fnm old-nvm npm-volta npm-fnm npm-nvm; do
+  finder_case "$mode"
+  check $? "T10: simulated Finder $mode exact pair / supported version (isolated HOME)"
+done
+
+for mode in caller managers old finder missing npm-missing; do
+  tool_case "$mode"
+  check $? "T10: $mode exact tool resolution / version gate (isolated HOME)"
+done
+
+# A missing shim must fail before even starting the launcher. The inherited
+# fallback is harmless but records any accidental invocation (including -v).
+(
+  rn="$WORK/t10-no-shim"
+  make_fixture "$rn" no
+  mkdir -p "$rn/fallback"
+  printf '#!%s\necho called > "%s/fallback-called"\n' "$SH" "$rn" > "$rn/fallback/npm"
+  chmod +x "$rn/fallback/npm"
+  PATH="$rn/fallback:$PATH" run_launcher "$rn" "$rn/run.log" no; guard_rc=$?
+  [ "$guard_rc" -ne 0 ] && [ "$(cat "$rn/launcher.code")" -eq 126 ] &&
+  grep -q 'executable shim npm required' "$rn/run.log" &&
+  [ ! -f "$rn/launcher.pid" ] && [ ! -f "$rn/fallback-called" ] &&
+  [ ! -f "$rn/npm.log" ] && [ ! -f "$rn/srv.pid" ] && [ ! -f "$rn/app.pid" ]
+)
+check $? "T10: missing shim refuses before launcher or fallback npm executes"
+
 # --- scenario A: ports occupied by foreign (fixture-owned) sentinels ---------
 RA="$WORK/a"
 make_fixture "$RA" no

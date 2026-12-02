@@ -13,6 +13,7 @@ export const sqliteMigrations: readonly SqliteMigration[] = [
   { version: 1, name: 'initial', sql: readFileSync(new URL('../../sql/migrations/sqlite/001-initial.sql', import.meta.url), 'utf8') },
   { version: 2, name: 'suggestion-previous-status', sql: readFileSync(new URL('../../sql/migrations/sqlite/002-suggestion-previous-status.sql', import.meta.url), 'utf8') },
   { version: 3, name: 'ai-model-preferences', sql: readFileSync(new URL('../../sql/migrations/sqlite/003-ai-model-preferences.sql', import.meta.url), 'utf8') },
+  { version: 4, name: 'tenant-ai-settings', sql: readFileSync(new URL('../../sql/migrations/sqlite/004-tenant-ai-settings.sql', import.meta.url), 'utf8') },
 ];
 
 function checksum(migration: SqliteMigration) {

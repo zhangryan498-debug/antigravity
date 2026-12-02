@@ -20,6 +20,15 @@ export type QualifiedModelList = {
 // No integration has the required qualification evidence yet. Do not infer
 // eligibility from an adapter's default, configured key, or a discovery call.
 const qualifiedModels: readonly QualifiedModelList[] = [];
+export function configuredAiRoute(provider: string, region: string, catalog: readonly QualifiedModelList[] = qualifiedModels) {
+  const route = officialRoutes.find(item => item.provider === provider && item.region === region);
+  if (!route) return undefined;
+  return { provider: route.provider, region: route.region, baseUrl: route.baseUrl, serverModel: route.model,
+    eligibleModels: route.provider === "bailian" ? [] :
+      (catalog.find(item => item.provider === provider && item.region === region)?.models ?? [])
+        .map(({ modelId, displayName }) => ({ modelId, displayName })) };
+}
+
 export type AiModelConfiguration = Readonly<Record<string, TenantAiModelContext & { baseUrl: string }>>;
 
 /** Pure startup assembly; only caller-supplied configuration is inspected. */

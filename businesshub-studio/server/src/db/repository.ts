@@ -37,6 +37,8 @@ export type TenantRecord = {
   createdAt: string;
 };
 
+export type StoredTenantAiSettings = { provider: string; region: string; encryptedCredential: string };
+
 export type AiModelPreferenceScope = {
   tenantId: string;
   userId: string;
@@ -194,6 +196,8 @@ export interface Repository {
   // Start transport only after this transaction commits; never resolve a model from a stored pin.
   acceptAiModelPreference(input: AiModelAcceptance): Promise<void>;
   // Internal settings read; keep AI configuration out of generic tenant/identity responses.
+  getTenantAiSettings(tenantId: string): Promise<StoredTenantAiSettings | null>;
+  saveTenantAiSettings(tenantId: string, settings: StoredTenantAiSettings, defaultModel?: string | null): Promise<void>;
   getTenantDefaultModel(tenantId: string): Promise<string | undefined>;
   setTenantDefaultModel(tenantId: string, model: string | undefined): Promise<void>;
   updateTenantBudget(
@@ -586,6 +590,21 @@ export class SqliteRepository implements Repository {
       this.db.exec("ROLLBACK");
       throw error;
     }
+  }
+
+  async getTenantAiSettings(tenantId: string): Promise<StoredTenantAiSettings | null> {
+    const row = this.db.prepare("SELECT provider, region, encrypted_credential FROM tenant_ai_settings WHERE tenant_id = ?").get(tenantId);
+    return row ? { provider: String(row.provider), region: String(row.region), encryptedCredential: String(row.encrypted_credential) } : null;
+  }
+
+  async saveTenantAiSettings(tenantId: string, settings: StoredTenantAiSettings, defaultModel?: string | null): Promise<void> {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db.prepare("INSERT INTO tenant_ai_settings (tenant_id, provider, region, encrypted_credential) VALUES (?, ?, ?, ?) ON CONFLICT (tenant_id) DO UPDATE SET provider = excluded.provider, region = excluded.region, encrypted_credential = excluded.encrypted_credential")
+        .run(tenantId, settings.provider, settings.region, settings.encryptedCredential);
+      if (defaultModel !== undefined) this.db.prepare("UPDATE tenants SET default_model = ? WHERE id = ?").run(defaultModel, tenantId);
+      this.db.exec("COMMIT");
+    } catch (error) { this.db.exec("ROLLBACK"); throw error; }
   }
 
   async getTenantDefaultModel(tenantId: string): Promise<string | undefined> {
@@ -1566,6 +1585,24 @@ export class PostgresRepository implements Repository {
       await client.query("ROLLBACK");
       throw error;
     } finally { client.release(); }
+  }
+
+  async getTenantAiSettings(tenantId: string): Promise<StoredTenantAiSettings | null> {
+    const result = await this.pool.query("SELECT provider, region, encrypted_credential FROM tenant_ai_settings WHERE tenant_id = $1", [tenantId]);
+    const row = result.rows[0];
+    return row ? { provider: String(row.provider), region: String(row.region), encryptedCredential: String(row.encrypted_credential) } : null;
+  }
+
+  async saveTenantAiSettings(tenantId: string, settings: StoredTenantAiSettings, defaultModel?: string | null): Promise<void> {
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("INSERT INTO tenant_ai_settings (tenant_id, provider, region, encrypted_credential) VALUES ($1, $2, $3, $4) ON CONFLICT (tenant_id) DO UPDATE SET provider = excluded.provider, region = excluded.region, encrypted_credential = excluded.encrypted_credential",
+        [tenantId, settings.provider, settings.region, settings.encryptedCredential]);
+      if (defaultModel !== undefined) await client.query("UPDATE tenants SET default_model = $1 WHERE id = $2", [defaultModel, tenantId]);
+      await client.query("COMMIT");
+    } catch (error) { await client.query("ROLLBACK"); throw error; }
+    finally { client.release(); }
   }
 
   async getTenantDefaultModel(tenantId: string): Promise<string | undefined> {

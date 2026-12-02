@@ -43,10 +43,22 @@ export type Selection = { kind: "default" } | { kind: "model"; id: string };
 /** Option value for "Use tenant default". Never sent to the server. */
 export const DEFAULT_VALUE = "__use_tenant_default__";
 
+/**
+ * How a submission failed without an acceptance acknowledgement (CF-6).
+ * "refused": a definite pre-acceptance refusal (client guard, or a server
+ * refusal before the acceptance transaction commits). "unknown": timeout,
+ * abort, dropped reply, 502/504 or any ambiguous failure; the server may
+ * already have committed it.
+ */
+export type FailureOutcome = "refused" | "unknown";
+
 const DEFAULT_SELECTION: Selection = { kind: "default" };
 
 const sameSelection = (a: Selection, b: Selection): boolean =>
   a.kind === b.kind && (a.kind === "default" || (b.kind === "model" && a.id === b.id));
+
+/** A submission waiting for its acknowledgement or rejection. */
+type PendingSubmission = { id: number; readSeqAtSubmit: number };
 
 type Entry = {
   /** The tuple this entry belongs to; used for scoped rereads. */
@@ -62,21 +74,36 @@ type Entry = {
   draftExplicit: boolean;
   /** Form edit revision: bumped on every explicit pick. Captured at submission. */
   revision: number;
+  /** `appliedReadSeq` when the current form revision was picked. */
+  revisionReadSeq: number;
+  /** Sequence of the last B2 read applied to this tuple (0 before any). */
+  appliedReadSeq: number;
   /** An acknowledgement has already arrived for this tuple. */
   acknowledged: boolean;
   /**
    * Submissions from this tuple still waiting for an acknowledgement or a
    * rejection (`generationSubmitted` / `generationRejected`). Local only.
-   * While above 0 no preset is submittable (`blockedBy: "confirming"`);
-   * reads never clear it.
+   * While any is pending no preset is submittable (`blockedBy: "confirming"`);
+   * reads never clear it. Each is retired at most once.
    */
-  outstanding: number;
+  pending: ReadonlyArray<PendingSubmission>;
+  /** Next ID for a submission registered without an explicit `submissionId`. */
+  nextSubmissionId: number;
   /**
    * An acknowledgement the client cannot order against other submissions
-   * (an earlier one was acknowledged, or another is still outstanding), so
-   * its preset is not submittable until its scoped reread resolves.
+   * or reads (an earlier one was acknowledged, another is still pending, a
+   * read applied since it was submitted, or the tuple is uncertain), so its
+   * preset is not submittable until its scoped reread resolves.
    */
   confirming: boolean;
+  /**
+   * A submission failed with an unknown outcome: the server may have
+   * committed it. Survives load errors and context switches; only a read
+   * issued after the failure (`seq > uncertainAfterSeq`) clears it.
+   */
+  uncertain: boolean;
+  /** `state.seq` when the last unknown outcome was recorded. */
+  uncertainAfterSeq: number;
   labels: Record<string, string>;
 };
 
@@ -155,6 +182,7 @@ export function enterContext(state: SelectorState, context: ModelContext): Selec
   const key = contextKey(context);
   if (state.mode === "cli") return { state: { ...state, current: key }, effects: [] };
   const previous = state.entries[key];
+  // `pending` and `uncertain` carry over: only a later read reconciles them.
   const entry: Entry = previous
     ? { ...previous, status: "loading", draft: previous.committed, draftExplicit: false, confirming: false }
     : {
@@ -165,9 +193,14 @@ export function enterContext(state: SelectorState, context: ModelContext): Selec
         draft: null,
         draftExplicit: false,
         revision: 0,
+        revisionReadSeq: 0,
+        appliedReadSeq: 0,
         acknowledged: false,
-        outstanding: 0,
+        pending: [],
+        nextSubmissionId: 1,
         confirming: false,
+        uncertain: false,
+        uncertainAfterSeq: 0,
         labels: {},
       };
   return issueLoad(withEntry({ ...state, current: key }, key, entry), key, context);
@@ -217,7 +250,10 @@ export function loadSucceeded(
     committed,
     draft: keepDraft ? entry.draft : committed,
     draftExplicit: keepDraft,
+    appliedReadSeq: token.seq,
     confirming: false,
+    // A read issued before an unknown outcome cannot reconcile it.
+    uncertain: entry.uncertain && token.seq <= entry.uncertainAfterSeq,
     labels,
   });
 }
@@ -246,40 +282,85 @@ export function selectModel(state: SelectorState, value: string): SelectorState 
   else if (entry.status === "ready" && entry.server.eligible.some((o) => o.id === value)) {
     draft = { kind: "model", id: value };
   } else return state;
-  return withEntry(state, state.current, { ...entry, draft, draftExplicit: true, revision: entry.revision + 1 });
+  return withEntry(state, state.current, {
+    ...entry,
+    draft,
+    draftExplicit: true,
+    revision: entry.revision + 1,
+    revisionReadSeq: entry.appliedReadSeq,
+  });
 }
 
 export const resetToTenantDefault = (state: SelectorState): SelectorState =>
   selectModel(state, DEFAULT_VALUE);
 
 /**
+ * Retires one pending submission. With `submissionId`, only that one, and
+ * `null` when it is not pending (already retired). Without it, one entry,
+ * and `null` when none is pending; the retired and the surviving head both
+ * take the minimum `readSeqAtSubmit`, so an anonymous retirement out of
+ * order never loses an earlier submission point.
+ */
+function retirePending(
+  pending: ReadonlyArray<PendingSubmission>,
+  submissionId: number | undefined,
+): { retired: PendingSubmission; rest: ReadonlyArray<PendingSubmission> } | null {
+  if (submissionId !== undefined) {
+    const index = pending.findIndex((p) => p.id === submissionId);
+    const retired = pending[index];
+    if (retired === undefined) return null;
+    return { retired, rest: pending.filter((_, i) => i !== index) };
+  }
+  const [head, ...tail] = pending;
+  if (head === undefined) return null;
+  const minSeq = Math.min(...pending.map((p) => p.readSeqAtSubmit));
+  const [next, ...others] = tail;
+  return {
+    retired: { id: head.id, readSeqAtSubmit: minSeq },
+    rest: next === undefined ? [] : [{ ...next, readSeqAtSubmit: minSeq }, ...others],
+  };
+}
+
+/**
  * The server accepted a generation sent from context `key` with `request`,
  * submitted at form revision `submittedRevision` (`view.formRevision` at
- * submit time). Mirrors the acceptance-transaction upsert (explicit ID) or
- * delete (omitted) provisionally, then asks for a scoped B2 reread of that
- * tuple when it is current. The reread supersedes every read that started
- * before this acceptance, and with overlapping acceptances the reread issued
- * last returns the last server commit (amendment A :31).
+ * submit time) and registered as `submissionId` with `generationSubmitted`.
+ * Mirrors the acceptance-transaction upsert (explicit ID) or delete
+ * (omitted) provisionally, then asks for a scoped B2 reread of that tuple
+ * when it is current. The reread supersedes every read that started before
+ * this acceptance, and with overlapping acceptances the reread issued last
+ * returns the last server commit (amendment A :31).
  *
  * - The open form keeps an explicit pick made after this submission
  *   (its revision moved on), even when that pick equals an earlier request.
- * - The client cannot order an acknowledgement against other submissions
- *   for the same tuple: when an earlier one was already acknowledged, or
- *   another submission is still outstanding, its preset is not submittable
- *   until the scoped reread resolves (`blockedBy: "confirming"`).
+ * - The client cannot order an acknowledgement against other submissions or
+ *   reads for the same tuple: when an earlier one was already acknowledged,
+ *   another submission is still pending, a B2 read applied since this one
+ *   was submitted, the tuple is uncertain, or this callback was already
+ *   retired, its preset is not submittable until the scoped reread resolves
+ *   (`blockedBy: "confirming"`).
  *
  * Without `submittedRevision` the draft is kept only when it differs from
- * `request`; F2-S2 must pass the revision and call `generationSubmitted`.
+ * `request`; F2-S2 must pass the revision and `submissionId`, and call
+ * `generationSubmitted`.
  */
 export function generationAccepted(
   state: SelectorState,
   key: string,
   request: GenerationModelField,
   submittedRevision?: number,
+  submissionId?: number,
 ): SelectorStep {
   const entry = state.entries[key];
   if (state.mode === "cli" || !entry) return { state, effects: [] };
-  const outstanding = Math.max(0, entry.outstanding - 1);
+  const retirement = retirePending(entry.pending, submissionId);
+  const alreadyRetired = submissionId !== undefined && retirement === null;
+  const nextPending = retirement ? retirement.rest : entry.pending;
+  const readSinceSubmit = retirement
+    ? entry.appliedReadSeq > retirement.retired.readSeqAtSubmit
+    : submittedRevision !== undefined && entry.appliedReadSeq > entry.revisionReadSeq;
+  const unordered =
+    entry.acknowledged || nextPending.length > 0 || readSinceSubmit || entry.uncertain || alreadyRetired;
   const committed: Selection =
     request.model === undefined ? DEFAULT_SELECTION : { kind: "model", id: request.model };
   const editedSinceSubmit =
@@ -295,30 +376,55 @@ export function generationAccepted(
     draft: editedSinceSubmit ? entry.draft : committed,
     draftExplicit: editedSinceSubmit,
     acknowledged: true,
-    outstanding,
-    confirming: isCurrent && (entry.acknowledged || outstanding > 0),
+    pending: nextPending,
+    confirming: isCurrent && unordered,
   });
   // Not current: re-entering that context always issues a fresh read.
   if (!isCurrent) return { state: next, effects: [] };
   return issueLoad(next, key, entry.context);
 }
 
-function withOutstanding(state: SelectorState, key: string, delta: 1 | -1): SelectorState {
+/**
+ * A generation was sent from context `key`; call before its acknowledgement
+ * can arrive, with the same `submissionId` later passed to
+ * `generationAccepted` or `generationRejected`.
+ */
+export function generationSubmitted(state: SelectorState, key: string, submissionId?: number): SelectorState {
   const entry = state.entries[key];
   if (state.mode === "cli" || !entry) return state;
-  return withEntry(state, key, { ...entry, outstanding: Math.max(0, entry.outstanding + delta) });
+  const id = submissionId ?? entry.nextSubmissionId;
+  return withEntry(state, key, {
+    ...entry,
+    pending: [...entry.pending, { id, readSeqAtSubmit: entry.appliedReadSeq }],
+    nextSubmissionId: Math.max(entry.nextSubmissionId, id) + 1,
+  });
 }
 
-/** A generation was sent from context `key`; call before its acknowledgement can arrive. */
-export const generationSubmitted = (state: SelectorState, key: string): SelectorState =>
-  withOutstanding(state, key, 1);
-
 /**
- * A submission from `key` was refused or failed without an acknowledgement.
- * Every such path must call this, or presets stay blocked until an explicit pick.
+ * A submission from `key` failed without an acknowledgement. Every such path
+ * must call this once. `"refused"` only for a definite pre-acceptance
+ * refusal; `"unknown"` for any failure where the server may have committed
+ * it: presets then stay blocked until a read issued after this call
+ * resolves. A callback already retired, or with nothing pending, is a no-op.
  */
-export const generationRejected = (state: SelectorState, key: string): SelectorState =>
-  withOutstanding(state, key, -1);
+export function generationRejected(
+  state: SelectorState,
+  key: string,
+  outcome: FailureOutcome = "refused",
+  submissionId?: number,
+): SelectorState {
+  const entry = state.entries[key];
+  if (state.mode === "cli" || !entry) return state;
+  const retirement = retirePending(entry.pending, submissionId);
+  if (retirement === null) return state;
+  const unknown = outcome === "unknown";
+  return withEntry(state, key, {
+    ...entry,
+    pending: retirement.rest,
+    uncertain: unknown || entry.uncertain,
+    uncertainAfterSeq: unknown ? Math.max(entry.uncertainAfterSeq, state.seq) : entry.uncertainAfterSeq,
+  });
+}
 
 /**
  * A running batch fixes its captured model for the context that started it.
@@ -412,12 +518,14 @@ export function deriveSelectorView(state: SelectorState): SelectorView {
   else if (draft.kind === "model" && !eligibleIds.has(draft.id)) {
     blockedBy = server?.rememberedUnavailable?.id === draft.id ? "remembered-unavailable" : "selected-unavailable";
   } else if (draft.kind === "default" && !defaultOk) blockedBy = "default-unavailable";
-  // An unordered acknowledgement's preset waits for its scoped reread, and no
-  // preset is offered while this tuple has a submission outstanding: that
-  // submission will supersede whatever a read returns. Reads may clear
-  // `confirming`, never `outstanding`. An explicit pick in the open form is
-  // the user's own and stays submittable.
-  if (blockedBy === null && (entry.confirming || entry.outstanding > 0) && !entry.draftExplicit) {
+  // An unordered acknowledgement's preset waits for its scoped reread; no
+  // preset is offered while this tuple has a submission pending (it will
+  // supersede whatever a read returns) or an unknown outcome not yet
+  // reconciled by a later read. Reads may clear `confirming`, never
+  // `pending`. An explicit pick in the open form is the user's own and
+  // stays submittable.
+  const presetUnconfirmed = entry.confirming || entry.pending.length > 0 || entry.uncertain;
+  if (blockedBy === null && presetUnconfirmed && !entry.draftExplicit) {
     blockedBy = "confirming";
   }
 
@@ -427,9 +535,11 @@ export function deriveSelectorView(state: SelectorState): SelectorView {
     : draft.kind === "default"
       ? {}
       : { model: draft.id };
-  // After a list error the pin state is unconfirmed, so the notice always shows.
+  // After a list error, or while the pin state is unconfirmed, the notice always shows.
   const clearsRememberedNotice =
-    canSubmit && draft.kind === "default" && (entry.status === "error" || committed.kind === "model");
+    canSubmit &&
+    draft.kind === "default" &&
+    (entry.status === "error" || presetUnconfirmed || committed.kind === "model");
   const sole = eligible.length === 1 ? eligible[0] : undefined;
 
   return {

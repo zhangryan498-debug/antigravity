@@ -296,6 +296,37 @@ describe("A1r2 F2-S1 round 4 remediation", () => {
     expect(reopened.blockedBy).toBeNull();
     expect(reopened.request).toEqual({ model: "a-2" });
   });
+
+  // Round 6: Role 1's round 5 item 1 (review-f2-s1-role1-r5.md; round-5-outcome-f2-s1.md item 1).
+  it("R7c a first acknowledgement after an intervening read that shows a later commit is not submittable", () => {
+    let s = loaded(init(), ctxA, serverA()); // default, no pin
+    s = selectModel(s, "a-2");
+    const pin = requestOf(s);
+    const pinRevision = view(s).formRevision;
+    s = submit(s, keyA);
+
+    // Another device commits a-3 after a-2; this read applies before the a-2 ack.
+    const reread = reloadCurrent(s, ctxA);
+    s = loadSucceeded(reread.state, tokenOf(reread), serverA({ rememberedModel: "a-3", eligible: [opt("a-1"), opt("a-2"), opt("a-3")] }));
+
+    const pinAck = accept(s, keyA, pin, pinRevision); // delayed first local acknowledgement
+    s = openForm(pinAck.state);
+    const reopened = view(s);
+    expect(reopened.canSubmit).toBe(false);
+    expect(reopened.blockedBy).toBe("confirming");
+    expect(reopened.request).toBeNull();
+
+    const picked = view(selectModel(s, "a-1")); // explicit pick in the open form
+    expect(picked.canSubmit).toBe(true);
+    expect(picked.blockedBy).toBeNull();
+    expect(picked.request).toEqual({ model: "a-1" });
+
+    // Post-ack reread: a-3 is the last server commit.
+    s = loadSucceeded(s, tokenOf(pinAck), serverA({ rememberedModel: "a-3", eligible: [opt("a-1"), opt("a-2"), opt("a-3")] }));
+    const reconciled = view(openForm(s));
+    expect(reconciled.canSubmit).toBe(true);
+    expect(reconciled.request).toEqual({ model: "a-3" });
+  });
 });
 
 // Round 5: Role 2's round 4 item 1 (review-f2-s1-role2-r4.md, Remediation items 1).
@@ -361,5 +392,55 @@ describe("A1r2 F2-S1 round 5 remediation", () => {
     expect(reopened.canSubmit).toBe(true);
     expect(reopened.blockedBy).toBeNull();
     expect(reopened.request).toEqual({ model: "a-2" });
+  });
+
+  // Round 6: Role 1's round 5 item 2 (review-f2-s1-role1-r5.md; round-5-outcome-f2-s1.md item 2).
+  it("R10b an unknown-outcome failure blocks presets until a later read; a definite refusal does not", () => {
+    const id = 7;
+    let s = loaded(init(), ctxA, serverA()); // default, no pin
+    s = selectModel(s, "a-2");
+    s = generationSubmitted(s, keyA, id);
+    const inFlight = reloadCurrent(s, ctxA); // read started before the server committed a-2
+    s = inFlight.state;
+    // (a) the server committed a-2 but the reply was lost.
+    s = generationRejected(s, keyA, "unknown", id);
+    const reopened = view(openForm(s));
+    expect(reopened.canSubmit).toBe(false);
+    expect(reopened.blockedBy).toBe("confirming");
+    expect(reopened.request).toBeNull();
+
+    // (b) the same callback retires once; an earlier in-flight read does not unlock {}.
+    expect(generationRejected(s, keyA, "unknown", id)).toBe(s);
+    expect(generationRejected(s, keyA, "refused", id)).toBe(s);
+    s = openForm(loadSucceeded(s, tokenOf(inFlight), serverA()));
+    const early = view(s);
+    expect(early.canSubmit).toBe(false);
+    expect(early.blockedBy).toBe("confirming");
+    expect(early.request).toBeNull();
+
+    // (c) an explicit eligible pick is submittable; reopening without submitting re-blocks.
+    const picked = view(selectModel(s, "a-1"));
+    expect(picked.canSubmit).toBe(true);
+    expect(picked.request).toEqual({ model: "a-1" });
+    const reblocked = view(openForm(selectModel(s, "a-1")));
+    expect(reblocked.canSubmit).toBe(false);
+    expect(reblocked.blockedBy).toBe("confirming");
+
+    // (d) a reconciling read issued after the failure restores the server row.
+    const reconcile = reloadCurrent(s, ctxA);
+    s = loadSucceeded(reconcile.state, tokenOf(reconcile), serverA({ rememberedModel: "a-2" }));
+    const reconciled = view(openForm(s));
+    expect(reconciled.canSubmit).toBe(true);
+    expect(reconciled.request).toEqual({ model: "a-2" });
+
+    // (e) control: a definite pre-acceptance refusal releases {} at once and after a GET.
+    let r = selectModel(loaded(init(), ctxA, serverA()), "a-2");
+    r = generationSubmitted(r, keyA, id);
+    r = openForm(generationRejected(r, keyA, "refused", id));
+    expect(view(r).canSubmit).toBe(true);
+    expect(requestOf(r)).toEqual({});
+    const get = reloadCurrent(r, ctxA);
+    r = openForm(loadSucceeded(get.state, tokenOf(get), serverA()));
+    expect(requestOf(r)).toEqual({});
   });
 });

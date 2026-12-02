@@ -60,6 +60,15 @@ type Entry = {
   draft: Selection | null;
   /** True when the user picked the draft in this form, not a preset. */
   draftExplicit: boolean;
+  /** Form edit revision: bumped on every explicit pick. Captured at submission. */
+  revision: number;
+  /** An acknowledgement has already arrived for this tuple. */
+  acknowledged: boolean;
+  /**
+   * A later acknowledgement cannot be ordered against earlier ones by the
+   * client, so its preset is not submittable until its scoped reread resolves.
+   */
+  confirming: boolean;
   labels: Record<string, string>;
 };
 
@@ -84,6 +93,7 @@ export type SelectorOption = { value: string; modelId: string | null; label: str
 
 export type BlockReason =
   | "loading"
+  | "confirming"
   | "empty"
   | "remembered-unavailable"
   | "selected-unavailable"
@@ -109,6 +119,11 @@ export type SelectorView = {
   clearsRememberedNotice: boolean;
   /** Generation body fragment; `model` is omitted for "Use tenant default". */
   request: GenerationModelField | null;
+  /**
+   * The open form's edit revision. The caller keeps it with the request it
+   * submits and passes it back to `generationAccepted`; it is never sent.
+   */
+  formRevision: number;
 };
 
 export function initialSelectorState(mode: "cloud" | "cli" = "cloud"): SelectorState {
@@ -133,8 +148,19 @@ export function enterContext(state: SelectorState, context: ModelContext): Selec
   if (state.mode === "cli") return { state: { ...state, current: key }, effects: [] };
   const previous = state.entries[key];
   const entry: Entry = previous
-    ? { ...previous, status: "loading", draft: previous.committed, draftExplicit: false }
-    : { context, status: "loading", server: null, committed: null, draft: null, draftExplicit: false, labels: {} };
+    ? { ...previous, status: "loading", draft: previous.committed, draftExplicit: false, confirming: false }
+    : {
+        context,
+        status: "loading",
+        server: null,
+        committed: null,
+        draft: null,
+        draftExplicit: false,
+        revision: 0,
+        acknowledged: false,
+        confirming: false,
+        labels: {},
+      };
   return issueLoad(withEntry({ ...state, current: key }, key, entry), key, context);
 }
 
@@ -182,6 +208,7 @@ export function loadSucceeded(
     committed,
     draft: keepDraft ? entry.draft : committed,
     draftExplicit: keepDraft,
+    confirming: false,
     labels,
   });
 }
@@ -189,7 +216,7 @@ export function loadSucceeded(
 export function loadFailed(state: SelectorState, token: LoadToken): SelectorState {
   const entry = state.entries[token.key];
   if (!entry || !isLatest(state, token)) return state;
-  return withEntry(state, token.key, { ...entry, status: "error" });
+  return withEntry(state, token.key, { ...entry, status: "error", confirming: false });
 }
 
 /** A generation form opens: it shows the committed choice. Zero writes. */
@@ -210,41 +237,57 @@ export function selectModel(state: SelectorState, value: string): SelectorState 
   else if (entry.status === "ready" && entry.server.eligible.some((o) => o.id === value)) {
     draft = { kind: "model", id: value };
   } else return state;
-  return withEntry(state, state.current, { ...entry, draft, draftExplicit: true });
+  return withEntry(state, state.current, { ...entry, draft, draftExplicit: true, revision: entry.revision + 1 });
 }
 
 export const resetToTenantDefault = (state: SelectorState): SelectorState =>
   selectModel(state, DEFAULT_VALUE);
 
 /**
- * The server accepted a generation sent from context `key` with `request`.
- * Mirrors the acceptance-transaction upsert (explicit ID) or delete (omitted)
- * provisionally, then asks for a scoped B2 reread of that tuple when it is
- * current. The reread supersedes every read that started before this
- * acceptance, and with overlapping acceptances the reread issued last
- * returns the last server commit (amendment A :31), whatever order the
- * acknowledgements arrived in. A draft the user edited after submitting
- * (it differs from this request) is kept; reopening a form shows `committed`.
+ * The server accepted a generation sent from context `key` with `request`,
+ * submitted at form revision `submittedRevision` (`view.formRevision` at
+ * submit time). Mirrors the acceptance-transaction upsert (explicit ID) or
+ * delete (omitted) provisionally, then asks for a scoped B2 reread of that
+ * tuple when it is current. The reread supersedes every read that started
+ * before this acceptance, and with overlapping acceptances the reread issued
+ * last returns the last server commit (amendment A :31).
+ *
+ * - The open form keeps an explicit pick made after this submission
+ *   (its revision moved on), even when that pick equals an earlier request.
+ * - The client cannot order a second acknowledgement against earlier ones,
+ *   so from the second acknowledgement on its preset is not submittable
+ *   until the scoped reread resolves (`blockedBy: "confirming"`).
+ *
+ * Without `submittedRevision` the draft is kept only when it differs from
+ * `request`; F2-S2 must pass the revision.
  */
 export function generationAccepted(
   state: SelectorState,
   key: string,
   request: GenerationModelField,
+  submittedRevision?: number,
 ): SelectorStep {
   const entry = state.entries[key];
   if (state.mode === "cli" || !entry) return { state, effects: [] };
   const committed: Selection =
     request.model === undefined ? DEFAULT_SELECTION : { kind: "model", id: request.model };
   const editedSinceSubmit =
-    entry.draftExplicit && entry.draft !== null && !sameSelection(entry.draft, committed);
+    entry.draftExplicit &&
+    entry.draft !== null &&
+    (submittedRevision === undefined
+      ? !sameSelection(entry.draft, committed)
+      : entry.revision !== submittedRevision);
+  const isCurrent = key === state.current;
   const next = withEntry(state, key, {
     ...entry,
     committed,
     draft: editedSinceSubmit ? entry.draft : committed,
     draftExplicit: editedSinceSubmit,
+    acknowledged: true,
+    confirming: isCurrent && entry.acknowledged,
   });
   // Not current: re-entering that context always issues a fresh read.
-  if (key !== state.current) return { state: next, effects: [] };
+  if (!isCurrent) return { state: next, effects: [] };
   return issueLoad(next, key, entry.context);
 }
 
@@ -277,6 +320,7 @@ const EMPTY_VIEW = {
   canSubmit: false,
   clearsRememberedNotice: false,
   request: null,
+  formRevision: 0,
 } as const;
 
 export function deriveSelectorView(state: SelectorState): SelectorView {
@@ -298,6 +342,7 @@ export function deriveSelectorView(state: SelectorState): SelectorView {
       selectedValue: lockedId,
       lockedModel: locked,
       blockedBy: "locked-batch",
+      formRevision: entry.revision,
     };
   }
 
@@ -338,6 +383,9 @@ export function deriveSelectorView(state: SelectorState): SelectorView {
   else if (draft.kind === "model" && !eligibleIds.has(draft.id)) {
     blockedBy = server?.rememberedUnavailable?.id === draft.id ? "remembered-unavailable" : "selected-unavailable";
   } else if (draft.kind === "default" && !defaultOk) blockedBy = "default-unavailable";
+  // An unordered acknowledgement's preset waits for its scoped reread; an
+  // explicit pick in the open form is the user's own and stays submittable.
+  if (blockedBy === null && entry.confirming && !entry.draftExplicit) blockedBy = "confirming";
 
   const canSubmit = blockedBy === null;
   const request: GenerationModelField | null = !canSubmit
@@ -364,6 +412,7 @@ export function deriveSelectorView(state: SelectorState): SelectorView {
     blockedBy,
     clearsRememberedNotice,
     request,
+    formRevision: entry.revision,
   };
 }
 

@@ -19,6 +19,7 @@ export const MODEL_SELECTOR_PLACEHOLDER_COPY = {
   clearsRemembered: "[This will clear your remembered model]",
   empty: "[No models available]",
   loading: "[Loading models]",
+  confirming: "[Confirming saved model]",
   listError: "[Model list unavailable]",
   defaultUnavailable: "[Default model is unavailable]",
   locked: (model: string) => `[Running batch uses ${model}]`,
@@ -38,6 +39,7 @@ function statusMessages(view: SelectorView): string[] {
   if (view.unavailable) out.push(copy.unavailable(view.unavailable.lastLabel));
   if (view.soleModel && !view.lockedModel) out.push(copy.soleModel(view.soleModel.label));
   if (view.blockedBy === "loading") out.push(copy.loading);
+  if (view.blockedBy === "confirming") out.push(copy.confirming);
   if (view.blockedBy === "empty") out.push(copy.empty);
   if (view.blockedBy === "list-error") out.push(copy.listError);
   if (view.blockedBy === "default-unavailable") out.push(copy.defaultUnavailable);
@@ -52,10 +54,10 @@ export type ModelSelectorProps = {
 
 export function ModelSelector({ view, onSelect }: ModelSelectorProps) {
   const baseId = useId();
-  // Index the user moved to with the arrow keys, or null to follow the
-  // selected option. Deriving the active option from the selection (instead
-  // of seeding it once at mount) keeps it aligned after an async load.
-  const [navigated, setNavigated] = useState<number | null>(null);
+  // Option value the user moved to with the arrow keys, or null to follow the
+  // selected option. It is resolved against the current options on every
+  // render, so an async load or a reorder never moves it to another model.
+  const [navigated, setNavigated] = useState<string | null>(null);
   if (!view.rendered) return null;
 
   const labelId = `${baseId}-label`;
@@ -63,7 +65,8 @@ export function ModelSelector({ view, onSelect }: ModelSelectorProps) {
   const optionId = (index: number) => `${baseId}-option-${index}`;
   const count = view.options.length;
   const selectedIndex = view.options.findIndex((o) => o.value === view.selectedValue);
-  const anchor = navigated ?? (selectedIndex < 0 ? 0 : selectedIndex);
+  const navigatedIndex = navigated === null ? -1 : view.options.findIndex((o) => o.value === navigated);
+  const anchor = navigatedIndex >= 0 ? navigatedIndex : selectedIndex < 0 ? 0 : selectedIndex;
   const active = count === 0 ? -1 : Math.min(Math.max(anchor, 0), count - 1);
 
   const onKeyDown = (event: KeyboardEvent<HTMLUListElement>) => {
@@ -74,7 +77,7 @@ export function ModelSelector({ view, onSelect }: ModelSelectorProps) {
       setNavigated(null);
       onSelect(result.commit);
     } else {
-      setNavigated(result.activeIndex);
+      setNavigated(view.options[result.activeIndex]?.value ?? null);
     }
   };
 

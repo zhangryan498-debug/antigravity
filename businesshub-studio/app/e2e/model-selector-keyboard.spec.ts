@@ -14,9 +14,17 @@ const pinnedA2 = {
   rememberedUnavailable: null,
 };
 
-type FixtureWindow = Window & { __resolveModelLoad?: (data: unknown) => void };
+type FixtureWindow = Window & {
+  __resolveModelLoad?: (data: unknown) => void;
+  __reloadModels?: (data: unknown) => void;
+};
 
-async function mountLoadingThenPinned(page: Page, blocked: string[]) {
+const threeModels = (order: string[]) => ({
+  ...pinnedA2,
+  eligible: order.map((n) => ({ id: `a-${n}`, label: `Model A${n}` })),
+});
+
+async function mountLoadingThenPinned(page: Page, blocked: string[], data: unknown = pinnedA2) {
   const devOrigin = new URL(test.info().project.use.baseURL ?? "http://127.0.0.1:43179").origin;
   await page.route("**/*", (route) => {
     const url = new URL(route.request().url());
@@ -31,7 +39,7 @@ async function mountLoadingThenPinned(page: Page, blocked: string[]) {
   await expect(page.getByText("[Loading models]")).toBeVisible();
   await expect(page.getByTestId("request")).toHaveText("blocked");
   await page.waitForFunction(() => typeof (window as FixtureWindow).__resolveModelLoad === "function");
-  await page.evaluate((data) => (window as FixtureWindow).__resolveModelLoad?.(data), pinnedA2);
+  await page.evaluate((resolved) => (window as FixtureWindow).__resolveModelLoad?.(resolved), data);
   await expect(page.getByRole("option", { name: "Model A2", exact: true })).toHaveAttribute("aria-selected", "true");
   await expect(page.getByTestId("request")).toHaveText('{"model":"a-2"}');
   await page.getByRole("button", { name: "Before selector" }).focus();
@@ -64,6 +72,26 @@ test.describe("A1r2 F2-S1 ModelSelector mounted keyboard", () => {
     const blocked: string[] = [];
     await mountLoadingThenPinned(page, blocked);
     await page.keyboard.press("ArrowUp");
+    await page.keyboard.press("Enter");
+    await expect(page.getByTestId("request")).toHaveText('{"model":"a-1"}');
+    expect(blocked).toEqual([]);
+  });
+
+  test("R4b a same-context reorder keeps the navigated model: A1 stays active, Enter sends a-1", async ({ page }) => {
+    const blocked: string[] = [];
+    const listbox = await mountLoadingThenPinned(page, blocked, threeModels(["1", "2", "3"]));
+    const activeText = async () => {
+      const id = await listbox.getAttribute("aria-activedescendant");
+      return page.locator(`[id="${id}"]`).innerText();
+    };
+    await page.keyboard.press("ArrowUp");
+    expect(await activeText()).toBe("Model A1");
+
+    await page.evaluate((data) => (window as FixtureWindow).__reloadModels?.(data), threeModels(["3", "2", "1"]));
+    await expect(page.getByRole("option").nth(1)).toHaveText("Model A3");
+    await expect(listbox).toBeFocused();
+    expect(await activeText()).toBe("Model A1");
+
     await page.keyboard.press("Enter");
     await expect(page.getByTestId("request")).toHaveText('{"model":"a-1"}');
     expect(blocked).toEqual([]);

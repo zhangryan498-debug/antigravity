@@ -60,8 +60,8 @@ function requestOf(state: SelectorState): GenerationModelField {
 }
 
 /** Normalises the acceptance result so the same test runs against a7a9eea (state) and the fix (step). */
-function accept(state: SelectorState, key: string, request: GenerationModelField): SelectorStep {
-  const out = generationAccepted(state, key, request) as unknown as SelectorState | SelectorStep;
+function accept(state: SelectorState, key: string, request: GenerationModelField, revision?: number): SelectorStep {
+  const out = generationAccepted(state, key, request, revision) as unknown as SelectorState | SelectorStep;
   return "effects" in out ? out : { state: out, effects: [] };
 }
 
@@ -188,5 +188,60 @@ describe("A1r2 F2-S1 round 2 remediation", () => {
     expect(view(step.state).options.map((o) => o.value)).toEqual([DEFAULT_VALUE, "b-1", "b-2"]);
     const back = enterContext(step.state, ctxA);
     expect(view(back.state).selectedValue).toBe("a-2");
+  });
+});
+
+// Round 3: Role 1's round 2 items 1-2 (review-f2-s1-role1-r2.md :21-22, :27-28).
+describe("A1r2 F2-S1 round 3 remediation", () => {
+  it("R5 a re-selection equal to an earlier request survives both acknowledgements and rereads", () => {
+    let s = loaded(init(), ctxA, serverA());
+    s = selectModel(s, "a-2");
+    const pin = requestOf(s);
+    const pinRevision = view(s).formRevision;
+    s = resetToTenantDefault(s);
+    const reset = requestOf(s);
+    const resetRevision = view(s).formRevision;
+    s = selectModel(s, "a-2"); // explicit re-selection, not submitted
+
+    const first = accept(s, keyA, pin, pinRevision);
+    const second = accept(first.state, keyA, reset, resetRevision);
+    s = second.state;
+    expect(requestOf(s)).toEqual({ model: "a-2" });
+
+    // Rereads: the last one returns the last commit (reset); the earlier is superseded.
+    s = loadSucceeded(s, tokenOf(second), serverA());
+    s = loadSucceeded(s, tokenOf(first), serverA({ rememberedModel: "a-2" }));
+    expect(view(s).selectedValue).toBe("a-2");
+    expect(requestOf(s)).toEqual({ model: "a-2" });
+    s = openForm(s);
+    expect(view(s).selectedValue).toBe(DEFAULT_VALUE);
+    expect(requestOf(s)).toEqual({});
+  });
+
+  it("R6 a late acknowledgement after a confirmed reset never offers a submittable superseded pin", () => {
+    let s = loaded(init(), ctxA, serverA());
+    s = selectModel(s, "a-2");
+    const pin = requestOf(s);
+    const pinRevision = view(s).formRevision;
+    s = resetToTenantDefault(s);
+    const reset = requestOf(s);
+    const resetRevision = view(s).formRevision;
+
+    const resetAck = accept(s, keyA, reset, resetRevision);
+    s = loadSucceeded(resetAck.state, tokenOf(resetAck), serverA()); // B2 confirms {}
+    expect(requestOf(openForm(s))).toEqual({});
+
+    const lateAck = accept(s, keyA, pin, pinRevision);
+    const openNow = view(lateAck.state);
+    expect(openNow.request).not.toEqual({ model: "a-2" });
+    s = openForm(lateAck.state);
+    const reopened = view(s);
+    expect(reopened.request).not.toEqual({ model: "a-2" });
+    expect(reopened.canSubmit).toBe(false);
+    expect(reopened.blockedBy).toBe("confirming");
+    expect(reopened.clearsRememberedNotice).toBe(false);
+
+    s = loadSucceeded(s, tokenOf(lateAck), serverA()); // its reread: the reset is the last commit
+    expect(requestOf(openForm(s))).toEqual({});
   });
 });

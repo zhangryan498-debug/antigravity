@@ -9,19 +9,24 @@ import {
   enterContext,
   initialSelectorState,
   loadSucceeded,
+  reloadCurrent,
   selectModel,
   type ModelSelectorServerState,
   type SelectorState,
 } from "../../src/domain/modelSelector";
 
-type FixtureWindow = Window & { __resolveModelLoad?: (data: ModelSelectorServerState) => void };
+type FixtureWindow = Window & {
+  __resolveModelLoad?: (data: ModelSelectorServerState) => void;
+  __reloadModels?: (data: ModelSelectorServerState) => void;
+};
 
-const start = enterContext(initialSelectorState(), {
+const context = {
   userId: "fixture-user",
   tenantId: "fixture-tenant",
   provider: "fixture-provider",
   region: "fixture-region",
-});
+};
+const start = enterContext(initialSelectorState(), context);
 const token = start.effects[0]?.token;
 
 function Harness() {
@@ -29,6 +34,14 @@ function Harness() {
   useEffect(() => {
     (window as FixtureWindow).__resolveModelLoad = (data) => {
       if (token) setState((s) => loadSucceeded(s, token, data));
+    };
+    // Same-context list refresh: a reload resolved immediately with data.
+    (window as FixtureWindow).__reloadModels = (data) => {
+      setState((s) => {
+        const step = reloadCurrent(s, context);
+        const next = step.effects[0]?.token;
+        return next ? loadSucceeded(step.state, next, data) : s;
+      });
     };
   }, []);
   const view = deriveSelectorView(state);

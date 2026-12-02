@@ -350,6 +350,7 @@ export type Suggestion = z.infer<typeof suggestionSchema>;
 
 export const generateSuggestionInputSchema = z.object({
   provider: llmProviderIdSchema.default("auto"),
+  model: z.unknown().optional(),
   target: suggestionTargetSchema,
   tone: z.string().trim().max(80).optional(),
   language: z.string().trim().max(20).optional(),
@@ -360,6 +361,7 @@ export type GenerateSuggestionInput = z.infer<
 
 export const batchGenerateInputSchema = z.object({
   provider: llmProviderIdSchema.default("auto"),
+  model: z.unknown().optional(),
   fields: z
     .array(z.enum(["description", "seoTitle"]))
     .min(1)

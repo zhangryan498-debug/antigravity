@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { AiGenerationSelectionError, prepareAiGeneration } from "./modules/ai/acceptance.js";
 import { readAiModels, type TenantAiModelContext } from "./modules/ai/models.js";
 import { AiSettingsError, maskedAiCredential, readTenantAiContext, sealAiCredential } from "./modules/ai/settings.js";
 import { configuredAiRoute, type QualifiedModelList, type AiModelConfiguration, type AiRouteConfiguration } from "./modules/ai/configuration.js";
@@ -32,6 +33,7 @@ import {
 import {
   VersionConflictError,
   MemberPasswordRequiredError,
+  AiModelAcceptanceError,
   type Repository,
   type SessionContext,
   type StoredShopifyConnection,
@@ -43,6 +45,7 @@ import {
   AiRequestBudget,
   PROMPT_VERSION,
   runValidatedSuggestionGeneration,
+  buildSafePrompts,
   type ProviderEnvConfig,
 } from "./modules/ai/providers.js";
 import {
@@ -1451,12 +1454,15 @@ export function createBusinessHubServer(options: ServerOptions) {
           }
 
           const ws = await repo.getWorkspace(tenantId);
+          const selected = await prepareAiGeneration(repo, tenantId, session.user.id, input, getProviderConfig(), options);
+          buildSafePrompts({ target: input.target, state: ws.state, maxChars: 1 });
+          if (selected.acceptance) await repo.acceptAiModelPreference(selected.acceptance);
           try {
             const gen = await runValidatedSuggestionGeneration(
-              input.provider,
+              selected.provider,
               input.target,
               ws.state,
-              getProviderConfig(),
+              selected.config,
               {
                 tone: input.tone,
                 language: input.language,
@@ -1567,6 +1573,8 @@ export function createBusinessHubServer(options: ServerOptions) {
 
           const created: Suggestion[] = [];
           let skippedCount = 0;
+          const selected = await prepareAiGeneration(repo, tenantId, session.user.id, input, getProviderConfig(), options);
+          if (selected.acceptance) await repo.acceptAiModelPreference(selected.acceptance);
 
           for (const prod of candidates) {
             for (const field of input.fields) {
@@ -1586,10 +1594,10 @@ export function createBusinessHubServer(options: ServerOptions) {
               };
               try {
                 const gen = await runValidatedSuggestionGeneration(
-                  input.provider,
+                  selected.provider,
                   target,
                   ws.state,
-                  getProviderConfig(),
+                  selected.config,
                   {
                     tone: input.tone,
                     language: input.language,
@@ -2470,6 +2478,15 @@ export function createBusinessHubServer(options: ServerOptions) {
 
       throw new HttpError(404, "NOT_FOUND", `未找到接口路径：${method} ${path}`);
     } catch (err) {
+      if (err instanceof AiGenerationSelectionError || err instanceof AiModelAcceptanceError) {
+        const status = err instanceof AiModelAcceptanceError ? (err.code === "MEMBERSHIP_REQUIRED" ? 403 : 429) : 409;
+        sendJson(req, res, status, { error: { code: err.code, message: err.message } }, traceId);
+        return;
+      }
+      if (err instanceof LlmSuggestionError) {
+        sendJson(req, res, err.statusCode, { error: { code: err.errorCode, message: err.message, retryable: err.retryable } }, traceId);
+        return;
+      }
       if (err instanceof WorkspaceChangeError) {
         sendJson(req, res, err.statusCode, { error: { code: err.code, message: err.message,
           ...(err.deniedAreas ? { details: { deniedAreas: err.deniedAreas } } : {}) } }, traceId);

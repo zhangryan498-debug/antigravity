@@ -24,7 +24,7 @@ async function fixture(withKeys = true, models: readonly QualifiedModelList[] = 
   const b = await repo.registerUserWithTenant({ email: "b@settings.invalid", password: "synthetic-password", displayName: "B", tenantName: "B" });
   await repo.upsertMemberRole({ tenantId: a.tenant.id, email: b.user.email, role: "editor" });
   const tokens = { a: await repo.createSession(a.user.id, a.tenant.id), b: await repo.createSession(b.user.id, b.tenant.id) };
-  const env = { AI_TENANT_ROUTES: JSON.stringify({ [a.tenant.id]: { provider: "openai", region: "global" }, [b.tenant.id]: { provider: "anthropic", region: "global" } }), OPENAI_MODEL: serverModel,
+  const env: NodeJS.ProcessEnv = { AI_TENANT_ROUTES: JSON.stringify({ [a.tenant.id]: { provider: "openai", region: "global" }, [b.tenant.id]: { provider: "anthropic", region: "global" } }), OPENAI_MODEL: serverModel,
     ...(withKeys ? { AI_CREDENTIAL_KEYS: JSON.stringify({ "1": randomBytes(32).toString("hex") }) } : {}) };
   const transport = vi.fn(async () => { throw new Error("External traffic forbidden"); });
   const nativeFetch = globalThis.fetch;
@@ -33,7 +33,8 @@ async function fixture(withKeys = true, models: readonly QualifiedModelList[] = 
     if (new URL(String(url)).hostname !== "127.0.0.1") { external(); throw new Error("External traffic forbidden"); }
     return nativeFetch(url, init);
   });
-  let server = createBusinessHubServer({ repo, ...readAiStartupConfig(env, models), fetchImpl: transport, providerConfig: {} });
+  let startup = readAiStartupConfig(env, models);
+  let server = createBusinessHubServer({ repo, ...startup, fetchImpl: transport, providerConfig: {} });
   const start = async () => { await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve)); };
   const stop = () => new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections(); });
   await start();
@@ -45,12 +46,55 @@ async function fixture(withKeys = true, models: readonly QualifiedModelList[] = 
     });
     return { status: response.status, body: await response.json() };
   };
-  return { a, b, env, tokens, request, transport, external, get repo() { return repo; }, path,
+  return { a, b, env, tokens, request, transport, external, get repo() { return repo; }, get startup() { return startup; }, path,
     restart: async () => { await stop(); await repo.close(); repo = new SqliteRepository(path);
-      server = createBusinessHubServer({ repo, ...readAiStartupConfig(env, models), fetchImpl: transport, providerConfig: {} }); await start(); } };
+      startup = readAiStartupConfig(env, models);
+      server = createBusinessHubServer({ repo, ...startup, fetchImpl: transport, providerConfig: {} }); await start(); } };
 }
 
 describe("B2 S2b normal HTTP settings and encrypted SQLite restart (offline)", () => {
+  it("matches the live HTTP model context when resolving a supported credential route", async () => {
+    const f = await fixture(true, catalog, model.modelId);
+    const key = randomBytes(24).toString("hex");
+    expect((await f.request({ provider: "openai", region: "global", apiKey: key })).status).toBe(200);
+    await f.restart();
+    const settings = await f.request();
+    const list = await f.request(undefined, "a", f.a.tenant.id, "/ai/models");
+    for (const response of [settings, list]) {
+      expect(response.status).toBe(200);
+      expect(response.body).toMatchObject({ provider: "openai", region: "global", eligibleModels: [model],
+        effectiveDefault: { ...model, source: "server" }, defaultUnavailable: false });
+      expect(JSON.stringify(response).includes(key)).toBe(false);
+    }
+    const resolved = await resolveTenantAiCredential(f.repo, f.a.tenant.id, f.startup.aiCredentialKeys, f.startup.aiConfiguredRoutes!);
+    expect(resolved?.apiKey === key).toBe(true);
+    expect(resolved && { ...resolved, apiKey: undefined }).toEqual({
+      provider: list.body.provider, region: list.body.region, baseUrl: "https://api.openai.com/v1",
+      serverModel: list.body.effectiveDefault.modelId, eligibleModels: list.body.eligibleModels, apiKey: undefined,
+    });
+    expect(f.transport).not.toHaveBeenCalled(); expect(f.external).not.toHaveBeenCalled();
+  });
+
+  it("rejects a saved credential after its route is disabled in the live startup configuration", async () => {
+    const f = await fixture(true, catalog, model.modelId);
+    const key = randomBytes(24).toString("hex");
+    expect((await f.request({ provider: "openai", region: "global", apiKey: key })).status).toBe(200);
+    const stored = await f.repo.getTenantAiSettings(f.a.tenant.id);
+    f.env.OPENAI_BASE_URL = "https://disabled-route.invalid/v1";
+    await f.restart();
+    expect(f.startup.aiConfiguredRoutes?.some(route => route.provider === "openai")).toBe(false);
+    for (const suffix of ["/ai/settings", "/ai/models"]) {
+      const response = await f.request(undefined, "a", f.a.tenant.id, suffix);
+      expect(response.status).toBe(409); expect(response.body.error.code).toBe("LLM_ROUTE_UNSUPPORTED");
+      expect(JSON.stringify(response).includes(key)).toBe(false);
+    }
+    const outcome = await resolveTenantAiCredential(f.repo, f.a.tenant.id, f.startup.aiCredentialKeys, f.startup.aiConfiguredRoutes!)
+      .then(() => "resolved", (error: Error) => error.message);
+    expect(outcome).toBe("LLM_CREDENTIAL_UNAVAILABLE");
+    expect(await f.repo.getTenantAiSettings(f.a.tenant.id)).toEqual(stored);
+    expect(f.transport).not.toHaveBeenCalled(); expect(f.external).not.toHaveBeenCalled();
+  });
+
   it.each([false, true])("keeps the configured server default through credential-only save and restart (builtin eligible: %s)", async includeBuiltin => {
     const configured = { modelId: "configured-fixture", displayName: "Configured fixture" };
     const models = [{ provider: "openai", region: "global", models: [configured,
@@ -110,12 +154,12 @@ describe("B2 S2b normal HTTP settings and encrypted SQLite restart (offline)", (
     const read = await f.request(); expect(read.status).toBe(200);
     expect(read.body).toMatchObject({ credential: { configured: true, masked: "********" }, eligibleModels: [model], effectiveDefault: { ...model, source: "tenant" } });
     expect(JSON.stringify(read).includes(key)).toBe(false);
-    const resolved = await resolveTenantAiCredential(f.repo, f.a.tenant.id, readAiStartupConfig(f.env).aiCredentialKeys);
+    const resolved = await resolveTenantAiCredential(f.repo, f.a.tenant.id, f.startup.aiCredentialKeys, f.startup.aiConfiguredRoutes!);
     expect(resolved?.apiKey === key).toBe(true);
     expect(resolved?.baseUrl).toBe("https://api.openai.com/v1");
     expect(readFileSync(f.path).includes(Buffer.from(key))).toBe(false);
     expect(await f.repo.getTenantAiSettings(f.b.tenant.id)).toBeNull();
-    expect(await resolveTenantAiCredential(f.repo, f.b.tenant.id, readAiStartupConfig(f.env).aiCredentialKeys)).toBeUndefined();
+    expect(await resolveTenantAiCredential(f.repo, f.b.tenant.id, f.startup.aiCredentialKeys, f.startup.aiConfiguredRoutes!)).toBeUndefined();
     const legacy = await f.request(undefined, "b", f.b.tenant.id, "/ai/models");
     expect(legacy.body.provider).toBe("anthropic");
     const before = await f.repo.getTenantAiSettings(f.a.tenant.id);
@@ -153,8 +197,8 @@ describe("B2 S2b normal HTTP settings and encrypted SQLite restart (offline)", (
     expect(await f.repo.getTenantDefaultModel(f.a.tenant.id)).toBe(model.modelId);
     f.repo.db.exec("DROP TRIGGER reject_ai_default");
     await f.repo.saveTenantAiSettings(f.b.tenant.id, before!);
-    await expect(resolveTenantAiCredential(f.repo, f.b.tenant.id, readAiStartupConfig(f.env).aiCredentialKeys)).rejects.toThrow("LLM_CREDENTIAL_UNAVAILABLE");
-    await expect(resolveTenantAiCredential(f.repo, f.a.tenant.id, { activeVersion: "1", keys: { "1": randomBytes(32).toString("hex") } })).rejects.toThrow("LLM_CREDENTIAL_UNAVAILABLE");
+    await expect(resolveTenantAiCredential(f.repo, f.b.tenant.id, f.startup.aiCredentialKeys, f.startup.aiConfiguredRoutes!)).rejects.toThrow("LLM_CREDENTIAL_UNAVAILABLE");
+    await expect(resolveTenantAiCredential(f.repo, f.a.tenant.id, { activeVersion: "1", keys: { "1": randomBytes(32).toString("hex") } }, f.startup.aiConfiguredRoutes!)).rejects.toThrow("LLM_CREDENTIAL_UNAVAILABLE");
     const bailian = await f.request({ ...patch, provider: "bailian", region: "cn-beijing", defaultModel: null });
     expect(bailian.status).toBe(200); expect(bailian.body.eligibleModels).toEqual([]);
     expect((await f.request(undefined, "a", f.a.tenant.id, "/ai/models")).body.eligibleModels).toEqual([]);

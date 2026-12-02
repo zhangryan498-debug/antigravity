@@ -18,15 +18,16 @@ export function sealAiCredential(tenantId: string, provider: string, region: str
   catch { throw new AiSettingsError("LLM_CREDENTIAL_KEY_UNAVAILABLE"); }
 }
 
-/** Internal only: callers supply an authenticated tenant ID, never a client credential reference. */
-export async function resolveTenantAiCredential(repo: Repository, tenantId: string, keys?: CredentialKeys) {
+/** Internal only: callers supply an authenticated tenant ID and the server's current startup routes. */
+export async function resolveTenantAiCredential(repo: Repository, tenantId: string, keys: CredentialKeys | undefined,
+  routes: AiRouteConfiguration) {
   const settings = await repo.getTenantAiSettings(tenantId);
   if (!settings) return undefined;
   try {
     const value = JSON.parse(decryptCredential(settings.encryptedCredential, keys));
     if (value.tenantId !== tenantId || value.provider !== settings.provider || value.region !== settings.region ||
         typeof value.apiKey !== "string" || !value.apiKey.trim()) throw new Error();
-    const route = configuredAiRoute(settings.provider, settings.region);
+    const route = routes.find(item => item.provider === settings.provider && item.region === settings.region);
     if (!route) throw new Error();
     return { ...route, apiKey: value.apiKey };
   } catch { throw new AiSettingsError("LLM_CREDENTIAL_UNAVAILABLE"); }

@@ -6,7 +6,7 @@ test("merchant workflow persists catalog, site snapshot and automation tasks", a
   page.on("pageerror", (e) => errors.push(e.message));
   await page.goto("/");
   await expect(
-    page.getByRole("heading", { name: "早上好，Miko" }),
+    page.getByRole("heading", { level: 1, name: "NOMA · 运营总览", exact: true }),
   ).toBeVisible();
   await page.screenshot({ path: "artifacts/dashboard.png", fullPage: true });
   await page

@@ -1363,6 +1363,7 @@ function App() {
           {view === "overview" && (
             <Overview
               studio={studio}
+              cloudSession={cloudSession}
               initialCollapsed={wasSeenBeforeMount}
               onNavigate={setView}
               onOpenPreview={() => setPreviewModalOpen(true)}
@@ -2489,6 +2490,7 @@ export function buildOverview(state: StudioState, now = Date.now()): OverviewDat
 
 function Overview({
   studio,
+  cloudSession = null,
   initialCollapsed = false,
   onNavigate,
   onOpenPreview,
@@ -2498,6 +2500,7 @@ function Overview({
   onExpandSeen,
 }: {
   studio: StudioState;
+  cloudSession?: CloudSession | null;
   initialCollapsed?: boolean;
   onNavigate: (view: View) => void;
   onOpenPreview: () => void;
@@ -2507,6 +2510,14 @@ function Overview({
   onExpandSeen: () => void;
 }) {
   const data = buildOverview(studio);
+  const workspaceName = studio.site.brand.trim() || "Atelier Noma";
+  const overviewTitle = `${
+    cloudSession
+      ? cloudSession.user.displayName.trim() ||
+        cloudSession.tenant.name.trim() ||
+        workspaceName
+      : workspaceName
+  } · 运营总览`;
   const isDismissed = Boolean(studio.onboarding?.dismissedAt);
   const allStepsDone =
     data.progress.total > 0 && data.progress.done === data.progress.total;
@@ -2525,7 +2536,7 @@ function Overview({
     <>
       <PageHeader
         eyebrow="本地工作区"
-        title="早上好，Miko"
+        title={overviewTitle}
         description="这里是 Atelier Noma 的本地状态：所有数字都来自当前浏览器的数据，未连接线上服务。"
       >
         <button

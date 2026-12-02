@@ -8,6 +8,7 @@ import {
   deriveSelectorView,
   enterContext,
   generationAccepted,
+  generationRejected,
   generationSubmitted,
   initialSelectorState,
   loadSucceeded,
@@ -273,6 +274,12 @@ describe("A1r2 F2-S1 round 4 remediation", () => {
     expect(reopened.blockedBy).toBe("confirming");
 
     s = loadSucceeded(s, tokenOf(pinAck), serverA()); // A2 reread: the reset committed last
+    // Round 5 (review-f2-s1-role2-r4.md item 1): the reset is still outstanding.
+    const stillBlocked = view(openForm(s));
+    expect(stillBlocked.canSubmit).toBe(false);
+    expect(stillBlocked.blockedBy).toBe("confirming");
+    const resetAck = accept(s, keyA, {}, undefined);
+    s = loadSucceeded(resetAck.state, tokenOf(resetAck), serverA()); // reset reread
     expect(requestOf(openForm(s))).toEqual({});
   });
 
@@ -285,6 +292,72 @@ describe("A1r2 F2-S1 round 4 remediation", () => {
 
     s = openForm(accept(s, keyA, pin, pinRevision).state);
     const reopened = view(s);
+    expect(reopened.canSubmit).toBe(true);
+    expect(reopened.blockedBy).toBeNull();
+    expect(reopened.request).toEqual({ model: "a-2" });
+  });
+});
+
+// Round 5: Role 2's round 4 item 1 (review-f2-s1-role2-r4.md, Remediation items 1).
+// No preset is submittable while the current tuple has a submission outstanding.
+describe("A1r2 F2-S1 round 5 remediation", () => {
+  /** P1 prefix: pin A2 and reset are both submitted; A2 acks, its reread still shows A2. */
+  function pinThenResetOutstanding() {
+    let s = loaded(init(), ctxA, serverA());
+    s = selectModel(s, "a-2");
+    const pin = requestOf(s);
+    const pinRevision = view(s).formRevision;
+    s = submit(s, keyA);
+    s = resetToTenantDefault(s);
+    const reset = requestOf(s);
+    const resetRevision = view(s).formRevision;
+    s = submit(s, keyA);
+    const pinAck = accept(s, keyA, pin, pinRevision);
+    s = openForm(pinAck.state);
+    expect(view(s).blockedBy).toBe("confirming");
+    s = loadSucceeded(s, tokenOf(pinAck), serverA({ rememberedModel: "a-2" })); // reset not committed yet
+    return { s, reset, resetRevision };
+  }
+
+  it("R8 a reread showing the pin while the reset is outstanding never offers a submittable pin", () => {
+    const p = pinThenResetOutstanding();
+    let s = openForm(p.s);
+    const reopened = view(s);
+    expect(reopened.canSubmit).toBe(false);
+    expect(reopened.blockedBy).toBe("confirming");
+    expect(reopened.request).not.toEqual({ model: "a-2" });
+
+    const resetAck = accept(s, keyA, p.reset, p.resetRevision);
+    s = loadSucceeded(resetAck.state, tokenOf(resetAck), serverA()); // reset reread
+    expect(requestOf(openForm(s))).toEqual({});
+  });
+
+  it("R9 a preset reopened before its own submission is acknowledged is blocked; an explicit pick is not", () => {
+    let s = loaded(init(), ctxA, serverA()); // no pin loaded
+    s = selectModel(s, "a-2");
+    const pin = requestOf(s);
+    const pinRevision = view(s).formRevision;
+    s = submit(s, keyA);
+    s = openForm(s);
+    const reopened = view(s);
+    expect(reopened.canSubmit).toBe(false);
+    expect(reopened.blockedBy).toBe("confirming");
+    expect(reopened.request).not.toEqual({});
+
+    const picked = view(selectModel(s, "a-1"));
+    expect(picked.canSubmit).toBe(true);
+    expect(picked.blockedBy).toBeNull();
+    expect(picked.request).toEqual({ model: "a-1" });
+
+    const pinAck = accept(s, keyA, pin, pinRevision);
+    s = loadSucceeded(pinAck.state, tokenOf(pinAck), serverA({ rememberedModel: "a-2" }));
+    expect(requestOf(openForm(s))).toEqual({ model: "a-2" });
+  });
+
+  it("R10 a rejection that brings outstanding to 0 leaves the reopened form submittable once the read resolves", () => {
+    const p = pinThenResetOutstanding();
+    const s = generationRejected(p.s, keyA); // the reset was refused
+    const reopened = view(openForm(s));
     expect(reopened.canSubmit).toBe(true);
     expect(reopened.blockedBy).toBeNull();
     expect(reopened.request).toEqual({ model: "a-2" });

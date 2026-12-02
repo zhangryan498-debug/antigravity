@@ -67,6 +67,8 @@ type Entry = {
   /**
    * Submissions from this tuple still waiting for an acknowledgement or a
    * rejection (`generationSubmitted` / `generationRejected`). Local only.
+   * While above 0 no preset is submittable (`blockedBy: "confirming"`);
+   * reads never clear it.
    */
   outstanding: number;
   /**
@@ -311,7 +313,10 @@ function withOutstanding(state: SelectorState, key: string, delta: 1 | -1): Sele
 export const generationSubmitted = (state: SelectorState, key: string): SelectorState =>
   withOutstanding(state, key, 1);
 
-/** A submission from `key` was refused or failed without an acknowledgement. */
+/**
+ * A submission from `key` was refused or failed without an acknowledgement.
+ * Every such path must call this, or presets stay blocked until an explicit pick.
+ */
 export const generationRejected = (state: SelectorState, key: string): SelectorState =>
   withOutstanding(state, key, -1);
 
@@ -407,9 +412,14 @@ export function deriveSelectorView(state: SelectorState): SelectorView {
   else if (draft.kind === "model" && !eligibleIds.has(draft.id)) {
     blockedBy = server?.rememberedUnavailable?.id === draft.id ? "remembered-unavailable" : "selected-unavailable";
   } else if (draft.kind === "default" && !defaultOk) blockedBy = "default-unavailable";
-  // An unordered acknowledgement's preset waits for its scoped reread; an
-  // explicit pick in the open form is the user's own and stays submittable.
-  if (blockedBy === null && entry.confirming && !entry.draftExplicit) blockedBy = "confirming";
+  // An unordered acknowledgement's preset waits for its scoped reread, and no
+  // preset is offered while this tuple has a submission outstanding: that
+  // submission will supersede whatever a read returns. Reads may clear
+  // `confirming`, never `outstanding`. An explicit pick in the open form is
+  // the user's own and stays submittable.
+  if (blockedBy === null && (entry.confirming || entry.outstanding > 0) && !entry.draftExplicit) {
+    blockedBy = "confirming";
+  }
 
   const canSubmit = blockedBy === null;
   const request: GenerationModelField | null = !canSubmit

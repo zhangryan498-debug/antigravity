@@ -115,7 +115,18 @@ require_ports_free() {
 
 BH_OWN_PIDS=""
 
+# Bash's live job table retains ownership; a recycled numeric PID is not a job.
+own_job_running() {
+  local pid running
+  running="$(jobs -pr)" || return 1
+  for pid in $running; do
+    [ "$pid" = "$1" ] && return 0
+  done
+  return 1
+}
+
 remember_pid() {
+  own_job_running "$1" || return 0
   BH_OWN_PIDS="$BH_OWN_PIDS $1"
 }
 
@@ -135,9 +146,10 @@ kill_own_tree() {
 cleanup() {
   echo ""
   echo "🛑 正在关闭 BusinessHub Studio 前后端服务..."
-  local pid
-  for pid in $BH_OWN_PIDS; do
-    if kill -0 "$pid" 2>/dev/null; then
+  local pid pids="$BH_OWN_PIDS"
+  BH_OWN_PIDS=""
+  for pid in $pids; do
+    if own_job_running "$pid"; then
       kill_own_tree "$pid"
     fi
   done

@@ -532,6 +532,43 @@ IL="$(grep -n 'install_deps "$ROOT_DIR" ||' "$LAUNCHER" | head -n 1 | cut -d: -f
 if [ -n "$PL" ] && [ -n "$EL" ] && [ -n "$IL" ] && [ "$PL" -lt "$EL" ] && [ "$PL" -lt "$IL" ]; then rc=0; else rc=1; fi
 check $rc "launcher checks ports before config init AND before installing"
 
+# Runtime ownership regressions: execute the launcher's registration and cleanup
+# with synthetic job-table/stop functions. No real process is signalled.
+for JOB_CASE in live ended reused unknown; do
+  (
+    source "$LAUNCHER"
+    ACTIVE_JOBS=424242; JOBS_RC=0; STOPS=0; SIGNALS=0
+    jobs() { printf '%s\n' "$ACTIVE_JOBS"; return "$JOBS_RC"; }
+    kill() { case "$1" in -0) [ "$JOB_CASE" != ended ] ;; *) SIGNALS=$((SIGNALS + 1)); return 1 ;; esac; }
+    kill_own_tree() { [ "$1" = 424242 ] || return 1; STOPS=$((STOPS + 1)); }
+    remember_pid 424242
+    [ "$BH_OWN_PIDS" = ' 424242' ] || exit 1
+    EXPECTED=0
+    case "$JOB_CASE" in
+      live) EXPECTED=1 ;;
+      ended) ACTIVE_JOBS='' ;;
+      reused) ACTIVE_JOBS=999999 ;;
+      unknown) JOBS_RC=1 ;;
+    esac
+    cleanup >/dev/null
+    [ "$STOPS" -eq "$EXPECTED" ] && [ "$SIGNALS" -eq 0 ] && [ -z "$BH_OWN_PIDS" ] || exit 1
+    cleanup >/dev/null
+    [ "$STOPS" -eq "$EXPECTED" ] && [ "$SIGNALS" -eq 0 ]
+  )
+  check $? "runtime ownership: $JOB_CASE stop request count, stale records cleared, repeat cleanup safe (fake)"
+done
+(
+  source "$LAUNCHER"
+  # An unrelated running job or an unreadable table cannot establish ownership.
+  jobs() { echo 999999; }
+  remember_pid 424242
+  [ -z "$BH_OWN_PIDS" ] || exit 1
+  jobs() { echo 424242; return 1; }
+  remember_pid 424242
+  [ -z "$BH_OWN_PIDS" ]
+)
+check $? "runtime ownership: unconfirmed job registration skipped (fake)"
+
 # --- harness discipline self-tests (no unsafe fallback anywhere) -------------
 if alive "" || alive 0 || alive 999999; then rc=1; else rc=0; fi
 check $rc "harness alive() rejects empty/zero/unowned PIDs"

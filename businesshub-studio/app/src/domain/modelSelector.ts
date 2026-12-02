@@ -45,7 +45,12 @@ export const DEFAULT_VALUE = "__use_tenant_default__";
 
 const DEFAULT_SELECTION: Selection = { kind: "default" };
 
+const sameSelection = (a: Selection, b: Selection): boolean =>
+  a.kind === b.kind && (a.kind === "default" || (b.kind === "model" && a.id === b.id));
+
 type Entry = {
+  /** The tuple this entry belongs to; used for scoped rereads. */
+  context: ModelContext;
   status: "loading" | "ready" | "error";
   /** Last successful read in this context; kept through a reload or a load error. */
   server: ModelSelectorServerState | null;
@@ -64,7 +69,8 @@ export type SelectorState = {
   entries: Record<string, Entry>;
   latestLoad: Record<string, number>;
   seq: number;
-  lockedBatchModel: string | null;
+  /** Running batch locks, keyed by the context that started each batch. */
+  lockedBatches: Record<string, string>;
 };
 
 export type LoadToken = { key: string; seq: number };
@@ -106,7 +112,7 @@ export type SelectorView = {
 };
 
 export function initialSelectorState(mode: "cloud" | "cli" = "cloud"): SelectorState {
-  return { mode, current: null, entries: {}, latestLoad: {}, seq: 0, lockedBatchModel: null };
+  return { mode, current: null, entries: {}, latestLoad: {}, seq: 0, lockedBatches: {} };
 }
 
 function withEntry(state: SelectorState, key: string, entry: Entry): SelectorState {
@@ -128,7 +134,7 @@ export function enterContext(state: SelectorState, context: ModelContext): Selec
   const previous = state.entries[key];
   const entry: Entry = previous
     ? { ...previous, status: "loading", draft: previous.committed, draftExplicit: false }
-    : { status: "loading", server: null, committed: null, draft: null, draftExplicit: false, labels: {} };
+    : { context, status: "loading", server: null, committed: null, draft: null, draftExplicit: false, labels: {} };
   return issueLoad(withEntry({ ...state, current: key }, key, entry), key, context);
 }
 
@@ -141,6 +147,11 @@ export function reloadCurrent(state: SelectorState, context: ModelContext): Sele
   return issueLoad(state, key, context);
 }
 
+/**
+ * Only the newest read for the current tuple applies. A generation
+ * acceptance issues a newer read, so a read that started before the
+ * acceptance can never roll back the accepted choice.
+ */
 function isLatest(state: SelectorState, token: LoadToken): boolean {
   return token.key === state.current && state.latestLoad[token.key] === token.seq;
 }
@@ -165,6 +176,7 @@ export function loadSucceeded(
   // A list change after render never silently replaces an explicit pick.
   const keepDraft = entry.draftExplicit && entry.draft !== null;
   return withEntry(state, token.key, {
+    ...entry,
     status: "ready",
     server,
     committed,
@@ -189,7 +201,8 @@ export function openForm(state: SelectorState): SelectorState {
 
 /** Change only the current form. Non-selectable values are ignored. */
 export function selectModel(state: SelectorState, value: string): SelectorState {
-  if (state.mode === "cli" || state.lockedBatchModel !== null || !state.current) return state;
+  if (state.mode === "cli" || !state.current) return state;
+  if (state.lockedBatches[state.current] !== undefined) return state;
   const entry = state.entries[state.current];
   if (!entry || entry.server === null || entry.status === "loading") return state;
   let draft: Selection;
@@ -205,23 +218,51 @@ export const resetToTenantDefault = (state: SelectorState): SelectorState =>
 
 /**
  * The server accepted a generation sent from context `key` with `request`.
- * Mirrors the acceptance-transaction upsert (explicit ID) or delete (omitted).
+ * Mirrors the acceptance-transaction upsert (explicit ID) or delete (omitted)
+ * provisionally, then asks for a scoped B2 reread of that tuple when it is
+ * current. The reread supersedes every read that started before this
+ * acceptance, and with overlapping acceptances the reread issued last
+ * returns the last server commit (amendment A :31), whatever order the
+ * acknowledgements arrived in. A draft the user edited after submitting
+ * (it differs from this request) is kept; reopening a form shows `committed`.
  */
 export function generationAccepted(
   state: SelectorState,
   key: string,
   request: GenerationModelField,
-): SelectorState {
+): SelectorStep {
   const entry = state.entries[key];
-  if (state.mode === "cli" || !entry) return state;
+  if (state.mode === "cli" || !entry) return { state, effects: [] };
   const committed: Selection =
     request.model === undefined ? DEFAULT_SELECTION : { kind: "model", id: request.model };
-  return withEntry(state, key, { ...entry, committed, draft: committed, draftExplicit: false });
+  const editedSinceSubmit =
+    entry.draftExplicit && entry.draft !== null && !sameSelection(entry.draft, committed);
+  const next = withEntry(state, key, {
+    ...entry,
+    committed,
+    draft: editedSinceSubmit ? entry.draft : committed,
+    draftExplicit: editedSinceSubmit,
+  });
+  // Not current: re-entering that context always issues a fresh read.
+  if (key !== state.current) return { state: next, effects: [] };
+  return issueLoad(next, key, entry.context);
 }
 
-/** A running batch fixes its captured model; null unlocks. */
-export function lockBatch(state: SelectorState, modelId: string | null): SelectorState {
-  return { ...state, lockedBatchModel: modelId };
+/**
+ * A running batch fixes its captured model for the context that started it.
+ * `key` defaults to the current context; pass the batch's own key to release
+ * it (`modelId` null) while another context is open.
+ */
+export function lockBatch(
+  state: SelectorState,
+  modelId: string | null,
+  key: string | null = state.current,
+): SelectorState {
+  if (key === null) return state;
+  const lockedBatches = { ...state.lockedBatches };
+  if (modelId === null) delete lockedBatches[key];
+  else lockedBatches[key] = modelId;
+  return { ...state, lockedBatches };
 }
 
 const EMPTY_VIEW = {
@@ -244,17 +285,17 @@ export function deriveSelectorView(state: SelectorState): SelectorView {
     return { ...EMPTY_VIEW, options: [], rendered: false, status: "cli", canSubmit: true, blockedBy: null, request: {} };
   }
   const entry = state.current ? state.entries[state.current] : undefined;
-  if (!entry) return { ...EMPTY_VIEW, options: [], status: "loading", blockedBy: "loading" };
+  if (!state.current || !entry) return { ...EMPTY_VIEW, options: [], status: "loading", blockedBy: "loading" };
   const labelOf = (id: string) => entry.labels[id] ?? id;
 
-  if (state.lockedBatchModel !== null) {
-    const id = state.lockedBatchModel;
-    const locked = { id, label: labelOf(id) };
+  const lockedId = state.lockedBatches[state.current];
+  if (lockedId !== undefined) {
+    const locked = { id: lockedId, label: labelOf(lockedId) };
     return {
       ...EMPTY_VIEW,
       status: entry.status,
-      options: [{ value: id, modelId: id, label: locked.label }],
-      selectedValue: id,
+      options: [{ value: lockedId, modelId: lockedId, label: locked.label }],
+      selectedValue: lockedId,
       lockedModel: locked,
       blockedBy: "locked-batch",
     };

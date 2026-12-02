@@ -103,7 +103,7 @@ describe("A1r2 F2-S1 model selector state", () => {
     let s = selectModel(loaded(init(), ctxA, server()), "m-1");
     const explicit = requestOf(s);
     expect(explicit).toEqual({ model: "m-1" });
-    s = openForm(generationAccepted(s, keyA, explicit));
+    s = openForm(generationAccepted(s, keyA, explicit).state);
     expect(view(s).selectedValue).toBe("m-1");
     expect(requestOf(s)).toEqual({ model: "m-1" });
 
@@ -112,7 +112,7 @@ describe("A1r2 F2-S1 model selector state", () => {
     expect(omitted).toEqual({});
     expect("model" in omitted).toBe(false);
     expect(view(s).clearsRememberedNotice).toBe(true);
-    s = openForm(generationAccepted(s, keyA, omitted));
+    s = openForm(generationAccepted(s, keyA, omitted).state);
     expect(view(s).selectedValue).toBe(DEFAULT_VALUE);
     expect(view(s).clearsRememberedNotice).toBe(false);
   });

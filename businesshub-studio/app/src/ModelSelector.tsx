@@ -52,22 +52,30 @@ export type ModelSelectorProps = {
 
 export function ModelSelector({ view, onSelect }: ModelSelectorProps) {
   const baseId = useId();
-  const selectedIndex = view.options.findIndex((o) => o.value === view.selectedValue);
-  const [activeIndex, setActiveIndex] = useState(selectedIndex < 0 ? 0 : selectedIndex);
+  // Index the user moved to with the arrow keys, or null to follow the
+  // selected option. Deriving the active option from the selection (instead
+  // of seeding it once at mount) keeps it aligned after an async load.
+  const [navigated, setNavigated] = useState<number | null>(null);
   if (!view.rendered) return null;
 
   const labelId = `${baseId}-label`;
   const statusId = `${baseId}-status`;
   const optionId = (index: number) => `${baseId}-option-${index}`;
   const count = view.options.length;
-  const active = count === 0 ? -1 : Math.min(Math.max(activeIndex, 0), count - 1);
+  const selectedIndex = view.options.findIndex((o) => o.value === view.selectedValue);
+  const anchor = navigated ?? (selectedIndex < 0 ? 0 : selectedIndex);
+  const active = count === 0 ? -1 : Math.min(Math.max(anchor, 0), count - 1);
 
   const onKeyDown = (event: KeyboardEvent<HTMLUListElement>) => {
     const result = selectorKey(view, active, event.key);
     if (!result.handled) return;
     event.preventDefault();
-    setActiveIndex(result.activeIndex);
-    if (result.commit !== null) onSelect(result.commit);
+    if (result.commit !== null) {
+      setNavigated(null);
+      onSelect(result.commit);
+    } else {
+      setNavigated(result.activeIndex);
+    }
   };
 
   return (
@@ -81,6 +89,7 @@ export function ModelSelector({ view, onSelect }: ModelSelectorProps) {
         aria-disabled={view.disabled}
         aria-activedescendant={active >= 0 ? optionId(active) : undefined}
         onKeyDown={onKeyDown}
+        onFocus={() => setNavigated(null)}
       >
         {view.options.map((option, index) => (
           <li
@@ -93,7 +102,7 @@ export function ModelSelector({ view, onSelect }: ModelSelectorProps) {
               view.disabled
                 ? undefined
                 : () => {
-                    setActiveIndex(index);
+                    setNavigated(null);
                     onSelect(option.value);
                   }
             }

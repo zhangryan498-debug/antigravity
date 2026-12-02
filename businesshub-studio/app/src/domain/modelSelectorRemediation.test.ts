@@ -1,0 +1,192 @@
+// A1r2 F2-S1 round 2: regression tests for Role 1's round 1 items 1-3
+// (review-f2-s1-role1-r1.md :21-33). Item 4 is a mounted Playwright test in
+// e2e/model-selector-keyboard.spec.ts.
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  contextKey,
+  DEFAULT_VALUE,
+  deriveSelectorView,
+  enterContext,
+  generationAccepted,
+  initialSelectorState,
+  loadSucceeded,
+  lockBatch,
+  openForm,
+  reloadCurrent,
+  resetToTenantDefault,
+  selectModel,
+  type GenerationModelField,
+  type LoadToken,
+  type ModelContext,
+  type ModelSelectorServerState,
+  type SelectorState,
+  type SelectorStep,
+} from "./modelSelector";
+
+const ctxA: ModelContext = { userId: "user-1", tenantId: "tenant-a", provider: "provider-x", region: "region-1" };
+const ctxB: ModelContext = { ...ctxA, tenantId: "tenant-b" };
+const keyA = contextKey(ctxA);
+const opt = (id: string) => ({ id, label: `Label ${id}` });
+
+const serverA = (over: Partial<ModelSelectorServerState> = {}): ModelSelectorServerState => ({
+  eligible: [opt("a-1"), opt("a-2")],
+  effectiveDefault: { ...opt("a-1"), source: "tenant" },
+  rememberedModel: null,
+  rememberedUnavailable: null,
+  ...over,
+});
+const serverB = (): ModelSelectorServerState => ({
+  eligible: [opt("b-1"), opt("b-2")],
+  effectiveDefault: { ...opt("b-1"), source: "tenant" },
+  rememberedModel: null,
+  rememberedUnavailable: null,
+});
+
+function tokenOf(step: SelectorStep): LoadToken {
+  const effect = step.effects[0];
+  if (!effect) throw new Error("expected a load effect");
+  return effect.token;
+}
+
+function loaded(state: SelectorState, ctx: ModelContext, data: ModelSelectorServerState): SelectorState {
+  const step = enterContext(state, ctx);
+  return loadSucceeded(step.state, tokenOf(step), data);
+}
+
+function requestOf(state: SelectorState): GenerationModelField {
+  const request = deriveSelectorView(state).request;
+  if (request === null) throw new Error("expected a submittable request");
+  return request;
+}
+
+/** Normalises the acceptance result so the same test runs against a7a9eea (state) and the fix (step). */
+function accept(state: SelectorState, key: string, request: GenerationModelField): SelectorStep {
+  const out = generationAccepted(state, key, request) as unknown as SelectorState | SelectorStep;
+  return "effects" in out ? out : { state: out, effects: [] };
+}
+
+function at<T>(items: T[], index: number): T {
+  const item = items[index];
+  if (item === undefined) throw new Error(`missing item ${index}`);
+  return item;
+}
+
+const view = deriveSelectorView;
+const init = () => initialSelectorState();
+
+let fetchSpy: ReturnType<typeof vi.fn>;
+beforeEach(() => {
+  fetchSpy = vi.fn(() => Promise.reject(new Error("network is disabled in unit tests")));
+  vi.stubGlobal("fetch", fetchSpy);
+});
+afterEach(() => {
+  expect(fetchSpy).not.toHaveBeenCalled();
+  vi.unstubAllGlobals();
+});
+
+describe("A1r2 F2-S1 round 2 remediation", () => {
+  it("R1 a batch lock stays with the context that started it", () => {
+    let s = lockBatch(loaded(init(), ctxA, serverA()), "a-2");
+    expect(view(s).blockedBy).toBe("locked-batch");
+
+    s = loaded(s, ctxB, serverB());
+    const b = view(s);
+    expect(b.lockedModel).toBeNull();
+    expect(b.blockedBy).toBeNull();
+    expect(b.options.map((o) => o.value)).toEqual([DEFAULT_VALUE, "b-1", "b-2"]);
+    s = selectModel(s, "b-2");
+    expect(requestOf(s)).toEqual({ model: "b-2" });
+
+    s = loaded(s, ctxA, serverA());
+    const a = view(s);
+    expect(a.lockedModel).toEqual({ id: "a-2", label: "Label a-2" });
+    expect(a.blockedBy).toBe("locked-batch");
+    expect(a.disabled).toBe(true);
+  });
+
+  it("R1 releasing a batch from another context releases only that context", () => {
+    let s = lockBatch(loaded(init(), ctxA, serverA()), "a-2");
+    s = loaded(s, ctxB, serverB());
+    s = lockBatch(s, "b-1");
+    s = lockBatch(s, null, keyA);
+    expect(view(s).lockedModel).toEqual({ id: "b-1", label: "Label b-1" });
+    s = loaded(s, ctxA, serverA());
+    expect(view(s).lockedModel).toBeNull();
+    expect(requestOf(s)).toEqual({});
+  });
+
+  it("R2 an older read delivered after an accepted pin does not roll it back", () => {
+    let s = loaded(init(), ctxA, serverA());
+    const older = reloadCurrent(s, ctxA);
+    s = selectModel(older.state, "a-2");
+    const accepted = accept(s, keyA, requestOf(s));
+    s = loadSucceeded(accepted.state, tokenOf(older), serverA());
+    s = openForm(s);
+    expect(view(s).selectedValue).toBe("a-2");
+    expect(requestOf(s)).toEqual({ model: "a-2" });
+  });
+
+  it("R2 an older read delivered after an accepted reset does not restore the pin", () => {
+    let s = loaded(init(), ctxA, serverA({ rememberedModel: "a-2" }));
+    const older = reloadCurrent(s, ctxA);
+    s = resetToTenantDefault(older.state);
+    const accepted = accept(s, keyA, requestOf(s));
+    s = loadSucceeded(accepted.state, tokenOf(older), serverA({ rememberedModel: "a-2" }));
+    s = openForm(s);
+    expect(view(s).selectedValue).toBe(DEFAULT_VALUE);
+    expect(requestOf(s)).toEqual({});
+  });
+
+  for (const order of ["in commit order", "in reverse order"] as const) {
+    it(`R3 overlapping acknowledgements ${order}: open form keeps its edit, reopen shows the last server commit`, () => {
+      let s = loaded(init(), ctxA, serverA());
+      s = selectModel(s, "a-2");
+      const first = requestOf(s); // committed first by the server
+      s = resetToTenantDefault(s);
+      const second = requestOf(s); // committed last by the server
+      s = selectModel(s, "a-1"); // newer edit after both submissions
+
+      const acks = order === "in commit order" ? [first, second] : [second, first];
+      const tokens: LoadToken[] = [];
+      for (const request of acks) {
+        const step = accept(s, keyA, request);
+        s = step.state;
+        tokens.push(...step.effects.map((e) => e.token));
+      }
+      expect(view(s).selectedValue).toBe("a-1");
+      expect(requestOf(s)).toEqual({ model: "a-1" });
+
+      // Scoped reread: the last one returns the authoritative row (no pin,
+      // the reset committed last); the earlier one is superseded.
+      expect(tokens).toHaveLength(2);
+      s = loadSucceeded(s, at(tokens, 1), serverA());
+      s = loadSucceeded(s, at(tokens, 0), serverA({ rememberedModel: "a-2" }));
+      expect(requestOf(s)).toEqual({ model: "a-1" });
+      s = openForm(s);
+      expect(view(s).selectedValue).toBe(DEFAULT_VALUE);
+      expect(requestOf(s)).toEqual({});
+    });
+  }
+
+  it("R3 an edit made while a request is pending survives its acknowledgement", () => {
+    let s = selectModel(loaded(init(), ctxA, serverA()), "a-2");
+    const pending = requestOf(s);
+    s = resetToTenantDefault(s);
+    s = accept(s, keyA, pending).state;
+    expect(view(s).selectedValue).toBe(DEFAULT_VALUE);
+    expect(requestOf(s)).toEqual({});
+    s = openForm(s);
+    expect(view(s).selectedValue).toBe("a-2");
+  });
+
+  it("R3 an acknowledgement for another context changes that context only and loads nothing", () => {
+    let s = selectModel(loaded(init(), ctxA, serverA()), "a-2");
+    const pending = requestOf(s);
+    s = loaded(s, ctxB, serverB());
+    const step = accept(s, keyA, pending);
+    expect(step.effects).toEqual([]);
+    expect(view(step.state).options.map((o) => o.value)).toEqual([DEFAULT_VALUE, "b-1", "b-2"]);
+    const back = enterContext(step.state, ctxA);
+    expect(view(back.state).selectedValue).toBe("a-2");
+  });
+});

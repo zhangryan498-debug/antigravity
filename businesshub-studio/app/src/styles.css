@@ -640,7 +640,7 @@ textarea {
 .empty-state-compact { min-height: 0; padding: 14px 4px; align-items: flex-start; text-align: left; }
 .empty-state-compact .empty-state-title { font-size: 13px; }
 /* WS1 slice 10b: empty-state action text never drops below the 12px floor (VS-COPY-04). */
-.empty-state[data-empty-state] > button { font-size: 12px; }
+.empty-state[data-empty-state] > button { font-size: var(--text-base); }
 .table-footer { display: flex; min-height: 58px; align-items: center; justify-content: space-between; padding: 0 19px; border-top: 1px solid var(--line); color: var(--ink-500); font-size: 10px; }
 .pagination { display: flex; gap: 4px; }
 .pagination button { display: grid; width: 27px; height: 27px; place-items: center; border: 1px solid transparent; border-radius: 6px; color: var(--ink-500); background: transparent; font-size: 10px; }

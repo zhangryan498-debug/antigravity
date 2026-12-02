@@ -26,6 +26,7 @@ fi
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 LAUNCHER="${LAUNCHER:-$HERE/../start-businesshub.command}"
+BH_FIX_SCENARIOS="${BH_FIX_SCENARIOS:-${BH_FIX_ARTIFACTS:-}}"
 SH="${SH:-${BASH:-sh}}"
 REAL_NODE="$(command -v node)"
 WORK="$(mktemp -d)"
@@ -374,6 +375,26 @@ check_started() {
   echo "$res" > "$root/started_$svc"
 }
 
+# Optional safe evidence: listener identity and HTTP codes, never response bodies.
+launcher_snapshot() {
+  [ -n "$BH_FIX_SCENARIOS" ] || return 0
+  [ "${4:-real}" != job-control ] || return 0
+  local snapshot="$BH_FIX_SCENARIOS/$(printf '%s' "${1#"$WORK"/}" | tr '/ ' '__')-$2.txt"
+  mkdir -p "$BH_FIX_SCENARIOS"
+  {
+    echo "stage=$2"
+    if [ "$IS_WIN" = yes ]; then
+      "$PS_BIN" -NoProfile -NonInteractive -Command 'ConvertTo-Json -InputObject @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Where-Object { $_.LocalPort -in 4173,4180,4199 } | ForEach-Object { $p=Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue; [PSCustomObject]@{address=$_.LocalAddress;port=$_.LocalPort;pid=$_.OwningProcess;name=$p.ProcessName} }) -Compress'
+    else
+      lsof -nP -iTCP:4173 -iTCP:4180 -iTCP:4199 -sTCP:LISTEN 2>/dev/null
+    fi
+    "$REAL_NODE" -e 'Promise.all([4173,4180].map(async port=>{try{const r=await fetch(`http://127.0.0.1:${port}`,{signal:AbortSignal.timeout(1000)});console.log(`port=${port} http=${r.status}`)}catch{console.log(`port=${port} http=000`)}}))'
+    for fact in launcher.code launcher.signal forced started_srv started_app started_child cleaned_by_launcher; do
+      [ ! -f "$1/$fact" ] || printf '%s=%s\n' "$fact" "$(cat "$1/$fact")"
+    done
+  } > "$snapshot" 2>&1
+}
+
 run_launcher() {
   root="$1"; log="$2"; use_node_shim="${3:-no}"
   bin="$root/.shims"
@@ -449,11 +470,12 @@ EOF
   check_started "$root" srv
   check_started "$root" app
   check_started "$root" child
+  launcher_snapshot "$root" started unused "${4:-real}"
   echo no > "$root/forced"
   echo none > "$root/launcher.signal"
   # R17-3: signal the launcher ONLY through a still-controlled, verified-live identity.
   if valid_pid "$lpid" && owned "$lpid" && controlled_live "$lpid"; then
-    if kill -TERM "$lpid" 2>/dev/null; then echo sent > "$root/launcher.signal"; fi
+    if kill "-${BH_FIX_SIGNAL:-TERM}" "$lpid" 2>/dev/null; then echo sent > "$root/launcher.signal"; fi
   else
     echo refused > "$root/launcher.signal"
   fi
@@ -525,6 +547,10 @@ EOF
   [ "$(cat "$root/runner_retired" 2>/dev/null)" = yes ] || rc=1
   lcode="$(cat "$root/launcher.code" 2>/dev/null || echo '')"
   case "$lcode" in ''|*[!0-9]*) rc=1 ;; esac
+  launcher_snapshot "$root" completed unused "${4:-real}"
+  if [ -n "$BH_FIX_SCENARIOS" ] && [ "${4:-real}" != job-control ]; then
+    cp "$log" "$BH_FIX_SCENARIOS/$(printf '%s' "${root#"$WORK"/}" | tr '/ ' '__')-run.log"
+  fi
   return "$rc"
 }
 
@@ -663,6 +689,186 @@ done
   [ -z "$BH_OWN_PIDS" ]
 )
 check $? "runtime ownership: unconfirmed job registration skipped (fake)"
+
+# O2: exercise each actual launch branch with data on the PARENT's stdin.
+# Removing only the new redirects is the distinguishing inherited-input control.
+for O2_PATH in server-env server-plain app; do
+  O2_ROOT="$WORK/stdin-$O2_PATH"
+  mkdir -p "$O2_ROOT/server" "$O2_ROOT/app/node_modules/.bin" "$O2_ROOT/bin"
+  [ "$O2_PATH" != server-env ] || : > "$O2_ROOT/server/.env"
+  printf '#!%s\nif IFS= read -r value; then printf "READ=%%s\\n" "$value"; else echo READ=EOF; fi\necho reader-stdout\necho reader-stderr >&2\n' "$SH" > "$O2_ROOT/bin/node"
+  cp "$O2_ROOT/bin/node" "$O2_ROOT/app/node_modules/.bin/vite"
+  chmod +x "$O2_ROOT/bin/node" "$O2_ROOT/app/node_modules/.bin/vite"
+  sed 's/) < \/dev\/null \&/) \&/' "$LAUNCHER" > "$O2_ROOT/inherited.command"
+  for O2_VARIANT in inherited fixed; do
+    O2_SOURCE="$LAUNCHER"
+    [ "$O2_VARIANT" != inherited ] || O2_SOURCE="$O2_ROOT/inherited.command"
+    printf 'parent-marker-%s\n' "$O2_PATH" | PATH="$O2_ROOT/bin:$PATH" "$SH" -c '
+      . "$1"
+      set -m
+      case "$3" in app) start_app "$2" ;; *) start_server "$2" ;; esac
+      wait
+    ' _ "$O2_SOURCE" "$O2_ROOT" "$O2_PATH" > "$O2_ROOT/$O2_VARIANT.log" 2>&1
+    check $? "O2 stdin $O2_PATH $O2_VARIANT: actual launch exits 0"
+    O2_READ="parent-marker-$O2_PATH"
+    [ "$O2_VARIANT" != fixed ] || O2_READ=EOF
+    grep -qx "READ=$O2_READ" "$O2_ROOT/$O2_VARIANT.log"
+    check $? "O2 stdin $O2_PATH $O2_VARIANT: READ=$O2_READ"
+    grep -qx reader-stdout "$O2_ROOT/$O2_VARIANT.log" && grep -qx reader-stderr "$O2_ROOT/$O2_VARIANT.log"
+    check $? "O2 stdin $O2_PATH $O2_VARIANT: stdout and stderr preserved"
+  done
+done
+
+# Only recording functions see these synthetic PIDs; no real signals are sent.
+for O2_JOB in stopped stopped-unowned running-error stopped-error ended-after-term group-fallback descendant-fallback descendant-group descendant-unrelated descendant-lost descendant-root-loss descendant-ancestry-loss; do
+  (
+    . "$LAUNCHER"
+    ACTIVE=running; REQUESTS=''; BH_OWN_PIDS=' 424242'
+    CHILD_PRESENT=yes; CHILD_STOPPED=yes; CHILD_TERM=no; CHILD_ENDED=no
+    jobs() {
+      case "$O2_JOB:$1" in running-error:-pr|stopped-error:-ps) return 1 ;; esac
+      [ ! -f "$WORK/$O2_JOB.lost" ] || return 1
+      case "$ACTIVE:$1" in running:-pr|stopped:-ps) echo 424242 ;; esac
+    }
+    pgrep() {
+      case "$O2_JOB" in descendant-*) ;; *) return 1 ;; esac
+      [ "$CHILD_PRESENT" = yes ] || return 1
+      if [ "$2" = 424242 ]; then
+        # The first lookup finds a child; a subsequent lookup can lose ancestry.
+        if [ "$O2_JOB" = descendant-unrelated ]; then
+          [ ! -f "$WORK/$O2_JOB.seen" ] || return 1
+          : > "$WORK/$O2_JOB.seen"
+        fi
+        echo 424243
+      else
+        [ "$O2_JOB" != descendant-lost ] || : > "$WORK/$O2_JOB.lost"
+        return 1
+      fi
+    }
+    kill() {
+      REQUESTS="$REQUESTS $*"
+      case "$O2_JOB:$1" in ended-after-term:-TERM) ACTIVE=ended ;; esac
+      if [ "$2" = 424243 ]; then
+        case "$1" in
+          -TERM)
+            CHILD_TERM=yes
+            case "$O2_JOB" in
+              descendant-root-loss) ACTIVE=ended ;;
+              descendant-ancestry-loss) CHILD_PRESENT=no ;;
+            esac ;;
+          -CONT)
+            if [ "$CHILD_STOPPED" = yes ] && [ "$CHILD_TERM" = yes ]; then CHILD_ENDED=yes; fi ;;
+        esac
+      fi
+      # Model the root exiting immediately on TERM, with the child in another
+      # stopped group: only a prior child CONT can execute its pending TERM.
+      if [ "$O2_JOB" = descendant-group ] && [ "$1" = -TERM ] && [ "$2" = -- ]; then ACTIVE=ended; fi
+      case "$O2_JOB:$2" in group-fallback:--|descendant-fallback:--) return 1 ;; esac
+      return 0
+    }
+    case "$O2_JOB" in
+      stopped|stopped-unowned)
+        ACTIVE=stopped; BH_OWN_PIDS=''; remember_pid 424242
+        [ "$BH_OWN_PIDS" = ' 424242' ] || exit 1
+        [ "$O2_JOB" != stopped-unowned ] || BH_OWN_PIDS='' ;;
+    esac
+    cleanup >/dev/null
+    case "$O2_JOB" in
+      stopped) [ "$REQUESTS" = ' -TERM -- -424242 -CONT -- -424242' ] ;;
+      stopped-unowned|running-error|stopped-error) [ -z "$REQUESTS" ] ;;
+      ended-after-term) [ "$REQUESTS" = ' -TERM -- -424242' ] ;;
+      group-fallback) [ "$REQUESTS" = ' -TERM -- -424242 -TERM 424242 -CONT -- -424242 -CONT 424242' ] ;;
+      descendant-fallback) [ "$REQUESTS" = ' -TERM 424243 -CONT 424243 -TERM -- -424242 -TERM 424242 -CONT -- -424242 -CONT 424242' ] ;;
+      descendant-group) [ "$REQUESTS" = ' -TERM 424243 -CONT 424243 -TERM -- -424242' ] && [ "$CHILD_ENDED" = yes ] ;;
+      descendant-unrelated) [ "$REQUESTS" = ' -TERM -- -424242 -CONT -- -424242' ] ;;
+      descendant-lost) [ -z "$REQUESTS" ] ;;
+      descendant-root-loss) [ "$REQUESTS" = ' -TERM 424243' ] ;;
+      descendant-ancestry-loss) [ "$REQUESTS" = ' -TERM 424243 -TERM -- -424242 -CONT -- -424242' ] ;;
+    esac || exit 1
+    BEFORE="$REQUESTS"; cleanup >/dev/null
+    [ "$BEFORE" = "$REQUESTS" ] && [ -z "$BH_OWN_PIDS" ]
+  )
+  check $? "O2 ownership $O2_JOB: per-signal validation / scoped fallback / repeat cleanup (recording only)"
+done
+
+# A real completed child must remain in jobs -p, but never qualify for a signal.
+"$SH" -c '
+  . "$1"
+  set -m
+  (read -t 1 -r _ < /dev/zero || :; exit 0) & p=$!
+  remember_pid "$p"
+  [ "$BH_OWN_PIDS" = " $p" ] || exit 1
+  while builtin kill -0 "$p" 2>/dev/null; do :; done
+  all="$(jobs -p)"; running="$(jobs -pr)"; stopped="$(jobs -ps)"
+  [ "$all" = "$p" ] && [ -z "$running" ] && [ -z "$stopped" ] || exit 1
+  TERM_REQUESTS=0; CONT_REQUESTS=0
+  kill() { case "$1" in -TERM) TERM_REQUESTS=$((TERM_REQUESTS + 1));; -CONT) CONT_REQUESTS=$((CONT_REQUESTS + 1));; *) return 1;; esac; }
+  cleanup >/dev/null
+  printf "retained=%s running=[%s] stopped=[%s] TERM=%s CONT=%s\n" "$all" "$running" "$stopped" "$TERM_REQUESTS" "$CONT_REQUESTS"
+  [ "$TERM_REQUESTS" -eq 0 ] && [ "$CONT_REQUESTS" -eq 0 ] && [ -z "$BH_OWN_PIDS" ]
+' _ "$LAUNCHER"
+check $? "O2 retained completed job: actual retained-entry preconditions, TERM=0 CONT=0"
+
+# A fresh shell avoids inheriting the harness's job table. STOP only its child.
+"$SH" -c '
+  . "$1"
+  WORK="$2"
+  if ! type -P sleep >/dev/null 2>&1; then
+    sleep() { read -t 1 -r _ < /dev/zero || true; }
+  fi
+  set -m
+  (trap "exit 0" TERM; echo ready > "$WORK/stopped-ready"; while :; do read -t 1 -r _ < /dev/zero || :; done) & p=$!
+  remember_pid "$p"
+  n=0
+  while [ ! -f "$WORK/stopped-ready" ] && [ "$n" -lt 40 ]; do sleep 0.05; n=$((n + 1)); done
+  if [ ! -f "$WORK/stopped-ready" ]; then cleanup >/dev/null; exit 1; fi
+  own_job_active "$p" && builtin kill -STOP "$p" || exit 1
+  n=0
+  jobs -ps > "$WORK/stopped-jobs"
+  while ! grep -qx "$p" "$WORK/stopped-jobs" && [ "$n" -lt 40 ]; do
+    sleep 0.05; n=$((n + 1)); jobs -ps > "$WORK/stopped-jobs"
+  done
+  grep -qx "$p" "$WORK/stopped-jobs"; stopped_rc=$?
+  echo "O2 stopped table: pid=$p stopped=[$(cat "$WORK/stopped-jobs")]"
+  BH_OWN_PIDS=""; remember_pid "$p"
+  [ "$BH_OWN_PIDS" = " $p" ]; registered_rc=$?
+  cleanup >/dev/null
+  n=0
+  while builtin kill -0 "$p" 2>/dev/null && [ "$n" -lt 40 ]; do sleep 0.05; n=$((n + 1)); done
+  ! builtin kill -0 "$p" 2>/dev/null; ended_rc=$?
+  # On failure resume only this still-owned child before the bounded test ends.
+  if [ "$ended_rc" -ne 0 ]; then
+    BH_OWN_PIDS=" $p"; kill_own_tree "$p"
+    exit 1
+  fi
+  wait "$p"; child_rc=$?
+  echo "O2 stopped: ready=yes stopped_rc=$stopped_rc registered_rc=$registered_rc ended_rc=$ended_rc child_rc=$child_rc"
+  cleanup >/dev/null
+  [ "$stopped_rc" -eq 0 ] && [ "$registered_rc" -eq 0 ] && [ "$ended_rc" -eq 0 ] && [ "$child_rc" -eq 0 ]
+' _ "$LAUNCHER" "$WORK"
+check $? "O2 actual stopped owned child: stopped registration, TERM/CONT exit, repeated cleanup"
+
+# Foreground shell: async shells can inherit ignored INT from their parent.
+# Dispatch an actual INT at main's wait; Terminal Ctrl+C remains a Mac gate.
+O2_INT="$WORK/int"
+mkdir -p "$O2_INT/server"
+"$SH" -c '
+  . "$1"
+  find_root() { echo "$2"; }
+  ROOT="$2"
+  find_root() { printf "%s\n" "$ROOT"; }
+  load_node_paths() { :; }; node_version_ok() { return 0; }
+  require_ports_free() { return 0; }; init_env_file() { :; }; install_deps() { :; }
+  npm() { :; }; node() { :; }; open() { :; }; wait_url() { return 0; }
+  pause_on_exit() { echo UNEXPECTED_PAUSE; }
+  start_server() { (read -t 2 -r _ < /dev/zero || :) & remember_pid $!; }
+  start_app() { start_server; }
+  wait() { builtin kill -INT "$$"; return 99; }
+  main
+' _ "$LAUNCHER" "$O2_INT" > "$O2_INT/run.log" 2>&1 < /dev/null
+O2_INT_CODE=$?
+[ "$O2_INT_CODE" -eq 130 ] && grep -q '正在关闭' "$O2_INT/run.log" && ! grep -q UNEXPECTED_PAUSE "$O2_INT/run.log"
+check $? "O2 INT: actual signal at main wait prints shutdown, exit 130, no pause"
 
 # --- harness discipline self-tests (no unsafe fallback anywhere) -------------
 if alive "" || alive 0 || alive 999999; then rc=1; else rc=0; fi
@@ -1563,6 +1769,20 @@ check $rc "H: unrelated fixture-owned sentinel on 4199 survives shutdown"
 if port_free 4180 && port_free 4173; then rc=0; else rc=1; fi
 check $rc "H: owned ports released while unrelated sentinel keeps listening"
 reap_pidfile "$RH/pid4199" || bad "H: sentinel 4199 pidfile invalid"
+
+# O2: explicit HUP cleans real running services and preserves the sentinel.
+RJ="$WORK/hup"
+make_fixture "$RJ" no
+make_shims "$RJ/.shims"
+start_sentinel 4199 "$RJ/pid4199"
+O2_SENTINEL="$(cat "$RJ/pid4199")"
+BH_FIX_SIGNAL=HUP run_launcher "$RJ" "$RJ/run.log" no || bad "O2 HUP: runner control flow"
+EXPECTED_SHUTDOWN_CODE=129
+launcher_success "$RJ"; check $? "O2 HUP: own services and descendant cleaned, actual exit 129"
+EXPECTED_SHUTDOWN_CODE=143
+controlled_live "$O2_SENTINEL"; check $? "O2 HUP: unrelated 4199 sentinel identity survives"
+port_free 4173 && port_free 4180; check $? "O2 HUP: 4173 and 4180 freed"
+reap_pidfile "$RJ/pid4199" || bad "O2 HUP: owned sentinel cleanup"
 
 # Preserve per-scenario logs for evidence when asked (never inside the repo).
 if [ -n "${BH_FIX_ARTIFACTS:-}" ]; then

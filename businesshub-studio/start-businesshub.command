@@ -173,30 +173,82 @@ own_job_running() {
 }
 
 remember_pid() {
-  own_job_running "$1" || return 0
+  job_active "$1" || return 0
   BH_OWN_PIDS="$BH_OWN_PIDS $1"
+}
+
+job_active() {
+  local pid running stopped
+  case "$1" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$1" -gt 1 ] || return 1
+  running="$(jobs -pr)" || return 1
+  stopped="$(jobs -ps)" || return 1
+  for pid in $running $stopped; do
+    [ "$pid" = "$1" ] && return 0
+  done
+  return 1
+}
+
+own_job_active() {
+  local pid
+  for pid in $BH_OWN_PIDS ${BH_CLEANUP_PIDS:-}; do
+    if [ "$pid" = "$1" ]; then job_active "$1"; return $?; fi
+  done
+  return 1
+}
+
+# Recheck the ancestry as well as the root job before each fallback signal.
+own_descendant() {
+  local root="$1" target="$2" kid children
+  children="$(pgrep -P "$root" 2>/dev/null)" || return 1
+  for kid in $children; do
+    [ "$kid" = "$target" ] && return 0
+    own_descendant "$kid" "$target" && return 0
+  done
+  return 1
+}
+
+signal_own_descendants() {
+  local root="$1" parent="$2" kid children signal
+  own_job_active "$root" || return 0
+  children="$(pgrep -P "$parent" 2>/dev/null)" || return 0
+  for kid in $children; do
+    signal_own_descendants "$root" "$kid"
+    # Resume a stopped descendant before terminating its ownership ancestor.
+    for signal in TERM CONT; do
+      own_job_active "$root" && own_descendant "$root" "$kid" || break
+      kill "-$signal" "$kid" 2>/dev/null || true
+    done
+  done
 }
 
 # 只清理本启动器自己启动的进程组（含其子进程），不触碰任何其他进程
 kill_own_tree() {
-  local pid="$1"
-  kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
-  # 兜底：仅递归收割自己的后代进程（pgrep -P 只列亲生子），绝不枚举无关进程
+  local pid="$1" signal
+  # TERM stays pending on a stopped group until CONT lets it terminate.
+  # Job queries and signals are not atomic; PID/PGID reuse remains a race.
+  own_job_active "$pid" || return 0
+  # Descendants can have their own groups; finish TERM/CONT while the root lives.
   if command -v pgrep >/dev/null 2>&1; then
-    local kid
-    for kid in $(pgrep -P "$pid" 2>/dev/null || true); do
-      kill_own_tree "$kid"
-    done
+    signal_own_descendants "$pid" "$pid"
   fi
+  for signal in TERM CONT; do
+    own_job_active "$pid" || return 0
+    if ! kill "-$signal" -- "-$pid" 2>/dev/null; then
+      # 兜底：仅递归收割自己的后代进程（pgrep -P 只列亲生子），绝不枚举无关进程
+      own_job_active "$pid" || return 0
+      kill "-$signal" "$pid" 2>/dev/null || true
+    fi
+  done
 }
 
 cleanup() {
   echo ""
   echo "🛑 正在关闭 BusinessHub Studio 前后端服务..."
-  local pid pids="$BH_OWN_PIDS"
+  local pid BH_CLEANUP_PIDS="$BH_OWN_PIDS"
   BH_OWN_PIDS=""
-  for pid in $pids; do
-    if own_job_running "$pid"; then
+  for pid in $BH_CLEANUP_PIDS; do
+    if own_job_active "$pid"; then
       kill_own_tree "$pid"
     fi
   done
@@ -224,16 +276,16 @@ wait_url() {
 start_server() {
   local root="$1"
   if [ -f "$root/server/.env" ]; then
-    (cd "$root/server" && PORT=4180 HOST=127.0.0.1 exec node --env-file="$root/server/.env" dist/index.js) &
+    (cd "$root/server" && PORT=4180 HOST=127.0.0.1 exec node --env-file="$root/server/.env" dist/index.js) < /dev/null &
   else
-    (cd "$root/server" && PORT=4180 HOST=127.0.0.1 exec node dist/index.js) &
+    (cd "$root/server" && PORT=4180 HOST=127.0.0.1 exec node dist/index.js) < /dev/null &
   fi
   remember_pid $!
 }
 
 start_app() {
   local root="$1"
-  (cd "$root/app" && exec ./node_modules/.bin/vite --host 127.0.0.1 --port 4173 --strictPort) &
+  (cd "$root/app" && exec ./node_modules/.bin/vite --host 127.0.0.1 --port 4173 --strictPort) < /dev/null &
   remember_pid $!
 }
 
@@ -276,7 +328,10 @@ main() {
   init_env_file "$ROOT_DIR"
   install_deps "$ROOT_DIR" || fail "依赖安装失败（npm ci），请检查网络连接与锁文件后重试。" $?
 
-  trap cleanup INT TERM EXIT
+  trap cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'exit 129' HUP
   # 让每个后台服务自成进程组，清理时只杀自己的组
   set -m
 

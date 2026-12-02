@@ -443,8 +443,12 @@ EOF
     echo no > "$root/runner_timeout"
     wait "$runner"; wrc=$?
     printf '%s\n' "$wrc" > "$root/runner.waitrc"
-    # 127 means wait has no such job: a real error, not a child exit code.
-    if [ "$wrc" -eq 127 ]; then
+    # R17-4: the runner job ends in `echo $? > launcher.code`, so its SUCCESSFUL
+    # wait status is 0; the launcher's own shutdown code (143) is separate
+    # evidence in launcher.code. ANY nonzero runner wait (1/2/127/143) is failed
+    # completion: no successful stopped/retired markers, ownership retained,
+    # scenario and whole-suite exit nonzero.
+    if [ "$wrc" -ne 0 ]; then
       echo no > "$root/runner_completed"
       block_rc=1
     else
@@ -934,6 +938,40 @@ check $? "R17-3: stuck runner + failed fallback kill finishes bounded nonzero (f
 )
 check $? "R17-4: runner retire failure propagates through cleanup and suite exit (fake run_launcher)"
 
+# R17-4 fake: ACTUAL runner wait-status matrix (0 control + 1/2/127/143) through
+# completion, scenario result, cleanup and whole-suite exit wiring. The runner
+# job's successful wait status is 0; launcher shutdown 143 lives in launcher.code.
+for WST in 0 1 2 127 143; do
+  (
+    TREG="$(mktemp)"; : > "$TREG"; REG="$TREG"
+    RT2="$(mktemp -d)"
+    printf '#!/bin/sh\nexit 0\n' > "$RT2/start-businesshub.command"
+    SH=sh
+    alive() { return 1; }
+    wait() { return "$WST"; }
+    sleep() { :; }
+    launcher_winpid() { echo ''; }
+    proc_creation() { echo ''; }
+    run_launcher "$RT2" "$RT2/run.log" no; rrc=$?
+    if [ "$rrc" -ne 0 ]; then FAIL=$((FAIL + 1)); fi
+    rs="$(cat "$RT2/runner_stopped" 2>/dev/null)"
+    rr="$(cat "$RT2/runner_retired" 2>/dev/null)"
+    cw="$(cat "$RT2/runner_completed" 2>/dev/null)"
+    WORK="$RT2"; WORK_REAL="$(cd "$RT2" && pwd -P)"
+    port_free() { return 0; }
+    remove_root() { return 0; }
+    cleanup_test
+    c1=$CLEANUP_RC
+    s1="$(combine_rc "$FAIL" "$c1")"
+    rm -rf "$RT2" 2>/dev/null; rm -f "$TREG" 2>/dev/null
+    if [ "$WST" -eq 0 ]; then
+      [ "$rrc" -eq 0 ] && [ "$cw" = yes ] && [ "$rs" = yes ] && [ "$rr" = yes ] && [ "$s1" -eq 0 ]
+    else
+      [ "$rrc" -ne 0 ] && [ "$cw" = no ] && [ "$rs" = no ] && [ "$rr" = no ] && [ "$s1" -eq 1 ]
+    fi
+  )
+  check $? "R17-4: runner wait $WST propagates through completion/scenario/cleanup/suite (fake)"
+done
 # --- fake-only gate: run ownership/cleanup fakes WITHOUT executable scenarios --
 if [ -n "${BH_FIX_FAKE_ONLY:-}" ]; then
   echo "== FAKE-ONLY RESULT: pass=$PASS fail=$FAIL"

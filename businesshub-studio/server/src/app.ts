@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { readAiModels, type TenantAiModelContext } from "./modules/ai/models.js";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { z } from "zod";
 import { outboundClient, OutboundRequestError, type OutboundClient } from "./modules/outbound.js";
@@ -59,6 +60,7 @@ export type ServerOptions = {
   repo: Repository;
   appEnv?: AppEnv;
   providerConfig?: ProviderEnvConfig;
+  aiModelContexts?: Readonly<Record<string, TenantAiModelContext>>;
   fetchImpl?: typeof fetch;
   outboundClient?: OutboundClient;
   corsOrigin?: string;
@@ -1308,6 +1310,29 @@ export function createBusinessHubServer(options: ServerOptions) {
             exportedAt: new Date().toISOString(),
             state: ws.state,
           }, traceId);
+          return;
+        }
+
+        if ((method === "GET" && subPath === "/ai/models") ||
+            (method === "PATCH" && subPath === "/ai/settings")) {
+          const { session } = await requireTenantAccess(req, tenantId,
+            method === "GET" ? "ai:generate" : "tenant:manage");
+          if (url.search) throw new HttpError(422, "INVALID_AI_CONTEXT", "模型上下文由服务器确定");
+          const context = options.aiModelContexts?.[tenantId];
+          if (!context) throw new HttpError(409, "LLM_ROUTE_UNSUPPORTED", "当前租户尚未配置受支持的模型路径");
+          if (method === "PATCH") {
+            const parsed = z.object({ defaultModel: z.string().min(1).max(200).nullable() }).strict()
+              .safeParse(await readJsonBody(req));
+            // Do not echo arbitrary request fields or values in validation errors.
+            if (!parsed.success) throw new HttpError(422, "VALIDATION_FAILED", "默认模型设置无效");
+            const model = parsed.data.defaultModel;
+            if (model !== null && (context.provider === "bailian" ||
+                !context.eligibleModels.some(option => option.modelId === model))) {
+              throw new HttpError(422, "LLM_MODEL_NOT_ALLOWED", "请选择授权列表中的模型");
+            }
+            await repo.setTenantDefaultModel(tenantId, model ?? undefined);
+          }
+          sendJson(req, res, 200, await readAiModels(repo, tenantId, session.user.id, context), traceId);
           return;
         }
 

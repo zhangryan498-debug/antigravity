@@ -182,6 +182,38 @@ test("signed-in cloud session uses operator name, then tenant, then workspace; s
   expect(brandFallback).toBe("NOMA · 运营总览");
   await expectOverviewTitle(page, brandFallback, "cloud-workspace-fallback");
 
+  // Restored sessions may lack name fields: loadSavedCloudSession only checks
+  // token / tenant.id / user.id (cloudClient.ts:174-185). Overview must still
+  // render with the same priority and no page errors.
+  // (a) user.displayName missing -> tenant name.
+  await page.evaluate(
+    ([k, tenant]) => {
+      const s = JSON.parse(sessionStorage.getItem(k)!);
+      delete s.user.displayName;
+      s.tenant.name = tenant;
+      sessionStorage.setItem(k, JSON.stringify(s));
+    },
+    [SESSION_KEY, tenantName] as const,
+  );
+  await page.reload();
+  const missingName = cloudTitle("", tenantName, SEED_BRAND);
+  expect(missingName).toBe("Lin 云端租户 · 运营总览");
+  await expectOverviewTitle(page, missingName, "cloud-missing-displayname");
+  expect(pageErrors).toEqual([]);
+
+  // (b) blank user.displayName and tenant.name missing -> workspace name.
+  await page.evaluate((k) => {
+    const s = JSON.parse(sessionStorage.getItem(k)!);
+    s.user.displayName = "   ";
+    delete s.tenant.name;
+    sessionStorage.setItem(k, JSON.stringify(s));
+  }, SESSION_KEY);
+  await page.reload();
+  const missingTenant = cloudTitle("   ", "", SEED_BRAND);
+  expect(missingTenant).toBe("NOMA · 运营总览");
+  await expectOverviewTitle(page, missingTenant, "cloud-missing-tenant");
+  expect(pageErrors).toEqual([]);
+
   // Sign out: the session is gone and the title returns to the local rule.
   await page.evaluate((k) => sessionStorage.removeItem(k), SESSION_KEY);
   await page.reload();

@@ -2510,11 +2510,15 @@ function Overview({
   onExpandSeen: () => void;
 }) {
   const data = buildOverview(studio);
-  const workspaceName = studio.site.brand.trim() || "Atelier Noma";
+  // Restored sessions are only checked for token / tenant.id / user.id
+  // (cloudClient.ts loadSavedCloudSession), so name fields may be missing.
+  const cleanText = (value: unknown) =>
+    typeof value === "string" ? value.trim() : "";
+  const workspaceName = cleanText(studio.site.brand) || "Atelier Noma";
   const overviewTitle = `${
     cloudSession
-      ? cloudSession.user.displayName.trim() ||
-        cloudSession.tenant.name.trim() ||
+      ? cleanText(cloudSession.user?.displayName) ||
+        cleanText(cloudSession.tenant?.name) ||
         workspaceName
       : workspaceName
   } · 运营总览`;

@@ -237,7 +237,16 @@ cleanup_test() {
 trap cleanup_test EXIT
 
 port_free() {
-  "$REAL_NODE" -e "const s=require('net').createServer();s.once('error',()=>process.exit(1));s.once('listening',()=>process.exit(0));s.listen($1,'127.0.0.1')" 2>/dev/null
+  local probe_rc
+  "$REAL_NODE" -e "const port=$1,s=require('net').createServer();s.once('error',e=>{console.error('PORT_PROBE '+JSON.stringify({port,execPath:process.execPath,code:e.code,errno:e.errno,syscall:e.syscall,address:e.address}));process.exit(1)});s.once('listening',()=>s.close(()=>process.exit(0)));s.listen(port,'127.0.0.1')"
+  probe_rc=$?
+  if [ "$probe_rc" -ne 0 ]; then
+    echo "PORT_PROBE node=$REAL_NODE port=$1 exit=$probe_rc" >&2
+    if [ "$IS_WIN" = yes ]; then
+      "$PS_BIN" -NoProfile -NonInteractive -Command 'ConvertTo-Json -InputObject @(Get-NetTCPConnection -State Listen -ErrorAction Stop | Where-Object {$_.LocalPort -in 4173,4180,4199} | Select-Object LocalAddress,LocalPort,OwningProcess) -Compress' >&2
+    fi
+  fi
+  return "$probe_rc"
 }
 
 make_shims() {
@@ -847,6 +856,126 @@ check $? "O2 retained completed job: actual retained-entry preconditions, TERM=0
   [ "$stopped_rc" -eq 0 ] && [ "$registered_rc" -eq 0 ] && [ "$ended_rc" -eq 0 ] && [ "$child_rc" -eq 0 ]
 ' _ "$LAUNCHER" "$WORK"
 check $? "O2 actual stopped owned child: stopped registration, TERM/CONT exit, repeated cleanup"
+
+# Real registration and EXIT races: use the actual launch functions and job
+# ownership checks. Each synthetic service expires itself; no foreign PID is
+# ever signalled, and cleanup assertions precede any fixture fallback.
+RACE="$WORK/signal-races"
+mkdir -p "$RACE"
+start_sentinel 4199 "$RACE/pid4199"
+RACE_SENTINEL="$(cat "$RACE/pid4199")"
+for RACE_CASE in server-TERM server-HUP app-TERM app-HUP cleanup-first cleanup-between cleanup-fail; do
+  RACE_ROOT="$RACE/$RACE_CASE"
+  mkdir -p "$RACE_ROOT/server" "$RACE_ROOT/app/node_modules/.bin" "$RACE_ROOT/bin"
+  cat > "$RACE_ROOT/bin/node" <<EOF
+#!$SH
+root="$RACE_ROOT"
+svc=server
+[ "\${PWD##*/}" != app ] || svc=app
+trap 'echo TERM > "\$root/\$svc.ended"; exit 0' TERM
+echo \$\$ > "\$root/\$svc.pid"
+echo ready > "\$root/\$svc.ready"
+SECONDS=0
+while [ "\$SECONDS" -lt 12 ]; do read -t 1 -r _ < /dev/zero || :; done
+echo expired > "\$root/\$svc.ended"
+EOF
+  cp "$RACE_ROOT/bin/node" "$RACE_ROOT/app/node_modules/.bin/vite"
+  chmod +x "$RACE_ROOT/bin/node" "$RACE_ROOT/app/node_modules/.bin/vite"
+  PATH="$RACE_ROOT/bin:$PATH" "$SH" -c '
+    . "$1"
+    ROOT="$2"; CASE="$3"; LAUNCH_PID=$$
+    find_root() { printf "%s\n" "$ROOT"; }
+    load_node_paths() { :; }; node_version_ok() { return 0; }
+    require_ports_free() { return 0; }; init_env_file() { :; }; install_deps() { :; }
+    npm() { :; }; open() { :; }; pause_on_exit() { :; }
+    # Keep main version display from executing the long-lived service shim.
+    node_version() { echo 26.0.0; }
+    node() { if [ "$1" = -v ]; then echo v26.0.0; else command node "$@"; fi; }
+    wait_url() {
+      local svc=server n=0
+      [ "$1" != http://127.0.0.1:4173 ] || svc=app
+      while [ ! -f "$ROOT/$svc.ready" ] && [ "$n" -lt 40 ]; do sleep 0.05; n=$((n + 1)); done
+      [ -f "$ROOT/$svc.ready" ] || return 1
+      [ "$CASE:$svc" != cleanup-fail:app ]
+    }
+    jobs() {
+      if [ "$1" = -pr ] && [ ! -f "$ROOT/injected" ]; then
+        local inject=no signal=HUP svc=server n=0
+        case "$CASE" in
+          server-*) [ "$BH_REGISTERING" -eq 1 ] && [ -z "$BH_OWN_PIDS" ] && inject=yes; signal="${CASE#server-}" ;;
+          app-*) [ "$BH_REGISTERING" -eq 1 ] && [ -n "$BH_OWN_PIDS" ] && inject=yes; signal="${CASE#app-}" ;;
+          cleanup-first|cleanup-fail) [ -n "${BH_CLEANUP_PIDS:-}" ] && [ -z "$BH_OWN_PIDS" ] && inject=yes ;;
+        esac
+        if [ "$inject" = yes ]; then
+          # The service must have installed its TERM handler before delivery;
+          # otherwise immediate termination is correct but leaves no exit receipt.
+          case "$CASE" in app-*) svc=app ;; esac
+          while [ ! -f "$ROOT/$svc.ready" ] && [ "$n" -lt 40 ]; do sleep 0.05; n=$((n + 1)); done
+          [ -f "$ROOT/$svc.ready" ] || return 1
+          printf "case=%s signal=%s registering=%s own=[%s] snapshot=[%s]\n" "$CASE" "$signal" "$BH_REGISTERING" "$BH_OWN_PIDS" "${BH_CLEANUP_PIDS:-}" > "$ROOT/injected"
+          builtin kill "-$signal" "$LAUNCH_PID" || return 1
+          echo delivered > "$ROOT/delivered"
+        fi
+      fi
+      builtin jobs "$@"
+    }
+    eval "$(declare -f kill_own_tree | sed "1s/kill_own_tree/race_kill_own_tree/")"
+    kill_own_tree() {
+      race_kill_own_tree "$1"
+      if [ "$CASE" = cleanup-between ] && [ ! -f "$ROOT/injected" ]; then
+        printf "case=%s signal=HUP between-roots first=%s snapshot=[%s] stopped=[%s]\n" "$CASE" "$1" "$BH_CLEANUP_PIDS" "$(builtin jobs -ps)" > "$ROOT/injected"
+        builtin kill -HUP "$LAUNCH_PID" && echo delivered > "$ROOT/delivered"
+      fi
+    }
+    wait() {
+      case "$CASE" in
+        cleanup-first|cleanup-between)
+          own_job_active "$app_pid" && builtin kill -STOP "$app_pid" || exit 98
+          local n=0 stopped
+          while [ "$n" -lt 40 ]; do
+            stopped="$(builtin jobs -ps)"
+            [ "$stopped" != "$app_pid" ] || break
+            sleep 0.05; n=$((n + 1))
+          done
+          [ "$stopped" = "$app_pid" ] || exit 97
+          echo "$stopped" > "$ROOT/stopped"
+          builtin kill -TERM "$LAUNCH_PID" ;;
+        *) exit 96 ;;
+      esac
+    }
+    main
+  ' _ "$LAUNCHER" "$RACE_ROOT" "$RACE_CASE" > "$RACE_ROOT/run.log" 2>&1 < /dev/null
+  RACE_CODE=$?
+  RACE_EXPECTED=143
+  case "$RACE_CASE" in *-HUP) RACE_EXPECTED=129 ;; cleanup-fail) RACE_EXPECTED=1 ;; esac
+  [ "$RACE_CODE" -eq "$RACE_EXPECTED" ]; check $? "race $RACE_CASE: first exit=$RACE_EXPECTED (actual=$RACE_CODE)"
+  [ -s "$RACE_ROOT/injected" ] && grep -qx delivered "$RACE_ROOT/delivered"
+  check $? "race $RACE_CASE: signal delivered at requested actual jobs/cleanup point"
+  cat "$RACE_ROOT/injected" 2>/dev/null || :
+  RACE_EXPECTED_SERVICES='server app'
+  case "$RACE_CASE" in server-*) RACE_EXPECTED_SERVICES=server ;; esac
+  for RACE_SVC in $RACE_EXPECTED_SERVICES; do
+    RACE_N=0
+    while [ ! -f "$RACE_ROOT/$RACE_SVC.ended" ] && [ "$RACE_N" -lt 40 ]; do sleep 0.05; RACE_N=$((RACE_N + 1)); done
+    RACE_PID="$(cat "$RACE_ROOT/$RACE_SVC.pid" 2>/dev/null)"
+    RACE_N=0
+    while valid_pid "$RACE_PID" && builtin kill -0 "$RACE_PID" 2>/dev/null && [ "$RACE_N" -lt 40 ]; do sleep 0.05; RACE_N=$((RACE_N + 1)); done
+    valid_pid "$RACE_PID" && ! builtin kill -0 "$RACE_PID" 2>/dev/null && grep -qx TERM "$RACE_ROOT/$RACE_SVC.ended"
+    check $? "race $RACE_CASE: spawned $RACE_SVC exits from launcher TERM before self-expiry"
+  done
+  case "$RACE_CASE" in
+    server-*) [ ! -f "$RACE_ROOT/app.pid" ]; check $? "race $RACE_CASE: app never spawned after registration signal" ;;
+    cleanup-first|cleanup-between) [ -s "$RACE_ROOT/stopped" ]; check $? "race $RACE_CASE: stopped owned app included in cleanup" ;;
+  esac
+  [ "$(cat "$RACE/pid4199")" = "$RACE_SENTINEL" ] && controlled_live "$RACE_SENTINEL"
+  check $? "race $RACE_CASE: unrelated 4199 sentinel same PID and live identity"
+  if [ -n "$BH_FIX_SCENARIOS" ]; then
+    mkdir -p "$BH_FIX_SCENARIOS/race-$RACE_CASE"
+    cp "$RACE_ROOT/"*.log "$RACE_ROOT/injected" "$BH_FIX_SCENARIOS/race-$RACE_CASE/"
+    printf "actual_exit=%s expected_exit=%s sentinel=%s\n" "$RACE_CODE" "$RACE_EXPECTED" "$RACE_SENTINEL" > "$BH_FIX_SCENARIOS/race-$RACE_CASE/receipt"
+  fi
+done
+reap_pidfile "$RACE/pid4199" || bad "race: owned sentinel cleanup"
 
 # Foreground shell: async shells can inherit ignored INT from their parent.
 # Dispatch an actual INT at main's wait; Terminal Ctrl+C remains a Mac gate.

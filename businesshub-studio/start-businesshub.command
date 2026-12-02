@@ -161,6 +161,23 @@ require_ports_free() {
 }
 
 BH_OWN_PIDS=""
+BH_REGISTERING=0
+BH_EXIT_STATUS=""
+
+request_exit() {
+  BH_EXIT_STATUS="${BH_EXIT_STATUS:-$1}"
+  # Defer during registration without making a not-yet-spawned child ignore TERM.
+  if [ "$BH_REGISTERING" -eq 0 ]; then
+    trap '' INT TERM HUP
+    exit "$BH_EXIT_STATUS"
+  fi
+}
+
+finish_registration() {
+  remember_pid "$1"
+  BH_REGISTERING=0
+  [ -z "$BH_EXIT_STATUS" ] || request_exit "$BH_EXIT_STATUS"
+}
 
 # Bash's live job table retains ownership; a recycled numeric PID is not a job.
 own_job_running() {
@@ -243,6 +260,8 @@ kill_own_tree() {
 }
 
 cleanup() {
+  # EXIT also runs after startup failure; never interrupt its owned snapshot.
+  trap '' INT TERM HUP
   echo ""
   echo "🛑 正在关闭 BusinessHub Studio 前后端服务..."
   local pid BH_CLEANUP_PIDS="$BH_OWN_PIDS"
@@ -274,19 +293,23 @@ wait_url() {
 # 运行时由 Node 自己加载 .env（--env-file），绝不在 shell 中 source 密钥文件，也不打印其内容。
 # 参数整体加引号：项目路径含空格时 --env-file 仍是一个完整参数（不被词分割）。
 start_server() {
-  local root="$1"
+  local root="$1" pid
+  BH_REGISTERING=1
   if [ -f "$root/server/.env" ]; then
     (cd "$root/server" && PORT=4180 HOST=127.0.0.1 exec node --env-file="$root/server/.env" dist/index.js) < /dev/null &
   else
     (cd "$root/server" && PORT=4180 HOST=127.0.0.1 exec node dist/index.js) < /dev/null &
   fi
-  remember_pid $!
+  pid=$!
+  finish_registration "$pid"
 }
 
 start_app() {
-  local root="$1"
+  local root="$1" pid
+  BH_REGISTERING=1
   (cd "$root/app" && exec ./node_modules/.bin/vite --host 127.0.0.1 --port 4173 --strictPort) < /dev/null &
-  remember_pid $!
+  pid=$!
+  finish_registration "$pid"
 }
 
 main() {
@@ -329,9 +352,9 @@ main() {
   install_deps "$ROOT_DIR" || fail "依赖安装失败（npm ci），请检查网络连接与锁文件后重试。" $?
 
   trap cleanup EXIT
-  trap 'exit 130' INT
-  trap 'exit 143' TERM
-  trap 'exit 129' HUP
+  trap 'request_exit 130' INT
+  trap 'request_exit 143' TERM
+  trap 'request_exit 129' HUP
   # 让每个后台服务自成进程组，清理时只杀自己的组
   set -m
 

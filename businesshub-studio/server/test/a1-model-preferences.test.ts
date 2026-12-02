@@ -30,7 +30,7 @@ describe('A1 B1 SQLite acceptance gate (offline)', () => {
       for (let restart = 0; restart < 2; restart++) {
         const repo = new SqliteRepository(path);
         try {
-          expect((await repo.getTenant('t'))?.defaultModel).toBeUndefined();
+          expect(await repo.getTenantDefaultModel('t')).toBeUndefined();
           expect(await repo.getAiModelPreference(scope)).toEqual(restart ? { ...scope, ...model } : null);
           if (!restart) await repo.acceptAiModelPreference({ ...scope, model });
         } finally { await repo.close(); }
@@ -50,9 +50,9 @@ describe('A1 B1 SQLite acceptance gate (offline)', () => {
     expect(await repo.getAiModelPreference(others[1])).toEqual({ ...others[1], ...model });
     await repo.acceptAiModelPreference(scope); await repo.acceptAiModelPreference(scope);
     expect(await repo.getAiModelPreference(scope)).toBeNull();
-    expect((await repo.getTenant(scope.tenantId))?.defaultModel).toBe(newer.modelId);
+    expect(await repo.getTenantDefaultModel(scope.tenantId)).toBe(newer.modelId);
     await repo.setTenantDefaultModel(scope.tenantId, undefined);
-    expect((await repo.getTenant(scope.tenantId))?.defaultModel).toBeUndefined();
+    expect(await repo.getTenantDefaultModel(scope.tenantId)).toBeUndefined();
   });
 
   it.each(['single', 'whole batch'])('writes exactly once at %s acceptance, including an explicit default and absent reset', async () => {

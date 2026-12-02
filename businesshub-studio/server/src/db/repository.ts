@@ -34,7 +34,6 @@ export type TenantRecord = {
   status: string;
   dailyBudgetUsdMicros: number;
   aiCircuitOpen: boolean;
-  defaultModel?: string;
   createdAt: string;
 };
 
@@ -194,6 +193,8 @@ export interface Repository {
   // Call once per single or whole batch after authorization and model eligibility validation.
   // Start transport only after this transaction commits; never resolve a model from a stored pin.
   acceptAiModelPreference(input: AiModelAcceptance): Promise<void>;
+  // Internal settings read; keep AI configuration out of generic tenant/identity responses.
+  getTenantDefaultModel(tenantId: string): Promise<string | undefined>;
   setTenantDefaultModel(tenantId: string, model: string | undefined): Promise<void>;
   updateTenantBudget(
     tenantId: string,
@@ -327,7 +328,6 @@ export class SqliteRepository implements Repository {
       status: String(row.status),
       dailyBudgetUsdMicros: Number(row.daily_budget_usd_micros),
       aiCircuitOpen: Boolean(row.ai_circuit_open),
-      ...(row.default_model == null ? {} : { defaultModel: String(row.default_model) }),
       createdAt: String(row.created_at),
     };
   }
@@ -574,7 +574,23 @@ export class SqliteRepository implements Repository {
   }
 
   async removeMembership(tenantId: string, userId: string): Promise<void> {
-    this.db.prepare("DELETE FROM memberships WHERE tenant_id = ? AND user_id = ?").run(tenantId, userId);
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db.prepare("DELETE FROM memberships WHERE tenant_id = ? AND user_id = ?").run(tenantId, userId);
+      // Expire rather than delete sessions, preserving records for retention.
+      const now = new Date().toISOString();
+      this.db.prepare("UPDATE sessions SET expires_at = ? WHERE tenant_id = ? AND user_id = ? AND expires_at > ?")
+        .run(now, tenantId, userId, now);
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  async getTenantDefaultModel(tenantId: string): Promise<string | undefined> {
+    const row = this.db.prepare("SELECT default_model FROM tenants WHERE id = ?").get(tenantId);
+    return row?.default_model == null ? undefined : String(row.default_model);
   }
 
   async getAiModelPreference(scope: AiModelPreferenceScope): Promise<AiModelPreference | null> {
@@ -1334,7 +1350,6 @@ export class PostgresRepository implements Repository {
       status: String(row.status),
       dailyBudgetUsdMicros: Number(row.daily_budget_usd_micros),
       aiCircuitOpen: Boolean(row.ai_circuit_open),
-      ...(row.default_model == null ? {} : { defaultModel: String(row.default_model) }),
       createdAt: new Date(String(row.created_at)).toISOString(),
     };
   }
@@ -1539,7 +1554,24 @@ export class PostgresRepository implements Repository {
   }
 
   async removeMembership(tenantId: string, userId: string): Promise<void> {
-    await this.pool.query("DELETE FROM memberships WHERE tenant_id = $1 AND user_id = $2", [tenantId, userId]);
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("DELETE FROM memberships WHERE tenant_id = $1 AND user_id = $2", [tenantId, userId]);
+      // Expire rather than delete sessions, preserving records for retention.
+      await client.query("UPDATE sessions SET expires_at = $1 WHERE tenant_id = $2 AND user_id = $3 AND expires_at > $1",
+        [new Date().toISOString(), tenantId, userId]);
+      await client.query("COMMIT");
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally { client.release(); }
+  }
+
+  async getTenantDefaultModel(tenantId: string): Promise<string | undefined> {
+    const result = await this.pool.query("SELECT default_model FROM tenants WHERE id = $1", [tenantId]);
+    const value = result.rows[0]?.default_model;
+    return value == null ? undefined : String(value);
   }
 
   async getAiModelPreference(scope: AiModelPreferenceScope): Promise<AiModelPreference | null> {

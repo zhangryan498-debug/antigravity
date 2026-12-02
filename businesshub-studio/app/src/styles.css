@@ -140,6 +140,8 @@ button:disabled {
   cursor: not-allowed;
 }
 
+a[href]:focus-visible,
+summary:focus-visible,
 button:focus-visible,
 input:focus-visible,
 textarea:focus-visible,

@@ -87,6 +87,8 @@ async function activeFocus(page: Page) {
     }
     return {
       tag: el.tagName.toLowerCase(),
+      cls: el.getAttribute("class") ?? "",
+      outlineOffset: parseFloat(cs.outlineOffset),
       label: (el.getAttribute("aria-label") ?? el.textContent ?? "").trim().slice(0, 30),
       inSidebar: !!el.closest(".sidebar"),
       inMain: !!el.closest("main"),
@@ -177,6 +179,47 @@ test.describe("WS1 P0-2 focus ring (VS-A11Y-02)", () => {
       expect(ratio, `products input border vs ${bg}`).toBeGreaterThanOrEqual(3);
     }
     await shot(page, "focus-04-products-input-1440x900.png");
+  });
+
+  // Scope B is not exempt from VS-A11Y-02 (visual-standard.md:18): native
+  // a[href] and <summary> in the storefront preview must carry the same ring.
+  // The links are focused only, never followed.
+  test("Storefront (Scope B): a[href] and summary rings reached by Tab", async ({ page }) => {
+    await page.goto("/");
+    await openView(page, "站点生成");
+    await page.getByRole("button", { name: "一键填入完整门面预设" }).click();
+    await page.getByLabel("外部线上店铺结算地址").fill("https://example.test/");
+    const canvas = page.getByTestId("interactive-storefront-canvas");
+    await expect(canvas.locator("a.site-hero-ext-btn")).toBeVisible();
+    await expect(canvas.getByText("下单后多久发货？")).toBeVisible();
+    const indigo = await resolveVar(page, "--indigo");
+
+    // Start the sequential focus order at the preview canvas, then Tab forward.
+    const startInCanvas = () =>
+      canvas.evaluate((el) => {
+        el.setAttribute("tabindex", "-1");
+        (el as HTMLElement).focus();
+      });
+    const check = (f: Focus, label: string) => {
+      assertRing(f, label, indigo);
+      expect(f.outlineOffset, `${label} outline offset`).toBe(2);
+    };
+
+    await startInCanvas();
+    const home = await tabUntil(page, (f) => f.tag === "a" && f.cls.includes("site-hero-ext-btn"), 120);
+    check(home, "storefront home a[href]");
+    await shot(page, "focus-05-storefront-home-link-1440x900.png");
+
+    const faq = await tabUntil(page, (f) => f.tag === "summary", 120);
+    check(faq, "storefront FAQ summary");
+    await shot(page, "focus-06-storefront-faq-summary-1440x900.png");
+
+    await canvas.locator(".site-product-card-interactive").first().click();
+    await expect(canvas.locator("a.site-pdp-buy-btn")).toBeVisible();
+    await startInCanvas();
+    const buy = await tabUntil(page, (f) => f.tag === "a" && f.cls.includes("site-pdp-buy-btn"), 120);
+    check(buy, "storefront product page a[href]");
+    await shot(page, "focus-07-storefront-pdp-buy-link-1440x900.png");
   });
 });
 

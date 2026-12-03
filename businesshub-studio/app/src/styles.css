@@ -1267,7 +1267,7 @@ textarea {
 .pending-list { display: grid; margin: 9px 0 0; padding: 0; gap: 4px; list-style: none; }
 .pending-list li { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
 .pending-list li > strong { overflow: hidden; color: var(--ink-700); font-size: 10px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
-.pending-list li > span { flex: 0 0 auto; color: var(--ink-500); font-family: var(--font-sans); font-size: 9px; }
+.pending-list li > span { flex: 0 0 auto; color: var(--ink-500); font-family: var(--font-mono); font-size: 9px; }
 .site-product-empty { grid-column: 1 / -1; margin: 0; padding: 20px 0; color: var(--shop-empty-ink); font-size: 7px; line-height: 1.6; text-align: center; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap; }
 @media (max-width: 800px) {

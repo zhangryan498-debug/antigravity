@@ -1,15 +1,18 @@
 // A1r2 F1-S2: end-to-end coverage of the tenant "Default model" setting (API 设置).
 // The real offline backend (SQLite in-memory) handles sign-up, login, members and
 // migration. `GET/PATCH /ai/settings`, `GET /ai/models` and both generate endpoints
-// are answered by a local stateful stub (page.route) keyed by tenant and user, so
-// every scenario is deterministic. Any request that leaves 127.0.0.1/localhost is
-// aborted and counted; every test asserts that count stays 0.
-import { test, expect, type Locator, type Page, type Route } from "@playwright/test";
+// are answered by a local stateful stub keyed by tenant and user, so every scenario
+// is deterministic. A single `page.route("**/*")` dispatcher checks the loopback host
+// of every request first: anything that would leave 127.0.0.1/localhost is aborted
+// and counted before any stub or auth forwarding runs, auth forwarding never follows
+// a redirect, and every test asserts the external count.
+import { test, expect, type APIResponse, type Locator, type Page, type Request, type Route } from "@playwright/test";
 
 type Fulfil = Parameters<Route["fulfill"]>[0];
 type Model = { modelId: string; displayName: string };
 type Tenant = { provider: string; region: string; eligible: Model[]; defaultId: string | null };
-type Held = { release: () => void; done: Promise<void> };
+type Held = { id: string; req: Request; release: () => void; done: Promise<void> };
+type Forwarder = (route: Route) => Promise<APIResponse>;
 
 const PASSWORD = "StrongPass!2026";
 const A: Model = { modelId: "m-a", displayName: "Model A" };
@@ -21,6 +24,25 @@ const T2: Model = { modelId: "m-t2", displayName: "Tenant Two Model" };
 const json = (status: number, body: unknown): Fulfil => ({ status, contentType: "application/json", body: JSON.stringify(body) });
 const fail = (status: number, code: string, message: string): Fulfil => json(status, { error: { code, message } });
 const tenant = (over: Partial<Tenant> = {}): Tenant => ({ provider: "openai", region: "cn-test", eligible: [A, B], defaultId: "m-a", ...over });
+
+/** Only http(s) on 127.0.0.1 or localhost counts as local. */
+function isLoopbackUrl(raw: string): boolean {
+  try {
+    const u = new URL(raw);
+    return (u.protocol === "http:" || u.protocol === "https:") && (u.hostname === "127.0.0.1" || u.hostname === "localhost");
+  } catch {
+    return false;
+  }
+}
+
+function resolveUrl(location: string | undefined, base: string): string {
+  if (!location) return "";
+  try {
+    return new URL(location, base).href;
+  } catch {
+    return "";
+  }
+}
 
 class Stub {
   external: string[] = [];
@@ -34,6 +56,7 @@ class Stub {
   generates: { email: string; path: string; body: Record<string, unknown> }[] = [];
   holding = { settings: false, models: false, patch: false };
   held: Held[] = [];
+  heldSeq = 0;
   failSettings = false;
   patchFail: Fulfil | null = null;
 
@@ -69,16 +92,18 @@ class Stub {
       rememberedUnavailable: pin !== null && !hit,
     };
   }
-  /** The reply is computed when the request arrives (old context), then held until released. */
-  async reply(route: Route, hold: boolean, reply: Fulfil) {
-    if (hold) {
-      let release = () => {};
-      const gate = new Promise<void>((r) => (release = r));
-      const done = gate.then(() => route.fulfill(reply).catch(() => {}));
-      this.held.push({ release, done });
-      return done;
-    }
-    return route.fulfill(reply);
+  /**
+   * The reply is computed when the request arrives (old context), then held until released.
+   * Each held reply carries its own `x-stub-held-id`; a failed fulfil is never swallowed.
+   */
+  reply(route: Route, hold: boolean, reply: Fulfil): Promise<void> {
+    if (!hold) return route.fulfill(reply);
+    const id = `held-${++this.heldSeq}`;
+    let release = () => {};
+    const gate = new Promise<void>((r) => (release = r));
+    const done = gate.then(() => route.fulfill({ ...reply, headers: { ...reply?.headers, "x-stub-held-id": id } }));
+    this.held.push({ id, req: route.request(), release, done });
+    return done;
   }
   async releaseAll() {
     const held = this.held.splice(0);
@@ -108,59 +133,126 @@ function accepted(path: string, body: Record<string, unknown>): Fulfil {
     : json(201, { suggestion });
 }
 
-async function setup(page: Page): Promise<Stub> {
-  const stub = new Stub();
-  await page.route("**/*", (route) => {
-    const url = new URL(route.request().url());
-    if (url.hostname === "127.0.0.1" || url.hostname === "localhost") return route.fallback();
-    stub.external.push(url.href);
+/**
+ * Pass-through to the real local backend; only records which token belongs to which user.
+ * Refuses non-loopback targets before forwarding, never follows a redirect, and refuses a
+ * redirect whose Location is missing or not loopback.
+ */
+async function forwardAuth(route: Route, stub: Stub, fetchImpl: Forwarder = (r) => r.fetch({ maxRedirects: 0 })): Promise<void> {
+  const url = route.request().url();
+  if (!isLoopbackUrl(url)) {
+    stub.external.push(url);
     return route.abort();
-  });
-  // Pass-through to the real backend; only records which token belongs to which user.
-  await page.route(/\/api\/v1\/auth\/(login|register)$/, async (route) => {
-    const res = await route.fetch();
-    const body = (await res.json()) as { token?: string; tenant?: { id?: string } };
-    const email = String((route.request().postDataJSON() as { email?: string }).email ?? "");
-    if (res.ok() && body.token && body.tenant?.id) stub.who.set(body.token, { email, tenantId: body.tenant.id });
-    return route.fulfill({ response: res, json: body });
-  });
-  await page.route("**/api/v1/tenants/*/ai/settings", async (route) => {
-    const t = stub.tenantOf(route.request().url());
-    if (route.request().method() === "PATCH") {
-      const body = route.request().postDataJSON() as Record<string, unknown>;
-      stub.patches.push({ email: stub.emailOf(route), body });
-      const id = String(body.defaultModel ?? "");
-      let reply: Fulfil;
-      if (stub.patchFail) reply = stub.patchFail;
-      else if (!t.eligible.some((m) => m.modelId === id)) reply = fail(422, "LLM_MODEL_NOT_ALLOWED", "model not allowed");
-      else {
-        t.defaultId = id;
-        reply = json(200, stub.settingsBody(t));
-      }
-      return stub.reply(route, stub.holding.patch, reply);
+  }
+  const res = await fetchImpl(route);
+  if (res.status() >= 300 && res.status() < 400) {
+    const target = resolveUrl(res.headers()["location"], url);
+    if (!target || !isLoopbackUrl(target)) {
+      stub.external.push(target || url);
+      return route.abort();
     }
-    stub.settingsReads += 1;
-    const reply = stub.failSettings ? fail(500, "INTERNAL_ERROR", "boom") : json(200, stub.settingsBody(t));
-    return stub.reply(route, stub.holding.settings, reply);
-  });
-  await page.route("**/api/v1/tenants/*/ai/models", (route) => {
-    stub.modelReads += 1;
-    const reply = json(200, stub.modelsBody(stub.tenantOf(route.request().url()), stub.emailOf(route)));
-    return stub.reply(route, stub.holding.models, reply);
-  });
-  await page.route(/\/api\/v1\/tenants\/[^/]+\/suggestions\/(batch-)?generate$/, (route) => {
-    const path = new URL(route.request().url()).pathname;
-    const body = route.request().postDataJSON() as Record<string, unknown>;
-    const email = stub.emailOf(route);
-    stub.generates.push({ email, path, body });
-    stub.pins.set(email, typeof body.model === "string" ? body.model : null);
-    return route.fulfill(accepted(path, body));
-  });
+    return route.fulfill({ response: res });
+  }
+  const body = (await res.json()) as { token?: string; tenant?: { id?: string } };
+  const email = String((route.request().postDataJSON() as { email?: string }).email ?? "");
+  if (res.ok() && body.token && body.tenant?.id) stub.who.set(body.token, { email, tenantId: body.tenant.id });
+  return route.fulfill({ response: res, json: body });
+}
 
+function settingsRoute(route: Route, stub: Stub): Promise<void> {
+  const t = stub.tenantOf(route.request().url());
+  if (route.request().method() === "PATCH") {
+    const body = route.request().postDataJSON() as Record<string, unknown>;
+    stub.patches.push({ email: stub.emailOf(route), body });
+    const id = String(body.defaultModel ?? "");
+    let reply: Fulfil;
+    if (stub.patchFail) reply = stub.patchFail;
+    else if (!t.eligible.some((m) => m.modelId === id)) reply = fail(422, "LLM_MODEL_NOT_ALLOWED", "model not allowed");
+    else {
+      t.defaultId = id;
+      reply = json(200, stub.settingsBody(t));
+    }
+    return stub.reply(route, stub.holding.patch, reply);
+  }
+  stub.settingsReads += 1;
+  const reply = stub.failSettings ? fail(500, "INTERNAL_ERROR", "boom") : json(200, stub.settingsBody(t));
+  return stub.reply(route, stub.holding.settings, reply);
+}
+
+function modelsRoute(route: Route, stub: Stub): Promise<void> {
+  stub.modelReads += 1;
+  const reply = json(200, stub.modelsBody(stub.tenantOf(route.request().url()), stub.emailOf(route)));
+  return stub.reply(route, stub.holding.models, reply);
+}
+
+function generateRoute(route: Route, stub: Stub): Promise<void> {
+  const path = new URL(route.request().url()).pathname;
+  const body = route.request().postDataJSON() as Record<string, unknown>;
+  const email = stub.emailOf(route);
+  stub.generates.push({ email, path, body });
+  stub.pins.set(email, typeof body.model === "string" ? body.model : null);
+  return route.fulfill(accepted(path, body));
+}
+
+const AUTH_PATH = /\/api\/v1\/auth\/(login|register)$/;
+const SETTINGS_PATH = /\/api\/v1\/tenants\/[^/]+\/ai\/settings$/;
+const MODELS_PATH = /\/api\/v1\/tenants\/[^/]+\/ai\/models$/;
+const GENERATE_PATH = /\/api\/v1\/tenants\/[^/]+\/suggestions\/(batch-)?generate$/;
+
+/** The only route handler: the loopback check runs first on every request. */
+function dispatch(route: Route, stub: Stub, forward?: Forwarder): Promise<void> {
+  const url = route.request().url();
+  if (!isLoopbackUrl(url)) {
+    stub.external.push(url);
+    return route.abort();
+  }
+  const path = new URL(url).pathname;
+  if (AUTH_PATH.test(path)) return forwardAuth(route, stub, forward);
+  if (SETTINGS_PATH.test(path)) return settingsRoute(route, stub);
+  if (MODELS_PATH.test(path)) return modelsRoute(route, stub);
+  if (GENERATE_PATH.test(path)) return generateRoute(route, stub);
+  return route.fallback();
+}
+
+async function setup(page: Page, forward?: Forwarder): Promise<Stub> {
+  const stub = new Stub();
+  await page.route("**/*", (route) => dispatch(route, stub, forward));
   await page.goto("/");
   await page.getByRole("navigation", { name: "主导航" }).getByRole("button", { name: "云端与 AI" }).click();
   await expect(page.getByTestId("server-health-badge")).toContainText("服务端已就绪 (SQLITE)");
   return stub;
+}
+
+/** One browser render turn, instead of a fixed sleep. */
+const flushRender = (page: Page) => page.evaluate(() => new Promise<void>((r) => requestAnimationFrame(() => setTimeout(r, 0))));
+
+async function waitHeld(page: Page, stub: Stub) {
+  await expect.poll(() => stub.held.length).toBeGreaterThan(0);
+  await flushRender(page);
+}
+
+/**
+ * Releases every held (obsolete) reply and proves the browser received HTTP 200 and finished
+ * reading the old context's JSON body for each one, then flushes one render turn.
+ */
+async function releaseAndVerifyOldContext(page: Page, stub: Stub, expectedOld: { provider: string; region: string }) {
+  const held = stub.held.splice(0);
+  expect(held.length).toBeGreaterThan(0);
+  const watched = held.map((h) => ({
+    h,
+    response: page.waitForResponse((r) => r.request() === h.req, { timeout: 5_000 }),
+    finished: page.waitForEvent("requestfinished", { predicate: (r) => r === h.req, timeout: 5_000 }),
+  }));
+  held.forEach((h) => h.release());
+  for (const { h, response, finished } of watched) {
+    await h.done;
+    const res = await response;
+    await finished;
+    expect(res.status()).toBe(200);
+    expect(res.headers()["x-stub-held-id"]).toBe(h.id);
+    expect(await res.json()).toMatchObject(expectedOld);
+  }
+  await flushRender(page);
 }
 
 const uid = () => `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -274,13 +366,12 @@ test.describe("A1r2 F1-S2: tenant Default model setting", () => {
     stub.holding.settings = true;
     await openSettings(page);
     await expect(box(page)).toHaveAttribute("data-state", "loading");
-    await expect.poll(() => stub.held.length).toBeGreaterThan(0);
+    await waitHeld(page, stub);
     stub.holding.settings = false;
     Object.assign(t1, { provider: "provider-two", region: "region-two", eligible: [Z, C], defaultId: "m-z" });
     await openSettings(page);
     await expectContext(page, "provider-two", "region-two", [Z, C], "m-z");
-    await stub.releaseAll();
-    await page.waitForTimeout(300);
+    await releaseAndVerifyOldContext(page, stub, { provider: "openai", region: "cn-test" });
     await expect(box(page)).toHaveAttribute("data-state", "editable");
     await expectContext(page, "provider-two", "region-two", [Z, C], "m-z");
 
@@ -290,13 +381,12 @@ test.describe("A1r2 F1-S2: tenant Default model setting", () => {
     stub.holding.models = true;
     await openSettings(page);
     await expect(box(page)).toHaveAttribute("data-state", "loading");
-    await expect.poll(() => stub.held.length).toBeGreaterThan(0);
+    await waitHeld(page, stub);
     stub.holding.models = false;
     Object.assign(t1, { provider: "provider-three", region: "region-three", eligible: [C, A, B], defaultId: "m-b" });
     await openSettings(page);
     await expectContext(page, "provider-three", "region-three", [C, A, B], "m-b");
-    await stub.releaseAll();
-    await page.waitForTimeout(300);
+    await releaseAndVerifyOldContext(page, stub, { provider: "provider-two", region: "region-two" });
     await expect(box(page)).toHaveAttribute("data-state", "read-only");
     await expectContext(page, "provider-three", "region-three", [C, A, B], "m-b");
 
@@ -304,15 +394,14 @@ test.describe("A1r2 F1-S2: tenant Default model setting", () => {
     stub.holding.models = true;
     await openSettings(page);
     await expect(box(page)).toHaveAttribute("data-state", "loading");
-    await expect.poll(() => stub.held.length).toBeGreaterThan(0);
+    await waitHeld(page, stub);
     await logout(page);
     stub.holding.models = false;
     stub.fresh = () => tenant({ provider: "tenant-two-provider", region: "tenant-two-region", eligible: [T2], defaultId: "m-t2" });
     const emailD = await register(page, "ctxD");
     await openSettings(page);
     await expectContext(page, "tenant-two-provider", "tenant-two-region", [T2], "m-t2");
-    await stub.releaseAll();
-    await page.waitForTimeout(300);
+    await releaseAndVerifyOldContext(page, stub, { provider: "provider-three", region: "region-three" });
     await expect(box(page)).toHaveAttribute("data-state", "editable");
     await expectContext(page, "tenant-two-provider", "tenant-two-region", [T2], "m-t2");
     expect(emailD).not.toBe(emailA);
@@ -321,14 +410,13 @@ test.describe("A1r2 F1-S2: tenant Default model setting", () => {
     stub.holding.settings = true;
     await openSettings(page);
     await expect(box(page)).toHaveAttribute("data-state", "loading");
-    await expect.poll(() => stub.held.length).toBeGreaterThan(0);
+    await waitHeld(page, stub);
     await logout(page);
     stub.holding.settings = false;
     await login(page, emailA);
     await openSettings(page);
     await expectContext(page, "provider-three", "region-three", [C, A, B], "m-b");
-    await stub.releaseAll();
-    await page.waitForTimeout(300);
+    await releaseAndVerifyOldContext(page, stub, { provider: "tenant-two-provider", region: "tenant-two-region" });
     await expect(box(page)).toHaveAttribute("data-state", "editable");
     await expectContext(page, "provider-three", "region-three", [C, A, B], "m-b");
 
@@ -474,5 +562,58 @@ test.describe("A1r2 F1-S2: tenant Default model setting", () => {
 
     expect(stub.patches).toHaveLength(2);
     expect(stub.external).toEqual([]);
+  });
+
+  test("the loopback gate runs before every stub and auth forward, and redirects are never followed (zero-network forwarder double)", async ({ page }) => {
+    const redirectTarget = "https://external.invalid/redirect-target";
+    const forwarded: string[] = [];
+    const fake302 = { status: () => 302, headers: () => ({ location: redirectTarget }) } as unknown as APIResponse;
+    const double: Forwarder = (route) => {
+      forwarded.push(route.request().url());
+      return Promise.resolve(fake302);
+    };
+    const seen: string[] = [];
+    page.on("request", (r) => seen.push(r.url()));
+    const stub = await setup(page, double);
+    expect(forwarded).toEqual([]);
+    expect(stub.external).toEqual([]);
+
+    // Non-loopback business and auth paths: aborted, counted, never forwarded or stubbed.
+    const outside = [
+      "http://external.invalid/api/v1/auth/login",
+      "http://external.invalid/api/v1/tenants/t1/ai/settings",
+      "http://external.invalid/api/v1/tenants/t1/ai/models",
+    ];
+    const outcomes = await page.evaluate(
+      (urls) =>
+        Promise.all(
+          urls.map((u, i) =>
+            fetch(u, i === 0 ? { method: "POST", body: "{}" } : undefined).then(
+              (r) => `status ${r.status}`,
+              () => "rejected",
+            ),
+          ),
+        ),
+      outside,
+    );
+    expect(outcomes).toEqual(["rejected", "rejected", "rejected"]);
+    expect([...stub.external].sort()).toEqual([...outside].sort());
+    expect(forwarded).toEqual([]);
+    expect(stub.settingsReads + stub.modelReads).toBe(0);
+
+    // A local login whose forward answers 302 to a non-loopback Location: refused, counted, not followed.
+    const local = await page.evaluate(() =>
+      fetch("/api/v1/auth/login", { method: "POST", body: JSON.stringify({ email: "nobody@atelier.example", password: "x" }) }).then(
+        (r) => `status ${r.status}`,
+        () => "rejected",
+      ),
+    );
+    expect(local).toBe("rejected");
+    expect(forwarded).toHaveLength(1);
+    expect(isLoopbackUrl(forwarded[0])).toBe(true);
+    expect(new URL(forwarded[0]).pathname).toMatch(/\/api\/v1\/auth\/login$/);
+    expect(stub.external.slice(outside.length)).toEqual([redirectTarget]);
+    expect(seen.filter((u) => u.startsWith("https://external.invalid/"))).toEqual([]);
+    expect(stub.who.size).toBe(0);
   });
 });

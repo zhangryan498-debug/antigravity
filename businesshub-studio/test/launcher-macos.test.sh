@@ -802,7 +802,8 @@ done
 
 # Process identity and STOP evidence are independent of launcher ownership.
 O2_COMMON="$WORK/o2-child.sh"
-cat > "$O2_COMMON" <<'O2_COMMON'
+declare -f valid_pid > "$O2_COMMON" || exit 1
+cat >> "$O2_COMMON" <<'O2_COMMON'
 if ! type -P sleep >/dev/null 2>&1; then
   sleep() { read -t "$1" -r _ < /dev/zero || :; }
 fi
@@ -857,25 +858,25 @@ wait_file() {
   return 1
 }
 
+stopped_row() {
+  [ "$2" -eq 0 ] && [ "$3" -eq 0 ] && [[ "$4" == T* ]] && grep -Fqx "$1" "$5"
+}
+
 stop_child() {
-  local pid="$1" receipt="$2" n jobs_rc listed stat_rc=0 stat=
-  same_child && builtin kill -STOP "$pid" || return 1
+  local pid="$1" receipt="$2" n jobs_rc listed stat_rc=0 stat= stop_rc
+  [ "$pid" = "$CHILD_PID" ] && same_child || return 1
+  builtin kill -STOP "$pid"; stop_rc=$?
+  printf 'signal=-STOP target=%s rc=%s\n' "$pid" "$stop_rc" > "$receipt.signal" || return 1
+  [ "$stop_rc" -eq 0 ] || return 1
   for ((n=0; n<40; n++)); do
     builtin jobs -ps > "$receipt.jobs" 2> "$receipt.stderr"; jobs_rc=$?
     grep -qx "$pid" "$receipt.jobs"; listed=$?
     if same_child; then stat="$CHILD_STATE"; stat_rc=0; else stat=; stat_rc=1; fi
-    if [ "${O2_OS:-}" = Darwin ]; then
-      stat="$(ps -o stat= -p "$pid" 2>> "$receipt.stderr")"; stat_rc=$?
-      stat=${stat//[[:space:]]/}
-      same_child || stat_rc=1
-    fi
     printf 'pid=%s attempt=%s jobs_rc=%s listed_rc=%s stat_rc=%s stat=[%s] jobs=[%s]\n' \
-      "$pid" "$n" "$jobs_rc" "$listed" "$stat_rc" "$stat" "$(cat "$receipt.jobs")" >> "$receipt.log"
-    if [ "$jobs_rc" -eq 0 ] && [ "$stat_rc" -eq 0 ] && [[ "$stat" == T* ]]; then
-      if [ "$listed" -eq 0 ] || { [ "${O2_OS:-}" = Darwin ] && [ ! -s "$receipt.jobs" ]; }; then
-        printf '%s\n' "$pid" > "$receipt"
-        return 0
-      fi
+      "$pid" "$n" "$jobs_rc" "$listed" "$stat_rc" "$stat" "$(cat "$receipt.jobs")" >> "$receipt.log" || return 1
+    if [ ! -s "$receipt.stderr" ] && stopped_row "$pid" "$jobs_rc" "$stat_rc" "$stat" "$receipt.jobs"; then
+      printf '%s\n' "$pid" > "$receipt" || return 1
+      return 0
     fi
     sleep 0.05
   done
@@ -883,20 +884,53 @@ stop_child() {
 }
 
 record_signal() {
-  local rc=1 sig="$1" target="${!#}"
+  local sig="${1:-}" target= pid= rc=1 result=unsupported argv= arg
+  local CHILD_PID="${CHILD_PID:-}" CHILD_BIRTH="${CHILD_BIRTH:-}" CHILD_PARENT="${CHILD_PARENT:-}"
+  for arg in "$@"; do argv="$argv [$arg]"; done
   case "$sig" in
     -TERM) TERM_REQUESTS=$((TERM_REQUESTS + 1)) ;;
     -CONT) CONT_REQUESTS=$((CONT_REQUESTS + 1)) ;;
-    *) return 1 ;;
   esac
-  if [ "$SIGNAL_MODE" = stopped ]; then
-    case "$target" in
-      "$CHILD_PID"|"-$CHILD_PID")
-        if same_child; then builtin kill "$@"; rc=$?; fi ;;
+  if [ "$sig" = -TERM ] || [ "$sig" = -CONT ]; then
+    case "$#" in
+      2) target="$2"; valid_pid "$target" && pid="$target" ;;
+      3) if [ "$2" = -- ] && [[ "$3" == -* ]]; then
+           target="$3"; valid_pid "${target#-}" && pid="${target#-}"
+         fi ;;
     esac
   fi
-  printf 'signal=%s target=%s rc=%s\n' "$sig" "$target" "$rc" >> "$SIGNAL_LOG"
+  if [ -n "$pid" ]; then
+    result=denied
+    if [ "$SIGNAL_MODE" = race ]; then
+      CHILD_PARENT="$LAUNCH_PID"
+      case "$pid" in
+        "$app_pid") CHILD_PID="$app_pid"; CHILD_BIRTH="$APP_BIRTH" ;;
+        "$server_pid") CHILD_PID="$server_pid"; CHILD_BIRTH="$SERVER_BIRTH" ;;
+        *) CHILD_PID=; CHILD_BIRTH= ;;
+      esac
+    fi
+    if [ "$SIGNAL_MODE" != none ] && [ "$pid" = "$CHILD_PID" ] && same_child; then
+      printf 'attempt signal=%s target=%s pid=%s ppid=%s pgid=%s birth=%s argv=%s\n' \
+        "$sig" "$target" "$pid" "$CHILD_PARENT" "$pid" "$CHILD_BIRTH" "$argv" >> "$SIGNAL_LOG" || return 1
+      builtin kill "$@"; rc=$?
+      result=sent
+      [ "$rc" -eq 0 ] || result=failed
+    fi
+  fi
+  printf 'signal=%s target=%s rc=%s result=%s argv=%s\n' "$sig" "$target" "$rc" "$result" "$argv" >> "$SIGNAL_LOG" || return 1
   return "$rc"
+}
+
+stopped_signals() {
+  local pid="$1" stop="$2" signals="$3" ended="$4" end_file="$5"
+  grep -Fxq "signal=-STOP target=$pid rc=0" "$stop.signal" &&
+    grep -Fxq "$pid" "$stop" &&
+    grep -Eq "^signal=-TERM target=-?$pid rc=0 result=sent " "$signals" &&
+    { grep -Eq "^signal=-CONT target=-?$pid rc=0 result=sent " "$signals" ||
+      { [[ "$O2_OS" == MINGW* || "$O2_OS" == MSYS* || "$O2_OS" == CYGWIN* ]] &&
+        ! grep -Eq "^signal=-CONT target=-?$pid " "$signals" &&
+        grep -Fxq "$ended" "$end_file" &&
+        printf "worker1: stopped child %s exited on TERM before CONT\n" "$pid"; }; }
 }
 
 measure_cleanup() {
@@ -912,36 +946,89 @@ measure_cleanup() {
 zero_cleanup() {
   measure_cleanup "$1" && [ "$TERM_REQUESTS" -eq 0 ] && [ "$CONT_REQUESTS" -eq 0 ]
 }
+read_completion_eof() {
+  local receipt="$1" source="$2" fd="$3" line= rc state
+  # Bash 3.2 can return 1 for a timeout. Only the outer watchdog times this read.
+  { IFS= read -r line <&"$fd"; rc=$?; } 2> "$receipt.stderr" || return 1
+  if [ -s "$receipt.stderr" ]; then state=error
+  elif [ "$rc" -eq 1 ] && [ -z "$line" ]; then state=eof
+  else state=unexpected
+  fi
+  printf 'source=%s rc=%s payload=[%s] result=%s\n' "$source" "$rc" "$line" "$state" > "$receipt" || return 1
+  [ "$state" = eof ]
+}
+
+completion_event() {
+  printf '%s\n' "$*" >> "$O2/order"
+}
+
+completion_owner() {
+  [ "${O2_WIN:-}" = yes ] || return 0
+  local role="$1"
+  printf '%s\n' "$BASHPID" > "$O2/owner.$role" || return 1
+  wait_file "$O2/allow.$role"
+}
+
+completion_probe() {
+  pid=$1
+  shift
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || exit 1
+  if [ ! -d "/proc/$pid" ]; then
+    [ -r /proc/self/stat ] || exit 1
+    exit 2
+  fi
+  IFS= read -r stat < "/proc/$pid/stat" &&
+    IFS= read -r win < "/proc/$pid/winpid" || exit 1
+  expected="$*"
+  set -- ${stat##*) }
+  [ "$#" -ge 20 ] || exit 1
+  identity="$2 $3 ${20} $win"
+  printf '%s %s %s\n' "$pid" "$1" "$identity"
+  if [ -n "$expected" ]; then
+    [ "$identity" = "$expected" ] || exit 3
+    if [ "$1" != Z ]; then builtin kill -KILL "$pid" || exit 4; fi
+  fi
+}
 O2_COMMON
 
 O2="$WORK/o2-completion"
 mkdir -p "$O2"
 cat > "$O2/closed.sh" <<'O2_COMPLETE'
-. "$1"
-. "$2"
+. "$1" || exit 1
+. "$2" || exit 1
 O2=$3
+completion_owner parent || exit 1
 O2_OS="$(uname -s)"
 set -m
-printf 'run=%s os=%s shell=%s version=%s flags=%s parent=%s\n' "$O2" "$O2_OS" "$BASH" "$BASH_VERSION" "$-" "$$"
+printf 'run=%s os=%s shell=%s version=%s flags=%s parent=%s argv0=%s argc=%s\n' "$O2" "$O2_OS" "$BASH" "$BASH_VERSION" "$-" "$$" "$0" "$#"
 "$BASH" --version
 set -o
-cksum "$4" "$1"
-declare -f remember_pid job_active own_job_active kill_own_tree cleanup
+declare -f remember_pid job_active own_job_active kill_own_tree cleanup || exit 1
+printf '%s\n' "$$" > "$O2/parent.pid" || exit 1
 set -x
 [ -z "$BH_OWN_PIDS" ] && [ "$(type -t jobs)" = builtin ] || exit 1
-builtin jobs -p > "$O2/initial" || exit 1
-[ ! -s "$O2/initial" ] || exit 1
+builtin jobs -p > "$O2/initial" 2> "$O2/initial.stderr" || exit 1
+[ ! -s "$O2/initial" ] && [ ! -s "$O2/initial.stderr" ] || exit 1
 if [ "$O2_OS" = Darwin ]; then
+  printf 'stage=mkfifo\n' > "$O2/setup"
   mkfifo "$O2/ready" "$O2/release" "$O2/completion" || exit 1
   # Hold each FIFO open through the rendezvous. Only the child keeps a
   # completion writer once it has announced readiness.
-  exec 5<>"$O2/completion" 6<>"$O2/ready" 7<>"$O2/release" || exit 1
-  exec 8<"$O2/completion" || exit 1
+  printf 'stage=open-rendezvous\n' >> "$O2/setup"
+  if ! command exec 5<>"$O2/completion" 6<>"$O2/ready" 7<>"$O2/release" 8<"$O2/completion"; then
+    printf 'result=open-error\n' >> "$O2/setup"
+    exit 1
+  fi
 fi
+if [ "${O2_WIN:-}" = yes ]; then : > "$O2/monitor-starting" || exit 1; fi
 (
+  completion_owner monitor || exit 1
   if [ "$O2_OS" = Darwin ]; then
-    exec 9>"$O2/completion" 5>&- 8<&- || exit 1
-    printf 'ready\n' >&6
+    if ! command exec 9>&5 5>&- 8<&-; then
+      printf 'result=child-redirect-error\n' >> "$O2/setup"
+      exit 1
+    fi
+    printf 'ready\n' >&6 || exit 1
     IFS= read -t 5 -r release <&7 && [ "$release" = release ] || exit 1
   else
     printf 'ready\n' > "$O2/ready"
@@ -949,9 +1036,12 @@ fi
   fi
   exit 42
 ) & p=$!
-printf '%s %s\n' "$$" "$p" > "$O2/target"
+printf '%s %s\n' "$$" "$p" > "$O2/target" || exit 1
 if [ "$O2_OS" = Darwin ]; then
-  IFS= read -t 2 -r ready <&6 && [ "$ready" = ready ] || exit 1
+  printf 'stage=ready-read\n' >> "$O2/setup"
+  IFS= read -t 2 -r ready <&6; ready_rc=$?
+  printf 'ready_rc=%s payload=[%s]\n' "$ready_rc" "$ready" >> "$O2/setup"
+  [ "$ready_rc:$ready" = 0:ready ] || exit 1
 else
   wait_file "$O2/ready" && grep -qx ready "$O2/ready" || exit 1
 fi
@@ -960,24 +1050,33 @@ remember_pid "$p"
 [ "$BH_OWN_PIDS" = " $p" ] || exit 1
 builtin jobs -pr > "$O2/before-running" 2> "$O2/before-running.stderr"; rc=$?
 printf '%s\n' "$rc" > "$O2/before-running.rc"
-[ "$rc" -eq 0 ] && [ "$(cat "$O2/before-running")" = "$p" ] || exit 1
+[ "$rc" -eq 0 ] && [ ! -s "$O2/before-running.stderr" ] && [ "$(cat "$O2/before-running")" = "$p" ] || exit 1
 wait_file "$O2/bound" && grep -qx "$p" "$O2/bound" || exit 1
+completion_event "release pid=$p" || exit 1
 if [ "$O2_OS" = Darwin ]; then
-  printf 'release\n' >&7
-  IFS= read -t 2 -r line <&8; eof_rc=$?
-  printf 'source=fifo rc=%s payload=[%s]\n' "$eof_rc" "$line" > "$O2/eof"
-  [ "$eof_rc" -eq 1 ] && [ -z "$line" ] || exit 1
+  printf 'release\n' >&7 || { printf 'result=release-write-error\n' >> "$O2/setup"; exit 1; }
+  set +x
+  read_completion_eof "$O2/eof" fifo 8; eof_rc=$?
+  set -x
+  [ "$eof_rc" -eq 0 ] || exit 1
+  completion_event "eof pid=$p" || exit 1
 else
-  printf 'release\n' > "$O2/release"
-  wait_file "$O2/eof" && grep -Fxq 'source=pipe rc=1 payload=[]' "$O2/eof" || exit 1
+  printf 'release\n' > "$O2/release" || exit 1
+  # Keep the pipe's parent alive until the observer finishes or the outer deadline fires.
+  while [ ! -s "$O2/exited" ] && [ ! -s "$O2/observer.status" ]; do sleep 0.05; done
 fi
 wait_file "$O2/exited" && grep -qx "$p" "$O2/exited" || exit 1
+if [ "$O2_OS" != Darwin ]; then
+  grep -Fxq 'source=pipe rc=1 payload=[] result=eof' "$O2/eof" || exit 1
+fi
 
+completion_event "substitutions pid=$p" || exit 1
 all="$(jobs -p 2>"$O2/sub-all.stderr")"; all_rc=$?
 running="$(jobs -pr 2>"$O2/sub-running.stderr")"; running_rc=$?
 stopped="$(jobs -ps 2>"$O2/sub-stopped.stderr")"; stopped_rc=$?
 printf 'all=[%s] rc=%s running=[%s] rc=%s stopped=[%s] rc=%s\n' \
   "$all" "$all_rc" "$running" "$running_rc" "$stopped" "$stopped_rc" > "$O2/sub-receipt"
+completion_event "direct-reads pid=$p" || exit 1
 builtin jobs -p > "$O2/direct-all" 2> "$O2/direct-all.stderr"; direct_all_rc=$?
 builtin jobs -pr > "$O2/direct-running" 2> "$O2/direct-running.stderr"; direct_running_rc=$?
 builtin jobs -ps > "$O2/direct-stopped" 2> "$O2/direct-stopped.stderr"; direct_stopped_rc=$?
@@ -987,11 +1086,21 @@ printf 'after substitutions: all=%s running=%s stopped=%s\n' \
 SIGNAL_MODE=none
 kill() { record_signal "$@"; }
 registry="$BH_OWN_PIDS"
+completion_event "cleanup-first pid=$p registry=[$registry]" || exit 1
 zero_cleanup "$O2/real-first"; first_rc=$?
+completion_event "cleanup-second pid=$p rc=$first_rc registry=[$BH_OWN_PIDS]" || exit 1
 zero_cleanup "$O2/real-second"; second_rc=$?
+completion_event "first-wait pid=$p rc=$second_rc registry=[$BH_OWN_PIDS]" || exit 1
 builtin wait "$p"; child_rc=$?
+completion_event "wait-result pid=$p rc=$child_rc" || exit 1
 printf 'first explicit wait pid=%s rc=%s\n' "$p" "$child_rc"
 reads_ok=1
+for phase in sub direct; do
+  for table in all running stopped; do
+    stderr="$O2/$phase-$table.stderr"
+    [ -f "$stderr" ] && [ ! -s "$stderr" ] || exit 1
+  done
+done
 if [ "$all_rc:$running_rc:$stopped_rc:$direct_all_rc:$direct_running_rc:$direct_stopped_rc" = 0:0:0:0:0:0 ] &&
    [ -z "$running$stopped" ] && [ ! -s "$O2/direct-running" ] && [ ! -s "$O2/direct-stopped" ] &&
    { [ ! -s "$O2/direct-all" ] || [ "$(cat "$O2/direct-all")" = "$p" ]; }; then
@@ -1045,19 +1154,21 @@ fi
 O2_COMPLETE
 
 o2_observer() {
-  local parent p row rc line n
+  local parent p row rc n
+  printf '%s\n' "$$" > "$O2/observer.pid" || return 1
+  completion_owner observer || return 1
   wait_file "$O2/target" && read -r parent p < "$O2/target" || return 1
   valid_pid "$parent" && valid_pid "$p" && bind_child "$p" "$parent" || return 1
   printf '%s\n' "$p" > "$O2/bound"
   if [ "$(uname -s)" != Darwin ]; then
-    IFS= read -t 5 -r line; rc=$?
-    printf 'source=pipe rc=%s payload=[%s]\n' "$rc" "$line" > "$O2/eof"
-    [ "$rc" -eq 1 ] && [ -z "$line" ] || return 1
+    read_completion_eof "$O2/eof" pipe 0 || return 1
+    completion_event "eof pid=$p" || return 1
   fi
   for ((n=0; n<80; n++)); do
     row="$(child_snapshot "$p")"; rc=$?
     printf 'sample=%s pid=%s rc=%s row=[%s]\n' "$n" "$p" "$rc" "$row"
     if [ "$rc" -eq 2 ]; then
+      completion_event "exited pid=$p" || return 1
       printf '%s\n' "$p" > "$O2/exited"
       return 0
     fi
@@ -1065,6 +1176,7 @@ o2_observer() {
     read -r parent group state birth <<< "$row"
     [ "$parent:$group:$birth" = "$CHILD_PARENT:$p:$CHILD_BIRTH" ] || return 1
     if [[ "$state" == Z* ]]; then
+      completion_event "exited pid=$p" || return 1
       printf '%s\n' "$p" > "$O2/exited"
       return 0
     fi
@@ -1076,19 +1188,281 @@ o2_observer() {
 # The observer is a sibling launched by this outer pipeline. On worker1
 # the pipe carries EOF because Git for Windows does not provide mkfifo.
 . "$O2_COMMON"
+declare -f valid_pid o2_observer > "$O2/runner.sh"
+cat >> "$O2/runner.sh" <<'O2_RUNNER'
+SH=$1 LAUNCHER=$2 O2_COMMON=$3 O2=$4 fixture=$5
+. "$O2_COMMON"
+if [ "${6:-}" = observer ]; then
+  o2_observer; rc=$?
+  printf '%s\n' "$rc" > "$O2/observer.status" || exit 1
+  exit "$rc"
+fi
+if [ "${O2_WIN:-}" = yes ]; then
+  printf '%s\n' "$BASHPID" > "$O2/owner.runner" || exit 1
+fi
 (
-  exec "$SH" -c '. "$5/closed.sh"' _ "$LAUNCHER" "$O2_COMMON" "$O2" "$0" "$O2" \
+  exec "$SH" -c '. "$5/closed.sh"' _ "$LAUNCHER" "$O2_COMMON" "$O2" "$fixture" "$O2" \
     5>&1 > "$O2/parent.log" 2>&1
-) | o2_observer > "$O2/observer.log" 2>&1
-O2_STATUS=("${PIPESTATUS[@]}")
-cat "$O2/observer.log" "$O2/parent.log"
-for receipt in eof sub-receipt direct-receipt 53 420; do
+) | exec "$SH" "$O2/runner.sh" "$@" observer > "$O2/observer.log" 2>&1
+status=("${PIPESTATUS[@]}")
+printf 'parent_rc=%s observer_rc=%s\n' "${status[@]}" > "$O2/pipeline"
+[ "${status[*]}" = '0 0' ]
+O2_RUNNER
+# This timer lives outside the case shell and starts before any FIFO open.
+"$REAL_NODE" - "$SH" "$LAUNCHER" "$O2_COMMON" "$O2" "$0" <<'O2_WATCHDOG'
+const { spawn, spawnSync } = require('node:child_process');
+const { createHash } = require('node:crypto');
+const fs = require('node:fs');
+const [shell, launcher, helper, dir, fixture] = process.argv.slice(2);
+const receipt = line => fs.appendFileSync(dir + '/watchdog', line + '\n');
+const sha256 = file => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+const inputs = { fixture, launcher, helper, closed: dir + '/closed.sh', runner: dir + '/runner.sh' };
+function hashes() {
+  return JSON.stringify(Object.entries(inputs).map(([name, file]) => ({ name, file, sha256: sha256(file) })));
+}
+let expected;
+try {
+  expected = hashes();
+  fs.writeFileSync(dir + '/sha256.json', expected + '\n');
+} catch (error) {
+  receipt('result=hash-error ' + error.message);
+  process.exit(1);
+}
+const isolated = process.platform !== 'win32';
+const args = [dir + '/runner.sh', shell, launcher, helper, dir, fixture];
+const child = spawn(shell, args, {
+  detached: isolated,
+  env: { ...process.env, O2_WIN: isolated ? 'no' : 'yes' },
+  stdio: ['ignore', 'inherit', 'inherit'],
+});
+const deadlineMs = 8000;
+receipt('result=armed deadline_ms=' + deadlineMs + ' argv=' + JSON.stringify([shell, ...args]));
+
+function read(name) {
+  return fs.readFileSync(dir + '/' + name, 'utf8').trim();
+}
+
+function orderedProof() {
+  const target = read('target').split(' ');
+  if (target.length !== 2 || !target.every(pid => /^[1-9][0-9]*$/.test(pid))) return false;
+  const pid = target[1];
+  const events = read('order').split('\n');
+  return events.length === 9 &&
+    events[0] === 'release pid=' + pid &&
+    events.slice(1, 3).sort().join('\n') === 'eof pid=' + pid + '\nexited pid=' + pid &&
+    events.slice(3).join('\n') === [
+      'substitutions pid=' + pid, 'direct-reads pid=' + pid,
+      'cleanup-first pid=' + pid + ' registry=[ ' + pid + ']',
+      'cleanup-second pid=' + pid + ' rc=0 registry=[]',
+      'first-wait pid=' + pid + ' rc=0 registry=[]',
+      'wait-result pid=' + pid + ' rc=42',
+    ].join('\n');
+}
+
+function nativeSnapshot() {
+  const result = spawnSync('/bin/ps', ['-ax', '-o', 'pid=,ppid=,pgid=,stat='],
+    { encoding: 'utf8', timeout: 1000 });
+  if (result.status !== 0 || result.stderr) throw new Error('watchdog ps failed');
+  return result.stdout.trim().split('\n').map(line => {
+    const [pid, parent, group, state] = line.trim().split(/\s+/);
+    return { pid: Number(pid), parent: Number(parent), group: Number(group), state };
+  });
+}
+
+function nativeKillTree() {
+  process.kill(-child.pid, 'SIGSTOP');
+  const rows = nativeSnapshot();
+  const owned = new Set(rows.filter(row => row.group === child.pid).map(row => row.pid));
+  if (!owned.has(child.pid)) throw new Error('watchdog runner group missing');
+  // The monitored job has its own process group. Follow ancestry while the runner group is frozen.
+  for (let count = 0; count < rows.length; count++) {
+    const size = owned.size;
+    for (const row of rows) if (owned.has(row.parent)) owned.add(row.pid);
+    if (owned.size === size) break;
+  }
+  for (const row of rows) {
+    if (owned.has(row.pid) && row.group !== child.pid && !row.state.startsWith('Z')) {
+      process.kill(row.pid, 'SIGKILL');
+      receipt('kill_sent pid=' + row.pid + ' ppid=' + row.parent + ' pgid=' + row.group);
+    }
+  }
+  process.kill(-child.pid, 'SIGKILL');
+  receipt('kill_sent pgid=' + child.pid);
+  return owned;
+}
+
+
+const owners = {};
+let ownershipError = false;
+
+function windowsProbe(pid, expected = []) {
+  const args = ['-c', '. "$1"; shift; completion_probe "$@"', '_', helper, pid, ...expected];
+  const result = spawnSync(shell, args,
+    { encoding: 'utf8', timeout: 500, windowsHide: true });
+  receipt('probe pid=' + pid + ' expected=' + JSON.stringify(expected) +
+    ' rc=' + result.status + ' stdout=' + JSON.stringify(result.stdout) +
+    ' stderr=' + JSON.stringify(result.stderr));
+  if (result.status === 2) return null;
+  const row = result.stdout?.trim().split(/\s+/);
+  if (result.status !== 0 || result.stderr || row?.length !== 6 || row[0] !== pid ||
+      !row.slice(2).every(value => /^[0-9]+$/.test(value))) {
+    throw new Error('Windows ownership probe failed for ' + pid);
+  }
+  const [, state, parent, group, birth, winpid] = row;
+  return { pid, state, parent, group, birth, winpid };
+}
+
+function windowsBind() {
+  try {
+    for (const [role, parent] of [['runner', null], ['parent', 'runner'],
+      ['observer', 'runner'], ['monitor', 'parent']]) {
+      if (owners[role] || !fs.existsSync(dir + '/owner.' + role)) continue;
+      const pid = read('owner.' + role);
+      if (!pid) continue;
+      if (!/^[1-9][0-9]*$/.test(pid)) throw new Error('invalid ' + role + ' PID');
+      const row = windowsProbe(pid);
+      if (!row || row.state === 'Z' ||
+          (parent ? row.parent !== owners[parent]?.pid : Number(row.winpid) !== child.pid) ||
+          Object.values(owners).some(owner => owner.pid === pid || owner.winpid === row.winpid)) {
+        throw new Error('invalid ' + role + ' ownership');
+      }
+      owners[role] = row;
+      receipt('bound role=' + role + ' identity=' + JSON.stringify(row));
+    }
+    if (owners.parent && owners.observer) {
+      for (const role of ['parent', 'observer', 'monitor']) {
+        const permit = dir + '/allow.' + role;
+        if (owners[role] && !fs.existsSync(permit)) fs.writeFileSync(permit, 'bound\n');
+      }
+    }
+  } catch (error) {
+    ownershipError = true;
+    receipt('ownership_error=' + error.message);
+  }
+}
+
+const ownershipPoll = isolated ? null : setInterval(windowsBind, 40);
+
+function windowsKillTree() {
+  // Stop the observer before killing the completion writer, so EOF cannot advance it.
+  const roles = ['observer', 'monitor', 'parent', 'runner'];
+  let verified = !ownershipError && Boolean(owners.runner && owners.parent && owners.observer &&
+    (owners.monitor || !fs.existsSync(dir + '/monitor-starting')));
+  for (const role of roles) {
+    const owner = owners[role];
+    if (!owner) continue;
+    const { pid, parent, group, birth, winpid } = owner;
+    try {
+      windowsProbe(pid, [parent, group, birth, winpid]);
+    } catch (error) {
+      verified = false;
+      receipt('kill_error role=' + role + ' ' + error.message);
+    }
+  }
+  const until = Date.now() + 1500;
+  let live;
+  do {
+    live = [];
+    for (const role of roles) {
+      if (!owners[role]) continue;
+      const { pid, winpid } = owners[role];
+      try {
+        const row = windowsProbe(pid);
+        let nativeAlive = true;
+        try {
+          process.kill(Number(winpid), 0);
+        } catch (error) {
+          if (error.code !== 'ESRCH') throw error;
+          nativeAlive = false;
+        }
+        if (row && (row.parent !== owners[role].parent || row.group !== owners[role].group ||
+            row.birth !== owners[role].birth || row.winpid !== winpid)) {
+          throw new Error('identity changed after teardown');
+        }
+        if ((row && row.state !== 'Z') || nativeAlive) live.push(role);
+        receipt('cleanup role=' + role + ' pid=' + pid + ' winpid=' + winpid +
+          ' msys=' + (row?.state ?? 'absent') + ' native=' + (nativeAlive ? 'live' : 'absent'));
+      } catch (error) {
+        verified = false;
+        receipt('cleanup_error role=' + role + ' ' + error.message);
+      }
+    }
+    if (live.length && Date.now() < until) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 40);
+  } while (live.length && Date.now() < until);
+  receipt('cleanup_verified=' + (verified && live.length === 0));
+  receipt('cleanup_live=' + JSON.stringify(live));
+  return verified && live.length === 0;
+}
+
+let timedOut = false;
+let nativeTargets;
+let windowsVerified = false;
+const timer = setTimeout(() => {
+  timedOut = true;
+  clearInterval(ownershipPoll);
+  receipt('result=timeout pid=' + child.pid);
+  try {
+    if (isolated) nativeTargets = nativeKillTree();
+    else windowsVerified = windowsKillTree();
+  } catch (error) {
+    receipt('kill_error=' + error.message);
+    try {
+      if (isolated) process.kill(-child.pid, 'SIGKILL');
+      // Windows signals require a validated owner row.
+    } catch (fallback) {
+      receipt('fallback_error=' + fallback.message);
+    }
+  }
+  // A failed kill must never turn this external deadline into an unbounded wait.
+  setTimeout(() => {
+    receipt('result=cleanup-unconfirmed');
+    process.exit(125);
+  }, 3000).unref();
+}, deadlineMs);
+child.on('error', error => {
+  clearTimeout(timer);
+  clearInterval(ownershipPoll);
+  receipt('result=spawn-error code=' + error.code);
+  process.exitCode = 1;
+});
+child.on('exit', (code, signal) => {
+  clearTimeout(timer);
+  clearInterval(ownershipPoll);
+  receipt('result=exit code=' + code + ' signal=' + signal);
+  if (timedOut) {
+    process.exitCode = isolated || windowsVerified ? 124 : 125;
+    if (!isolated) receipt('result=windows-timeout exit=' + process.exitCode);
+    if (isolated) {
+      try {
+        const live = nativeSnapshot().filter(row => nativeTargets?.has(row.pid) && !row.state.startsWith('Z'));
+        receipt('cleanup_live=' + JSON.stringify(live));
+        if (!nativeTargets || live.length) process.exitCode = 125;
+      } catch (error) {
+        receipt('cleanup_error=' + error.message);
+        process.exitCode = 125;
+      }
+    }
+    return;
+  }
+  try {
+    if (hashes() !== expected) throw new Error('execution inputs changed');
+    if (code === 0 && (!orderedProof() || (!isolated && (!owners.monitor || ownershipError)))) {
+      throw new Error('invalid completion proof');
+    }
+    process.exitCode = code ?? 1;
+  } catch (error) {
+    receipt('result=proof-error ' + error.message);
+    process.exitCode = 1;
+  }
+});
+O2_WATCHDOG
+O2_RC=$?
+for receipt in watchdog sha256.json pipeline setup observer.log parent.log order eof eof.stderr sub-receipt direct-receipt 53 420; do
   [ ! -f "$O2/$receipt" ] || cat "$O2/$receipt"
 done
-printf 'O2 completion parent_rc=%s observer_rc=%s\n' "${O2_STATUS[@]}"
-[ "${O2_STATUS[*]}" = '0 0' ] && [ -s "$O2/53" ]
+[ "$O2_RC" -eq 0 ] && [ -s "$O2/53" ]
 check $? "O2 retained completed job: actual retained-entry preconditions, TERM=0 CONT=0"
-[ "${O2_STATUS[*]}" = '0 0' ] && [ -s "$O2/420" ]
+[ "$O2_RC" -eq 0 ] && [ -s "$O2/420" ]
 check $? "#420 O2 completed job: waited real child and modeled retained entry both zero-signal"
 
 # A fresh shell avoids inheriting the harness job table.
@@ -1104,7 +1478,11 @@ check $? "#420 O2 completed job: waited real child and modeled retained entry bo
    while [ "$SECONDS" -lt 8 ]; do read -t 1 -r _ < /dev/zero || :; done
    exit 1) & p=$!
   wait_file "$WORK/stopped-ready" && bind_child "$p" "$$" || exit 1
+  remember_pid "$p"
+  [ "$BH_OWN_PIDS" = " $p" ] || exit 1
+  printf "initial registry=[%s]\n" "$BH_OWN_PIDS"
   stop_child "$p" "$WORK/stopped"; stopped_rc=$?
+  BH_OWN_PIDS=
   remember_pid "$p"
   [ "$BH_OWN_PIDS" = " $p" ]; registered_rc=$?
   SIGNAL_MODE=stopped
@@ -1124,11 +1502,7 @@ check $? "#420 O2 completed job: waited real child and modeled retained entry bo
   printf "O2 stopped: stopped_rc=%s registered_rc=%s cleanup_rc=%s TERM=%s CONT=%s ended_rc=%s child_rc=%s repeat_rc=%s\n" \
     "$stopped_rc" "$registered_rc" "$cleanup_rc" "$term" "$cont" "$ended_rc" "$child_rc" "$repeat_rc"
   [ "$stopped_rc:$registered_rc:$cleanup_rc:$ended_rc:$child_rc:$repeat_rc" = 0:0:0:0:0:0 ] &&
-    [ "$term" -gt 0 ] &&
-    grep -Eq "^signal=-TERM target=-?$p rc=0$" "$WORK/stopped-first.signals" &&
-    { grep -Eq "^signal=-CONT target=-?$p rc=0$" "$WORK/stopped-first.signals" ||
-      { [[ "$O2_OS" == MINGW* || "$O2_OS" == MSYS* || "$O2_OS" == CYGWIN* ]] &&
-        [ "$cont" -eq 0 ] && printf "worker1: stopped child exited on TERM before CONT\n"; }; } &&
+    stopped_signals "$p" "$WORK/stopped" "$WORK/stopped-first.signals" TERM:0 "$WORK/stopped-ended" &&
     grep -qx TERM:0 "$WORK/stopped-ended"
 ' _ "$LAUNCHER" "$WORK" "$O2_COMMON" > "$WORK/stopped-run.log" 2>&1
 O2_STOP_RC=$?
@@ -1270,7 +1644,11 @@ EOF
           case "$CASE" in
             *-group) builtin kill "-$signal" -- "-$LAUNCH_PID"; return 96 ;;
           esac
-          builtin kill "-$signal" "$LAUNCH_PID" || return 1
+          builtin kill "-$signal" "$LAUNCH_PID"; local send_rc=$?
+          if [ "$CASE" = cleanup-first ]; then
+            printf "phase=first-root-query signal=-%s target=%s rc=%s\n" "$signal" "$LAUNCH_PID" "$send_rc" >> "$SIGNAL_LOG"
+          fi
+          [ "$send_rc" -eq 0 ] || return 1
           echo delivered > "$ROOT/delivered"
         fi
       fi
@@ -1281,12 +1659,26 @@ EOF
       esac
       builtin jobs "$@"
     }
+    stopped_race_cleanup() {
+      local incoming="$1" first repeat
+      printf "phase=cleanup incoming=%s first=%s registry=[%s]\n" "$incoming" "$BH_EXIT_STATUS" "$BH_OWN_PIDS" >> "$SIGNAL_LOG"
+      race_cleanup; first=$?
+      printf "phase=cleanup-return rc=%s registry=[%s]\n" "$first" "$BH_OWN_PIDS" >> "$SIGNAL_LOG"
+      local calls="$TERM_REQUESTS:$CONT_REQUESTS"
+      race_cleanup; repeat=$?
+      if [ "$repeat" -eq 0 ] && [ "$calls" = "$TERM_REQUESTS:$CONT_REQUESTS" ] && [ -z "$BH_OWN_PIDS" ]; then
+        printf "phase=repeat rc=0 signals=0 registry=[]\n" >> "$SIGNAL_LOG"
+      fi
+      return "$first"
+    }
     eval "$(declare -f kill_own_tree | sed "1s/kill_own_tree/race_kill_own_tree/")"
     kill_own_tree() {
       race_kill_own_tree "$1"
       if [ "$CASE" = cleanup-between ] && [ ! -f "$ROOT/injected" ]; then
         printf "case=%s signal=HUP between-roots first=%s snapshot=[%s] stopped=[%s]\n" "$CASE" "$1" "$BH_CLEANUP_PIDS" "$(builtin jobs -ps)" > "$ROOT/injected"
-        builtin kill -HUP "$LAUNCH_PID" && echo delivered > "$ROOT/delivered"
+        builtin kill -HUP "$LAUNCH_PID"; local send_rc=$?
+        printf "phase=between-roots signal=-HUP target=%s rc=%s\n" "$LAUNCH_PID" "$send_rc" >> "$SIGNAL_LOG"
+        [ "$send_rc" -eq 0 ] && echo delivered > "$ROOT/delivered"
       fi
     }
     wait() {
@@ -1294,12 +1686,30 @@ EOF
         cleanup-first|cleanup-between)
           . "$O2_HELPER"
           O2_OS="$(uname -s)"
-          bind_child "$app_pid" "$LAUNCH_PID" || exit 98
+          SIGNAL_MODE=race
+          SIGNAL_LOG="$ROOT/stopped-order.log"
+          TERM_REQUESTS=0; CONT_REQUESTS=0
+          bind_child "$server_pid" "$LAUNCH_PID" >> "$SIGNAL_LOG" || exit 98
+          SERVER_BIRTH="$CHILD_BIRTH"
+          bind_child "$app_pid" "$LAUNCH_PID" >> "$SIGNAL_LOG" || exit 98
+          APP_BIRTH="$CHILD_BIRTH"
+          printf "phase=startup registry=[%s]\n" "$BH_OWN_PIDS" >> "$SIGNAL_LOG"
           if ! stop_child "$app_pid" "$ROOT/stopped" || ! own_job_active "$app_pid"; then
             if same_child; then builtin kill -TERM "$app_pid"; fi
             if same_child; then builtin kill -CONT "$app_pid"; fi
             exit 97
           fi
+          cat "$ROOT/stopped.signal" >> "$SIGNAL_LOG" || exit 97
+          eval "$(declare -f cleanup | sed "1s/cleanup/race_cleanup/")"
+          cleanup() { stopped_race_cleanup "$?"; }
+          kill() { record_signal "$@"; }
+          eval "$(declare -f request_exit | sed "1s/request_exit/race_request_exit/")"
+          request_exit() {
+            printf "phase=request-exit requested=%s prior=[%s] registering=%s\n" "$1" "$BH_EXIT_STATUS" "$BH_REGISTERING" >> "$SIGNAL_LOG"
+            set -x
+            race_request_exit "$@"
+          }
+          printf "phase=initial-send signal=-TERM target=%s rc=unobservable argv= [-TERM] [%s]\n" "$LAUNCH_PID" "$LAUNCH_PID" >> "$SIGNAL_LOG" || exit 97
           builtin kill -TERM "$LAUNCH_PID" ;;
         *) exit 96 ;;
       esac
@@ -1386,7 +1796,61 @@ EOF
   done
   case "$RACE_CASE" in
     server-*|early-server-*|tail-server-*) ! grep -q '^app ' "$RACE_ROOT/spawns"; check $? "race $RACE_CASE: app never spawned after registration signal" ;;
-    cleanup-first|cleanup-between) [ -s "$RACE_ROOT/stopped" ]; check $? "race $RACE_CASE: stopped owned app included in cleanup" ;;
+    cleanup-first|cleanup-between)
+      RACE_SERVER="$(awk '$1=="server" {print $2}' "$RACE_ROOT/spawns")"
+      RACE_APP="$(awk '$1=="app" {print $2}' "$RACE_ROOT/spawns")"
+      O2_OS="$(uname -s)"
+      valid_pid "$RACE_SERVER" && valid_pid "$RACE_APP" &&
+        stopped_signals "$RACE_APP" "$RACE_ROOT/stopped" "$RACE_ROOT/stopped-order.log" TERM "$RACE_ROOT/app.ended" &&
+        awk -v app="$RACE_APP" -v server="$RACE_SERVER" -v race="$RACE_CASE" '
+          $0 == "phase=startup registry=[ " server " " app "]" { startup=NR }
+          $0 == "signal=-STOP target=" app " rc=0" { stop=NR }
+          $1 == "bound" {
+            pid=substr($2,5)
+            if (pid in identity || $4 != "pgid=" pid || $3 !~ /^ppid=[0-9]+$/) bad=1
+            parent[pid]=$3
+            sub(/^.* birth=/,"")
+            identity[pid]=$0
+          }
+          /^phase=initial-send signal=-TERM target=/ {
+            if ($3 == "target=" substr(parent[app],6) && parent[app] == parent[server] &&
+                $4 == "rc=unobservable" && $6 == "[-TERM]" && $7 == "[" substr(parent[app],6) "]") send=NR
+          }
+          function bound_attempt(    target,pid,argv) {
+            target=substr($2,8)
+            pid=target
+            sub(/^-/,"",pid)
+            argv=" [" substr($1,8) "]"
+            if (target ~ /^-/) argv=argv " [--]"
+            argv=argv " [" target "]"
+            return ((pid==app || pid==server) && (pid in identity) &&
+              $0 == $1 " " $2 " rc=0 result=sent argv=" argv &&
+              previous == "attempt " $1 " " $2 " pid=" pid " " parent[pid] " pgid=" pid " birth=" identity[pid] " argv=" argv)
+          }
+          $1 == "signal=-CONT" && $3 == "rc=0" {
+            if (!bound_attempt() ||
+                ($2 ~ ("^target=-?" server "$") && !server_term) ||
+                ($2 ~ ("^target=-?" app "$") && !app_term)) bad=1
+          }
+
+          $0 == "phase=request-exit requested=143 prior=[] registering=0" { trap_entry=NR }
+          $0 == "phase=cleanup incoming=143 first=143 registry=[ " server " " app "]" { cleanup=NR }
+          /^phase=(first-root-query|between-roots) signal=-HUP target=[0-9]+ rc=0$/ { hup=NR }
+          $1 == "signal=-TERM" && $3 == "rc=0" {
+            if (!bound_attempt()) bad=1
+            if ($2 == "target=" server || $2 == "target=-" server) server_term=NR
+            if ($2 == "target=" app || $2 == "target=-" app) app_term=NR
+          }
+          $0 == "phase=cleanup-return rc=0 registry=[]" { returned=NR }
+          $0 == "phase=repeat rc=0 signals=0 registry=[]" { repeat=NR }
+          { previous=$0 }
+          END {
+            if (bad || !(startup && startup<stop && stop<send && send<trap_entry && trap_entry<cleanup &&
+                  cleanup<server_term && server_term<app_term && app_term<returned && returned<repeat)) exit 1
+            if (race=="cleanup-first") exit !(cleanup<hup && hup<server_term)
+            exit !(server_term<hup && hup<app_term)
+          }' "$RACE_ROOT/stopped-order.log"
+      check $? "race $RACE_CASE: stopped owned app included in cleanup" ;;
   esac
   [ "$(cat "$RACE/pid4199")" = "$RACE_SENTINEL" ] && controlled_live "$RACE_SENTINEL"
   check $? "race $RACE_CASE: unrelated 4199 sentinel same PID and live identity"

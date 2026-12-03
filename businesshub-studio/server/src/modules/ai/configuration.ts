@@ -1,4 +1,4 @@
-import { captureModelPrice, type ModelPrice } from "./providers.js";
+import { BAILIAN_BASE_URLS, captureModelPrice, type ModelPrice } from "./providers.js";
 import { z } from "zod";
 import type { AiModelSelection } from "../../db/repository.js";
 import type { TenantAiModelContext } from "./models.js";
@@ -8,8 +8,8 @@ const officialRoutes = [
   { provider: "openai", region: "global", baseUrl: "https://api.openai.com/v1", model: "gpt-4o-mini", modelEnv: "OPENAI_MODEL", baseEnv: "OPENAI_BASE_URL" },
   { provider: "anthropic", region: "global", baseUrl: "https://api.anthropic.com", model: "claude-3-5-haiku-latest", modelEnv: "ANTHROPIC_MODEL", baseEnv: "ANTHROPIC_BASE_URL" },
   { provider: "gemini", region: "global", baseUrl: "https://generativelanguage.googleapis.com/v1beta", model: "gemini-2.5-flash", modelEnv: "GEMINI_MODEL", baseEnv: "GEMINI_BASE_URL" },
-  { provider: "bailian", region: "cn-beijing", baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwen3.8-max", modelEnv: "BAILIAN_MODEL", baseEnv: "BAILIAN_BASE_URL" },
-  { provider: "bailian", region: "ap-southeast-1", baseUrl: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", model: "qwen3.8-max", modelEnv: "BAILIAN_MODEL", baseEnv: "BAILIAN_BASE_URL" },
+  { provider: "bailian", region: "cn-beijing", baseUrl: BAILIAN_BASE_URLS["cn-beijing"], model: "qwen3.8-max", modelEnv: "BAILIAN_MODEL", baseEnv: "BAILIAN_BASE_URL" },
+  { provider: "bailian", region: "ap-southeast-1", baseUrl: BAILIAN_BASE_URLS["ap-southeast-1"], model: "qwen3.8-max", modelEnv: "BAILIAN_MODEL", baseEnv: "BAILIAN_BASE_URL" },
 ] as const;
 
 export type QualifiedModelList = {

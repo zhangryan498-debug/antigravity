@@ -12,6 +12,17 @@ export const PROMPT_VERSION = "n3-v1.1";
 export const MAX_OUTPUT_TOKENS = 512;
 export const DEFAULT_CLIENT_USER_AGENT = "BusinessHub-Studio/0.3.0";
 
+// Internal adapter support does not qualify a customer-selectable model.
+export type AdapterProviderId = Exclude<LlmProviderId, "auto"> | "bailian";
+export const BAILIAN_BASE_URLS: Readonly<Record<string, string>> = Object.freeze({
+  "cn-beijing": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+  "ap-southeast-1": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+});
+function isBailianHost(baseUrl: string | undefined): boolean {
+  try { return /^dashscope(?:-[a-z0-9-]+)?\.aliyuncs\.com$/i.test(new URL(baseUrl ?? "").hostname); }
+  catch { return false; }
+}
+
 // Integer microdollars per million tokens; synthetic evidence never qualifies production.
 export type ModelPrice = {
   provider: string;
@@ -32,6 +43,8 @@ export function captureModelPrice(price: ModelPrice | undefined, provider: strin
 }
 
 export type ProviderEnvConfig = {
+  bailianApiKey?: string;
+  bailianModel?: string;
   modelPrice?: ModelPrice;
   modelRegion?: string;
   openaiApiKey?: string;
@@ -57,7 +70,7 @@ export type GenerationContext = {
 };
 
 export type RawAdapterResult = {
-  provider: Exclude<LlmProviderId, "auto">;
+  provider: AdapterProviderId;
   model: string;
   rawObject: unknown;
   inputTokens: number;
@@ -66,7 +79,7 @@ export type RawAdapterResult = {
 };
 
 export interface LlmProviderAdapter {
-  readonly id: Exclude<LlmProviderId, "auto">;
+  readonly id: AdapterProviderId;
   isConfigured(cfg: ProviderEnvConfig): boolean;
   generate(
     ctx: GenerationContext,
@@ -86,7 +99,7 @@ export class LlmSuggestionError extends Error {
     | "OUTPUT_SCHEMA_INVALID"
     | "TARGET_NOT_FOUND"
     | "BUDGET_EXCEEDED";
-  attempt?: { provider: Exclude<LlmProviderId, "auto">; model: string };
+  attempt?: { provider: AdapterProviderId; model: string };
   readonly retryable: boolean;
   readonly statusCode: number;
 
@@ -352,7 +365,8 @@ async function readProviderJson(response: Response): Promise<Record<string, unkn
   return responseRecord(body);
 }
 
-function configuredModel(provider: Exclude<LlmProviderId, "auto">, cfg: ProviderEnvConfig): string {
+function configuredModel(provider: AdapterProviderId, cfg: ProviderEnvConfig): string {
+  if (provider === "bailian") return cfg.bailianModel?.trim() || "qwen3.8-max";
   if (provider === "openai") return cfg.openaiModel?.trim() || "gpt-4o-mini";
   if (provider === "anthropic") return cfg.anthropicModel?.trim() || "claude-3-5-haiku-latest";
   if (provider === "gemini") return cfg.geminiModel?.trim() || "gemini-2.5-flash";
@@ -390,24 +404,25 @@ function selectedPrice(cfg: ProviderEnvConfig, provider: string, model: string):
 }
 
 // ===== Adapter 1: OpenAI =====
-export const openAiAdapter: LlmProviderAdapter = {
-  id: "openai",
-  isConfigured: (cfg) => Boolean(cfg.openaiApiKey?.trim()),
+function openAiCompatibleAdapter(id: "openai" | "bailian"): LlmProviderAdapter { return {
+  id,
+  isConfigured: (cfg) => id === "bailian"
+    ? Boolean(cfg.bailianApiKey?.trim() && Object.hasOwn(BAILIAN_BASE_URLS, cfg.modelRegion ?? "") && cfg.modelPrice)
+    : Boolean(cfg.openaiApiKey?.trim()) && !isBailianHost(cfg.openaiBaseUrl),
   async generate(ctx, cfg, fetchImpl = fetch) {
-    const apiKey = cfg.openaiApiKey?.trim();
-    if (!apiKey) {
+    const apiKey = (id === "bailian" ? cfg.bailianApiKey : cfg.openaiApiKey)?.trim();
+    if (!apiKey || !this.isConfigured(cfg)) {
       throw new LlmSuggestionError(
         "PROVIDER_NOT_CONFIGURED",
-        "服务端未配置 OPENAI_API_KEY",
+        "Selected provider credential or official route is unavailable",
         false,
         400,
       );
     }
-    const baseUrl = (
-      cfg.openaiBaseUrl?.trim() || "https://api.openai.com/v1"
-    ).replace(/\/+$/, "");
-    const model = configuredModel("openai", cfg);
-    const price = selectedPrice(cfg, "openai", model);
+    const baseUrl = id === "bailian" ? BAILIAN_BASE_URLS[cfg.modelRegion!]
+      : (cfg.openaiBaseUrl?.trim() || "https://api.openai.com/v1").replace(/\/+$/, "");
+    const model = configuredModel(id, cfg);
+    const price = selectedPrice(cfg, id, model);
     const { systemPrompt, userPrompt } = buildSafePrompts(ctx);
 
     const resp = await fetchWithTimeout(
@@ -422,6 +437,7 @@ export const openAiAdapter: LlmProviderAdapter = {
         },
         body: JSON.stringify({
           model,
+          ...(id === "bailian" ? { enable_thinking: false } : {}),
           max_tokens: MAX_OUTPUT_TOKENS,
           temperature: 0.4,
           response_format: { type: "json_object" },
@@ -437,7 +453,7 @@ export const openAiAdapter: LlmProviderAdapter = {
     if (!resp.ok) {
       throw new LlmSuggestionError(
         "PROVIDER_HTTP_ERROR",
-        `OpenAI 接口返回异常状态（HTTP ${resp.status}），可重试`,
+        `${id} 接口返回异常状态（HTTP ${resp.status}）`,
         resp.status >= 500 || resp.status === 429,
         502,
       );
@@ -448,7 +464,7 @@ export const openAiAdapter: LlmProviderAdapter = {
     const inputTokens = responseTokens(body.usage, "prompt_tokens", Math.ceil((systemPrompt.length + userPrompt.length) / 3), Boolean(price));
     const outputTokens = responseTokens(body.usage, "completion_tokens", Math.ceil(text.length / 3), Boolean(price));
     return {
-      provider: "openai",
+      provider: id,
       model: actualModel,
       rawObject: parseJsonObjectFromText(text),
       inputTokens,
@@ -456,7 +472,10 @@ export const openAiAdapter: LlmProviderAdapter = {
       estimatedUsdMicros: price ? pricedMicros(price, inputTokens, outputTokens) : legacyEstimateMicros(inputTokens, outputTokens, 500),
     };
   },
-};
+}; }
+
+export const openAiAdapter = openAiCompatibleAdapter("openai");
+export const bailianAdapter = openAiCompatibleAdapter("bailian");
 
 // ===== Adapter 2: Anthropic =====
 export const anthropicAdapter: LlmProviderAdapter = {
@@ -662,9 +681,10 @@ export const mockAdapter: LlmProviderAdapter = {
 };
 
 export const ADAPTER_REGISTRY: Record<
-  Exclude<LlmProviderId, "auto">,
+  AdapterProviderId,
   LlmProviderAdapter
 > = {
+  bailian: bailianAdapter,
   openai: openAiAdapter,
   anthropic: anthropicAdapter,
   gemini: geminiAdapter,
@@ -672,7 +692,7 @@ export const ADAPTER_REGISTRY: Record<
 };
 
 export function selectProviderAdapter(
-  requested: LlmProviderId,
+  requested: LlmProviderId | "bailian",
   cfg: ProviderEnvConfig,
 ): LlmProviderAdapter {
   if (requested !== "auto") {
@@ -704,7 +724,7 @@ export function selectProviderAdapter(
 }
 
 export async function runValidatedSuggestionGeneration(
-  requestedProvider: LlmProviderId,
+  requestedProvider: LlmProviderId | "bailian",
   target: SuggestionTarget,
   state: StudioState,
   cfg: ProviderEnvConfig,
@@ -717,7 +737,7 @@ export async function runValidatedSuggestionGeneration(
     fetchImpl?: typeof fetch;
   },
 ): Promise<{
-  provider: Exclude<LlmProviderId, "auto">;
+  provider: AdapterProviderId;
   model: string;
   generatedBy: string;
   output: ProviderOutput;

@@ -439,16 +439,21 @@ const fs = require('node:fs');
 const http = require('node:http');
 const [name, port] = process.argv.slice(2);
 const file = process.env.BH_INT_NATIVE + '/' + name;
+function record(event) {
+  fs.appendFileSync(process.env.BH_INT_NATIVE + '/timeline.log', event + '\n');
+}
 let heldProbe = false;
 const server = http.createServer((req, res) => {
   if (name !== 'server' || req.url !== '/api/v1/health' || heldProbe) return res.end(name);
   heldProbe = true;
+  record('http_pending');
   fs.appendFileSync(file + '.http', 'pending ' + req.socket.remotePort + '\n');
   const timer = setInterval(() => {
     if (fs.existsSync(process.env.BH_INT_NATIVE + '/release')) finish('refusal');
   }, 25);
   const deadline = setTimeout(() => finish('timeout'), 14000);
   function finish(reason) {
+    record('http_release ' + reason);
     fs.appendFileSync(file + '.http', 'released ' + reason + '\n');
     res.end(name);
     stop();
@@ -458,6 +463,7 @@ const server = http.createServer((req, res) => {
     clearTimeout(deadline);
   }
   res.on('close', () => {
+    record('http_closed');
     fs.appendFileSync(file + '.http', 'connection closed\n');
     stop();
   });
@@ -523,6 +529,9 @@ EOF
 cd "$BH_INT_ROOT" || exit 1
 observer=${BASHPID:-$$}
 . ./process.sh
+if ! type -P sleep >/dev/null 2>&1; then
+  sleep() { read -r -t "$1" _ </dev/zero || :; }
+fi
 refuse() { printf 'injection refused: %s\n' "$*"; : > release; exit 4; }
 end=$((SECONDS+14))
 until [ -s launcher.pid ] && [ -s probe.native ] && [ -s server.http ] && [ -s observer.pid ]; do
@@ -586,10 +595,28 @@ pending="$(cat server.http)"
   refuse 'backend HTTP request is not pending'
 printf 'HTTP 4180 %s probe_native=%s listener=%s\n' "$pending" "$probe_native" "$listener_pid"
 printf 'INT group=%s members=%s\n' "$target" "$expected"
+printf 'int_send_begin group=%s\n' "$target" >> timeline.log
 builtin kill -INT -- "-$target"
 rc=$?
+printf 'int_send_return rc=%s\n' "$rc" >> timeline.log
 printf 'kill_rc=%s\n' "$rc"
-[ "$rc" -eq 0 ] || : > release
+if [ "$rc" -ne 0 ]; then
+  : > release
+  exit "$rc"
+fi
+if [ "$IS_WIN" = yes ]; then
+  printf 'native_probe_lookup_begin pid=%s\n' "$probe_native" >> timeline.log
+  probe_state=unavailable
+  if tasklist //FI "PID eq $probe_native" //NH //FO CSV > native-probe.after-int 2>&1; then
+    case "$(cat native-probe.after-int)" in
+      *"\"node.exe\",\"$probe_native\""*) probe_state=observed ;;
+      *) probe_state=not_observed ;;
+    esac
+  fi
+  printf 'native_probe_lookup_return pid=%s status=%s\n' "$probe_native" "$probe_state" >> timeline.log
+else
+  printf 'native_probe_lookup unavailable on this host\n' >> timeline.log
+fi
 exit "$rc"
 EOF
 
@@ -617,7 +644,13 @@ EOF
           printf '%s\n' "$observer" > "$root/observer.pid"
           "$SH" "$root/driver.sh" > "$root/launcher.log" 2>&1 </dev/null
           caller=$?
+          printf 'caller_exit rc=%s\n' "$caller" >> "$root/timeline.log"
           printf 'caller_exit=%s\n' "$caller" > "$root/caller.log"
+          if grep -Eq '^\+.* request_exit 130$' "$root/launcher.log"; then
+            printf 'request_exit_130_traced_at_return=yes\n' >> "$root/caller.log"
+          else
+            printf 'request_exit_130_traced_at_return=no\n' >> "$root/caller.log"
+          fi
           snapshot > "$root/return.processes"
           if [ -s "$root/server.children" ] &&
             awk 'NR==FNR {pid[$1]=1; next} $1 in pid {live=1} END {exit live}' \
@@ -669,6 +702,8 @@ EOF
   [ "$observer_rc" -eq 0 ] && [ "$caller" -eq 130 ] &&
     grep -qx 'kill_rc=0' "$root/group.log" && [ "$(grep -c '^INT group=' "$root/group.log")" -eq 1 ] &&
     grep -qx 'connection closed' "$root/server.http" && ! grep -q '^released ' "$root/server.http" &&
+    awk '/^int_send_begin / {sent=1} /^http_closed$/ && sent {closed=1}
+         /^caller_exit rc=130$/ && closed {ordered=1} END {exit !ordered}' "$root/timeline.log" &&
     grep -Eq '^🛑.*正在关闭' "$root/launcher.log" &&
     ! grep -Eq '^(🎨.*正在启动前端|✅.*已成功启动)' "$root/launcher.log" &&
     [ ! -e "$root/browser" ] && [ ! -e "$root/pause" ]

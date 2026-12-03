@@ -746,3 +746,152 @@ describe("Round 3: settled unknown outcomes are reconciled by the next winning r
     expect(calls).toHaveLength(5);
   });
 });
+describe("Round 4: a same-identity re-probe after 403 keeps in-flight state", () => {
+  const controlled = () => {
+    const calls: { resolve: (value: AiModelsResponse) => void; reject: (error: unknown) => void }[] = [];
+    const loader = vi.fn(() => new Promise<AiModelsResponse>((resolve, reject) => calls.push({ resolve, reject })));
+    return { calls, loader };
+  };
+  const submittable = (c: GenerationModelController) =>
+    [canSubmitFor(c.getSnapshot(), "single"), canSubmitFor(c.getSnapshot(), "inline")];
+  const settled = async (): Promise<number> => {
+    throw apiError(502, "PROVIDER_HTTP_ERROR");
+  };
+  const unsettled = async (): Promise<number> => {
+    throw apiError(0, "NETWORK_UNREACHABLE");
+  };
+  async function signedIn() {
+    const { calls, loader } = controlled();
+    const c = new GenerationModelController();
+    c.setIdentity({ userId: "u1", tenantId: "t1" }, loader);
+    calls[0].resolve(read());
+    await flush();
+    expect(submittable(c)).toEqual([true, true]);
+    return { c, calls };
+  }
+  /** The current read is refused (D4-07A); the same user and tenant stay signed in. */
+  async function denied(c: GenerationModelController, calls: { reject: (error: unknown) => void }[]) {
+    c.reload();
+    calls[calls.length - 1].reject(apiError(403, "PERMISSION_DENIED"));
+    await flush();
+    expect(c.getSnapshot().mode).toBe("forbidden");
+    expect(submittable(c)).toEqual([false, false]);
+  }
+
+  it.each(["reload", "reopen"] as const)("403 then %s then 200 keeps an unsettled unknown outcome confirming", async (how) => {
+    const { c, calls } = await signedIn();
+    c.select("m-b");
+    expect((await c.submit(unsettled)).status).toBe("error");
+    await denied(c, calls);
+    c[how]();
+    expect(c.getSnapshot().mode).toBe("probing");
+    expect(submittable(c)).toEqual([false, false]);
+    expect(calls).toHaveLength(3);
+    calls[2].resolve(read());
+    await flush();
+    expect(c.getSnapshot()).toMatchObject({ mode: "a1", provider: "openai" });
+    expect(c.getSnapshot().view.blockedBy).toBe("confirming");
+    expect(submittable(c)).toEqual([false, false]);
+    const send = vi.fn(async () => 1);
+    expect(await c.submit(send)).toEqual({ status: "blocked" });
+    expect(await c.submit(send, "inline")).toEqual({ status: "blocked" });
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it.each(["reload", "reopen"] as const)("403 then %s then 200 keeps a running batch lock: no second batch before the first ends", async (how) => {
+    const { c, calls } = await signedIn();
+    let finish: () => void = () => undefined;
+    const running = c.submit(() => new Promise<number>((resolve) => (finish = () => resolve(1))), "batch");
+    expect(c.getSnapshot().view.lockedModel).toEqual({ id: "m-a", label: "Model A" });
+    await denied(c, calls);
+    c[how]();
+    calls[2].resolve(read());
+    await flush();
+    expect(c.getSnapshot().mode).toBe("a1");
+    expect(c.getSnapshot().view).toMatchObject({ lockedModel: { id: "m-a", label: "Model A" }, canSubmit: false });
+    const second = vi.fn(async () => 2);
+    expect(await c.submit(second, "batch")).toEqual({ status: "blocked" });
+    expect(second).not.toHaveBeenCalled();
+    finish();
+    expect(await running).toEqual({ status: "ok", value: 1 });
+    calls[calls.length - 1].resolve(read());
+    await flush();
+    expect(c.getSnapshot().view.lockedModel).toBeNull();
+    expect(await c.submit(second, "batch")).toEqual({ status: "ok", value: 2 });
+  });
+
+  it.each(["reload", "reopen"] as const)("403 then %s then 200 reconciles a settled unknown outcome", async (how) => {
+    const { c, calls } = await signedIn();
+    expect((await c.submit(settled)).status).toBe("error");
+    expect(calls).toHaveLength(2);
+    await denied(c, calls);
+    c[how]();
+    expect(calls).toHaveLength(4);
+    calls[3].resolve(read());
+    await flush();
+    expect(c.getSnapshot().mode).toBe("a1");
+    expect(submittable(c)).toEqual([true, true]);
+    calls[1].resolve(read());
+    await flush();
+    expect(submittable(c)).toEqual([true, true]);
+    const send = vi.fn(async () => 1);
+    expect(await c.submit(send)).toEqual({ status: "ok", value: 1 });
+  });
+
+  it.each(["reload", "reopen"] as const)("403 then %s then 500 stays failed (no D4-12 bypass); a later 200 keeps unknown and lock", async (how) => {
+    const { c, calls } = await signedIn();
+    expect((await c.submit(unsettled)).status).toBe("error");
+    c.select("m-b");
+    let finish: () => void = () => undefined;
+    const running = c.submit(() => new Promise<number>((resolve) => (finish = () => resolve(1))), "batch");
+    expect(c.getSnapshot().view.lockedModel).toEqual({ id: "m-b", label: "Model B" });
+    await denied(c, calls);
+    c[how]();
+    calls[2].reject(apiError(500, "INTERNAL_ERROR"));
+    await flush();
+    expect(c.getSnapshot().mode).toBe("failed");
+    expect(submittable(c)).toEqual([false, false]);
+    const send = vi.fn(async () => 1);
+    expect(await c.submit(send)).toEqual({ status: "blocked" });
+    expect(await c.submit(send, "inline")).toEqual({ status: "blocked" });
+    c[how]();
+    expect(calls).toHaveLength(4);
+    calls[3].resolve(read());
+    await flush();
+    expect(c.getSnapshot().mode).toBe("a1");
+    expect(c.getSnapshot().view.lockedModel).toEqual({ id: "m-b", label: "Model B" });
+    expect(c.getSnapshot().inlineView.blockedBy).toBe("confirming");
+    expect(await c.submit(send, "inline")).toEqual({ status: "blocked" });
+    expect(await c.submit(send, "batch")).toEqual({ status: "blocked" });
+    expect(send).not.toHaveBeenCalled();
+    finish();
+    await running;
+  });
+
+  it("a submit accepted while the re-probe is in flight gets one follow-up read before the stale probe is trusted", async () => {
+    const { c, calls } = await signedIn();
+    c.select("m-b");
+    let accept: () => void = () => undefined;
+    const running = c.submit(() => new Promise<number>((resolve) => (accept = () => resolve(1))));
+    await denied(c, calls);
+    c.reload();
+    expect(c.getSnapshot().mode).toBe("probing");
+    expect(calls).toHaveLength(3);
+    accept();
+    expect(await running).toEqual({ status: "ok", value: 1 });
+    const before = calls.length;
+    calls[2].resolve(read());
+    await flush();
+    expect(calls).toHaveLength(before + 1);
+    expect(c.getSnapshot().mode).toBe("a1");
+    expect(c.getSnapshot().view.blockedBy).toBe("loading");
+    expect(submittable(c)).toEqual([false, false]);
+    calls[before].resolve(read({ rememberedModel: { modelId: "m-b", displayName: "Model B", selectable: true } }));
+    await flush();
+    expect(c.getSnapshot().view.selectedValue).toBe("m-b");
+    expect(submittable(c)).toEqual([true, true]);
+    const send = vi.fn(async () => 1);
+    expect(await c.submit(send, "inline")).toEqual({ status: "ok", value: 1 });
+    expect(send).toHaveBeenCalledWith({ model: "m-b" }, "openai");
+  });
+});

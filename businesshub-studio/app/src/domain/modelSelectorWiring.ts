@@ -216,6 +216,11 @@ export class GenerationModelController {
    */
   private readonly settledUnknown = new Map<string, Map<number, number>>();
   private settleClock = 0;
+  /**
+   * Per tuple key: the settle-clock tick of the latest accepted generation. A
+   * read started before that tick may carry the pre-commit choice.
+   */
+  private readonly acceptedAt = new Map<string, number>();
   private readonly listeners = new Set<() => void>();
   private snapshot: WiringSnapshot;
 
@@ -272,15 +277,30 @@ export class GenerationModelController {
     this.resetTo(next ? "probing" : "legacy");
   };
 
+  /** Identity switch or sign-out only: every record of the previous identity is dropped. */
   private resetTo(mode: WiringMode): void {
     this.lastContext = null;
     this.contexts.clear();
     this.settledUnknown.clear();
+    this.acceptedAt.clear();
     this.state = initialSelectorState("cloud");
     this.mode = mode;
     this.probeSeq += 1;
     const seq = this.probeSeq;
     this.probing = mode === "probing" && this.loader ? this.probe(seq, this.loader) : null;
+    this.emit();
+  }
+
+  /**
+   * Same identity after a failed or forbidden read: probe again, keeping pending
+   * submissions, unknown outcomes, batch locks and the settled/accepted records
+   * (CF-6). Nothing is submittable until the probe lands.
+   */
+  private reprobe(): void {
+    if (!this.identity || !this.loader) return;
+    this.mode = "probing";
+    this.probeSeq += 1;
+    this.probing = this.probe(this.probeSeq, this.loader);
     this.emit();
   }
 
@@ -345,6 +365,14 @@ export class GenerationModelController {
     const token = step.effects[0]?.token;
     this.state = token ? loadSucceeded(step.state, token, toServerState(read)) : step.state;
     this.mode = "a1";
+    if ((this.acceptedAt.get(key) ?? 0) > startedSettleSeq) {
+      // A generation on this tuple was accepted after the read started, so the read may
+      // predate that commit: reread once (loading, not submittable) before trusting it.
+      const refresh = this.withSettled(enterContext(this.state, context), context);
+      this.state = refresh.state;
+      this.runEffects(refresh.effects);
+      return;
+    }
     const later = this.settledIds(key);
     if (later.length > 0) {
       const reconcile = reconcileCurrent(this.state, context, later);
@@ -356,6 +384,8 @@ export class GenerationModelController {
   private applyProbeError(error: unknown): void {
     const kind = classifyModelsReadError(error);
     if (kind !== "failed") {
+      // Authorisation unconfirmed: a later transient failure must not fall back to a cached default.
+      if (kind === "forbidden") this.lastContext = null;
       this.mode = kind;
       return;
     }
@@ -398,8 +428,12 @@ export class GenerationModelController {
         (error: unknown) => {
           if (!isCurrentLatest()) return;
           // `ai:generate` revoked: block outright; a cached default must not stay submittable.
-          if (classifyModelsReadError(error) === "forbidden") this.mode = "forbidden";
-          else this.state = loadFailed(this.state, effect.token);
+          if (classifyModelsReadError(error) === "forbidden") {
+            this.mode = "forbidden";
+            this.lastContext = null;
+          } else {
+            this.state = loadFailed(this.state, effect.token);
+          }
           this.emit();
         },
       );
@@ -408,11 +442,11 @@ export class GenerationModelController {
 
   /**
    * Reread (clears only server-settled unknown outcomes, never an unsettled
-   * one); re-probes after a failed or forbidden read.
+   * one); after a failed or forbidden read, re-probes keeping in-flight state.
    */
   readonly reload = (): void => {
     if (this.mode === "failed" || this.mode === "forbidden") {
-      if (this.identity) this.resetTo("probing");
+      this.reprobe();
       return;
     }
     const context = this.currentContext();
@@ -446,7 +480,7 @@ export class GenerationModelController {
   readonly reopen = (): void => {
     if (this.options.cli || this.mode === "legacy" || this.mode === "probing") return;
     if (this.mode === "failed" || this.mode === "forbidden") {
-      if (this.identity) this.resetTo("probing");
+      this.reprobe();
       return;
     }
     const context = this.currentContext();
@@ -488,6 +522,8 @@ export class GenerationModelController {
       const value = await send(request, context.provider);
       // Signed out or switched while this request was in flight: the new identity owns the state.
       if (idSeq !== this.identitySeq) return { status: "ok", value };
+      this.settleClock += 1;
+      this.acceptedAt.set(key, this.settleClock);
       const accepted = generationAccepted(this.state, key, request, revision, submissionId);
       // The one post-acceptance reread also reconciles earlier settled unknown outcomes on this tuple.
       const step = accepted.effects.length > 0 ? this.withSettled(accepted, context, [submissionId]) : accepted;

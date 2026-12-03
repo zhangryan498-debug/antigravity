@@ -682,3 +682,53 @@ test.describe("A1r2 F2-S2 Round 3: a settled unknown outcome is reconciled by th
     expect(stubs.external).toEqual([]);
   });
 });
+test.describe("A1r2 F2-S2 Round 4: restoring permission keeps an unconfirmed submit unconfirmed", () => {
+  test("after a dropped explicit submit and a 403, reopening the inline editor keeps preset submit disabled", async ({ page }) => {
+    const s = server();
+    const stubs = await setupServer(page, s);
+    await selected(page, "使用租户默认");
+    let drop = true;
+    await page.route(/\/api\/v1\/tenants\/[^/]+\/suggestions\/(batch-)?generate$/, (route) => {
+      if (!drop) return route.fallback();
+      drop = false;
+      const path = new URL(route.request().url()).pathname;
+      stubs.bodies.push({ path, body: route.request().postDataJSON() as Record<string, unknown> });
+      return route.abort("connectionfailed");
+    });
+    const inlineGenerate = page.getByRole("button", { name: "生成详情描述建议" });
+
+    // Cloud pins Model B and generates; the connection drops, so the outcome stays unknown.
+    await option(page, "Model B").click();
+    await single(page).click();
+    await expect.poll(() => stubs.bodies.length).toBe(1);
+    expect(stubs.bodies[0].body).toMatchObject({ provider: "openai", model: "m-b" });
+
+    // The inline editor rereads the old default and keeps preset submit disabled.
+    let reads = stubs.modelReads;
+    await toInline(page);
+    await expect.poll(() => stubs.modelReads).toBeGreaterThan(reads);
+    await selected(page, "使用租户默认");
+    await page.waitForTimeout(300);
+    await expect(inlineGenerate).toBeDisabled();
+
+    // Back on cloud the current read is refused (D4-07A).
+    stubs.readReply = () => fail(403, "PERMISSION_DENIED", "denied");
+    await toCloud(page);
+    await expect(page.getByText("缺少 ai:generate 权限，当前用户无法执行 AI 生成。")).toBeVisible();
+    await expect(single(page)).toBeDisabled();
+
+    // Same user and tenant regain permission; the read still returns the pre-commit default.
+    stubs.readReply = () => readOf(s);
+    reads = stubs.modelReads;
+    await toInline(page);
+    await expect.poll(() => stubs.modelReads).toBeGreaterThan(reads);
+    await selected(page, "使用租户默认");
+    // The delayed first request commits Model B; a preset submit now would clear it.
+    s.remembered = "m-b";
+    await page.waitForTimeout(300);
+    await expect(inlineGenerate).toBeDisabled();
+    expect(stubs.bodies).toHaveLength(1);
+    expect(s.remembered).toBe("m-b");
+    expect(stubs.external).toEqual([]);
+  });
+});

@@ -5,7 +5,7 @@ import { ApiSettingsSection, DefaultModelSettings, DefaultModelSettingsView } fr
 import { CloudApiError, type CloudSession } from "./cloudClient";
 import {
   D4_SETTINGS_COPY as d4,
-  F1_INTERIM_COPY as copy,
+  D4_SETTINGS_UI_COPY as copy,
   accessFor,
   applyForbidden,
   applyLoadFailed,
@@ -209,6 +209,19 @@ describe("F1-S1 states (8)", () => {
     expect(applySaveFailed(saving, tok(2), err(500, "INTERNAL")).save.message).toBe(copy.saveFailed);
     expect(applySaveFailed(saving, tok(2), new Error("boom")).save.message).toBe(copy.saveFailed);
     expect(applySaveFailed(saving, tok(2), err(409, "LLM_ROUTE_CHANGED")).reloadRequested).toBe(true);
+    // Copy-1A: LLM_ROUTE_CHANGED shows D4-A-19 and keeps it across the requested reload;
+    // LLM_ROUTE_UNSUPPORTED shows D4-A-18; /ai/settings never maps LLM_CREDENTIAL_UNAVAILABLE.
+    const routeChanged = "当前租户的服务商或区域路由已变更；请重新加载最新模型列表并确认选择后重试。";
+    const changed = applySaveFailed(saving, tok(2), err(409, "LLM_ROUTE_CHANGED"));
+    expect(changed.save).toEqual({ status: "failed", message: routeChanged });
+    const reloading = beginLoad(changed, tok(3), "manage");
+    expect(reloading).toMatchObject({ phase: "loading", reloadRequested: false, save: { status: "failed", message: routeChanged } });
+    expect(deriveSettingsView(applyLoaded(reloading, tok(3), payload())).message).toBe(routeChanged);
+    expect(applySaveFailed(saving, tok(2), err(409, "LLM_ROUTE_UNSUPPORTED")).save.message).toBe(
+      "当前租户配置的服务商与区域路由不受支持（仅保存 API 凭据无法启用该路由）；请由管理员改用受支持的服务商与区域后重试。",
+    );
+    expect(applySaveFailed(saving, tok(2), err(503, "LLM_CREDENTIAL_UNAVAILABLE")).save.message).toBe(copy.saveFailed);
+    expect(copy.saveFailed).toBe("默认模型保存失败，请重试。");
     // PERMISSION_DENIED while ai:generate is held: stale route dropped, back to loading for /ai/models.
     const readable = applySaveFailed(saving, tok(2), err(403, "PERMISSION_DENIED"), true);
     expect(readable).toMatchObject({ access: "read", phase: "loading", data: null, pending: null });

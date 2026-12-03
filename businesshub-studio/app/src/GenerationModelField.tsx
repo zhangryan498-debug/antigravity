@@ -6,6 +6,7 @@ import { ModelSelector } from "./ModelSelector";
 import { D4_SELECTOR_COPY } from "./useGenerationModelSelector";
 import {
   D4,
+  D4_ADDENDUM,
   providerDisplay,
   viewFor,
   type FormKind,
@@ -13,9 +14,9 @@ import {
   type WiringSnapshot,
 } from "./domain/modelSelectorWiring";
 
-// Not in Copy-1 (gap G-2): bracketed placeholders until Copy-2 supplies rows.
-export const PROVIDER_LABEL_PLACEHOLDER = "[Provider]";
-export const RELOAD_MODELS_PLACEHOLDER = "[Reload models]";
+// Copy-1A addendum rows (gap G-2): D4-A-01 provider prefix, D4-A-02 reload action.
+export const PROVIDER_LABEL = D4_ADDENDUM["D4-A-01"];
+export const RELOAD_MODELS_LABEL = D4_ADDENDUM["D4-A-02"];
 
 export type GenerationModelFieldProps = {
   /** Referenced by the form's submit controls through `aria-describedby`. */
@@ -35,13 +36,13 @@ export function GenerationModelField({ id, kind, snapshot, controller }: Generat
         <>
           <p role="alert">{D4["D4-08"]}</p>
           <button type="button" className="button button-secondary" onClick={controller.reload}>
-            {RELOAD_MODELS_PLACEHOLDER}
+            {RELOAD_MODELS_LABEL}
           </button>
         </>
       ) : null}
       {snapshot.mode === "a1" && snapshot.provider ? (
         <p className="generation-model-provider">
-          {PROVIDER_LABEL_PLACEHOLDER} {providerDisplay(snapshot.provider)}
+          {PROVIDER_LABEL}{providerDisplay(snapshot.provider)}
         </p>
       ) : null}
       {snapshot.mode === "a1" || snapshot.mode === "probing" ? (

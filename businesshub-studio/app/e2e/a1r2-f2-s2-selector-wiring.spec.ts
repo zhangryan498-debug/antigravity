@@ -76,7 +76,7 @@ async function setup(page: Page, readReply: () => Fulfil): Promise<Stubs> {
   return stubs;
 }
 
-const listbox = (page: Page) => page.getByRole("listbox", { name: "[Model]" });
+const listbox = (page: Page) => page.getByRole("listbox", { name: "模型" });
 const option = (page: Page, name: string) => page.getByRole("option", { name, exact: true });
 const single = (page: Page) => page.getByRole("button", { name: "生成文案建议" });
 const batch = (page: Page) => page.getByRole("button", { name: /一键批量补齐缺内容商品建议/ });
@@ -136,7 +136,7 @@ test.describe("A1r2 F2-S2: D4 model selector wiring", () => {
     await expect(page.getByText("已授权模型列表加载失败，请刷新或重新加载后重试。")).toBeVisible();
     await expect(single(page)).toBeDisabled();
     ok = true;
-    await page.getByRole("button", { name: "[Reload models]" }).click();
+    await page.getByRole("button", { name: "重新加载模型列表" }).click();
     await expect(option(page, "使用租户默认")).toHaveAttribute("aria-selected", "true");
     await expect(single(page)).toBeEnabled();
     expect(stubs.modelReads).toBeGreaterThanOrEqual(2);
@@ -745,7 +745,7 @@ test.describe("A1r2 F2-S2 Round 4: restoring permission keeps an unconfirmed sub
   });
 });
 test.describe("A1r2 F2-S2 Round 5: a re-probe after permission returns shows the loading view", () => {
-  test("while the post-403 reread is held, the inline editor shows [Loading models] with no actionable option; Model B is selectable after it lands", async ({ page }) => {
+  test("while the post-403 reread is held, the inline editor shows the D4-A-04 loading row with no actionable option; Model B is selectable after it lands", async ({ page }) => {
     const s = server();
     const stubs = await setupServer(page, s);
     await selected(page, "使用租户默认");
@@ -770,7 +770,7 @@ test.describe("A1r2 F2-S2 Round 5: a re-probe after permission returns shows the
     const inlineGenerate = page.getByRole("button", { name: "生成详情描述建议" });
     await toInline(page);
     await expect.poll(() => held).toBeGreaterThan(0);
-    await expect(page.getByText("[Loading models]")).toBeVisible();
+    await expect(page.getByText("正在加载模型列表…")).toBeVisible();
     await expect(listbox(page)).toHaveAttribute("aria-disabled", "true");
     await expect(listbox(page).getByRole("option")).toHaveCount(0);
     await expect(inlineGenerate).toBeDisabled();

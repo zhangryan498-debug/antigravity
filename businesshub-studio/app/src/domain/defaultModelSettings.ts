@@ -52,20 +52,40 @@ export const D4_SETTINGS_COPY = {
   unknownModel: "（未识别）", // {model} fallback rule
 } as const;
 
-/** Interim strings with no Copy-1 row yet; Copy-2 replaces them. */
-export const F1_INTERIM_COPY = {
-  heading: "API 设置",
-  expand: "展开 API 设置",
-  collapse: "收起 API 设置",
-  provider: "服务商",
-  region: "区域",
-  loading: "正在加载 API 设置…",
-  empty: "当前服务商和区域没有可设为默认的模型。",
-  save: "保存默认模型",
-  saving: "正在保存…",
-  saved: "默认模型已保存。",
-  saveFailed: "默认模型保存失败，请重试。",
-  retry: "重新加载",
+/** Settings-surface rows, verbatim from the accepted Copy-1A addendum (`r2/impl/copy/d4-copy-addendum-1a.md`). */
+export const D4_SETTINGS_ADDENDUM_ROWS = {
+  "D4-A-06": "API 设置",
+  "D4-A-07": "展开 API 设置",
+  "D4-A-08": "收起 API 设置",
+  "D4-A-09": "服务商",
+  "D4-A-10": "区域",
+  "D4-A-11": "正在加载 API 设置…",
+  "D4-A-12": "当前服务商和区域没有可设为默认的模型。",
+  "D4-A-13": "保存默认模型",
+  "D4-A-14": "正在保存…",
+  "D4-A-15": "默认模型已保存。",
+  "D4-A-16": "默认模型保存失败，请重试。",
+  "D4-A-17": "重新加载",
+  "D4-A-18": "当前租户配置的服务商与区域路由不受支持（仅保存 API 凭据无法启用该路由）；请由管理员改用受支持的服务商与区域后重试。",
+  "D4-A-19": "当前租户的服务商或区域路由已变更；请重新加载最新模型列表并确认选择后重试。",
+} as const;
+
+/** Settings UI copy from the Copy-1A rows (D4-A-16 is the generic save-failure fallback). */
+export const D4_SETTINGS_UI_COPY = {
+  heading: D4_SETTINGS_ADDENDUM_ROWS["D4-A-06"],
+  expand: D4_SETTINGS_ADDENDUM_ROWS["D4-A-07"],
+  collapse: D4_SETTINGS_ADDENDUM_ROWS["D4-A-08"],
+  provider: D4_SETTINGS_ADDENDUM_ROWS["D4-A-09"],
+  region: D4_SETTINGS_ADDENDUM_ROWS["D4-A-10"],
+  loading: D4_SETTINGS_ADDENDUM_ROWS["D4-A-11"],
+  empty: D4_SETTINGS_ADDENDUM_ROWS["D4-A-12"],
+  save: D4_SETTINGS_ADDENDUM_ROWS["D4-A-13"],
+  saving: D4_SETTINGS_ADDENDUM_ROWS["D4-A-14"],
+  saved: D4_SETTINGS_ADDENDUM_ROWS["D4-A-15"],
+  saveFailed: D4_SETTINGS_ADDENDUM_ROWS["D4-A-16"],
+  retry: D4_SETTINGS_ADDENDUM_ROWS["D4-A-17"],
+  routeUnsupported: D4_SETTINGS_ADDENDUM_ROWS["D4-A-18"],
+  routeChanged: D4_SETTINGS_ADDENDUM_ROWS["D4-A-19"],
 } as const;
 
 // ---------------------------------------------------------------------------
@@ -243,7 +263,9 @@ export function isCurrent(state: SettingsState, token: RequestToken): boolean {
 /** Starts a read. A new context resets everything, so older tokens can never match. */
 export function beginLoad(state: SettingsState, token: RequestToken, access: SettingsAccess): SettingsState {
   const base = token.contextKey === state.contextKey ? state : initialSettingsState(token.contextKey, access);
-  return { ...base, access, seq: token.seq, phase: "loading", data: null, pending: null, save: { status: "idle" }, reloadRequested: false };
+  // A reload requested by a LLM_ROUTE_CHANGED save failure keeps its D4-A-19 message.
+  const save = base === state && state.reloadRequested && state.save.status === "failed" ? state.save : { status: "idle" as const };
+  return { ...base, access, seq: token.seq, phase: "loading", data: null, pending: null, save, reloadRequested: false };
 }
 
 export function applyLoaded(state: SettingsState, token: RequestToken, payload: AiSettingsPayload): SettingsState {
@@ -343,14 +365,17 @@ export function applySaveFailed(state: SettingsState, token: RequestToken, error
     return { ...state, access: "read", phase: "loading", data: null, pending: null, save: { status: "idle" } };
   }
   if (e?.code === "LLM_ROUTE_CHANGED") {
-    return { ...state, save: { status: "idle" }, reloadRequested: true };
+    // D4-A-19 stays visible across the requested reload (see beginLoad).
+    return { ...state, save: { status: "failed", message: D4_SETTINGS_UI_COPY.routeChanged }, reloadRequested: true };
   }
   const message =
     e?.code === "LLM_MODEL_NOT_ALLOWED"
       ? D4_SETTINGS_COPY.notAllowed(modelLabel(state, state.pending))
       : e?.code === "LLM_MODEL_UNAVAILABLE"
         ? D4_SETTINGS_COPY.unavailable(modelLabel(state, state.pending))
-        : F1_INTERIM_COPY.saveFailed;
+        : e?.code === "LLM_ROUTE_UNSUPPORTED"
+          ? D4_SETTINGS_UI_COPY.routeUnsupported
+          : D4_SETTINGS_UI_COPY.saveFailed;
   return { ...state, save: { status: "failed", message } };
 }
 
@@ -486,6 +511,6 @@ export function deriveSettingsView(state: SettingsState): SettingsView {
     unavailableDefault,
     saving,
     canSave: !readOnly && !saving && state.pending !== null && state.pending !== current,
-    message: state.save.status === "failed" ? state.save.message ?? F1_INTERIM_COPY.saveFailed : null,
+    message: state.save.status === "failed" ? state.save.message ?? D4_SETTINGS_UI_COPY.saveFailed : null,
   };
 }

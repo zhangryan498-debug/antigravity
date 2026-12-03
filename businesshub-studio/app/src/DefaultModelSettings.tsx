@@ -6,7 +6,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import type { CloudSession } from "./domain/cloudClient";
 import {
   D4_SETTINGS_COPY as d4,
-  F1_INTERIM_COPY as copy,
+  D4_SETTINGS_UI_COPY as copy,
   accessFor,
   contextKeyOf,
   createAiSettingsClient,

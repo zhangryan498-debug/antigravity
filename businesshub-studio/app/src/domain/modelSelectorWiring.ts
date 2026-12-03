@@ -49,6 +49,21 @@ export const D4 = {
   "D4-12": "模型列表加载失败时仅可使用租户默认模型 {model} 提交；该生成请求受理后，将清除你在当前租户、服务商与区域下已记住的模型选择。",
 } as const;
 
+/**
+ * Copy-1A addendum (`d4-copy-addendum-1a.md`, accepted) generation-surface rows,
+ * verbatim. None takes `{model}` or `{provider}`.
+ */
+export const D4_ADDENDUM = {
+  "D4-A-01": "服务商：",
+  "D4-A-02": "重新加载模型列表",
+  "D4-A-03": "模型",
+  "D4-A-04": "正在加载模型列表…",
+  "D4-A-05": "正在确认已保存的模型选择…",
+  "D4-A-18": "当前租户配置的服务商与区域路由不受支持（仅保存 API 凭据无法启用该路由）；请由管理员改用受支持的服务商与区域后重试。",
+  "D4-A-19": "当前租户的服务商或区域路由已变更；请重新加载最新模型列表并确认选择后重试。",
+  "D4-A-20": "当前租户已配置的 API 凭据不可用；请由管理员检查并重新保存当前服务商与区域的 API 凭据后重试。",
+} as const;
+
 /** Copy-1 `{model}` fallback when server metadata has no label (CF-4). */
 export const UNKNOWN_MODEL_LABEL = "（未识别）";
 
@@ -144,7 +159,7 @@ export function classifySubmitError(error: unknown, kind: FormKind): SubmitFailu
 export const isUpstreamDenial = (error: CloudApiError): boolean =>
   error.code === "PROVIDER_HTTP_ERROR" && /\bHTTP\s*(?:401|403)\b/.test(error.message);
 
-/** Copy-1 text for a failed submission, or null to keep the existing message. */
+/** Copy-1 / Copy-1A text for a failed submission, or null to keep the existing message. */
 export function describeSubmitError(
   error: unknown,
   facts: { modelLabel: string | undefined; provider: string },
@@ -153,6 +168,9 @@ export function describeSubmitError(
   if (error.statusCode === 403 && FORBIDDEN_CODES.has(error.code)) return D4["D4-07A"];
   if (error.code === "LLM_MODEL_NOT_ALLOWED") return fillModel(D4["D4-06A"], facts.modelLabel);
   if (error.code === "LLM_MODEL_UNAVAILABLE") return fillModel(D4["D4-06B"], facts.modelLabel);
+  if (error.code === "LLM_ROUTE_UNSUPPORTED") return D4_ADDENDUM["D4-A-18"];
+  if (error.code === "LLM_ROUTE_CHANGED") return D4_ADDENDUM["D4-A-19"];
+  if (error.code === "LLM_CREDENTIAL_UNAVAILABLE") return D4_ADDENDUM["D4-A-20"];
   if (isUpstreamDenial(error)) return fillModel(D4["D4-11"], facts.modelLabel, providerDisplay(facts.provider));
   return null;
 }

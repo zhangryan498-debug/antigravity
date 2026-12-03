@@ -7,26 +7,25 @@ import {
   type SelectorOption,
   type SelectorView,
 } from "./domain/modelSelector";
-import { D4, fillModel } from "./domain/modelSelectorWiring";
+import { D4, D4_ADDENDUM, fillModel } from "./domain/modelSelectorWiring";
 
-// Default copy. Rows covered by the accepted Copy-1 table use it verbatim; the
-// bracketed rows (label, loading, confirming) have no Copy-1 row yet and stay
-// placeholders until Copy-1A / Copy-2-S2.
-export const MODEL_SELECTOR_PLACEHOLDER_COPY = {
-  label: "[Model]",
+// Default copy, verbatim from the accepted Copy-1 table and the Copy-1A
+// addendum (label D4-A-03, loading D4-A-04, confirming D4-A-05).
+export const MODEL_SELECTOR_COPY = {
+  label: D4_ADDENDUM["D4-A-03"],
   useDefault: (_model: string | null) => D4["D4-02A"],
   soleModel: (model: string) => fillModel(D4["D4-05"], model),
   unavailable: (model: string) => fillModel(D4["D4-03"], model),
   clearsRemembered: (model: string | null) => fillModel(D4["D4-12"], model),
   empty: D4["D4-09A"],
-  loading: "[Loading models]",
-  confirming: "[Confirming saved model]",
+  loading: D4_ADDENDUM["D4-A-04"],
+  confirming: D4_ADDENDUM["D4-A-05"],
   listError: D4["D4-08"],
   defaultUnavailable: (model: string | null) => fillModel(D4["D4-09D"], model),
   locked: (model: string) => fillModel(D4["D4-09C"], model),
 } as const;
 
-/** Copy contract. F2-S2 passes the Copy-1 zh-CN rows; omitted rows keep the placeholders. */
+/** Copy contract. F2-S2 passes the Copy-1 zh-CN rows; omitted rows keep the Copy-1A defaults. */
 export type ModelSelectorCopy = {
   label: string;
   useDefault: (model: string | null) => string;
@@ -90,7 +89,7 @@ export type ModelSelectorProps = {
   copy?: ModelSelectorCopy;
 };
 
-export function ModelSelector({ view, onSelect, copy = MODEL_SELECTOR_PLACEHOLDER_COPY }: ModelSelectorProps) {
+export function ModelSelector({ view, onSelect, copy = MODEL_SELECTOR_COPY }: ModelSelectorProps) {
   const baseId = useId();
   // Option value the user moved to with the arrow keys, or null to follow the
   // selected option. It is resolved against the current options on every

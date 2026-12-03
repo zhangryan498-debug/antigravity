@@ -105,6 +105,17 @@ describe("adapter and classifiers", () => {
     );
     expect(describeSubmitError(apiError(429, "BUDGET_EXCEEDED"), facts)).toBeNull();
     expect(describeSubmitError(apiError(409, "LLM_MODEL_UNAVAILABLE"), { modelLabel: undefined, provider: "x" })).toContain(UNKNOWN_MODEL_LABEL);
+    // Copy-1A: one actionable message per implemented route/credential code (D4-A-18..20).
+    expect(describeSubmitError(apiError(409, "LLM_ROUTE_UNSUPPORTED"), facts)).toBe(
+      "当前租户配置的服务商与区域路由不受支持（仅保存 API 凭据无法启用该路由）；请由管理员改用受支持的服务商与区域后重试。",
+    );
+    expect(describeSubmitError(apiError(409, "LLM_ROUTE_CHANGED"), facts)).toBe(
+      "当前租户的服务商或区域路由已变更；请重新加载最新模型列表并确认选择后重试。",
+    );
+    expect(describeSubmitError(apiError(503, "LLM_CREDENTIAL_UNAVAILABLE"), facts)).toBe(
+      "当前租户已配置的 API 凭据不可用；请由管理员检查并重新保存当前服务商与区域的 API 凭据后重试。",
+    );
+    expect(describeSubmitError(apiError(409, "LLM_MODEL_UNAVAILABLE"), facts)).toBe(fillModel(D4["D4-06B"], "Model B"));
   });
 });
 
@@ -358,7 +369,8 @@ describe("S2-a review fixes", () => {
     });
     const html = render(c);
     expect(html).toContain(D4["D4-08"]);
-    expect(html).not.toContain("[Loading models]");
+    expect(html).not.toContain("正在加载模型列表…");
+    expect(html).toContain("重新加载模型列表");
     expect(canSubmitFor(c.getSnapshot(), "single")).toBe(false);
   });
 

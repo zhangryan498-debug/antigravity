@@ -33,10 +33,10 @@ async function mountLoadingThenPinned(page: Page, blocked: string[], data: unkno
     return route.abort();
   });
   await page.goto("/e2e/fixtures/model-selector.html");
-  const listbox = page.getByRole("listbox", { name: "[Model]" });
+  const listbox = page.getByRole("listbox", { name: "模型" });
   // While loading the listbox has no options (zero height), so assert presence.
   await expect(listbox).toBeAttached();
-  await expect(page.getByText("[Loading models]")).toBeVisible();
+  await expect(page.getByText("正在加载模型列表…")).toBeVisible();
   await expect(page.getByTestId("request")).toHaveText("blocked");
   await page.waitForFunction(() => typeof (window as FixtureWindow).__resolveModelLoad === "function");
   await page.evaluate((resolved) => (window as FixtureWindow).__resolveModelLoad?.(resolved), data);

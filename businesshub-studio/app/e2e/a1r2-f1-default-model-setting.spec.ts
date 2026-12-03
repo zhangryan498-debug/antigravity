@@ -320,7 +320,7 @@ async function expectNoEditable(root: Locator) {
   await expect(root.getByRole("button", { name: /保存默认模型|正在保存…/ })).toHaveCount(0);
 }
 
-const listbox = (page: Page) => page.getByRole("listbox", { name: "[Model]" });
+const listbox = (page: Page) => page.getByRole("listbox", { name: "模型" });
 const option = (page: Page, name: string) => page.getByRole("option", { name, exact: true });
 const generate = (page: Page) => page.getByRole("button", { name: "生成文案建议" });
 

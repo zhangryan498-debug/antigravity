@@ -4,7 +4,7 @@
 // `reopen()` when it opens or its target changes, dropping unsubmitted picks
 // and rereading the saved choice from the server.
 import { useEffect, useSyncExternalStore } from "react";
-import { MODEL_SELECTOR_PLACEHOLDER_COPY, type ModelSelectorCopy } from "./ModelSelector";
+import { MODEL_SELECTOR_COPY, type ModelSelectorCopy } from "./ModelSelector";
 import { getAiModels, type CloudSession } from "./domain/cloudClient";
 import { deriveSelectorView, initialSelectorState } from "./domain/modelSelector";
 import {
@@ -16,12 +16,12 @@ import {
 } from "./domain/modelSelectorWiring";
 
 /**
- * Copy-1 zh-CN rows for the selector. Copy-1 has no rows for the selector
- * label, loading or confirming (gap G-2 / CF-7): those keep the bracketed
- * F2-S1 placeholders until Copy-2 supplies them.
+ * Copy-1 zh-CN rows for the selector. The label, loading and confirming rows
+ * (gap G-2 / CF-7) come from the Copy-1A addendum (D4-A-03..05) through
+ * MODEL_SELECTOR_COPY.
  */
 export const D4_SELECTOR_COPY: ModelSelectorCopy = {
-  ...MODEL_SELECTOR_PLACEHOLDER_COPY,
+  ...MODEL_SELECTOR_COPY,
   useDefault: () => D4["D4-02A"],
   soleModel: (model) => fillModel(D4["D4-05"], model),
   unavailable: (model) => fillModel(D4["D4-03"], model),

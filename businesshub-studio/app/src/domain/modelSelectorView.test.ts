@@ -1,7 +1,7 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { MODEL_SELECTOR_PLACEHOLDER_COPY as copy, ModelSelector } from "../ModelSelector";
+import { MODEL_SELECTOR_COPY as copy, ModelSelector } from "../ModelSelector";
 import {
   DEFAULT_VALUE,
   deriveSelectorView,

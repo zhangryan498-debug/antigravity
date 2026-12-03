@@ -1,6 +1,7 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
+import { STOREFRONT_THEME_TOKENS } from "../src/domain/staticExport";
 
 // WS1 slice 17 (P2-1 Scope B, Storefront Preview --shop-* tokens).
 // Live Chromium getComputedStyle across all five storefront themes: the
@@ -25,6 +26,13 @@ function parseColor(value: string): Rgba {
   if (!m) throw new Error(`Unparsable colour: ${value}`);
   const [r, g, b, a = "1"] = m[1].split(/[ ,/]+/).filter(Boolean);
   return { r: Number(r), g: Number(g), b: Number(b), a: Number(a) };
+}
+/** "#rrggbb" theme token -> the "rgb(r, g, b)" form getComputedStyle returns. */
+function hexToRgb(hex: string): string {
+  const m = /^#([0-9a-f]{6})$/i.exec(hex);
+  if (!m) throw new Error(`Unexpected theme token colour: ${hex}`);
+  const n = parseInt(m[1], 16);
+  return `rgb(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255})`;
 }
 const over = (t: Rgba, u: Rgba): Rgba => ({
   r: t.r * t.a + u.r * (1 - t.a),
@@ -105,29 +113,38 @@ test.describe("WS1 P2-1 Scope B: storefront --shop-* tokens across 5 themes", ()
       await page.locator(".template-card", { hasText: theme.name }).click();
       await expect(page.locator(".template-card.selected", { hasText: theme.name })).toBeVisible();
       await canvas.evaluate((n) => n.scrollTo(0, 0));
-      // Wait out any colour transition: canvas ink and hero CTA background both
-      // come from the theme's ink token and must settle to the same value.
+      // No CSS colour transition is involved: the canvas background/colour and
+      // the hero CTA background are inline styles written from the same
+      // STOREFRONT_THEME_TOKENS entry in one React commit. Each probe() below is
+      // a separate browser round-trip, though, so a check that only compares
+      // canvas ink with CTA background can pass on the previous theme and the
+      // later reads can straddle a commit. Wait on one atomic read of all three
+      // values matching this theme's exact tokens before sampling.
       const cta = canvas.locator("a.site-hero-ext-btn");
       await expect(cta).toBeVisible();
+      const want = { bg: hexToRgb(STOREFRONT_THEME_TOKENS[theme.id].bg), ink: hexToRgb(STOREFRONT_THEME_TOKENS[theme.id].ink) };
       await expect
         .poll(
-          async () => {
-            const ink = await canvas.evaluate((n) => getComputedStyle(n).color);
-            const ctaBg = await cta.evaluate((n) => getComputedStyle(n).backgroundColor);
-            return ink === ctaBg;
-          },
-          { message: `${theme.id} canvas ink settles to hero CTA background`, timeout: 5000 },
+          () =>
+            canvas.evaluate((n, w) => {
+              const cs = getComputedStyle(n);
+              const btn = n.querySelector("a.site-hero-ext-btn");
+              const ctaBg = btn ? getComputedStyle(btn).backgroundColor : null;
+              return cs.backgroundColor === w.bg && cs.color === w.ink && ctaBg === w.ink;
+            }, want),
+          { message: `${theme.id} canvas bg/ink and hero CTA background match ${theme.id} tokens`, timeout: 5000 },
         )
         .toBe(true);
 
       const cv = await probe(canvas, ["--shop-canvas", "--shop-ink", "--shop-on-ink"]);
-      expect(cv.bgChain[0], `${theme.id} canvas background`).toMatch(/^rgb\(/);
-      expect(cv.color, `${theme.id} canvas ink`).toMatch(/^rgb\(/);
+      expect(cv.bgChain[0], `${theme.id} canvas background = ${theme.id} bg token`).toBe(want.bg);
+      expect(cv.color, `${theme.id} canvas ink = ${theme.id} ink token`).toBe(want.ink);
       canvasBgs.add(cv.bgChain[0]);
       for (const [k, v] of Object.entries(cv.shopVar)) expect(v, `${theme.id} ${k} resolves`).toMatch(/^rgba?\(/);
 
       const ctaP = await probe(cta, ["--shop-on-ink"]);
       expect(ctaP.color, `${theme.id} hero CTA ink = var(--shop-on-ink)`).toBe(ctaP.shopVar["--shop-on-ink"]);
+      expect(ctaP.bgChain[0], `${theme.id} hero CTA background = ${theme.id} ink token`).toBe(want.ink);
       expect(ctaP.bgChain[0], `${theme.id} hero CTA background = canvas ink`).toBe(cv.color);
       const ctaPair = pair(ctaP);
       report.push(`${theme.id} hero-cta fg=${ctaPair.fg} bg=${ctaPair.bg} ratio=${ctaPair.ratio.toFixed(2)}`);

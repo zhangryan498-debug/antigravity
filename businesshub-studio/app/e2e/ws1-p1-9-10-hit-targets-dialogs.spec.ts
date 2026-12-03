@@ -104,9 +104,7 @@ async function expectNoPageOverflow(page: Page, where: string) {
 
 // Buttons whose accessible name would be empty (aria-labelledby, aria-label,
 // non-hidden text, img alt, title — same order as accname for buttons).
-async function unnamedButtons(
-  page: Page,
-): Promise<{ html: string; copy15: boolean }[]> {
+async function unnamedButtons(page: Page): Promise<string[]> {
   return page.evaluate(() => {
     const textOf = (node: Node): string => {
       if (node.nodeType === Node.TEXT_NODE) return node.textContent ?? "";
@@ -134,10 +132,7 @@ async function unnamedButtons(
           (el.getAttribute("title") ?? "").trim();
         return name === "";
       })
-      .map((el) => ({
-        html: el.outerHTML.slice(0, 160),
-        copy15: el.matches(".insight-box > button"),
-      }));
+      .map((el) => el.outerHTML.slice(0, 160));
   });
 }
 
@@ -400,27 +395,18 @@ test.describe("WS1 P1-10 names, Escape and focus return", () => {
     await page.goto("/");
     for (const view of VIEWS) {
       await openView(page, view.nav);
-      const unnamed = await unnamedButtons(page);
-      expect(
-        unnamed.filter((b) => !b.copy15).map((b) => b.html),
-        `${view.slug}: unnamed buttons`,
-      ).toEqual([]);
-      // Pending 15-copy (Art Director label, then 15b wiring): only on 总览.
-      expect(
-        unnamed.filter((b) => b.copy15).length,
-        `${view.slug}: pending 15-copy .insight-box > button`,
-      ).toBe(view.slug === "overview" ? 1 : 0);
+      expect(await unnamedButtons(page), `${view.slug}: unnamed buttons`).toEqual([]);
     }
+    // Slice 15b: the 总览 .insight-box > button is named, so 0 everywhere.
+    await openView(page, "总览");
+    await expect(page.locator(".insight-box > button")).toHaveCount(1);
     for (const trigger of [
       ".workspace-switcher-btn",
       ".notification-button",
       ".top-avatar",
     ]) {
       await page.locator(trigger).click();
-      expect(
-        (await unnamedButtons(page)).filter((b) => !b.copy15),
-        `${trigger}: unnamed buttons`,
-      ).toEqual([]);
+      expect(await unnamedButtons(page), `${trigger}: unnamed buttons`).toEqual([]);
       await page.keyboard.press("Escape");
     }
   });
@@ -597,11 +583,97 @@ test.describe("WS1 P1-10 names, Escape and focus return", () => {
     await settle(page);
     await expectTouchTargets(page, "cloud-logged-in@390");
     await expectNoPageOverflow(page, "cloud-logged-in@390");
-    expect(
-      (await unnamedButtons(page)).filter((b) => !b.copy15),
-      "cloud-logged-in: unnamed buttons",
-    ).toEqual([]);
+    expect(await unnamedButtons(page), "cloud-logged-in: unnamed buttons").toEqual([]);
   });
+
+  // Slice 15b (copy-slice-15.md §4.1): scoped to .insight-box > button, never
+  // only an unscoped page-wide getByRole name lookup.
+  const insightState = (opts: {
+    complete?: boolean;
+    lowStock?: boolean;
+    draft?: "valid" | "stale" | "none";
+    highTask?: boolean;
+    brand?: string;
+    empty?: boolean;
+  }): StudioState => {
+    const seed = createSeed();
+    const products: Product[] = opts.empty
+      ? []
+      : seed.products.map((p) => ({
+          ...p,
+          status: "ready",
+          stock: opts.lowStock ? 0 : 999,
+          description: opts.complete ? p.description || `${p.name} 的描述。` : p.description,
+          seoTitle: opts.complete ? p.seoTitle || p.name : p.seoTitle,
+        }));
+    const draft = opts.draft ?? "valid";
+    return {
+      ...seed,
+      products,
+      site: {
+        ...seed.site,
+        brand: opts.brand ?? seed.site.brand,
+        generated: draft !== "none",
+        productIds: draft === "stale" ? ["missing-product"] : products.map((p) => p.id),
+      },
+      tasks: seed.tasks.map((t, i) => ({
+        ...t,
+        state: opts.highTask && i === 0 ? "todo" : "done",
+        priority: opts.highTask && i === 0 ? "high" : "normal",
+      })),
+    };
+  };
+  const loadInsight = async (page: Page, state: StudioState) => {
+    await page.addInitScript(
+      ([key, value]) => {
+        if (!localStorage.getItem(key)) localStorage.setItem(key, value);
+      },
+      ["businesshub-studio:v1", JSON.stringify(state)] as const,
+    );
+    await page.goto("/");
+    await settle(page);
+  };
+  const h1 = (page: Page, name: string) =>
+    page.getByRole("heading", { level: 1, name, exact: true });
+
+  for (const c of [
+    { branch: "products", state: { complete: false }, label: "前往商品目录", heading: "商品" },
+    { branch: "automations", state: { complete: true, lowStock: true }, label: "前往运营自动化", heading: "运营自动化" },
+    { branch: "site (stale draft)", state: { complete: true, draft: "stale" as const }, label: "前往站点生成页", heading: "生成你的品牌站点" },
+    { branch: "site (no draft)", state: { complete: true, draft: "none" as const }, label: "前往站点生成页", heading: "生成你的品牌站点" },
+    { branch: "tasks", state: { complete: true, highTask: true }, label: "前往任务看板", heading: "任务" },
+  ]) {
+    test(`insight button → ${c.branch}: named ${c.label}, click navigates`, async ({ page }) => {
+      await loadInsight(page, insightState(c.state));
+      const insight = page.locator(".insight-box > button");
+      await expect(insight).toHaveCount(1);
+      await expect(insight).toHaveAccessibleName(c.label);
+      await insight.click();
+      await expect(h1(page, c.heading)).toBeVisible();
+    });
+  }
+
+  test("insight button: dynamic .breadcrumb-ws-btn name collision stays scoped", async ({ page }) => {
+    await loadInsight(page, insightState({ complete: false, brand: "前往商品目录" }));
+    await expect(page.locator(".breadcrumb-ws-btn")).toHaveAccessibleName("前往商品目录");
+    await expect(page.getByRole("button", { name: "前往商品目录", exact: true })).toHaveCount(2);
+    const insight = page.locator(".insight-box > button");
+    await expect(insight).toHaveCount(1);
+    await expect(insight).toHaveAccessibleName("前往商品目录");
+    await insight.click();
+    await expect(h1(page, "商品")).toBeVisible();
+  });
+
+  for (const c of [
+    { name: "products: []", state: { empty: true } },
+    { name: "all checks healthy", state: { complete: true } },
+  ]) {
+    test(`insight button: none rendered when suggestion is null (${c.name})`, async ({ page }) => {
+      await loadInsight(page, insightState(c.state));
+      await expect(page.getByRole("heading", { level: 1 }).first()).toBeVisible();
+      await expect(page.locator(".insight-box > button")).toHaveCount(0);
+    });
+  }
 
   test("site export and release restore modals: Escape and focus return", async ({
     page,

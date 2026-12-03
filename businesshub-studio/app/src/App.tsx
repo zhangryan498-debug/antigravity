@@ -98,6 +98,16 @@ type Activity = {
   onClick?: () => void;
 };
 
+// Accepted 15-copy accessible names for the Overview .insight-box > button.
+const INSIGHT_TARGET_ARIA_LABELS: Record<View, string> = {
+  overview: "前往运营总览",
+  products: "前往商品目录",
+  site: "前往站点生成页",
+  automations: "前往运营自动化",
+  tasks: "前往任务看板",
+  cloud: "前往云端页",
+};
+
 const navItems: Array<{
   id: View;
   label: string;
@@ -2654,7 +2664,10 @@ function Overview({
                 <strong>根据当前数据</strong>
                 <p>{data.suggestion.text}</p>
               </div>
-              <button onClick={() => onNavigate(data.suggestion!.target)}>
+              <button
+                aria-label={INSIGHT_TARGET_ARIA_LABELS[data.suggestion.target]}
+                onClick={() => onNavigate(data.suggestion!.target)}
+              >
                 <Icon name="arrow-right" size={16} />
               </button>
             </div>

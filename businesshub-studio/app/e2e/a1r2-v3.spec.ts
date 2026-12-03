@@ -11,7 +11,8 @@
 import { test, expect, request as pwRequest, type Page } from "@playwright/test";
 import { fork, spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { createServer as createHttpServer } from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -63,7 +64,40 @@ async function waitFor(url: string, timeoutMs = 60_000) {
     await new Promise((r) => setTimeout(r, 250));
   }
 }
-const observe = (): Observation => JSON.parse(readFileSync(stack.obsFile, "utf8")) as Observation;
+// Round 3: the frozen V3-S1 transport (scripts/v3-wire-transport.mjs:35) rewrites
+// observation.json with writeFileSync several times per adapter request from the
+// harness child, so a concurrent read can see an empty or half-written file.
+const COUNT_KEYS = ["loopbackAttempts", "realHostAttempts", "adapterRequests", "substituteAttempts"] as const;
+const PLACEHOLDER_MODEL = "[unavailable]"; // observeWireRequest default until the body is inspected (transport :48 -> :63)
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+const isCompleteObservation = (value: unknown): value is Observation => {
+  if (value === null || typeof value !== "object") return false;
+  const o = value as Record<string, unknown>;
+  return Array.isArray(o.requests) && COUNT_KEYS.every((k) => typeof o[k] === "number" && Number.isFinite(o[k]));
+};
+/**
+ * Bounded-timeout complete snapshot reader. Retries on empty/truncated JSON
+ * (SyntaxError), an incomplete snapshot shape, and transient Windows EBUSY/EPERM
+ * until timeoutMs; then re-throws the last error (a persistent parse failure
+ * stays a SyntaxError). Any other error is thrown at once.
+ */
+async function readObservation(filePath = stack.obsFile, timeoutMs = 5_000, intervalMs = 15): Promise<Observation> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    let failure: unknown;
+    try {
+      const parsed: unknown = JSON.parse(await readFile(filePath, "utf8"));
+      if (isCompleteObservation(parsed)) return parsed;
+      failure = new Error(`Incomplete observation snapshot in ${filePath}`);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (!(error instanceof SyntaxError) && code !== "EBUSY" && code !== "EPERM") throw error;
+      failure = error;
+    }
+    if (Date.now() >= deadline) throw failure;
+    await sleep(intervalMs);
+  }
+}
 async function startHarness(catalog: "full" | "narrow") {
   stack.harness = fork(join(stack.appDir, "e2e", "fixtures", "v3-harness.mjs"), [], {
     stdio: ["ignore", "inherit", "inherit", "ipc"],
@@ -79,8 +113,8 @@ async function stopHarness() {
   if (child.exitCode === null) {
     await new Promise<void>((r) => { child.once("exit", () => r()); child.send("stop"); setTimeout(() => { child.kill(); r(); }, 5_000); });
   }
-  const last = observe();
-  for (const key of Object.keys(stack.totals) as (keyof Counts)[]) stack.totals[key] += last[key];
+  const last = await readObservation();
+  for (const key of COUNT_KEYS) stack.totals[key] += last[key];
   stack.harness = undefined;
 }
 async function stubConfig(body: Record<string, unknown>) {
@@ -92,10 +126,22 @@ async function stubCounts() {
 }
 /** One expected business operation: exact wire rows, no real host, no substitute. */
 async function wireOp(expected: Row[], op: () => Promise<void>) {
-  const before = observe().requests.length;
+  const before = (await readObservation()).requests.length;
   await op();
-  await expect.poll(() => observe().requests.length).toBe(before + expected.length);
-  const after = observe();
+  // Capture ONE complete snapshot that reached before + expected rows with every new
+  // row finalized (or a real-host/substitute attempt already counted, so the
+  // assertions below report it); all checks run on that same snapshot.
+  const captured: { snapshot?: Observation } = {};
+  await expect.poll(async () => {
+    const snap = await readObservation();
+    const fresh = snap.requests.slice(before);
+    const settled = fresh.length >= expected.length &&
+      (snap.realHostAttempts > 0 || snap.substituteAttempts > 0 || fresh.every((r) => r.model !== PLACEHOLDER_MODEL));
+    captured.snapshot = settled ? snap : undefined;
+    return settled ? snap.requests.length : -1;
+  }).toBe(before + expected.length);
+  const after = captured.snapshot;
+  if (!after) throw new Error("wireOp: no settled observation snapshot");
   stack.assertWire!(after.requests.slice(before), expected);
   expect(after.realHostAttempts).toBe(0);
   expect(after.substituteAttempts).toBe(0);
@@ -274,6 +320,12 @@ test.describe("A1r2 V3-S2: D4 selector and generation on the local wire stub", (
   test.beforeAll(async () => {
     expect(CALL_MICROS).toBe(90_000);
     expect(usd(CALL_MICROS)).toBe(CALL_SHOWN);
+    // --repeat-each in one worker reuses this module: every repeat starts from zero.
+    stack.browserExternal = [];
+    stack.expectedWire = 0;
+    stack.totals = { loopbackAttempts: 0, realHostAttempts: 0, adapterRequests: 0, substituteAttempts: 0 };
+    stack.harness = undefined;
+    stack.vite = undefined;
     stack.appDir = resolve(test.info().config.rootDir, "..");
     const scripts = resolve(stack.appDir, "..", "scripts");
     const { startWireStub } = (await import(pathToFileURL(join(scripts, "v3-wire-stub.mjs")).href)) as { startWireStub: (port: number) => Promise<Stub> };
@@ -296,7 +348,13 @@ test.describe("A1r2 V3-S2: D4 selector and generation on the local wire stub", (
     await stopHarness();
     const stub = await stubCounts();
     console.log(`[v3-egress] browserExternal=${stack.browserExternal.length} realHostAttempts=${stack.totals.realHostAttempts} substituteAttempts=${stack.totals.substituteAttempts} adapterRequests=${stack.totals.adapterRequests} expectedWireRows=${stack.expectedWire} stubRequests=${stub.count} rejectedNonLoopback=${stub.rejectedNonLoopback}`);
-    stack.vite?.kill();
+    const vite = stack.vite;
+    if (vite && vite.exitCode === null && vite.signalCode === null) {
+      const exited = new Promise<void>((r) => vite.once("exit", () => r()));
+      vite.kill();
+      await exited;
+    }
+    stack.vite = undefined;
     await stack.stub?.close();
     rmSync(stack.tmp, { recursive: true, force: true });
     assertNoBrowserExternal(stack.browserExternal);
@@ -484,13 +542,46 @@ test.describe("A1r2 V3-S2: D4 selector and generation on the local wire stub", (
     await expect(page.getByText(/因已记住的模型不可用，已禁用生成/)).toBeVisible();
     await expect(single(page)).toBeDisabled();
     await expect(batch(page)).toBeDisabled();
-    expect(observe().requests).toHaveLength(0);
+    expect((await readObservation()).requests).toHaveLength(0);
 
     await option(page, "synthetic-first").click();
     await expect(single(page)).toBeEnabled();
     await wireOp([openai("synthetic-first")], () => single(page).click());
     await expect.poll(() => remembered(acct)).toBe("synthetic-first");
     expect((await readModels(acct)).rememberedUnavailable).toBe(false);
+  });
+
+  test("snapshot reader control: an empty/half-written file recovers once completed; persistent truncation fails with SyntaxError", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "a1r2-v3-s2-obs-"));
+    try {
+      const file = join(dir, "observation.json");
+      const full: Observation = { loopbackAttempts: 2, realHostAttempts: 0, adapterRequests: 1, substituteAttempts: 0,
+        requests: [openai("synthetic-second")] };
+      const text = JSON.stringify(full, null, 2);
+      // (1) empty -> half-written prefix -> parseable but incomplete shape -> complete, all within the timeout
+      writeFileSync(file, "");
+      const started = Date.now();
+      const reading = readObservation(file, 3_000, 10);
+      await sleep(60);
+      writeFileSync(file, text.slice(0, Math.floor(text.length / 2)));
+      await sleep(60);
+      writeFileSync(file, JSON.stringify({ requests: [] }));
+      await sleep(60);
+      writeFileSync(file, text);
+      expect(await reading).toEqual(full);
+      expect(Date.now() - started).toBeGreaterThanOrEqual(150);
+      // (2) a half-written prefix that never completes: the parse error survives the timeout
+      writeFileSync(file, text.slice(0, Math.floor(text.length / 2)));
+      const failedAt = Date.now();
+      const error = await readObservation(file, 300, 10).then(() => null, (e: unknown) => e);
+      expect(error).toBeInstanceOf(SyntaxError);
+      expect(Date.now() - failedAt).toBeGreaterThanOrEqual(300);
+      // and an empty file that stays empty also fails as SyntaxError
+      writeFileSync(file, "");
+      await expect(readObservation(file, 200, 10)).rejects.toThrow(SyntaxError);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("negative control: the per-row cost check fails on mismatched rows even when the total is unchanged", () => {

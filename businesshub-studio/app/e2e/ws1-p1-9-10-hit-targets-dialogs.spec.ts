@@ -713,4 +713,77 @@ test.describe("WS1 P1-10 names, Escape and focus return", () => {
     await expect(reset).toHaveCount(0);
     await expect(opener).toBeFocused();
   });
+
+  test("stacked modals over feature dialogs: one Escape per layer, focus stays inside", async ({
+    page,
+  }) => {
+    // Ready site (same fixture shape as the builder test above) so 导出静态站点 can open.
+    const seed = createSeed();
+    const products: Product[] = seed.products.map((p) => ({
+      ...p,
+      status: "ready",
+      description: p.description || `${p.name} 的描述。`,
+      seoTitle: p.seoTitle || p.name,
+    }));
+    const site = { ...seed.site, generated: true, productIds: products.map((p) => p.id) };
+    const rel: Release = { id: "rel-1", version: 1, createdAt: "2026-11-23T00:00:00.000Z", site, products };
+    const state: StudioState = { ...seed, products, site, releases: [rel] };
+    await page.addInitScript(
+      ([key, value]) => {
+        if (!localStorage.getItem(key)) localStorage.setItem(key, value);
+      },
+      ["businesshub-studio:v1", JSON.stringify(state)] as const,
+    );
+    await page.goto("/");
+    await settle(page);
+    const search = page.getByTestId("global-search-modal");
+
+    // Round 4: Ctrl+K stacked over features.tsx dialogs (not inert). Escape #1 is
+    // pressed from inside the search and again after blurring to document.body.
+    const cases: { nav: string | RegExp; opener: Locator; lower: Locator; dirty?: boolean }[] = [
+      {
+        nav: /商品/,
+        opener: page.getByRole("button", { name: "新增商品", exact: true }),
+        lower: page.getByRole("dialog", { name: "商品编辑" }),
+      },
+      {
+        nav: "站点生成",
+        opener: page.locator(".builder-footer").getByRole("button", { name: "发布前检查" }),
+        lower: page.getByRole("dialog", { name: "发布检查" }),
+      },
+      {
+        nav: "站点生成",
+        opener: page.getByTestId("export-static-site"),
+        lower: page.getByTestId("export-summary-modal"),
+      },
+      {
+        nav: "站点生成",
+        opener: page.getByTestId("export-static-site"),
+        lower: page.getByTestId("export-unsaved-prompt"),
+        dirty: true,
+      },
+    ];
+    for (const c of cases) {
+      for (const blur of [false, true]) {
+        const tag = String(c.nav) + (blur ? " (blurred)" : "");
+        await openView(page, c.nav);
+        // Export on a dirty draft opens 先保存草稿 (export-unsaved-prompt).
+        if (c.dirty) await page.getByLabel("主标题", { exact: true }).fill("未保存的新标题");
+        await c.opener.click();
+        await expect(c.lower, tag).toBeVisible();
+        await focusInside(page, c.lower);
+        await page.keyboard.press("Control+k");
+        await expect(search, tag).toBeVisible();
+        await focusInside(page, search);
+        if (blur) await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+        await page.keyboard.press("Escape");
+        await expect(search, tag).toHaveCount(0);
+        await expect(c.lower, tag + ": Escape #1 keeps the lower dialog").toBeVisible();
+        await focusInside(page, c.lower);
+        await page.keyboard.press("Escape");
+        await expect(c.lower, tag + ": Escape #2 closes the lower dialog").toHaveCount(0);
+        await expect(c.opener, tag + ": focus back on the opener").toBeFocused();
+      }
+    }
+  });
 });

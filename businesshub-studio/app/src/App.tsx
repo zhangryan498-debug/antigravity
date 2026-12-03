@@ -365,26 +365,32 @@ function App() {
         // (preventDefault) by an open dialog never closes a layer below it.
         if (event.defaultPrevented) return;
         if (activePopover) {
+          event.preventDefault();
           setActivePopover(null);
           return;
         }
         if (searchOpen) {
+          event.preventDefault();
           setSearchOpen(false);
           return;
         }
         if (previewModalOpen) {
+          event.preventDefault();
           setPreviewModalOpen(false);
           return;
         }
         if (helpOpen) {
+          event.preventDefault();
           setHelpOpen(false);
           return;
         }
         if (pendingImport) {
+          event.preventDefault();
           setPendingImport(null);
           return;
         }
         if (resetOpen) {
+          event.preventDefault();
           setResetOpen(false);
           return;
         }
@@ -497,6 +503,9 @@ function App() {
     return () => {
       if (!opener) return;
       window.requestAnimationFrame(() => {
+        // A modal or shell popover still open (e.g. a features.tsx dialog under Ctrl+K)
+        // keeps focus; the modal effect returns it into that layer.
+        if (document.querySelector('[role="dialog"][aria-modal="true"], [role="alertdialog"], .shell-popover')) return;
         const active = document.activeElement;
         // 关闭时焦点在已卸载的弹层内会落回 body；用户已点击别处时不抢焦点。
         if (active && active !== document.body) return;
@@ -575,24 +584,33 @@ function App() {
       removedSince = [];
       const active = document.activeElement as HTMLElement | null;
       const top = now[now.length - 1];
-      if (added && top && !top.contains(active)) {
+      // The control recorded when the closed upper layer opened, if it sits in the
+      // layer that is now on top.
+      const back =
+        removed && top
+          ? gone
+              .map((d) => returnTo.get(d))
+              .find((el): el is HTMLElement => !!el && el.isConnected && top.contains(el))
+          : undefined;
+      // Retry for a few frames: the lower layer can be briefly unfocusable while
+      // the upper one tears down; stop as soon as focus lands somewhere else.
+      const refocus = (target: HTMLElement, attempt: number) => {
+        if (!target.isConnected) return;
+        target.focus();
+        const current = document.activeElement;
+        if (current !== target && (!current || current === document.body) && attempt < 40)
+          window.setTimeout(() => refocus(target, attempt + 1), 16);
+      };
+      // Checked first: a lower layer that opened and an upper layer that closed within
+      // one tick (Ctrl+K, then Escape, before this sync ran) must not fall back to the
+      // lower layer's first control.
+      if (back && top && (!active || active === document.body || !top.contains(active))) {
+        refocus(back, 0);
+      } else if (added && top && !top.contains(active)) {
         (top.querySelector<HTMLElement>(".form-modal-close") ?? top.querySelector<HTMLElement>(FOCUSABLE) ?? top).focus();
       } else if (removed && (!active || active === document.body)) {
         if (top) {
-          const back = gone
-            .map((d) => returnTo.get(d))
-            .find((el): el is HTMLElement => !!el && el.isConnected && top.contains(el));
-          const target = back ?? top.querySelector<HTMLElement>(FOCUSABLE) ?? top;
-          // Retry for a few frames: the lower layer can be briefly unfocusable while
-          // the upper one tears down; stop as soon as focus lands somewhere else.
-          const refocus = (attempt: number) => {
-            if (!target.isConnected) return;
-            target.focus();
-            const current = document.activeElement;
-            if (current !== target && (!current || current === document.body) && attempt < 10)
-              window.setTimeout(() => refocus(attempt + 1), 16);
-          };
-          refocus(0);
+          refocus(top.querySelector<HTMLElement>(FOCUSABLE) ?? top, 0);
         }
         else {
           // 打开者若已因重渲染卸载，按其已有 aria-label 找回同一控件；
@@ -608,7 +626,7 @@ function App() {
             if (!target) return;
             target.focus();
             const current = document.activeElement;
-            if (current !== target && (!current || current === document.body) && attempt < 10) {
+            if (current !== target && (!current || current === document.body) && attempt < 40) {
               window.setTimeout(() => restore(attempt + 1), 16);
             }
           };

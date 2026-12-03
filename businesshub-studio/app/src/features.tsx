@@ -2873,7 +2873,12 @@ export function Builder({
     const modal = exportModalRef.current;
     (modal?.querySelector<HTMLElement>("button:not([disabled])") ?? modal)?.focus();
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") closeExport();
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      // Only the topmost layer closes: Ctrl+K search above this dialog handles its own Escape.
+      const layers = document.querySelectorAll('[role="dialog"][aria-modal="true"], [role="alertdialog"]');
+      if (layers.length > 0 && layers[layers.length - 1] !== exportModalRef.current) return;
+      e.preventDefault();
+      closeExport();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);

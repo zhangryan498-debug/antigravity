@@ -527,6 +527,27 @@ test.describe("A1r2 F1-S2: tenant Default model setting", () => {
     expect(stub.patches).toHaveLength(2);
     stub.patchFail = null;
 
+    // An empty displayName shows （未识别） in D4-06A and D4-06B.
+    const tenant = [...stub.tenants.values()][0];
+    const eligibleBefore = tenant.eligible;
+    tenant.eligible = [{ modelId: "m-a", displayName: "" }, B];
+    await openSettings(page);
+    await expect(root).toHaveAttribute("data-state", "editable");
+    for (const [code, text] of [
+      ["LLM_MODEL_NOT_ALLOWED", "所选模型 （未识别） 不在当前租户、服务商与区域的已授权列表中；请从列表中改选可用模型后重试。"],
+      ["LLM_MODEL_UNAVAILABLE", "模型 （未识别） 当前不可用；请从列表中改选可用模型后重试。"],
+    ] as const) {
+      stub.patchFail = fail(422, code, "refused");
+      await root.getByRole("radio", { name: "Model B" }).check();
+      await root.locator('input[type="radio"][value="m-a"]').check();
+      await saveButton(page).click();
+      await expect(root).toHaveAttribute("data-state", "save-failed");
+      await expect(root.getByRole("alert")).toHaveText(text);
+    }
+    expect(stub.patches).toHaveLength(4);
+    stub.patchFail = null;
+    tenant.eligible = eligibleBefore;
+
     // Load failure, then retry recovers.
     stub.failSettings = true;
     await openSettings(page);
@@ -558,7 +579,7 @@ test.describe("A1r2 F1-S2: tenant Default model setting", () => {
     await expect(root.getByRole("radio")).toHaveCount(0);
     await expect(root.getByRole("button", { name: "保存默认模型" })).toHaveCount(0);
 
-    expect(stub.patches).toHaveLength(2);
+    expect(stub.patches).toHaveLength(4);
     expect(stub.external).toEqual([]);
   });
 

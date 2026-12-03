@@ -70,8 +70,18 @@ function statusMessages(view: SelectorView, copy: ModelSelectorCopy): string[] {
   if (view.blockedBy === "list-error") out.push(copy.listError);
   if (view.blockedBy === "default-unavailable")
     out.push(text(copy.defaultUnavailable, view.effectiveDefault?.label ?? null));
-  if (view.clearsRememberedNotice) out.push(text(copy.clearsRemembered, view.effectiveDefault?.label ?? null));
+  // D4-12 is the list-failure notice: only after a failed /ai/models read.
+  if (view.clearsRememberedNotice && view.status === "error")
+    out.push(text(copy.clearsRemembered, view.effectiveDefault?.label ?? null));
   return out;
+}
+
+/** D4-02B: shown while "use tenant default" is listed and the effective default is eligible. */
+function showsEffectiveDefault(view: SelectorView): boolean {
+  if (!view.effectiveDefault || !view.options.some((o) => o.value === DEFAULT_VALUE)) return false;
+  return view.status === "error"
+    ? view.canSubmit
+    : view.options.some((o) => o.modelId === view.effectiveDefault?.id);
 }
 
 export type ModelSelectorProps = {
@@ -145,7 +155,7 @@ export function ModelSelector({ view, onSelect, copy = MODEL_SELECTOR_PLACEHOLDE
       <p id={statusId} role="status">
         {statusMessages(view, copy).join(" ")}
       </p>
-      {copy.effectiveDefault && view.effectiveDefault && view.selectedValue === DEFAULT_VALUE ? (
+      {copy.effectiveDefault && view.effectiveDefault && showsEffectiveDefault(view) ? (
         <p>{copy.effectiveDefault(view.effectiveDefault.label)}</p>
       ) : null}
       {copy.helper ? <p>{copy.helper}</p> : null}

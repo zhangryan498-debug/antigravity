@@ -36,7 +36,9 @@ export const D4_SETTINGS_ROWS = {
 } as const;
 
 // Replacer function, so `$` sequences in a label are inserted literally.
-const withModel = (row: string, model: string): string => row.replace("{model}", () => model);
+// An empty label falls back to （未识别）, matching fillModel in modelSelectorWiring.ts.
+const withModel = (row: string, model: string): string =>
+  row.replace("{model}", () => model || D4_SETTINGS_COPY.unknownModel);
 
 /** Copy rows used verbatim from the accepted Copy-1 table (`r2/impl/copy/d4-copy.md`). */
 export const D4_SETTINGS_COPY = {
@@ -325,7 +327,7 @@ export function applySaved(state: SettingsState, token: RequestToken, payload: A
 
 function modelLabel(state: SettingsState, modelId: string | null): string {
   const hit = modelId ? state.data?.eligibleModels.find((m) => m.modelId === modelId) : undefined;
-  return hit?.displayName ?? D4_SETTINGS_COPY.unknownModel;
+  return hit?.displayName || D4_SETTINGS_COPY.unknownModel;
 }
 
 /**

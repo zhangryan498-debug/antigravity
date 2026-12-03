@@ -323,8 +323,13 @@ test.describe("A1r2 F2-S2: remembered choice, reopen and reload", () => {
     const s = server({ remembered: "m-b" });
     const stubs = await setupServer(page, s);
     await selected(page, "Model B");
+    // D4-02B stays visible beside "use tenant default" while Model B is pinned.
+    await expect(option(page, "使用租户默认")).toBeVisible();
+    await expect(page.getByText("当前生效默认模型：Model A")).toBeVisible();
     await toInline(page);
     await selected(page, "Model B");
+    await expect(option(page, "使用租户默认")).toBeVisible();
+    await expect(page.getByText("当前生效默认模型：Model A")).toBeVisible();
 
     // Unsubmitted picks never survive a reopen and send nothing.
     await option(page, "Model A").click();
@@ -332,6 +337,12 @@ test.describe("A1r2 F2-S2: remembered choice, reopen and reload", () => {
     await toCloud(page);
     await selected(page, "Model B");
     await option(page, "使用租户默认").click();
+    // HTTP 200 reset: D4-04 stays, D4-12 (list-failure notice) never shows.
+    await selected(page, "使用租户默认");
+    await expect(page.getByText(/模型列表加载失败时仅可使用租户默认模型/)).toHaveCount(0);
+    await expect(
+      page.getByText("生成请求受理后将记住本次模型选择（包括切回「使用租户默认」）；仅切换选项而不发起生成不会更改已保存的选择。"),
+    ).toBeVisible();
     await toInline(page);
     await selected(page, "Model B");
     await toCloud(page);
@@ -450,6 +461,7 @@ test.describe("A1r2 F2-S2: remembered choice, reopen and reload", () => {
   test("an unavailable tenant default blocks default submit until an eligible pick (D4-09D)", async ({ page }) => {
     const stubs = await setupServer(page, server({ defaultId: null }));
     await expect(page.getByText(/当前生效默认模型 （未识别） 不可用，按默认模型提交已暂停/)).toBeVisible();
+    await expect(page.getByText(/当前生效默认模型：/)).toHaveCount(0);
     await expect(single(page)).toBeDisabled();
     await option(page, "Model B").click();
     await expect(single(page)).toBeEnabled();

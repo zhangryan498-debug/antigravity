@@ -186,6 +186,26 @@ describe("F1-S1 states (8)", () => {
     expect(deriveSettingsView(notAllowed).kind).toBe("save-failed");
     expect(html(notAllowed)).toContain(d4.notAllowed("Model B"));
     expect(applySaveFailed(saving, tok(2), err(422, "LLM_MODEL_UNAVAILABLE")).save.message).toBe(d4.unavailable("Model B"));
+    // An empty displayName falls back to （未识别）; a non-empty one (even with `$`) stays verbatim.
+    const relabel = (name: string): typeof saving => ({
+      ...saving,
+      data: saving.data && {
+        ...saving.data,
+        eligibleModels: saving.data.eligibleModels.map((m) => (m.modelId === "m-b" ? { ...m, displayName: name } : m)),
+      },
+    });
+    expect(applySaveFailed(relabel(""), tok(2), err(422, "LLM_MODEL_NOT_ALLOWED")).save.message).toBe(
+      "所选模型 （未识别） 不在当前租户、服务商与区域的已授权列表中；请从列表中改选可用模型后重试。",
+    );
+    expect(applySaveFailed(relabel(""), tok(2), err(422, "LLM_MODEL_UNAVAILABLE")).save.message).toBe(
+      "模型 （未识别） 当前不可用；请从列表中改选可用模型后重试。",
+    );
+    expect(applySaveFailed(relabel("Model $& B"), tok(2), err(422, "LLM_MODEL_NOT_ALLOWED")).save.message).toBe(
+      "所选模型 Model $& B 不在当前租户、服务商与区域的已授权列表中；请从列表中改选可用模型后重试。",
+    );
+    expect(applySaveFailed(relabel("Model $& B"), tok(2), err(422, "LLM_MODEL_UNAVAILABLE")).save.message).toBe(
+      "模型 Model $& B 当前不可用；请从列表中改选可用模型后重试。",
+    );
     expect(applySaveFailed(saving, tok(2), err(500, "INTERNAL")).save.message).toBe(copy.saveFailed);
     expect(applySaveFailed(saving, tok(2), new Error("boom")).save.message).toBe(copy.saveFailed);
     expect(applySaveFailed(saving, tok(2), err(409, "LLM_ROUTE_CHANGED")).reloadRequested).toBe(true);

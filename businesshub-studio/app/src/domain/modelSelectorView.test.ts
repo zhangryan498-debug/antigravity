@@ -7,8 +7,10 @@ import {
   deriveSelectorView,
   enterContext,
   initialSelectorState,
+  loadFailed,
   loadSucceeded,
   lockBatch,
+  reloadCurrent,
   selectModel,
   selectorKey,
   type ModelContext,
@@ -105,8 +107,36 @@ describe("A1r2 F2-S1 ModelSelector component", () => {
     const html = render(deriveSelectorView(stale));
     expect(html).toContain(copy.unavailable("Old model"));
     expect(html).not.toContain(">Old model</li>");
+    // D4-12 is a list-failure notice: a healthy (HTTP 200) reset never shows it.
     const reset = render(deriveSelectorView(selectModel(stale, DEFAULT_VALUE)));
-    expect(reset).toContain(copy.clearsRemembered(deriveSelectorView(selectModel(stale, DEFAULT_VALUE)).effectiveDefault?.label ?? null));
+    expect(reset).not.toContain(copy.clearsRemembered("Label m-1"));
+    const pinned = loaded(server({ rememberedModel: "m-2" }));
+    expect(render(deriveSelectorView(selectModel(pinned, DEFAULT_VALUE)))).not.toContain(copy.clearsRemembered("Label m-1"));
+    // After a failed reload with a known default, the default reset shows D4-12.
+    const reload = reloadCurrent(pinned, ctx);
+    const token = reload.effects[0]?.token;
+    if (!token) throw new Error("missing reload token");
+    const failedView = deriveSelectorView(selectModel(loadFailed(reload.state, token), DEFAULT_VALUE));
+    expect(failedView.status).toBe("error");
+    expect(render(failedView)).toContain(copy.clearsRemembered("Label m-1"));
+  });
+
+  it("2 D4-02B shows while the default option is listed and the effective default is eligible", () => {
+    const eff = { ...copy, effectiveDefault: (model: string) => `EFF:${model}` };
+    const renderEff = (view: SelectorView) =>
+      renderToStaticMarkup(createElement(ModelSelector, { view, onSelect: () => undefined, copy: eff }));
+    const pinned = deriveSelectorView(loaded(server({ rememberedModel: "m-2" })));
+    expect(pinned.selectedValue).toBe("m-2");
+    const html = renderEff(pinned);
+    expect(html).toContain(`>${copy.useDefault("Label m-1")}</li>`);
+    expect(html).toContain("<p>EFF:Label m-1</p>");
+    expect(renderEff(deriveSelectorView(loaded(server())))).toContain("<p>EFF:Label m-1</p>");
+    expect(renderEff(deriveSelectorView(loaded(server({ eligible: [] }))))).not.toContain("EFF:");
+    const gone = deriveSelectorView(
+      loaded(server({ eligible: [opt("m-2")], effectiveDefault: { ...opt("m-9"), source: "tenant" } })),
+    );
+    expect(gone.blockedBy).toBe("default-unavailable");
+    expect(renderEff(gone)).not.toContain("EFF:");
   });
 
   it("5 sole model and empty list messages", () => {

@@ -304,6 +304,25 @@ export function CloudWorkbench({
     try {
       const s = await startDemoSession();
       const ws = await fetchWorkspace(s);
+      // Validate every render-required field before publishing the session;
+      // a malformed reply lands in the catch below (B6) and keeps local mode.
+      if (
+        typeof s?.token !== "string" ||
+        !s.token ||
+        typeof s?.user?.displayName !== "string" ||
+        typeof s?.user?.email !== "string" ||
+        !ws?.tenant ||
+        typeof ws.tenant.id !== "string" ||
+        !ws.tenant.id ||
+        typeof ws.tenant.name !== "string" ||
+        !ws.tenant.name ||
+        typeof ws.tenant.slug !== "string" ||
+        typeof ws.role !== "string" ||
+        !Object.prototype.hasOwnProperty.call(ROLE_LABELS, ws.role) ||
+        !Array.isArray(ws.permissions)
+      ) {
+        throw new TypeError();
+      }
       const enriched: CloudSession = {
         ...s,
         tenant: ws.tenant,

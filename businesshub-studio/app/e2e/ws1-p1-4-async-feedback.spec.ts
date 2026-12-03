@@ -638,4 +638,56 @@ test.describe("WS1 P1-4 async feedback", () => {
     expect(rendered.size).toBe(9);
     expect(28 + rendered.size).toBe(37);
   });
+
+  test("VS-COPY-05 Place B: B6 when a real demo session's workspace reply omits tenant (no render crash)", async ({
+    page,
+  }) => {
+    const pageErrors: Error[] = [];
+    page.on("pageerror", (e) => pageErrors.push(e));
+    // Real POST /demo-session (200, valid token + tenant id); only the
+    // follow-up GET workspace is answered 200 JSON with `tenant` removed.
+    const WORKSPACE = "**/api/v1/tenants/*/workspace";
+    let workspaceHits = 0;
+    await page.route(WORKSPACE, async (route) => {
+      if (route.request().method() !== "GET") return route.fallback();
+      workspaceHits += 1;
+      const real = await route.fetch();
+      const body = (await real.json()) as Record<string, unknown>;
+      delete body.tenant;
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify(body),
+      });
+    });
+    await page.goto("/");
+    await openCloud(page);
+    const demo = page.locator(".cloud-auth-card .card-heading button");
+    const errorBanner = page.getByTestId("cloud-error-banner");
+    await expect(demo).toBeEnabled();
+    await demo.click();
+    await expect.poll(() => workspaceHits).toBeGreaterThanOrEqual(1);
+    await expect(errorBanner).toHaveText(
+      "操作提示： 演示租户连接状态未确认，本地商品数据未被替换。请查看当前租户，再决定是否重新连接。",
+    );
+    await expect(errorBanner).toHaveAttribute("role", "alert");
+    expect(await page.locator("#root > *").count()).toBeGreaterThanOrEqual(1);
+    await expect(page.locator(".cloud-auth-card")).toHaveCount(1);
+    expect(pageErrors).toHaveLength(0);
+    await shot(page, "slice-11b-demo-connect-error-b6-missing-tenant.png");
+
+    // Still interactive: leave and return, then connect for real.
+    await page
+      .getByRole("navigation", { name: "主导航" })
+      .getByRole("button", { name: /商品/ })
+      .click();
+    await openCloud(page);
+    await expect(page.locator(".cloud-auth-card")).toHaveCount(1);
+    await page.unroute(WORKSPACE);
+    await expect(demo).toBeEnabled();
+    await demo.click();
+    await expect(page.locator(".demo-banner")).toContainText("双轨云端模式");
+    await expect(page.locator(".cloud-auth-card")).toHaveCount(0);
+    expect(pageErrors).toHaveLength(0);
+  });
 });

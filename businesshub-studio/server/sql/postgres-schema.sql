@@ -210,3 +210,6 @@ CREATE TABLE IF NOT EXISTS tenant_ai_settings (
   region TEXT NOT NULL,
   encrypted_credential TEXT NOT NULL
 );
+
+-- Historical attempts have no captured price; leave them NULL.
+ALTER TABLE ai_attempts ADD COLUMN IF NOT EXISTS pricing_json JSONB;

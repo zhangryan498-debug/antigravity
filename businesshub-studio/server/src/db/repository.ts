@@ -1,3 +1,4 @@
+import type { ModelPrice } from "../modules/ai/providers.js";
 import { createHash, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
 import { mkdirSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
@@ -238,8 +239,10 @@ export interface Repository {
     inputTokens: number;
     outputTokens: number;
     estimatedUsdMicros: number;
+    pricing?: ModelPrice;
   }): Promise<void>;
-  createSuggestion(input: Omit<Suggestion, "id" | "createdAt">): Promise<Suggestion>;
+  createSuggestion(input: Omit<Suggestion, "id" | "createdAt">,
+    audit?: Omit<AuditEntry, "id" | "createdAt" | "resourceId">): Promise<Suggestion>;
   listSuggestions(tenantId: string, limit?: number): Promise<Suggestion[]>;
   getSuggestion(tenantId: string, suggestionId: string): Promise<Suggestion | null>;
   updateSuggestionStatus(input: {
@@ -790,6 +793,10 @@ export class SqliteRepository implements Repository {
   }
 
   async appendAudit(entry: Omit<AuditEntry, "id" | "createdAt">): Promise<AuditEntry> {
+    return this.writeAudit(entry);
+  }
+
+  private writeAudit(entry: Omit<AuditEntry, "id" | "createdAt">): AuditEntry {
     const id = `aud_${randomBytes(8).toString("hex")}`;
     const createdAt = new Date().toISOString();
     const safeMeta = redactMetadata(entry.metadata);
@@ -858,12 +865,13 @@ export class SqliteRepository implements Repository {
     inputTokens: number;
     outputTokens: number;
     estimatedUsdMicros: number;
+    pricing?: ModelPrice;
   }): Promise<void> {
     this.db
       .prepare(
         `INSERT INTO ai_attempts
-         (id, tenant_id, provider, model, status, error_code, reason, input_tokens, output_tokens, estimated_usd_micros, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, tenant_id, provider, model, status, error_code, reason, input_tokens, output_tokens, estimated_usd_micros, pricing_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         `att_${randomBytes(8).toString("hex")}`,
@@ -876,6 +884,7 @@ export class SqliteRepository implements Repository {
         input.inputTokens,
         input.outputTokens,
         input.estimatedUsdMicros,
+        input.pricing ? JSON.stringify(input.pricing) : null,
         new Date().toISOString(),
       );
   }
@@ -927,39 +936,50 @@ export class SqliteRepository implements Repository {
 
   async createSuggestion(
     input: Omit<Suggestion, "id" | "createdAt">,
+    audit?: Omit<AuditEntry, "id" | "createdAt" | "resourceId">,
   ): Promise<Suggestion> {
     const id = `sug_${randomBytes(8).toString("hex")}`;
     const createdAt = new Date().toISOString();
-    this.db
-      .prepare(
-        `INSERT INTO suggestions
-         (id, tenant_id, target_kind, target_product_id, target_field, content, rationale,
-          generated_by, source, prompt_version, review_status, previous_value, previous_status,
-          input_tokens, output_tokens, estimated_usd_micros, created_by, decided_by, created_at, decided_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'llm_suggestion', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        id,
-        input.tenantId,
-        input.target.kind,
-        input.target.kind === "product" ? input.target.productId : null,
-        input.target.field,
-        input.content,
-        input.rationale ?? null,
-        input.generatedBy,
-        input.promptVersion,
-        input.reviewStatus,
-        input.previousValue ?? null,
-        input.previousStatus ?? null,
-        input.cost.inputTokens,
-        input.cost.outputTokens,
-        input.cost.estimatedUsdMicros,
-        input.createdBy,
-        input.decidedBy ?? null,
-        createdAt,
-        input.decidedAt ?? null,
-      );
-    return (await this.getSuggestion(input.tenantId, id))!;
+    if (audit) this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO suggestions
+           (id, tenant_id, target_kind, target_product_id, target_field, content, rationale,
+            generated_by, source, prompt_version, review_status, previous_value, previous_status,
+            input_tokens, output_tokens, estimated_usd_micros, created_by, decided_by, created_at, decided_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'llm_suggestion', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          id,
+          input.tenantId,
+          input.target.kind,
+          input.target.kind === "product" ? input.target.productId : null,
+          input.target.field,
+          input.content,
+          input.rationale ?? null,
+          input.generatedBy,
+          input.promptVersion,
+          input.reviewStatus,
+          input.previousValue ?? null,
+          input.previousStatus ?? null,
+          input.cost.inputTokens,
+          input.cost.outputTokens,
+          input.cost.estimatedUsdMicros,
+          input.createdBy,
+          input.decidedBy ?? null,
+          createdAt,
+          input.decidedAt ?? null,
+        );
+      if (audit) this.writeAudit({ ...audit, resourceId: id });
+      const row = this.db.prepare("SELECT * FROM suggestions WHERE tenant_id = ? AND id = ?").get(input.tenantId, id);
+      const suggestion = this.mapSuggestion(row as Record<string, unknown>);
+      if (audit) this.db.exec("COMMIT");
+      return suggestion;
+    } catch (error) {
+      if (audit) this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   async listSuggestions(tenantId: string, limit = 30): Promise<Suggestion[]> {
@@ -1792,10 +1812,15 @@ export class PostgresRepository implements Repository {
   }
 
   async appendAudit(entry: Omit<AuditEntry, "id" | "createdAt">): Promise<AuditEntry> {
+    return this.writeAudit(entry);
+  }
+
+  private async writeAudit(entry: Omit<AuditEntry, "id" | "createdAt">,
+    connection: pg.Pool | pg.PoolClient = this.pool): Promise<AuditEntry> {
     const id = `aud_${randomBytes(8).toString("hex")}`;
     const createdAt = new Date().toISOString();
     const safeMeta = redactMetadata(entry.metadata);
-    await this.pool.query(
+    await connection.query(
       `INSERT INTO audit_logs (id, tenant_id, actor_id, actor_email, actor_role, action, resource_type, resource_id, reason, trace_id, metadata_json, created_at)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12)`,
       [
@@ -1856,10 +1881,11 @@ export class PostgresRepository implements Repository {
     inputTokens: number;
     outputTokens: number;
     estimatedUsdMicros: number;
+    pricing?: ModelPrice;
   }): Promise<void> {
     await this.pool.query(
-      `INSERT INTO ai_attempts (id, tenant_id, provider, model, status, error_code, reason, input_tokens, output_tokens, estimated_usd_micros)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+      `INSERT INTO ai_attempts (id, tenant_id, provider, model, status, error_code, reason, input_tokens, output_tokens, estimated_usd_micros, pricing_json)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb)`,
       [
         `att_${randomBytes(8).toString("hex")}`,
         input.tenantId,
@@ -1871,6 +1897,7 @@ export class PostgresRepository implements Repository {
         input.inputTokens,
         input.outputTokens,
         input.estimatedUsdMicros,
+        input.pricing ? JSON.stringify(input.pricing) : null,
       ],
     );
   }
@@ -1915,34 +1942,46 @@ export class PostgresRepository implements Repository {
     };
   }
 
-  async createSuggestion(input: Omit<Suggestion, "id" | "createdAt">): Promise<Suggestion> {
+  async createSuggestion(input: Omit<Suggestion, "id" | "createdAt">,
+    audit?: Omit<AuditEntry, "id" | "createdAt" | "resourceId">): Promise<Suggestion> {
     const id = `sug_${randomBytes(8).toString("hex")}`;
-    await this.pool.query(
-      `INSERT INTO suggestions
-       (id, tenant_id, target_kind, target_product_id, target_field, content, rationale,
-        generated_by, source, prompt_version, review_status, previous_value, previous_status,
-        input_tokens, output_tokens, estimated_usd_micros, created_by)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'llm_suggestion', $9, $10, $11, $12, $13, $14, $15, $16)`,
-      [
-        id,
-        input.tenantId,
-        input.target.kind,
-        input.target.kind === "product" ? input.target.productId : null,
-        input.target.field,
-        input.content,
-        input.rationale ?? null,
-        input.generatedBy,
-        input.promptVersion,
-        input.reviewStatus,
-        input.previousValue ?? null,
-        input.previousStatus ?? null,
-        input.cost.inputTokens,
-        input.cost.outputTokens,
-        input.cost.estimatedUsdMicros,
-        input.createdBy,
-      ],
-    );
-    return (await this.getSuggestion(input.tenantId, id))!;
+    const connection = await this.pool.connect();
+    try {
+      if (audit) await connection.query("BEGIN");
+      await connection.query(
+        `INSERT INTO suggestions
+         (id, tenant_id, target_kind, target_product_id, target_field, content, rationale,
+          generated_by, source, prompt_version, review_status, previous_value, previous_status,
+          input_tokens, output_tokens, estimated_usd_micros, created_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'llm_suggestion', $9, $10, $11, $12, $13, $14, $15, $16)`,
+        [
+          id,
+          input.tenantId,
+          input.target.kind,
+          input.target.kind === "product" ? input.target.productId : null,
+          input.target.field,
+          input.content,
+          input.rationale ?? null,
+          input.generatedBy,
+          input.promptVersion,
+          input.reviewStatus,
+          input.previousValue ?? null,
+          input.previousStatus ?? null,
+          input.cost.inputTokens,
+          input.cost.outputTokens,
+          input.cost.estimatedUsdMicros,
+          input.createdBy,
+        ],
+      );
+      if (audit) await this.writeAudit({ ...audit, resourceId: id }, connection);
+      const rows = await connection.query("SELECT * FROM suggestions WHERE tenant_id = $1 AND id = $2", [input.tenantId, id]);
+      const suggestion = this.mapPgSuggestion(rows.rows[0]);
+      if (audit) await connection.query("COMMIT");
+      return suggestion;
+    } catch (error) {
+      if (audit) await connection.query("ROLLBACK");
+      throw error;
+    } finally { connection.release(); }
   }
 
   async listSuggestions(tenantId: string, limit = 30): Promise<Suggestion[]> {

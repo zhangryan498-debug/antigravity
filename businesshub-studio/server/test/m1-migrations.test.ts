@@ -97,3 +97,28 @@ describe('U-A2 atomic migration and backup recovery', () => {
     } finally { db.close(); }
   });
 });
+
+
+describe('B3-S3 additive pricing storage migration', () => {
+  it('preserves historical costs without inventing rates across upgrade and restart', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'b3-pricing-upgrade-'));
+    const file = join(dir, 'prior.sqlite');
+    try {
+      const prior = new SqliteRepository(file);
+      const { tenant } = await prior.registerUserWithTenant({ email: 'historical@fixture.invalid', password: 'synthetic-password', displayName: 'History', tenantName: 'History' });
+      await prior.recordAiAttempt({ tenantId: tenant.id, provider: 'openai', model: 'historical-model', status: 'succeeded', inputTokens: 13, outputTokens: 29, estimatedUsdMicros: 358 });
+      // Reconstruct the previous schema only in this disposable synthetic database.
+      prior.db.exec('ALTER TABLE ai_attempts DROP COLUMN pricing_json; DELETE FROM schema_migrations WHERE version = 5;');
+      const history = prior.db.prepare('SELECT * FROM schema_migrations ORDER BY version').all();
+      await prior.close();
+      for (let restart = 0; restart < 2; restart++) {
+        const upgraded = new SqliteRepository(file);
+        try {
+          expect(upgraded.db.prepare('SELECT * FROM schema_migrations WHERE version < 5 ORDER BY version').all()).toEqual(history);
+          expect(upgraded.db.prepare('SELECT COUNT(*) AS n FROM schema_migrations WHERE version = 5').get()!.n).toBe(1);
+          expect(upgraded.db.prepare('SELECT model, input_tokens, output_tokens, estimated_usd_micros, pricing_json FROM ai_attempts').get()).toMatchObject({ model: 'historical-model', input_tokens: 13, output_tokens: 29, estimated_usd_micros: 358, pricing_json: null });
+        } finally { await upgraded.close(); }
+      }
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+});

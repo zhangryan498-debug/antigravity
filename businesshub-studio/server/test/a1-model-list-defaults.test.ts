@@ -1,3 +1,4 @@
+import { syntheticPricedModels } from "./synthetic-model-prices.js";
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createBusinessHubServer } from "../src/app.js";
@@ -15,8 +16,8 @@ async function fixture() {
   const b = await repo.registerUserWithTenant({ email: "b@models.invalid", password: "synthetic-password", displayName: "B", tenantName: "B" });
   await repo.upsertMemberRole({ tenantId: a.tenant.id, email: b.user.email, role: "editor" });
   const tokens = { a: await repo.createSession(a.user.id, a.tenant.id), b: await repo.createSession(b.user.id, b.tenant.id) };
-  const context: TenantAiModelContext = { provider: "fixture-provider", region: "fixture-region", serverModel: first.modelId, eligibleModels: [first, second] };
-  const contexts = { [a.tenant.id]: context, [b.tenant.id]: { ...context, eligibleModels: [second] } };
+  const context: TenantAiModelContext = { provider: "fixture-provider", region: "fixture-region", serverModel: first.modelId, eligibleModels: syntheticPricedModels("fixture-provider", [first, second], "fixture-region") };
+  const contexts = { [a.tenant.id]: context, [b.tenant.id]: { ...context, eligibleModels: syntheticPricedModels("fixture-provider", [second], "fixture-region") } };
   const transport = vi.fn(async () => { throw new Error("External transport forbidden"); });
   const server = createBusinessHubServer({ repo, appEnv: "development", providerConfig: {}, aiModelContexts: contexts, fetchImpl: transport });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
@@ -54,12 +55,12 @@ describe("A1 B2 authorized model reads and default settings (offline)", () => {
 
   it("names a retired pin separately, never substitutes or writes, and restores re-eligibility", async () => {
     const f = await fixture(); await f.repo.acceptAiModelPreference({ ...f.scope, model: second });
-    f.context.eligibleModels = [first]; const write = vi.spyOn(f.repo, "acceptAiModelPreference");
+    f.context.eligibleModels = syntheticPricedModels("fixture-provider", [first], "fixture-region"); const write = vi.spyOn(f.repo, "acceptAiModelPreference");
     const result = await f.request();
     expect(result.body.rememberedModel).toEqual({ ...second, selectable: false });
     expect(result.body.rememberedUnavailable).toBe(true); expect(result.body.eligibleModels).toEqual([first]);
     expect(write).not.toHaveBeenCalled();
-    f.context.eligibleModels = [first, second];
+    f.context.eligibleModels = syntheticPricedModels("fixture-provider", [first, second], "fixture-region");
     expect((await f.request()).body).toMatchObject({ rememberedModel: { ...second, selectable: true }, rememberedUnavailable: false });
     expect(await f.repo.getAiModelPreference(f.scope)).toEqual({ ...f.scope, ...second });
   });

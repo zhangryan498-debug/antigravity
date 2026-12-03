@@ -14,6 +14,7 @@ export const sqliteMigrations: readonly SqliteMigration[] = [
   { version: 2, name: 'suggestion-previous-status', sql: readFileSync(new URL('../../sql/migrations/sqlite/002-suggestion-previous-status.sql', import.meta.url), 'utf8') },
   { version: 3, name: 'ai-model-preferences', sql: readFileSync(new URL('../../sql/migrations/sqlite/003-ai-model-preferences.sql', import.meta.url), 'utf8') },
   { version: 4, name: 'tenant-ai-settings', sql: readFileSync(new URL('../../sql/migrations/sqlite/004-tenant-ai-settings.sql', import.meta.url), 'utf8') },
+  { version: 5, name: 'ai-attempt-pricing', sql: readFileSync(new URL('../../sql/migrations/sqlite/005-ai-attempt-pricing.sql', import.meta.url), 'utf8') },
 ];
 
 function checksum(migration: SqliteMigration) {
@@ -45,7 +46,9 @@ export function migrateSqlite(db: DatabaseSync, migrations = sqliteMigrations): 
         && db.prepare('PRAGMA table_info(suggestions)').all().some(column => column.name === 'previous_status');
       const modelColumnExists = migration.version === 3 && migration.name === 'ai-model-preferences'
         && db.prepare('PRAGMA table_info(tenants)').all().some(column => column.name === 'default_model');
-      if (!columnExists) db.exec(modelColumnExists
+      const pricingColumnExists = migration.version === 5 && migration.name === 'ai-attempt-pricing'
+        && db.prepare('PRAGMA table_info(ai_attempts)').all().some(column => column.name === 'pricing_json');
+      if (!columnExists && !pricingColumnExists) db.exec(modelColumnExists
         ? migration.sql.replace('ALTER TABLE tenants ADD COLUMN default_model TEXT;', '') : migration.sql);
       db.prepare('INSERT INTO schema_migrations (version, name, checksum, applied_at) VALUES (?, ?, ?, ?)')
         .run(migration.version, migration.name, checksum(migration), new Date().toISOString());

@@ -1,8 +1,9 @@
+import { selectableAiModels } from "./models.js";
 import type { LlmProviderId } from "../../contracts.js";
 import type { AiModelAcceptance, Repository } from "../../db/repository.js";
 import type { AiModelConfiguration, AiRouteConfiguration, QualifiedModelList } from "./configuration.js";
 import { AiSettingsError, readTenantAiContext, resolveTenantAiCredential } from "./settings.js";
-import { captureModelPrice, selectProviderAdapter, type ProviderEnvConfig } from "./providers.js";
+import { selectProviderAdapter, type ProviderEnvConfig } from "./providers.js";
 import type { CredentialKeys } from "../shopify/credentials.js";
 
 export class AiGenerationSelectionError extends Error {
@@ -26,10 +27,9 @@ export async function prepareAiGeneration(repo: Repository, tenantId: string, us
   const explicit = input.model !== undefined;
   if (explicit && (typeof input.model !== "string" || !input.model.trim())) throw new AiGenerationSelectionError("LLM_MODEL_NOT_ALLOWED");
   const selectedId = explicit ? input.model : await repo.getTenantDefaultModel(tenantId) ?? context.serverModel;
-  const model = context.provider === "bailian" ? undefined : context.eligibleModels.find(item => item.modelId === selectedId);
+  const model = selectableAiModels(context).find(item => item.modelId === selectedId);
   if (!model) throw new AiGenerationSelectionError(explicit ? "LLM_MODEL_NOT_ALLOWED" : "LLM_MODEL_UNAVAILABLE");
-  const price = captureModelPrice(model.price, context.provider, context.region, model.modelId);
-  if (!price) throw new AiGenerationSelectionError("LLM_MODEL_UNAVAILABLE");
+  const price = model.price;
   const route = options.aiConfiguredRoutes?.find(item => item.provider === context.provider && item.region === context.region);
   if (!route || !["openai", "anthropic", "gemini"].includes(context.provider)) throw new AiGenerationSelectionError("LLM_ROUTE_UNSUPPORTED");
   const credential = settings ? await resolveTenantAiCredential(repo, tenantId, options.aiCredentialKeys, options.aiConfiguredRoutes!) : undefined;

@@ -1,3 +1,4 @@
+import { DatabaseSync } from "node:sqlite";
 import { syntheticPricedModels } from "./synthetic-model-prices.js";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -62,10 +63,10 @@ async function fixture(shape = "ordinary", provider: typeof providers[number] = 
   const server = createBusinessHubServer({ repo, ...startup, providerConfig: { allowMockFallback: false }, fetchImpl: transport });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   cleanup.push(async () => { await new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections(); }); expect(external).not.toHaveBeenCalled(); });
-  const request = async (path: string, body: unknown, auth = token) => {
+  const request = async (path: string, body?: unknown, auth = token) => {
     const response = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/api/v1/tenants/${tenant.id}${path}`, {
-      method: path === "/ai/settings" ? "PATCH" : "POST",
-      headers: { Authorization: `Bearer ${auth}`, "Content-Type": "application/json" }, body: JSON.stringify(body),
+      method: path === "/ai/models" ? "GET" : path === "/ai/settings" ? "PATCH" : "POST",
+      headers: { Authorization: `Bearer ${auth}`, "Content-Type": "application/json" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
     const payload = await response.json();
     expect(JSON.stringify(payload).includes(key)).toBe(false);
@@ -388,4 +389,88 @@ describe("B3-S3 actual usage and synthetic applicable rates (no production quali
     expect(result.status).toBe(201); expect(f.models).toEqual([first.modelId, first.modelId]);
     expect(result.body.suggestions.map((suggestion: { cost: { estimatedUsdMicros: number } }) => suggestion.cost.estimatedUsdMicros)).toEqual([229, 229]);
   });
+});
+
+describe("B3-S3 round 2 runtime price consistency and atomic persistence (offline)", () => {
+  it.each(providers.flatMap(provider => ["missing", "foreign-region"].map(kind => ({ provider, kind }))))(
+    "$provider $kind invalidates reads, settings and both generation entries until restored", async ({ provider, kind }) => {
+      const f = await fixture("ordinary", provider);
+      f.responseBody = model => usageEnvelope(provider, model, 13, 29);
+      expect((await f.request(paths[0], f.input(paths[0], second.modelId))).status).toBe(201);
+      expect((await f.request("/ai/settings", { defaultModel: second.modelId })).status).toBe(200);
+      const option = f.startup.aiConfiguredRoutes!.find(route => route.provider === provider)!.eligibleModels.find(m => m.modelId === second.modelId)!;
+      const price = option.price!;
+      Object.assign(option, { price: kind === "missing" ? undefined : { ...price, region: "other-region" } });
+      const accept = vi.spyOn(f.repo, "acceptAiModelPreference");
+      const reserve = vi.spyOn(AiRequestBudget.prototype, "reserve");
+      const record = vi.spyOn(f.repo, "recordAiAttempt");
+      const list = await f.request("/ai/models");
+      expect(list.status).toBe(200);
+      expect(list.body).toMatchObject({ eligibleModels: [first], rememberedModel: { ...second, selectable: false },
+        rememberedUnavailable: true, effectiveDefault: null, defaultUnavailable: true });
+      const patch = await f.request("/ai/settings", { defaultModel: second.modelId });
+      expect(patch.status).toBe(422); expect(patch.body.error.code).toBe("LLM_MODEL_NOT_ALLOWED");
+      for (const path of paths) for (const explicit of [true, false]) {
+        const result = await f.request(path, f.input(path, explicit ? second.modelId : undefined));
+        expect(result.status).toBe(409);
+        expect(result.body.error.code).toBe(explicit ? "LLM_MODEL_NOT_ALLOWED" : "LLM_MODEL_UNAVAILABLE");
+      }
+      expect(accept).not.toHaveBeenCalled(); expect(reserve).not.toHaveBeenCalled(); expect(record).not.toHaveBeenCalled();
+      expect(f.transport).toHaveBeenCalledTimes(1);
+      const disk = new DatabaseSync(f.dbPath, { readOnly: true });
+      try {
+        expect(disk.prepare("SELECT default_model FROM tenants WHERE id = ?").get(f.tenant.id)!.default_model).toBe(second.modelId);
+        expect(disk.prepare("SELECT model_id FROM ai_model_preferences WHERE tenant_id = ?").get(f.tenant.id)!.model_id).toBe(second.modelId);
+        expect(disk.prepare("SELECT COUNT(*) AS n, SUM(estimated_usd_micros) AS cost FROM ai_attempts WHERE tenant_id = ?").get(f.tenant.id)).toMatchObject({ n: 1, cost: 358 });
+      } finally { disk.close(); }
+      console.log("B3_R2_INVALIDATION " + JSON.stringify({ provider, kind, defaultPreserved: second.modelId, preferencePreserved: second.modelId, rejectedRequests: 5, additionalTransports: 0, attempts: 1, cost: 358, externalCalls: 0 }));
+      Object.assign(option, { price });
+      expect((await f.request("/ai/models")).body).toMatchObject({ rememberedModel: { ...second, selectable: true }, defaultUnavailable: false });
+      expect((await f.request("/ai/settings", { defaultModel: second.modelId })).status).toBe(200);
+      for (const path of paths) expect((await f.request(path, f.input(path, second.modelId))).status).toBe(201);
+    });
+
+  it.each([first, second].flatMap(model => [
+    { label: "single", path: paths[0], completed: 0 },
+    { label: "batch-first", path: paths[1], completed: 0 },
+    { label: "batch-later", path: paths[1], completed: 1 },
+  ].map(scenario => ({ ...scenario, model }))))(
+    "$label $model.modelId preserves charged attempts and rolls back only the failed item's suggestion/audit", async ({ path, completed, model, label }) => {
+      const f = await fixture();
+      f.responseBody = id => usageEnvelope("openai", id, 13, 29);
+      const option = f.startup.aiConfiguredRoutes!.find(route => route.provider === "openai")!.eligibleModels.find(m => m.modelId === model.modelId)!;
+      const captured = option.price!;
+      f.onCall = async () => { Object.assign(option, { price: { ...captured, inputUsdMicrosPerMillionTokens: 999_000_000 } }); };
+      f.repo.db.exec(`CREATE TRIGGER reject_generation_audit BEFORE INSERT ON audit_logs
+        WHEN NEW.action = 'ai.suggestion_generated' AND
+          (SELECT COUNT(*) FROM audit_logs WHERE action = 'ai.suggestion_generated') = ${completed}
+        BEGIN SELECT RAISE(ABORT, 'synthetic generation audit failure'); END`);
+      const response = await f.request(path, { ...f.input(path, model.modelId === second.modelId ? second.modelId : undefined), maxProducts: 3, fields: ["description"] });
+      expect(response.status).toBe(500); expect(response.body.error.code).toBe("INTERNAL_ERROR");
+      expect(f.transport).toHaveBeenCalledTimes(completed + 1);
+      const disk = new DatabaseSync(f.dbPath, { readOnly: true });
+      try {
+        const attempts = disk.prepare("SELECT provider, model, status, input_tokens, output_tokens, estimated_usd_micros, pricing_json FROM ai_attempts WHERE tenant_id = ?").all(f.tenant.id);
+        expect(attempts).toHaveLength(completed + 1);
+        const expected = model.modelId === first.modelId ? 229 : 358;
+        for (const attempt of attempts) {
+          expect(attempt).toMatchObject({ provider: "openai", model: model.modelId, status: "succeeded", input_tokens: 13, output_tokens: 29, estimated_usd_micros: expected });
+          const pricing = JSON.parse(String(attempt.pricing_json)); expect(pricing).toEqual(captured);
+          const recomputed = (13n * BigInt(pricing.inputUsdMicrosPerMillionTokens) + 29n * BigInt(pricing.outputUsdMicrosPerMillionTokens) + 500_000n) / 1_000_000n;
+          expect(Number(recomputed)).toBe(expected);
+        }
+        const suggestions = disk.prepare("SELECT id, estimated_usd_micros FROM suggestions WHERE tenant_id = ?").all(f.tenant.id);
+        const audits = disk.prepare("SELECT resource_id, metadata_json FROM audit_logs WHERE tenant_id = ? AND action = 'ai.suggestion_generated'").all(f.tenant.id);
+        expect(suggestions).toHaveLength(completed); expect(audits).toHaveLength(completed);
+        for (const suggestion of suggestions) {
+          expect(suggestion.estimated_usd_micros).toBe(expected);
+          const audit = audits.find(a => a.resource_id === suggestion.id)!; expect(audit).toBeDefined();
+          expect(JSON.parse(String(audit.metadata_json)).pricing).toEqual(captured);
+        }
+        const pin = disk.prepare("SELECT model_id FROM ai_model_preferences WHERE tenant_id = ?").get(f.tenant.id);
+        expect(pin?.model_id ?? null).toBe(model.modelId === second.modelId ? second.modelId : null);
+        expect(await f.repo.getTodayAiSpendMicros(f.tenant.id)).toBe((completed + 1) * expected);
+        console.log("B3_R2_AUDIT_FAILURE " + JSON.stringify({ label, model: model.modelId, status: response.status, stubCalls: f.transport.mock.calls.length, attempts, suggestions, audits, pin, externalCalls: 0 }));
+      } finally { disk.close(); }
+    });
 });

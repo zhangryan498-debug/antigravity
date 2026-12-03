@@ -1,4 +1,4 @@
-import type { ModelPrice } from "./providers.js";
+import { captureModelPrice, type ModelPrice } from "./providers.js";
 import type { AiModelSelection, Repository } from "../../db/repository.js";
 
 // Server-owned, tenant-bound configuration. Only qualified models enter this list;
@@ -10,6 +10,14 @@ export type TenantAiModelContext = {
   eligibleModels: readonly (AiModelSelection & { price?: ModelPrice })[];
 };
 
+export function selectableAiModels(context: TenantAiModelContext) {
+  // Recheck mutable runtime configuration; qualification alone does not imply an applicable price.
+  return context.provider === "bailian" ? [] : context.eligibleModels.flatMap(option => {
+    const price = captureModelPrice(option.price, context.provider, context.region, option.modelId);
+    return price ? [{ ...option, price }] : [];
+  });
+}
+
 export async function readAiModels(
   repo: Repository,
   tenantId: string,
@@ -17,7 +25,7 @@ export async function readAiModels(
   context: TenantAiModelContext,
 ) {
   // Bailian remains closed until its separately authorized condition 5 passes.
-  const eligibleModels = context.provider === "bailian" ? [] : context.eligibleModels.map(
+  const eligibleModels = selectableAiModels(context).map(
     ({ modelId, displayName }) => ({ modelId, displayName }),
   );
   const tenantDefault = await repo.getTenantDefaultModel(tenantId);

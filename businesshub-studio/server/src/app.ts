@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { AiGenerationSelectionError, prepareAiGeneration } from "./modules/ai/acceptance.js";
-import { readAiModels, type TenantAiModelContext } from "./modules/ai/models.js";
+import { readAiModels, selectableAiModels, type TenantAiModelContext } from "./modules/ai/models.js";
 import { AiSettingsError, maskedAiCredential, readTenantAiContext, sealAiCredential } from "./modules/ai/settings.js";
 import { configuredAiRoute, type QualifiedModelList, type AiModelConfiguration, type AiRouteConfiguration } from "./modules/ai/configuration.js";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
@@ -1345,8 +1345,7 @@ export function createBusinessHubServer(options: ServerOptions) {
             if ("provider" in input) context = configuredAiRoute(input.provider, input.region, options.aiQualifiedModels, options.aiConfiguredRoutes);
             if (!context) throw new HttpError(409, "LLM_ROUTE_UNSUPPORTED", "Tenant model route is unsupported");
             const model = input.defaultModel;
-            if (model !== undefined && model !== null && (context.provider === "bailian" ||
-                !context.eligibleModels.some(option => option.modelId === model))) {
+            if (model !== undefined && model !== null && !selectableAiModels(context).some(option => option.modelId === model)) {
               throw new HttpError(422, "LLM_MODEL_NOT_ALLOWED", "Select an authorized model");
             }
             if ("provider" in input) {
@@ -1480,6 +1479,7 @@ export function createBusinessHubServer(options: ServerOptions) {
               inputTokens: gen.inputTokens,
               outputTokens: gen.outputTokens,
               estimatedUsdMicros: gen.estimatedUsdMicros,
+              pricing: selected.config.modelPrice,
             });
             const suggestion = await repo.createSuggestion({
               tenantId,
@@ -1496,20 +1496,18 @@ export function createBusinessHubServer(options: ServerOptions) {
                 estimatedUsdMicros: gen.estimatedUsdMicros,
               },
               createdBy: session.user.id,
-            });
-            await repo.appendAudit({
+            }, {
               tenantId,
               actorId: session.user.id,
               actorEmail: session.user.email,
               actorRole: role,
               action: "ai.suggestion_generated",
               resourceType: "suggestion",
-              resourceId: suggestion.id,
               traceId,
               metadata: {
-                generatedBy: suggestion.generatedBy,
-                target: suggestion.target,
-                estimatedUsdMicros: suggestion.cost.estimatedUsdMicros,
+                generatedBy: gen.generatedBy,
+                target: input.target,
+                estimatedUsdMicros: gen.estimatedUsdMicros,
                 pricing: selected.config.modelPrice,
               },
             });
@@ -1625,6 +1623,7 @@ export function createBusinessHubServer(options: ServerOptions) {
                   inputTokens: gen.inputTokens,
                   outputTokens: gen.outputTokens,
                   estimatedUsdMicros: gen.estimatedUsdMicros,
+                  pricing: selected.config.modelPrice,
                 });
                 const sug = await repo.createSuggestion({
                   tenantId,
@@ -1641,12 +1640,11 @@ export function createBusinessHubServer(options: ServerOptions) {
                     estimatedUsdMicros: gen.estimatedUsdMicros,
                   },
                   createdBy: session.user.id,
-                });
-                await repo.appendAudit({
+                }, {
                   tenantId, actorId: session.user.id, actorEmail: session.user.email, actorRole: role,
-                  action: "ai.suggestion_generated", resourceType: "suggestion", resourceId: sug.id, traceId,
-                  metadata: { generatedBy: sug.generatedBy, target: sug.target,
-                    estimatedUsdMicros: sug.cost.estimatedUsdMicros, pricing: selected.config.modelPrice },
+                  action: "ai.suggestion_generated", resourceType: "suggestion", traceId,
+                  metadata: { generatedBy: gen.generatedBy, target,
+                    estimatedUsdMicros: gen.estimatedUsdMicros, pricing: selected.config.modelPrice },
                 });
                 created.push(sug);
               } catch (err) {

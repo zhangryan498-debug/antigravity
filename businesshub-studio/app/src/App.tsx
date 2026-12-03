@@ -6,6 +6,7 @@ import {
   InteractiveStorefrontCanvas,
 } from "./features";
 import { CloudWorkbench } from "./cloudFeatures";
+import { ApiSettingsSection } from "./DefaultModelSettings";
 import {
   clearCloudSession,
   loadSavedCloudSession,
@@ -1643,6 +1644,7 @@ function App() {
               onToast={showToast}
             />
           )}
+          {view === "cloud" && cloudSession && <ApiSettingsSection session={cloudSession} />}
         </div>
       </main>
       {toast && (

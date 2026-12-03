@@ -378,3 +378,104 @@ test(".check-list badges are glyph-free: soft circle + 14px SVG-masked stroke", 
     await shot(page, viewport ? "check-list-390" : "check-list");
   }
 });
+
+// Round 2 (Role 1 remediation): forced-colors repaints both ::before and
+// ::after backgrounds as Canvas at paint time, so getComputedStyle cannot see
+// the failure. Sample real screenshot pixels inside the 17px badge instead.
+async function badgePixels(page: Page, li: Locator): Promise<number[][]> {
+  await li.scrollIntoViewIfNeeded();
+  const geo = await li.evaluate((el) => {
+    const r = el.getBoundingClientRect();
+    const b = getComputedStyle(el, "::before");
+    return {
+      w: r.width,
+      h: r.height,
+      pad: parseFloat(getComputedStyle(el).paddingLeft),
+      bw: parseFloat(b.width),
+      bh: parseFloat(b.height),
+    };
+  });
+  const png = (await li.screenshot()).toString("base64");
+  return page.evaluate(
+    async ({ png, geo }) => {
+      const img = new Image();
+      img.src = `data:image/png;base64,${png}`;
+      await img.decode();
+      const s = img.naturalWidth / geo.w;
+      const c = document.createElement("canvas");
+      c.width = img.naturalWidth;
+      c.height = img.naturalHeight;
+      const ctx = c.getContext("2d")!;
+      ctx.drawImage(img, 0, 0);
+      // Badge interior only (1px inset), clear of the item text beside it.
+      const x0 = Math.ceil((geo.pad + 1) * s);
+      const x1 = Math.floor((geo.pad + geo.bw - 1) * s);
+      const y0 = Math.ceil((geo.h / 2 - geo.bh / 2 + 1) * s);
+      const y1 = Math.floor((geo.h / 2 + geo.bh / 2 - 1) * s);
+      const d = ctx.getImageData(x0, y0, x1 - x0, y1 - y0).data;
+      const px: number[][] = [];
+      for (let i = 0; i < d.length; i += 4) px.push([d[i], d[i + 1], d[i + 2]]);
+      return px;
+    },
+    { png, geo },
+  );
+}
+
+for (const colorScheme of ["light", "dark"] as const) {
+  test(`.check-list badge strokes stay visible under forced-colors (${colorScheme})`, async ({
+    page,
+  }) => {
+    await page.emulateMedia({ forcedColors: "active", colorScheme });
+    await page.goto("/");
+    await nav(page, /站点生成/);
+    await page.getByRole("button", { name: "发布前检查", exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: "发布检查" });
+    await expect(dialog).toBeVisible();
+    await settle(page);
+    // Same .is-warning fixture as the test above (no markup user until Slice 13).
+    await dialog
+      .locator(".check-group-info .check-list li")
+      .first()
+      .evaluate((li) => {
+        li.classList.add("is-warning");
+        (li as HTMLElement).style.display = "none";
+        void (li as HTMLElement).offsetWidth;
+        (li as HTMLElement).style.display = "";
+        void (li as HTMLElement).offsetWidth;
+      });
+    const cases = [
+      {
+        name: "default",
+        li: dialog
+          .locator(".check-group:not(.check-group-info) .check-list li")
+          .first(),
+      },
+      {
+        name: "is-warning",
+        li: dialog
+          .locator(".check-group-info .check-list li.is-warning")
+          .first(),
+      },
+    ];
+    for (const { name, li } of cases) {
+      const px = await badgePixels(page, li);
+      expect(px.length).toBeGreaterThan(100);
+      // Badge background = the most frequent interior pixel colour.
+      const counts = new Map<string, number>();
+      for (const p of px) counts.set(p.join(), (counts.get(p.join()) ?? 0) + 1);
+      const bg = [...counts.entries()]
+        .sort((a, b) => b[1] - a[1])[0][0]
+        .split(",")
+        .map(Number);
+      const max = Math.max(...px.map((p) => ratio(p, bg)));
+      // Soft: report all four light/dark x default/.is-warning cases.
+      expect
+        .soft(
+          Number(max.toFixed(2)),
+          `forced-colors ${colorScheme} ${name}: max stroke pixel vs badge`,
+        )
+        .toBeGreaterThanOrEqual(3);
+    }
+    await shot(page, `check-list-forced-${colorScheme}`);
+  });
+}

@@ -164,14 +164,45 @@ export function contextKeyOf(session: CloudSession): string {
  * The settings body is mounted while open. While collapsed it stays mounted only if a save
  * is in flight for this context, so an idle reopen always mounts fresh and re-reads.
  */
-export function settingsBodyMounted(open: boolean, savingKey: string | null, contextKey: string): boolean {
-  return open || savingKey === contextKey;
+export function settingsBodyMounted(open: boolean, saving: RequestToken | null, contextKey: string): boolean {
+  return open || saving?.contextKey === contextKey;
 }
 
-/** Next in-flight save key: set when a save starts, cleared only by the save for the same context. */
-export function trackSaving(current: string | null, key: string, inFlight: boolean): string | null {
-  if (inFlight) return key;
-  return current === key ? null : current;
+/**
+ * Next in-flight save: set when a save starts, cleared only by that same save (token identity),
+ * so an older save for the same context string can never clear a newer one.
+ */
+export function trackSaving(current: RequestToken | null, token: RequestToken, inFlight: boolean): RequestToken | null {
+  if (inFlight) return token;
+  return current === token ? null : current;
+}
+
+export type SaveTracker = {
+  start(token: RequestToken): void;
+  settle(token: RequestToken): void;
+  release(): void;
+};
+
+/** Per-instance save tracking: reports only its latest save, and releases it on unmount. */
+export function createSaveTracker(report: (token: RequestToken, inFlight: boolean) => void): SaveTracker {
+  let active: RequestToken | null = null;
+  return {
+    start(token) {
+      active = token;
+      report(token, true);
+    },
+    settle(token) {
+      if (active !== token) return;
+      active = null;
+      report(token, false);
+    },
+    release() {
+      const token = active;
+      if (!token) return;
+      active = null;
+      report(token, false);
+    },
+  };
 }
 
 export type RequestToken = { contextKey: string; seq: number; provider?: string; region?: string };

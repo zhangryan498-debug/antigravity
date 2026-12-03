@@ -23,6 +23,7 @@ import {
   pickModel,
   runLoad,
   runSave,
+  createSaveTracker,
   settingsBodyMounted,
   trackSaving,
   type AiSettingsClient,
@@ -418,13 +419,33 @@ describe("F1-S1 mounting", () => {
     expect(m).toContain('data-state="loading"');
   });
   it("mount policy: mounted while open; while collapsed only for a save in flight in this context", async () => {
+    const a: SaveToken = { contextKey: KEY, seq: 1 };
+    const b: SaveToken = { contextKey: KEY, seq: 1 }; // same context string, a different save
+    const other: SaveToken = { contextKey: "t-2|u-1|tenant:manage", seq: 1 };
     expect(settingsBodyMounted(false, null, KEY)).toBe(false);
     expect(settingsBodyMounted(true, null, KEY)).toBe(true);
-    expect(settingsBodyMounted(false, KEY, KEY)).toBe(true);
-    expect(settingsBodyMounted(false, KEY, "t-2|u-1|tenant:manage")).toBe(false);
-    expect(trackSaving(null, KEY, true)).toBe(KEY);
-    expect(trackSaving(KEY, KEY, false)).toBeNull();
-    expect(trackSaving("t-2|u-1|tenant:manage", KEY, false)).toBe("t-2|u-1|tenant:manage");
+    expect(settingsBodyMounted(false, a, KEY)).toBe(true);
+    expect(settingsBodyMounted(false, other, KEY)).toBe(false);
+    expect(trackSaving(null, a, true)).toBe(a);
+    expect(trackSaving(a, a, false)).toBeNull();
+    expect(trackSaving(b, a, false)).toBe(b); // an older save for the same context never clears a newer one
+    expect(trackSaving(other, a, false)).toBe(other);
+  });
+  it("save tracker reports only its latest save and releases it on unmount", () => {
+    const a: SaveToken = { contextKey: KEY, seq: 1 };
+    const b: SaveToken = { contextKey: KEY, seq: 2 };
+    const reports: string[] = [];
+    const tracker = createSaveTracker((t, inFlight) => {
+      reports.push(`${t === a ? "a" : "b"}:${inFlight}`);
+    });
+    tracker.start(a);
+    tracker.start(b);
+    tracker.settle(a); // superseded: silent
+    expect(reports).toEqual(["a:true", "b:true"]);
+    tracker.release(); // unmount
+    tracker.settle(b); // late settle after release: silent
+    tracker.release();
+    expect(reports).toEqual(["a:true", "b:true", "b:false"]);
   });
   it("an in-flight save survives collapse and re-expand: 1 GET, 1 PATCH, B checked and saved", async () => {
     let releaseSave: (p: AiSettingsPayload) => void = () => {};
@@ -434,35 +455,39 @@ describe("F1-S1 mounting", () => {
       saveDefault: vi.fn(() => new Promise<AiSettingsPayload>((resolve) => (releaseSave = resolve))),
     };
     const h = harness(delayed, ["tenant:manage", "ai:generate"]);
-    let savingKey: string | null = null;
-    expect(settingsBodyMounted(false, savingKey, KEY)).toBe(false);
+    let current: SaveToken | null = null;
+    expect(settingsBodyMounted(false, current, KEY)).toBe(false);
     expect(delayed.readSettings).not.toHaveBeenCalled();
     await h.load(); // expand: mount loads once
     h.pick("m-b");
-    savingKey = trackSaving(savingKey, KEY, true);
+    const token: SaveToken = { contextKey: KEY, seq: 1 };
+    current = trackSaving(current, token, true);
     const saving = h.save().finally(() => {
-      savingKey = trackSaving(savingKey, KEY, false);
+      current = trackSaving(current, token, false);
     });
     expect(h.view().saving).toBe(true);
-    expect(settingsBodyMounted(false, savingKey, KEY)).toBe(true); // collapse: stays mounted
-    expect(settingsBodyMounted(true, savingKey, KEY)).toBe(true); // re-expand: same instance
+    expect(settingsBodyMounted(false, current, KEY)).toBe(true); // collapse: stays mounted
+    expect(settingsBodyMounted(true, current, KEY)).toBe(true); // re-expand: same instance
     releaseSave(payload({ effectiveDefault: { modelId: "m-b", displayName: "Model B", source: "tenant" } }));
     await saving;
     expect(h.view()).toMatchObject({ kind: "saved", selected: "m-b" });
     expect(h.markup()).toMatch(/<input(?=[^>]*value="m-b")(?=[^>]*checked="")[^>]*>/);
     expect(delayed.readSettings).toHaveBeenCalledTimes(1);
     expect(delayed.saveDefault).toHaveBeenCalledTimes(1);
-    expect(savingKey).toBeNull();
-    expect(settingsBodyMounted(false, savingKey, KEY)).toBe(false); // settled: an idle collapse unmounts
+    expect(current).toBeNull();
+    expect(settingsBodyMounted(false, current, KEY)).toBe(false); // settled: an idle collapse unmounts
   });
 });
 
-/** One mounted container instance; `unmount` mirrors its cleanup effect (bumps seq). */
-function instance(client: AiSettingsClient, s: CloudSession) {
+type SaveToken = Parameters<typeof trackSaving>[1];
+
+/** One mounted container instance; `unmount` mirrors its cleanup effect (bumps seq, releases its save). */
+function instance(client: AiSettingsClient, s: CloudSession, report: (t: SaveToken, inFlight: boolean) => void = () => {}) {
   const key = contextKeyOf(s);
   const access = accessFor(s.permissions);
   let state = initialSettingsState(key, access);
   let seq = 0;
+  const tracker = createSaveTracker(report);
   const dispatch = (update: (x: SettingsState) => SettingsState) => {
     state = update(state);
   };
@@ -477,10 +502,12 @@ function instance(client: AiSettingsClient, s: CloudSession) {
     pick: (modelId: string) => dispatch((x) => pickModel(x, modelId)),
     save: () => {
       const t = { contextKey: key, seq: ++seq, provider: state.data?.provider, region: state.data?.region };
-      return runSave(client, s, t, state.pending ?? "", dispatch, () => seq === t.seq);
+      tracker.start(t);
+      return runSave(client, s, t, state.pending ?? "", dispatch, () => seq === t.seq).finally(() => tracker.settle(t));
     },
     unmount: () => {
       seq += 1;
+      tracker.release();
     },
   };
 }
@@ -574,4 +601,75 @@ describe("F1-S1 context lifecycle", () => {
     expect(radioValues(t2.markup())).toEqual(["C", "B"]);
     expect(cell(t2.markup(), "api-settings-region")).toBe("west");
   });
+});
+
+describe("F1-S1 A-B-A return keeps the current save tracked", () => {
+  const perms = ["tenant:manage", "ai:generate"];
+  const list = ["A", "B", "C"].map((id) => ({ modelId: id, displayName: `Model ${id}` }));
+  for (const transition of ["tenant-return", "permission-return"] as const) {
+    for (const oldFirst of [false, true]) {
+      it(`${transition}, ${oldFirst ? "older save denied first" : "current save settles first"}: collapsed save C stays mounted and ends saved`, async () => {
+        let stored = "A";
+        let rejectB: (e: unknown) => void = () => {};
+        let resolveC: () => void = () => {};
+        const fallbacks: string[] = [];
+        const current = () =>
+          payload({ eligibleModels: list, effectiveDefault: { modelId: stored, displayName: `Model ${stored}`, source: "tenant" } });
+        const client: AiSettingsClient = {
+          readSettings: vi.fn(async () => current()),
+          readModels: vi.fn(async (s: CloudSession) => {
+            if (s.permissions.includes("tenant:manage")) fallbacks.push(s.tenant.id);
+            return current();
+          }),
+          saveDefault: vi.fn((_s: CloudSession, id: string | null) =>
+            id === "B"
+              ? new Promise<AiSettingsPayload>((_, reject) => (rejectB = reject))
+              : new Promise<AiSettingsPayload>((resolve) => {
+                  resolveC = () => {
+                    stored = id ?? "A";
+                    resolve(current());
+                  };
+                }),
+          ),
+        };
+        let saving: SaveToken | null = null;
+        const report = (t: SaveToken, inFlight: boolean) => {
+          saving = trackSaving(saving, t, inFlight);
+        };
+        const manage = session(perms, "T1");
+        const first = instance(client, manage, report);
+        await first.load();
+        first.pick("B");
+        const saveB = first.save();
+        first.unmount(); // leave T1 (or its manage access) while B is in flight
+        const away = instance(client, transition === "tenant-return" ? session(perms, "T2") : session(["ai:generate"], "T1"), report);
+        await away.load();
+        away.unmount(); // return to T1 with manage access
+        const back = instance(client, manage, report);
+        await back.load();
+        back.pick("C");
+        const saveC = back.save();
+        const readsBeforeReopen = transition === "tenant-return" ? 3 : 2;
+        expect(client.readSettings).toHaveBeenCalledTimes(readsBeforeReopen);
+        const settleOld = async () => {
+          rejectB(err(403, "PERMISSION_DENIED"));
+          await saveB;
+        };
+        if (oldFirst) await settleOld();
+        expect(settingsBodyMounted(false, saving, back.key)).toBe(true); // collapsed: C keeps it mounted
+        expect(radioValues(back.markup())).toEqual(["A", "B", "C"]);
+        expect(back.view().saving).toBe(true); // reopen: same instance, still saving
+        expect(client.readSettings).toHaveBeenCalledTimes(readsBeforeReopen); // 0 extra GET on reopen
+        resolveC();
+        await saveC;
+        if (!oldFirst) await settleOld();
+        expect(back.view()).toMatchObject({ kind: "saved", selected: "C" });
+        expect(back.markup()).toMatch(/<input(?=[^>]*value="C")(?=[^>]*checked="")[^>]*>/);
+        expect(fallbacks).toEqual([]);
+        expect(client.saveDefault).toHaveBeenCalledTimes(2);
+        expect(client.readSettings).toHaveBeenCalledTimes(readsBeforeReopen);
+        expect(saving).toBeNull();
+      });
+    }
+  }
 });

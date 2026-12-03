@@ -10,6 +10,7 @@ import {
   accessFor,
   contextKeyOf,
   createAiSettingsClient,
+  createSaveTracker,
   deriveSettingsView,
   initialSettingsState,
   pickModel,
@@ -98,8 +99,8 @@ export function DefaultModelSettings({
 }: {
   session: CloudSession;
   client?: AiSettingsClient;
-  /** Told when a save for a context starts (true) and settles (false). */
-  onSaveTracking?: (contextKey: string, inFlight: boolean) => void;
+  /** Told when one save (identified by its own token) starts (true) and settles or is released on unmount (false). */
+  onSaveTracking?: (token: RequestToken, inFlight: boolean) => void;
 }) {
   const contextKey = contextKeyOf(session);
   const access = accessFor(session.permissions);
@@ -109,14 +110,21 @@ export function DefaultModelSettings({
   useEffect(() => {
     sessionRef.current = session;
   });
+  // Reports only this instance's latest save; an older save settling later stays silent.
+  const tracker = useMemo(
+    () => createSaveTracker((token, inFlight) => onSaveTracking?.(token, inFlight)),
+    [onSaveTracking],
+  );
 
-  // Unmount or a context/access/client change invalidates every in-flight token of this instance.
+  // Unmount or a context/access/client change invalidates every in-flight token of this
+  // instance and releases its tracked save, so it can no longer keep a collapsed body mounted.
   useEffect(() => {
     const seq = seqRef;
     return () => {
       seq.current += 1;
+      tracker.release();
     };
-  }, [contextKey, access, client]);
+  }, [contextKey, access, client, tracker]);
 
   const load = useCallback(() => {
     const token: RequestToken = { contextKey, seq: ++seqRef.current };
@@ -135,9 +143,9 @@ export function DefaultModelSettings({
     const { pending, data } = state;
     if (!pending || !data) return;
     const token: RequestToken = { contextKey, seq: ++seqRef.current, provider: data.provider, region: data.region };
-    onSaveTracking?.(token.contextKey, true);
+    tracker.start(token);
     void runSave(client, sessionRef.current, token, pending, setState, () => seqRef.current === token.seq).finally(() =>
-      onSaveTracking?.(token.contextKey, false),
+      tracker.settle(token),
     );
   };
 
@@ -155,17 +163,18 @@ export function DefaultModelSettings({
 /**
  * Collapsed by default: nothing is requested or rendered until opened. Collapsing while
  * idle unmounts the settings, so reopening mounts fresh and re-reads the route. Only a
- * save in flight for the current context keeps them mounted (hidden) while collapsed.
+ * save in flight for the current context keeps them mounted (hidden) while collapsed; the
+ * save is tracked by its own token, so an older save for the same context cannot clear it.
  * A context change remounts cleanly.
  */
 export function ApiSettingsSection({ session, client }: { session: CloudSession; client?: AiSettingsClient }) {
   const contextKey = contextKeyOf(session);
   const [open, setOpen] = useState(false);
-  const [savingKey, setSavingKey] = useState<string | null>(null);
+  const [saving, setSaving] = useState<RequestToken | null>(null);
   const id = useId();
   const toggle = () => setOpen((v) => !v);
   const onSaveTracking = useCallback(
-    (key: string, inFlight: boolean) => setSavingKey((cur) => trackSaving(cur, key, inFlight)),
+    (token: RequestToken, inFlight: boolean) => setSaving((cur) => trackSaving(cur, token, inFlight)),
     [],
   );
   return (
@@ -177,7 +186,7 @@ export function ApiSettingsSection({ session, client }: { session: CloudSession;
         </button>
       </div>
       <div id={`${id}-body`} hidden={!open} style={{ marginTop: 12 }}>
-        {settingsBodyMounted(open, savingKey, contextKey) && (
+        {settingsBodyMounted(open, saving, contextKey) && (
           <DefaultModelSettings key={contextKey} session={session} client={client} onSaveTracking={onSaveTracking} />
         )}
       </div>

@@ -1,3 +1,4 @@
+import { createPortal } from "react-dom";
 import {
   Catalog,
   Builder,
@@ -359,20 +360,12 @@ function App() {
   // 输入框内保留浏览器原生撤销。
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {        if (activePopover) {
+      if (event.key === "Escape") {
+        // WS1 P1-10: close only the topmost layer. An Escape already handled
+        // (preventDefault) by an open dialog never closes a layer below it.
+        if (event.defaultPrevented) return;
+        if (activePopover) {
           setActivePopover(null);
-          return;
-        }
-        if (pendingImport) {
-          setPendingImport(null);
-          return;
-        }
-        if (resetOpen) {
-          setResetOpen(false);
-          return;
-        }
-        if (helpOpen) {
-          setHelpOpen(false);
           return;
         }
         if (searchOpen) {
@@ -381,6 +374,18 @@ function App() {
         }
         if (previewModalOpen) {
           setPreviewModalOpen(false);
+          return;
+        }
+        if (helpOpen) {
+          setHelpOpen(false);
+          return;
+        }
+        if (pendingImport) {
+          setPendingImport(null);
+          return;
+        }
+        if (resetOpen) {
+          setResetOpen(false);
           return;
         }
       }
@@ -457,6 +462,8 @@ function App() {
     // 模态与壳层 popover 内的控件不算打开者；隐藏的文件输入框也不算（回到可见的触发按钮）。
     const remember = (target: HTMLElement | null) => {
       if (!target || target === document.body) return;
+      // While a modal or shell popover is open, Tab or clicks never replace its opener.
+      if (document.querySelector('[role="dialog"][aria-modal="true"], [role="alertdialog"], .shell-popover')) return;
       if (target.closest('[role="dialog"][aria-modal="true"], [role="alertdialog"], .shell-popover')) return;
       if (target instanceof HTMLInputElement && target.type === "file") return;
       lastOutsideFocusRef.current = target;
@@ -506,18 +513,87 @@ function App() {
       'button:not([disabled]), [href], input:not([type="hidden"]):not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
     let open = new Set<Element>(document.querySelectorAll(MODAL));
     let frame = 0;
+    // Focus trail: each modal remembers the newest focused control outside it when
+    // it opens, so closing an upper layer returns focus into the layer below.
+    const trail: HTMLElement[] = [];
+    const returnTo = new WeakMap<Element, HTMLElement | null>();
+    const onTrail = (event: FocusEvent) => {
+      if (!(event.target instanceof HTMLElement)) return;
+      trail.push(event.target);
+      if (trail.length > 8) trail.shift();
+    };
+    // Tab / Shift+Tab stay inside the topmost modal (a dialog with its own trap
+    // calls preventDefault first and is left alone).
+    // Modals seen opening / closing since the last sync, tracked on every DOM
+    // mutation (not only in the deferred sync) so a layer that opens and closes
+    // before sync runs still hands focus back to the layer below.
+    let fresh: HTMLElement[] = [];
+    let removedSince: Element[] = [];
+    const track = () => {
+      const current = [...document.querySelectorAll<HTMLElement>(MODAL)];
+      for (const d of current)
+        if (!open.has(d)) {
+          fresh.push(d);
+          returnTo.set(d, [...trail].reverse().find((el) => el.isConnected && !d.contains(el)) ?? null);
+        }
+      for (const d of open) if (!d.isConnected) removedSince.push(d);
+      open = new Set(current);
+    };
+    const onTab = (event: KeyboardEvent) => {
+      if (event.key !== "Tab" || event.defaultPrevented) return;
+      const layers = document.querySelectorAll<HTMLElement>(MODAL);
+      const top = layers[layers.length - 1];
+      if (!top) return;
+      const items = [...top.querySelectorAll<HTMLElement>(FOCUSABLE)].filter(
+        (el) => el.getClientRects().length > 0,
+      );
+      const active = document.activeElement as HTMLElement | null;
+      const inside = !!active && active !== top && top.contains(active);
+      if (items.length === 0) {
+        event.preventDefault();
+        top.focus();
+        return;
+      }
+      const first = items[0];
+      const last = items[items.length - 1];
+      if (event.shiftKey && (active === first || !inside)) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && (active === last || !inside)) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
     const sync = () => {
       frame = 0;
       const now = [...document.querySelectorAll<HTMLElement>(MODAL)];
-      const added = now.some((d) => !open.has(d));
-      const removed = [...open].some((d) => !d.isConnected);
-      open = new Set(now);
+      track();
+      const added = fresh.some((d) => d.isConnected);
+      const gone = removedSince;
+      const removed = gone.length > 0;
+      fresh = [];
+      removedSince = [];
       const active = document.activeElement as HTMLElement | null;
       const top = now[now.length - 1];
       if (added && top && !top.contains(active)) {
         (top.querySelector<HTMLElement>(".form-modal-close") ?? top.querySelector<HTMLElement>(FOCUSABLE) ?? top).focus();
       } else if (removed && (!active || active === document.body)) {
-        if (top) (top.querySelector<HTMLElement>(FOCUSABLE) ?? top).focus();
+        if (top) {
+          const back = gone
+            .map((d) => returnTo.get(d))
+            .find((el): el is HTMLElement => !!el && el.isConnected && top.contains(el));
+          const target = back ?? top.querySelector<HTMLElement>(FOCUSABLE) ?? top;
+          // Retry for a few frames: the lower layer can be briefly unfocusable while
+          // the upper one tears down; stop as soon as focus lands somewhere else.
+          const refocus = (attempt: number) => {
+            if (!target.isConnected) return;
+            target.focus();
+            const current = document.activeElement;
+            if (current !== target && (!current || current === document.body) && attempt < 10)
+              window.setTimeout(() => refocus(attempt + 1), 16);
+          };
+          refocus(0);
+        }
         else {
           // 打开者若已因重渲染卸载，按其已有 aria-label 找回同一控件；
           // 打开者在关闭后的若干帧内才可聚焦（重新布局/悬停区域）时逐帧重试，焦点被用户移走则停止。
@@ -542,11 +618,16 @@ function App() {
     };
     // 用定时任务而非 requestAnimationFrame：后台/无头页面会暂停动画帧，焦点归还不能依赖它。
     const observer = new MutationObserver(() => {
+      track();
       if (!frame) frame = window.setTimeout(sync, 0);
     });
     observer.observe(document.body, { childList: true, subtree: true });
+    document.addEventListener("focusin", onTrail);
+    document.addEventListener("keydown", onTab);
     return () => {
       observer.disconnect();
+      document.removeEventListener("focusin", onTrail);
+      document.removeEventListener("keydown", onTab);
       window.clearTimeout(frame);
     };
   }, []);
@@ -1636,7 +1717,7 @@ const createTask = (input: TaskInput) => {
       )}
 
       {/* 全局命令与即时搜索面板（Cmd/Ctrl+K） */}
-      {searchOpen && (
+      {searchOpen && createPortal(
         <div className="form-modal" onClick={() => setSearchOpen(false)}>
           <div
             className="card command-palette-card"
@@ -1648,6 +1729,7 @@ const createTask = (input: TaskInput) => {
             onKeyDown={(e) => {
               if (e.key === "Escape") {
                 e.preventDefault();
+                e.stopPropagation();
                 setSearchOpen(false);
               }
             }}
@@ -1769,7 +1851,8 @@ const createTask = (input: TaskInput) => {
               );
             })()}
           </div>
-        </div>
+        </div>,
+        document.body,
       )}
 
       {/* 侧栏「帮助中心」交互式架构说明与静态部署指南抽屉弹窗 */}
@@ -1785,6 +1868,7 @@ const createTask = (input: TaskInput) => {
             onKeyDown={(e) => {
               if (e.key === "Escape") {
                 e.preventDefault();
+                e.stopPropagation();
                 setHelpOpen(false);
               }
             }}
@@ -1909,6 +1993,7 @@ const createTask = (input: TaskInput) => {
             onKeyDown={(e) => {
               if (e.key === "Escape") {
                 e.preventDefault();
+                e.stopPropagation();
                 setPreviewModalOpen(false);
               }
             }}
@@ -2004,7 +2089,11 @@ function ConfirmDialog({
         aria-label={namedByHeading ? undefined : label}
         aria-labelledby={namedByHeading ? headingId : undefined}
         onKeyDown={(event) => {
-          if (event.key === "Escape") onCancel();
+          if (event.key === "Escape") {
+            event.preventDefault();
+            event.stopPropagation();
+            onCancel();
+          }
         }}
       >
         <h2 id={headingId}>{title}</h2>

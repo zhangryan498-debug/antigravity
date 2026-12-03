@@ -1240,7 +1240,7 @@ textarea {
 .import-error-table th { padding: 6px 8px; border-bottom: 1px solid var(--line); color: var(--ink-600); font-weight: 600; text-align: left; }
 .import-mapping-table td,
 .import-error-table td { padding: 6px 8px; border-bottom: 1px solid var(--line); color: var(--ink-700); vertical-align: top; }
-.import-mapping-table select { min-height: 30px; }
+.import-mapping-table select { min-height: 36px; }
 .import-row-link { min-height: 24px; }
 .import-error-table tr:focus { outline: 2px solid var(--indigo); outline-offset: -2px; }
 .import-raw-cell { max-width: 260px; word-break: break-all; }
@@ -2317,7 +2317,7 @@ textarea {
 .threshold-inline-box input {
   width: 78px;
   padding: 5px 8px;
-  min-height: 34px;
+  min-height: 36px;
 }
 .auto-run-switch {
   padding: 5px 10px;
@@ -2461,6 +2461,11 @@ textarea {
      .top-avatar, .form-modal-close). */
   :where(button) { min-width: 32px !important; min-height: 32px !important; box-sizing: border-box; }
   :where(button.button, .filter-button, .toast .toast-undo, .inline-search) { min-height: 36px !important; box-sizing: border-box; }
+  /* Standalone inputs, selects and textareas >= 36px tall (Round 3). The search
+     wrappers (.global-search, .inline-search, .button-input) keep their own >= 36px box. */
+  input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="hidden"]):not(.global-search input):not(.inline-search input):not(.button-input input),
+  select,
+  textarea { min-height: 36px !important; box-sizing: border-box; }
 }
 @media (max-width: 800px), (pointer: coarse) {
   /* ── WS1 P1-9 touch floor (VS-SPACE-03): buttons and row checkbox wrappers. */

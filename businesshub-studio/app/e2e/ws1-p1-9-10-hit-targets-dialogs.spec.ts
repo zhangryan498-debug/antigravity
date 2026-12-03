@@ -317,7 +317,65 @@ test.describe("WS1 P1-9 hit targets", () => {
           .filter((b) => b.h < 36),
       );
       expect(standard, `${view.slug}@1440 standard < 36px`).toEqual([]);
+      // Round 3 item 1: standalone inputs, selects and textareas >= 36px tall.
+      const controls = await page.evaluate(() =>
+        [
+          ...document.querySelectorAll<HTMLElement>(
+            'input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="hidden"]), select, textarea',
+          ),
+        ]
+          .filter((el) => el.getClientRects().length > 0)
+          .filter((el) => !el.closest('.global-search, .inline-search, .button-input, .sr-only, [aria-hidden="true"]'))
+          .map((el) => ({
+            c: el.tagName + "|" + (el.getAttribute("aria-label") ?? ""),
+            h: el.getBoundingClientRect().height,
+            min: parseFloat(getComputedStyle(el).minHeight) || 0,
+          }))
+          .filter((b) => b.h < 36 || b.min < 36),
+      );
+      expect(controls, view.slug + "@1440 form controls < 36px").toEqual([]);
+      if (view.slug === "automations") {
+        const threshold = page.getByLabel("低库存阈值", { exact: true }).first();
+        await expect(threshold).toBeVisible();
+        expect((await threshold.boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(36);
+        expect(
+          await threshold.evaluate((el) => parseFloat(getComputedStyle(el).minHeight)),
+        ).toBeGreaterThanOrEqual(36);
+      }
     }
+  });
+
+  test("CSV import mapping selects: >= 36px at 1440x900, touch-safe at 390x844", async ({
+    page,
+  }) => {
+    await page.goto("/");
+    await openView(page, /商品/);
+    await page.getByRole("button", { name: "展开导入流程" }).click();
+    await page.getByLabel("选择 CSV 文件").setInputFiles({
+      name: "zh.csv",
+      mimeType: "text/csv",
+      buffer: Buffer.from("名称,编码,分类,价格,库存,描述,SEO\n行一,ZH-001,Home,10,5,,\n", "utf-8"),
+    });
+    const nameSelect = page.getByLabel("映射 商品名称");
+    await expect(nameSelect).toBeVisible();
+    const selects = page.locator(".import-mapping-table select");
+    expect(await selects.count()).toBeGreaterThan(0);
+    const sizes = await selects.evaluateAll((els) =>
+      els.map((el) => ({
+        h: el.getBoundingClientRect().height,
+        min: parseFloat(getComputedStyle(el).minHeight) || 0,
+      })),
+    );
+    expect(sizes.filter((x) => x.h < 36 || x.min < 36), "mapping selects@1440 < 36px").toEqual([]);
+    expect((await nameSelect.boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(36);
+    expect(
+      await nameSelect.evaluate((el) => parseFloat(getComputedStyle(el).minHeight)),
+    ).toBeGreaterThanOrEqual(36);
+    await page.setViewportSize(MOBILE);
+    await settle(page);
+    await expect(nameSelect).toBeVisible();
+    await expectTouchTargets(page, "csv-mapping@390");
+    await expectNoPageOverflow(page, "csv-mapping@390");
   });
 });
 
@@ -594,5 +652,65 @@ test.describe("WS1 P1-10 names, Escape and focus return", () => {
     const dialog = page.getByRole("alertdialog", { name: "数据读取异常" });
     await expect(dialog).toBeVisible();
     await expectNamedByHeading(dialog, "数据读取异常");
+  });
+
+  test("help center modal: Tab / Shift+Tab stay inside, Escape returns to 帮助中心", async ({
+    page,
+  }) => {
+    await page.goto("/");
+    await settle(page);
+    for (const nav of ["总览", /商品/]) {
+      await openView(page, nav);
+      const opener = page.getByRole("button", { name: "帮助中心" });
+      const help = page.getByTestId("help-center-modal");
+      const close = help.getByRole("button", { name: "关闭帮助指南" });
+      await opener.click();
+      await expect(help).toBeVisible();
+      await expect(close).toBeFocused();
+      await page.keyboard.press("Shift+Tab");
+      await focusInside(page, help);
+      await expect
+        .poll(
+          () =>
+            help.evaluate((el) => {
+              const items = [
+                ...el.querySelectorAll<HTMLElement>(
+                  'button:not([disabled]), [href], input:not([type="hidden"]):not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+                ),
+              ].filter((n) => n.getClientRects().length > 0);
+              return items[items.length - 1] === document.activeElement;
+            }),
+          { message: "Shift+Tab wraps to the last control inside the modal" },
+        )
+        .toBe(true);
+      await page.keyboard.press("Tab");
+      await expect(close).toBeFocused();
+      await page.keyboard.press("Escape");
+      await expect(help).toHaveCount(0);
+      await expect(opener).toBeFocused();
+    }
+  });
+
+  test("stacked modals: one Escape closes one layer, focus returns per layer", async ({
+    page,
+  }) => {
+    await page.goto("/");
+    await settle(page);
+    const opener = page.getByRole("button", { name: "重置演示数据" });
+    await opener.click();
+    const reset = page.getByRole("dialog", { name: "重置演示数据" });
+    const confirm = reset.getByRole("button", { name: "确认重置" });
+    await expect(confirm).toBeFocused();
+    await page.keyboard.press("Control+k");
+    const search = page.getByTestId("global-search-modal");
+    await expect(search).toBeVisible();
+    await focusInside(page, search);
+    await page.keyboard.press("Escape");
+    await expect(search).toHaveCount(0);
+    await expect(reset).toBeVisible();
+    await expect(confirm).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(reset).toHaveCount(0);
+    await expect(opener).toBeFocused();
   });
 });

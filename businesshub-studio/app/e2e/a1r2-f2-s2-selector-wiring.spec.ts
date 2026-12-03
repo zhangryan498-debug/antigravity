@@ -538,9 +538,70 @@ test.describe("A1r2 F2-S2: remembered choice, reopen and reload", () => {
   });
 });
 
-test("CLI mode shows D4-10, renders no selector and sends no model", async ({ page }) => {
+test("a late model-list reply for a signed-out tenant never overwrites the next tenant's selector", async ({ page }) => {
   const external: string[] = [];
-  const devOrigin = new URL(page.url() === "about:blank" ? "http://127.0.0.1:43179" : page.url()).origin;
+  let releaseFirst: () => void = () => undefined;
+  const firstHeld = new Promise<void>((resolve) => (releaseFirst = resolve));
+  let reads = 0;
+  let firstReplied = false;
+  await page.route("**/*", (route) => {
+    const url = new URL(route.request().url());
+    if (url.hostname === "127.0.0.1" || url.hostname === "localhost") return route.fallback();
+    external.push(url.href);
+    return route.abort();
+  });
+  // Tenant 1's probe is held open; every later read belongs to tenant 2 (Model C only).
+  await page.route("**/api/v1/tenants/*/ai/models", async (route) => {
+    reads += 1;
+    if (reads === 1) {
+      await firstHeld;
+      await route.fulfill(json(200, models()));
+      firstReplied = true;
+      return;
+    }
+    await route.fulfill(
+      json(200, models({
+        eligibleModels: [{ modelId: "m-c", displayName: "Model C" }],
+        effectiveDefault: { modelId: "m-c", displayName: "Model C", source: "tenant" },
+      })),
+    );
+  });
+  const signUp = async (tenant: string) => {
+    await page.getByRole("tab", { name: "注册新商家租户" }).click();
+    await page.getByLabel("邮箱账号").fill(`f2s2-${tenant}-${Date.now()}@atelier.example`);
+    await page.getByLabel("登录密码（至少 8 位）").fill("StrongPass!2026");
+    await page.getByLabel("操作人姓名").fill("F2-S2 Merchant");
+    await page.getByLabel("新商家租户名称").fill(`F2-S2 ${tenant}`);
+    await page.getByRole("button", { name: "创建租户并登录" }).click();
+    await expect(page.getByTestId("cloud-revision-badge")).toHaveText("r1");
+    await page.getByRole("button", { name: "将当前本地数据迁入服务端" }).click();
+    await expect(page.getByTestId("cloud-revision-badge")).toHaveText("r2");
+  };
+
+  await page.goto("/");
+  await nav(page, "云端与 AI");
+  await expect(page.getByTestId("server-health-badge")).toContainText("服务端已就绪 (SQLITE)");
+  await signUp("tenant-one");
+  await expect.poll(() => reads).toBe(1);
+  await page.getByRole("button", { name: "断开云端会话" }).click();
+  await signUp("tenant-two");
+  await expect(option(page, "Model C")).toBeVisible();
+
+  releaseFirst();
+  await expect.poll(() => firstReplied).toBe(true);
+  // Give the stale reply time to land in the app before asserting it was discarded.
+  await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 300)));
+  await expect(option(page, "Model C")).toBeVisible();
+  await expect(option(page, "Model A")).toHaveCount(0);
+  await expect(option(page, "Model B")).toHaveCount(0);
+  await expect(page.getByText("当前生效默认模型：Model C")).toBeVisible();
+  expect(reads).toBe(2);
+  expect(external).toEqual([]);
+});
+
+test("CLI mode shows D4-10, renders no selector and sends no model", async ({ page, baseURL }) => {
+  const external: string[] = [];
+  const devOrigin = new URL(baseURL ?? "http://127.0.0.1:43179").origin;
   await page.route("**/*", (route) => {
     const url = new URL(route.request().url());
     if (url.origin === devOrigin && !url.pathname.startsWith("/api")) return route.continue();

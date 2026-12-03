@@ -439,3 +439,46 @@ describe("S2-b review fixes", () => {
     expect(c.getSnapshot().view).toMatchObject({ lockedModel: null, canSubmit: true, selectedValue: DEFAULT_VALUE });
   });
 });
+
+describe("pre-probe identity guard", () => {
+  const holdProbe = () => {
+    let resolve: (value: AiModelsResponse) => void = () => undefined;
+    const promise = new Promise<AiModelsResponse>((r) => (resolve = r));
+    return { promise, resolve };
+  };
+
+  it("a submit waiting on the probe is blocked and never sends when the user signs out", async () => {
+    const c = new GenerationModelController();
+    const held = holdProbe();
+    c.setIdentity({ userId: "u1", tenantId: "t1" }, () => held.promise);
+    let sends = 0;
+    const pending = c.submit(async () => {
+      sends += 1;
+      return 1;
+    });
+    c.setIdentity(null, null);
+    held.resolve(read());
+    expect(await pending).toEqual({ status: "blocked" });
+    expect(sends).toBe(0);
+    expect(c.getSnapshot().mode).toBe("legacy");
+  });
+
+  it("a submit waiting on the probe is blocked and never sends when the user switches to a 409 legacy tenant", async () => {
+    const c = new GenerationModelController();
+    const held = holdProbe();
+    c.setIdentity({ userId: "u1", tenantId: "t1" }, () => held.promise);
+    let sends = 0;
+    const pending = c.submit(async () => {
+      sends += 1;
+      return 1;
+    }, "batch");
+    c.setIdentity({ userId: "u2", tenantId: "t2" }, async () => {
+      throw apiError(409, "LLM_ROUTE_UNSUPPORTED");
+    });
+    await flush();
+    held.resolve(read());
+    expect(await pending).toEqual({ status: "blocked" });
+    expect(sends).toBe(0);
+    expect(c.getSnapshot().mode).toBe("legacy");
+  });
+});

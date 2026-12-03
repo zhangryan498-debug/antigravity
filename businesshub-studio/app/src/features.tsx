@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { BusyLabel, SkeletonRegion } from "./AsyncFeedback";
 import { EmptyState } from "./EmptyState";
+import { formatInlineSuggestionError } from "./p14ErrorCopy";
 import { createPortal } from "react-dom";
 import {
   productInputSchema,
@@ -1867,11 +1868,7 @@ export function Catalog({
                           });
                         }
                       } catch (err) {
-                        setError(
-                          err instanceof Error
-                            ? err.message
-                            : "生成候选文案失败",
-                        );
+                        setError(formatInlineSuggestionError(err, field));
                       } finally {
                         inlineAiBusyRef.current = "";
                         setInlineAiBusy("");

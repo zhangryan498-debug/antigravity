@@ -17,6 +17,11 @@ import {
 // contrast at every keyframe and under prefers-reduced-motion: reduce.
 // Option A: zero new visible text.
 //
+// WS1 slice 11b (VS-COPY-05): the two P1-4 failure paths render the
+// three-part copy from impl/slice-11-copy/copy.md (EC6A43BF...BDAF) byte for
+// byte. Expected strings are spelled out here on purpose (no app import), so
+// this spec loads on a1f44370 and fails there only on rendered text.
+//
 // Real client endpoints (src/domain/cloudClient.ts):
 //   GET  /api/v1/health
 //   POST /api/v1/auth/demo-session
@@ -27,16 +32,117 @@ const DEMO = "**/api/v1/auth/demo-session";
 const GENERATE = "**/api/v1/tenants/*/suggestions/generate";
 const BUDGET = "**/api/v1/tenants/*/ai-budget";
 
+// --- VS-COPY-05 expected copy (copy.md §1.1 / §1.2 / §5.1) -----------------
+type Field = "description" | "seoTitle";
+const FIELDS: Field[] = ["description", "seoTitle"];
+const PLACE_A: Record<string, [string, string, string]> = {
+  A1: ["结果未确认", "与云端服务连接中断，已填表单内容未变", "请前往云端页候选建议审核队列核对，或手动编辑"],
+  A2: ["未生成", "云端租户会话已过期或失效，已填表单内容未变", "请前往云端页重新连接租户会话，或直接编辑表单"],
+  A3: ["未生成", "当前账号无此租户的生成权限，已填表单内容未变", "请在云端页切换有权限的成员账号，或手动编辑"],
+  A4: ["未生成", "租户成本熔断已开启并暂停生成，已填表单内容未变", "请租户管理员在云端页关闭熔断，或手动编辑"],
+  A5: ["未生成", "租户今日模型预算已达上限，已填表单内容未变", "请联系管理员核对预算，明日再试或手动编辑"],
+  A6: ["未生成", "当前服务端未配置可用模型通道，已填表单内容未变", "请联系管理员配置模型通道，或手动编辑"],
+  A7: ["未生成", "该商品未同步至云端或已归档，已填表单内容未变", "请先确保未归档并在云端页同步，或手动编辑"],
+  A8: ["未生成", "服务端未能处理生成所需数据，已填表单内容未变", "请手动编辑该字段，或联系管理员排查请求异常"],
+  A8b: ["未生成", "服务端拒绝本次生成请求，已填表单内容未变", "请核对云端会话状态，或手动编辑该字段"],
+  A9a: ["未生成", "当前生成请求过于频繁，已填表单内容未变", "请稍候重试，或手动编辑该字段"],
+  "A9b-1": ["未生成", "模型服务响应异常，已填表单内容未变", "请联系管理员检查模型服务，或手动编辑该字段"],
+  "A9b-2": ["未生成", "模型服务响应异常或超时，已填表单内容未变", "请稍后重试，或手动编辑该字段"],
+  A9c: ["结果未确认", "云端服务响应异常，已填表单内容未变", "请前往云端页候选建议审核队列核对，或手动编辑"],
+  A10: ["结果未确认", "响应结果读取异常，已填表单内容未变", "请前往云端页候选建议审核队列核对，或手动编辑"],
+};
+function placeA(id: string, field: Field): string {
+  const [outcome, part2, part3] = PLACE_A[id];
+  const label = field === "description" ? "详情描述建议" : "SEO 标题建议";
+  return `${label}${outcome}，${part2}。${part3}。`;
+}
+const PLACE_B: Record<string, string> = {
+  B1: "连接演示租户未完成，无法连接云端服务，当前仍为本地模式且本地数据未变。请检查服务连接后重试，或继续本地模式。",
+  B2: "连接演示租户未完成，生产环境已禁用演示会话，仍为本地模式且本地数据未变。请登录或注册账号，或继续本地模式。",
+  B3: "连接演示租户未完成，连接请求过于频繁，当前仍为本地模式且本地数据未变。请稍候重新连接，或继续使用本地模式。",
+  B4a: "连接演示租户未完成，会话失效未能读取工作区，当前仍为本地模式且本地数据未变。请重新点击连接，或登录商家账号。",
+  B4b: "连接演示租户未完成，无权读取工作区，当前仍为本地模式且本地数据未变。请登录有权限的商家账号，或继续本地模式。",
+  B4c: "连接演示租户未完成，服务端工作区未通过校验，仍为本地模式且本地数据未变。请登录其他账号，或继续本地模式。",
+  B4d: "连接演示租户未完成，服务端拒绝本次连接请求，仍为本地模式且本地数据未变。请登录商家账号，或继续使用本地模式。",
+  B5: "连接演示租户未完成，云端服务响应异常，当前仍为本地模式且本地数据未变。请稍后重试，或继续在本地模式编辑。",
+  B6: "演示租户连接状态未确认，本地商品数据未被替换。请查看当前租户，再决定是否重新连接。",
+};
+const banner = (id: string) => `操作提示： ${PLACE_B[id]}`;
+const INLINE_ALERT = '.form-modal form > p[role="alert"]';
+
+// One mocked server outcome. `abort` = network failure; `text` = non-JSON body.
+type Reply =
+  | { abort: true }
+  | { status: number; json?: unknown; text?: string };
+const err = (status: number, code: string, message: string, retryable?: boolean): Reply => ({
+  status,
+  json: { error: retryable === undefined ? { code, message } : { code, message, retryable } },
+});
+const SUMMARY_500: Reply = { status: 500, json: { error: { message: "仅摘要错误" } } };
+const E2E_500: Reply = { status: 500, json: { error: { code: "E2E", message: "生成候选文案失败" } } };
+const TEXT_500: Reply = { status: 500, text: "Internal Server Error" };
+
+async function fulfillReply(route: Route, reply: Reply) {
+  if ("abort" in reply) return route.abort("failed");
+  if (reply.text !== undefined) {
+    return route.fulfill({ status: reply.status, contentType: "text/plain", body: reply.text });
+  }
+  return route.fulfill({
+    status: reply.status,
+    contentType: "application/json",
+    body: JSON.stringify(reply.json ?? {}),
+  });
+}
+
+// Rows ordered so that rows sharing a string are never adjacent.
+const PLACE_A_ROWS: Array<[string, Reply]> = [
+  ["A1", { abort: true }],
+  ["A2", err(401, "SESSION_EXPIRED", "登录会话无效或已过期")],
+  ["A3", err(403, "PERMISSION_DENIED", "权限不足")],
+  ["A4", err(429, "AI_CIRCUIT_OPEN", "当前租户已开启 AI 成本熔断开关")],
+  ["A5", err(429, "BUDGET_EXCEEDED", "已达到租户今日 AI 成本上限")],
+  ["A6", err(400, "PROVIDER_NOT_CONFIGURED", "当前服务端未配置任何可用的大模型密钥", false)],
+  ["A7", err(404, "TARGET_NOT_FOUND", "找不到目标活跃商品", false)],
+  ["A8", err(422, "VALIDATION_FAILED", "字段格式校验未通过")],
+  ["A8b", { status: 429, text: "Too Many Requests" }],
+  ["A9a", err(429, "RATE_LIMITED", "请求过于频繁")],
+  ["A9b-1", err(502, "PROVIDER_HTTP_ERROR", "OpenAI 接口返回异常状态（HTTP 401）", false)],
+  ["A9b-2", err(504, "PROVIDER_TIMEOUT", "模型服务请求超时", true)],
+  ["A9b-1", err(502, "PROVIDER_BODY_TOO_LARGE", "模型响应体过大")],
+  ["A9b-2", err(502, "OUTPUT_SCHEMA_INVALID", "模型输出结构不合法", true)],
+  ["A9c", E2E_500],
+  ["A10", { status: 200, json: {} }],
+  ["A9c", SUMMARY_500],
+  ["A8b", err(429, "RATE_LIMITED", "请求过于频繁", false)],
+  ["A9c", TEXT_500],
+];
+
+const PLACE_B_ROWS: Array<[string, Reply]> = [
+  ["B1", { abort: true }],
+  ["B2", err(403, "DEMO_SESSION_DISABLED", "生产环境已禁用公开演示会话")],
+  ["B3", err(429, "RATE_LIMITED", "请求过于频繁")],
+  ["B4a", err(401, "SESSION_EXPIRED", "登录会话无效或已过期")],
+  ["B4b", err(403, "TENANT_ACCESS_DENIED", "拒绝访问")],
+  ["B4c", err(422, "VALIDATION_FAILED", "字段格式校验未通过")],
+  ["B4d", { status: 429, text: "Too Many Requests" }],
+  ["B5", E2E_500],
+  ["B6", { status: 200, json: {} }],
+  ["B5", SUMMARY_500],
+  ["B4d", err(429, "RATE_LIMITED", "请求过于频繁", false)],
+  ["B5", TEXT_500],
+];
+
 async function shot(page: Page, name: string) {
   if (!OUT) return;
   mkdirSync(OUT, { recursive: true });
   await page.screenshot({ path: join(OUT, name), fullPage: false });
 }
 
+type FailKind = "fail" | "failSummary" | "failText";
 type Gate = {
   count: () => number;
   waitForHit: () => Promise<void>;
-  release: (how: "continue" | "ok" | "fail", body?: unknown) => Promise<void>;
+  release: (how: "continue" | "ok" | FailKind, body?: unknown) => Promise<void>;
 };
 
 /** Holds every matching request open until release() is called. */
@@ -69,6 +175,8 @@ async function holdRoute(
       while (pending.length) {
         const r = pending.shift()!;
         if (how === "continue") await r.continue();
+        else if (how === "failText") await fulfillReply(r, TEXT_500);
+        else if (how === "failSummary") await fulfillReply(r, SUMMARY_500);
         else
           await r.fulfill({
             status: how === "ok" ? 200 : 500,
@@ -80,6 +188,17 @@ async function holdRoute(
       }
     },
   };
+}
+
+/** Routes POSTs on `pattern` to whatever `next` is set to; counts hits. */
+async function scriptedRoute(page: Page, pattern: string) {
+  const state = { hits: 0, next: null as Reply | null };
+  await page.route(pattern, async (route) => {
+    if (route.request().method() !== "POST" || !state.next) return route.fallback();
+    state.hits += 1;
+    await fulfillReply(route, state.next);
+  });
+  return state;
 }
 
 /** Two synchronous clicks in one task, before React can re-render. */
@@ -166,22 +285,26 @@ async function connectDemo(page: Page) {
   await expect(page.locator(".demo-banner")).toContainText("双轨云端模式");
 }
 
+async function openProductEditor(page: Page) {
+  await page
+    .getByRole("navigation", { name: "主导航" })
+    .getByRole("button", { name: /商品/ })
+    .click();
+  await page.getByRole("button", { name: /^编辑 / }).first().click();
+  // The modal card enters with toast-in (fill-mode both, scale .98 on frame
+  // 0); measure idle widths only after that entry animation has finished.
+  await page
+    .locator(".form-modal > .card")
+    .evaluate((el) => Promise.all(el.getAnimations().map((a) => a.finished)));
+}
+
 test.describe("WS1 P1-4 async feedback", () => {
   test("inline AI suggestion: both buttons busy, fixed width, skeleton, single request, settle on 200 and 500", async ({
     page,
   }) => {
     await page.goto("/");
     await connectDemo(page);
-    await page
-      .getByRole("navigation", { name: "主导航" })
-      .getByRole("button", { name: /商品/ })
-      .click();
-    await page.getByRole("button", { name: /^编辑 / }).first().click();
-    // The modal card enters with toast-in (fill-mode both, scale .98 on frame
-    // 0); measure idle widths only after that entry animation has finished.
-    await page
-      .locator(".form-modal > .card")
-      .evaluate((el) => Promise.all(el.getAnimations().map((a) => a.finished)));
+    await openProductEditor(page);
 
     const buttons = page.locator(".inline-ai-actions button");
     const idleNames = ["生成详情描述建议", "生成 SEO 标题建议"];
@@ -192,7 +315,9 @@ test.describe("WS1 P1-4 async feedback", () => {
       await expect(trigger).toHaveAccessibleName(idleNames[index]);
       const idleWidth = await width(trigger);
 
-      for (const outcome of ["ok", "fail"] as const) {
+      // Slice 11b: summary-only JSON 500 and non-JSON 500 settle like the
+      // E2E-coded 500 and render A9c byte for byte.
+      for (const outcome of ["ok", "fail", "failSummary", "failText"] as const) {
         const gate = await holdRoute(page, GENERATE, "POST");
         await doubleClickSync(trigger);
         await gate.waitForHit();
@@ -229,8 +354,11 @@ test.describe("WS1 P1-4 async feedback", () => {
         await expect(trigger).toBeEnabled();
         await expect(trigger).toHaveAccessibleName(idleNames[index]);
         await expect(page.locator(".inline-ai-bar [data-skeleton]")).toHaveCount(0);
-        if (outcome === "fail") {
+        if (outcome !== "ok") {
           await expect(page.getByRole("alert").first()).toBeVisible();
+          await expect(page.locator(INLINE_ALERT)).toHaveText(
+            placeA("A9c", FIELDS[index]),
+          );
         }
       }
     }
@@ -263,11 +391,11 @@ test.describe("WS1 P1-4 async feedback", () => {
     await expect(page.getByTestId("provider-card-mock")).toBeVisible();
     await expect(page.locator(".cloud-health-card [data-skeleton]")).toHaveCount(0);
 
-    // Demo connect: failure path first, then real success.
+    // Demo connect: failure paths first, then real success.
     const demo = page.locator(".cloud-auth-card .card-heading button");
     await expect(demo).toHaveAccessibleName("一键连接本地演示租户");
     const idleWidth = await width(demo);
-    for (const outcome of ["fail", "continue"] as const) {
+    for (const outcome of ["fail", "failSummary", "failText", "continue"] as const) {
       const gate = await holdRoute(page, DEMO, "POST");
       await doubleClickSync(demo);
       await gate.waitForHit();
@@ -284,8 +412,10 @@ test.describe("WS1 P1-4 async feedback", () => {
       expect(gate.count()).toBe(1);
       if (outcome === "fail") await shot(page, "slice-11-demo-connect-busy.png");
       await gate.release(outcome);
-      if (outcome === "fail") {
-        await expect(page.getByTestId("cloud-error-banner")).toHaveAttribute("role", "alert");
+      if (outcome !== "continue") {
+        const errorBanner = page.getByTestId("cloud-error-banner");
+        await expect(errorBanner).toHaveAttribute("role", "alert");
+        await expect(errorBanner).toHaveText(banner("B5"));
         await expect(demo).not.toHaveAttribute("aria-busy", "true");
         await expect(demo).toBeEnabled();
         await expect(demo).toHaveAccessibleName("一键连接本地演示租户");
@@ -437,5 +567,75 @@ test.describe("WS1 P1-4 async feedback", () => {
       if (outcome === "continue") await expect(mock).toBeVisible();
       else await expect(card.locator(".cloud-muted-note")).toBeVisible();
     }
+  });
+
+  // Slice 11b: all 37 VS-COPY-05 strings, rendered in the browser DOM.
+  test("VS-COPY-05 Place A: 14 rows x 2 fields render byte for byte in the inline alert (A9b split, named vs bare 4xx)", async ({
+    page,
+  }) => {
+    const ids = new Set(PLACE_A_ROWS.map(([id]) => id));
+    expect(ids.size).toBe(14);
+    const route = await scriptedRoute(page, GENERATE);
+    await page.goto("/");
+    await connectDemo(page);
+    await openProductEditor(page);
+    const buttons = page.locator(".inline-ai-actions button");
+    const alert = page.locator(INLINE_ALERT);
+    const rendered = new Set<string>();
+
+    for (const [index, field] of FIELDS.entries()) {
+      const trigger = buttons.nth(index);
+      for (const [id, reply] of PLACE_A_ROWS) {
+        const before = route.hits;
+        route.next = reply;
+        await expect(trigger).toBeEnabled();
+        await trigger.click();
+        await expect.poll(() => route.hits).toBe(before + 1);
+        await expect(trigger).not.toHaveAttribute("aria-busy", "true");
+        await expect(alert, `${id} / ${field}`).toHaveText(placeA(id, field));
+        await expect(alert).toHaveAttribute("role", "alert");
+        rendered.add(placeA(id, field));
+        if (id === "A9c" && field === "description" && reply === E2E_500) {
+          await shot(page, "slice-11b-inline-error-a9c.png");
+        }
+        if (id === "A9b-1" && field === "seoTitle" && reply === PLACE_A_ROWS[10][1]) {
+          await shot(page, "slice-11b-inline-error-a9b1.png");
+        }
+      }
+    }
+    route.next = null;
+    expect(rendered.size).toBe(28);
+  });
+
+  test("VS-COPY-05 Place B: 9 rows render byte for byte in the demo-connect error banner", async ({
+    page,
+  }) => {
+    const ids = new Set(PLACE_B_ROWS.map(([id]) => id));
+    expect(ids.size).toBe(9);
+    const route = await scriptedRoute(page, DEMO);
+    await page.goto("/");
+    await openCloud(page);
+    const demo = page.locator(".cloud-auth-card .card-heading button");
+    const errorBanner = page.getByTestId("cloud-error-banner");
+    const rendered = new Set<string>();
+
+    for (const [id, reply] of PLACE_B_ROWS) {
+      const before = route.hits;
+      route.next = reply;
+      await expect(demo).toBeEnabled();
+      await demo.click();
+      await expect.poll(() => route.hits).toBe(before + 1);
+      await expect(demo).not.toHaveAttribute("aria-busy", "true");
+      await expect(errorBanner, id).toHaveText(banner(id));
+      await expect(errorBanner).toHaveAttribute("role", "alert");
+      // Still local mode: the auth card stays mounted after every failure.
+      await expect(page.locator(".cloud-auth-card")).toHaveCount(1);
+      rendered.add(banner(id));
+      if (id === "B5" && reply === E2E_500) await shot(page, "slice-11b-demo-connect-error-b5.png");
+      if (id === "B6") await shot(page, "slice-11b-demo-connect-error-b6.png");
+    }
+    route.next = null;
+    expect(rendered.size).toBe(9);
+    expect(28 + rendered.size).toBe(37);
   });
 });

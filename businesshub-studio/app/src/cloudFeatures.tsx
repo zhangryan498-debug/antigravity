@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { BusyLabel, SkeletonRegion } from "./AsyncFeedback";
 import { EmptyState } from "./EmptyState";
+import { formatDemoConnectError } from "./p14ErrorCopy";
 import {
   actOnSuggestion,
   batchGenerateSuggestions,
@@ -315,7 +316,7 @@ export function CloudWorkbench({
       await refreshTenantResources(enriched);
       onToast(`已连接演示租户「${ws.tenant.name}」（版本 r${ws.revision}）`);
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : "连接演示租户失败");
+      setErrorBanner(formatDemoConnectError(err));
     } finally {
       releaseBusy();
     }

@@ -1,5 +1,6 @@
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { expect, test, type Locator, type Page } from "@playwright/test";
 
 // WS1 slice 14 (P1-6 / P1-7 / P1-8; VS-COLOR-01/02/04/06, VS-A11Y-02,
@@ -10,6 +11,84 @@ import { expect, test, type Locator, type Page } from "@playwright/test";
 // (no indigo glow on .button-primary). Zero new visible text.
 
 const OUT = process.env.WS1_SCREENS_DIR;
+const STYLES = fileURLToPath(new URL("../src/styles.css", import.meta.url));
+
+// VS-ELEV-01: every box-shadow declaration outside :root holding a raw colour
+// (rgb/rgba/hsl/hsla/#hex), whatever its offsets or inset keyword.
+type RawShadow = { line: number; selector: string; declaration: string };
+function scanRawShadows(src: string): RawShadow[] {
+  const text = src.replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, " "));
+  const raw = /\b(?:rgba?|hsla?)\(|#[0-9a-f]{3,8}\b/i;
+  const stack: string[] = [];
+  const hits: RawShadow[] = [];
+  let start = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c !== "{" && c !== "}" && c !== ";") continue;
+    const chunk = text.slice(start, i);
+    if (c === "{") stack.push(chunk.trim().replace(/\s+/g, " "));
+    else {
+      const m = /^\s*box-shadow\s*:\s*([\s\S]*)$/i.exec(chunk);
+      const inRoot = stack.some((s) => /(^|[\s,]):root\b/.test(s));
+      if (m && !inRoot && raw.test(m[1])) {
+        const at = start + chunk.search(/\S/);
+        hits.push({
+          line: text.slice(0, at).split("\n").length,
+          selector: stack[stack.length - 1] ?? "",
+          declaration: m[1].trim().replace(/\s+/g, " "),
+        });
+      }
+      if (c === "}") stack.pop();
+    }
+    start = i + 1;
+  }
+  return hits;
+}
+
+// Raw shadows explicitly outside Slice 14 scope (listed, never hidden).
+const OUT_OF_SCOPE: (RawShadow & { reason: string })[] = [
+  {
+    line: 332,
+    selector: ".workspace-avatar",
+    declaration: "inset 0 0 0 1px rgba(255, 255, 255, .18)",
+    reason:
+      "static 1px inset inner border stroke (review-slice-14-role1-r1.md:19); raw rgba deferred to P2-1 Slice 16",
+  },
+  {
+    line: 742,
+    selector: ".hero-arch",
+    declaration: "12px 10px 20px rgba(63, 72, 58, .2)",
+    reason:
+      "Scope B .site-canvas Storefront Preview artwork (visual-standard.md:18); deferred to P2-1 --shop-* sweep in Slice 16",
+  },
+  {
+    line: 743,
+    selector: ".hero-arch::after",
+    declaration: "inset 5px 0 8px rgba(53, 72, 62, .14)",
+    reason:
+      "Scope B .site-canvas Storefront Preview artwork (visual-standard.md:18); deferred to P2-1 --shop-* sweep in Slice 16",
+  },
+];
+
+test("WS1 P1-8: no raw box-shadow outside :root in Slice 14 scope", () => {
+  const hits = scanRawShadows(readFileSync(STYLES, "utf8"));
+  const isOut = (h: RawShadow) =>
+    OUT_OF_SCOPE.some((o) => o.selector === h.selector && o.declaration === h.declaration);
+  const fmt = (h: RawShadow) => `:${h.line} ${h.selector} { box-shadow: ${h.declaration} }`;
+  const inScope = hits.filter((h) => !isOut(h));
+  const outOfScope = hits.filter(isOut);
+  for (const h of outOfScope) {
+    const reason = OUT_OF_SCOPE.find((o) => o.selector === h.selector)!.reason;
+    test.info().annotations.push({ type: "out-of-scope raw box-shadow", description: `${fmt(h)} - ${reason}` });
+    console.log(`OUT_OF_SCOPE ${fmt(h)} - ${reason}`);
+  }
+  for (const h of inScope) console.log(`IN_SCOPE ${fmt(h)}`);
+  console.log(`IN_SCOPE_HITS=${inScope.length} OUT_OF_SCOPE_HITS=${outOfScope.length}`);
+  expect(inScope.map(fmt)).toEqual([]);
+  expect(outOfScope.map((h) => [h.line, h.selector, h.declaration])).toEqual(
+    OUT_OF_SCOPE.map((o) => [o.line, o.selector, o.declaration]),
+  );
+});
 
 async function resolve(page: Page, prop: "color" | "boxShadow" | "fontFamily", value: string) {
   return page.evaluate(
@@ -102,6 +181,13 @@ test("WS1 P1-6/7/8: cloud surfaces, eyebrow and heading tracking, elevation", as
   await expect.poll(() => css(primary, "boxShadow")).toBe(shadowXs);
   expect(await css(primary, "boxShadow")).not.toContain("79, 86, 200");
   await page.mouse.move(0, 0);
+
+  // Level 2 shell container: .sidebar uses --shadow-sm (VS-ELEV-01).
+  const shadowSm = await resolve(page, "boxShadow", "var(--shadow-sm)");
+  expect(shadowSm).toBe("rgba(13, 26, 43, 0.07) 0px 4px 12px 0px");
+  const sidebar = page.locator("aside.sidebar");
+  await expect(sidebar).toBeVisible();
+  expect(await css(sidebar, "boxShadow")).toBe(shadowSm);
 
   // --- P1-7 .eyebrow (VS-TYPE-03) -----------------------------------------
   const sans = await resolve(page, "fontFamily", "var(--font-sans)");

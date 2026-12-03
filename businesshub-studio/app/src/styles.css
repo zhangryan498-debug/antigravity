@@ -228,7 +228,7 @@ textarea {
   overflow: hidden;
   color: #d8e1ed;
   background: linear-gradient(177deg, #14243a 0%, #101d30 64%, #0d192a 100%);
-  box-shadow: 8px 0 26px rgba(9, 20, 36, .09);
+  box-shadow: var(--shadow-sm);
 }
 
 .brand-lockup {

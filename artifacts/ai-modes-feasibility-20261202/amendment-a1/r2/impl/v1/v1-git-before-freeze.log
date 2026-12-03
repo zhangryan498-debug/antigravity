@@ -1,0 +1,36 @@
+﻿V1 local Git checks before ordinary freeze commit
+Baseline: 473428f89839fa7ad8f47c3d412d5142b6ca3863
+Branch: a1r2/v1-adapter-contract
+Command: git diff --cached --name-status 473428f89839fa7ad8f47c3d412d5142b6ca3863
+A	artifacts/ai-modes-feasibility-20261202/amendment-a1/r2/impl/v1/v1-build.log
+A	artifacts/ai-modes-feasibility-20261202/amendment-a1/r2/impl/v1/v1-exit-codes.json
+A	artifacts/ai-modes-feasibility-20261202/amendment-a1/r2/impl/v1/v1-git-before-freeze.log
+A	artifacts/ai-modes-feasibility-20261202/amendment-a1/r2/impl/v1/v1-lint.log
+A	artifacts/ai-modes-feasibility-20261202/amendment-a1/r2/impl/v1/v1-report.md
+A	artifacts/ai-modes-feasibility-20261202/amendment-a1/r2/impl/v1/v1-run.log
+A	artifacts/ai-modes-feasibility-20261202/amendment-a1/r2/impl/v1/v1-secret-scan.log
+A	artifacts/ai-modes-feasibility-20261202/amendment-a1/r2/impl/v1/v1-server.log
+A	businesshub-studio/server/test/v1-adapter-contract.test.ts
+A	businesshub-studio/server/test/v1-egress.cjs
+A	businesshub-studio/server/test/v1-run-offline.mjs
+A	businesshub-studio/server/test/v1-scan-evidence.mjs
+Command: git diff --cached --check
+DIFF_CHECK_EXIT=0
+Command: git status --short (before commit; staged additions expected)
+A  artifacts/ai-modes-feasibility-20261202/amendment-a1/r2/impl/v1/v1-build.log
+A  artifacts/ai-modes-feasibility-20261202/amendment-a1/r2/impl/v1/v1-exit-codes.json
+A  artifacts/ai-modes-feasibility-20261202/amendment-a1/r2/impl/v1/v1-git-before-freeze.log
+A  artifacts/ai-modes-feasibility-20261202/amendment-a1/r2/impl/v1/v1-lint.log
+A  artifacts/ai-modes-feasibility-20261202/amendment-a1/r2/impl/v1/v1-report.md
+A  artifacts/ai-modes-feasibility-20261202/amendment-a1/r2/impl/v1/v1-run.log
+A  artifacts/ai-modes-feasibility-20261202/amendment-a1/r2/impl/v1/v1-secret-scan.log
+A  artifacts/ai-modes-feasibility-20261202/amendment-a1/r2/impl/v1/v1-server.log
+A  businesshub-studio/server/test/v1-adapter-contract.test.ts
+A  businesshub-studio/server/test/v1-egress.cjs
+A  businesshub-studio/server/test/v1-run-offline.mjs
+A  businesshub-studio/server/test/v1-scan-evidence.mjs
+Command: git for-each-ref --format=<refname> <objectname> refs/remotes/origin (filter origin/a1r2/v1 prefix locally)
+LOCAL_ORIGIN_V1_MATCHES=0
+No fetch or external network operation. Remote state not freshly verified.
+Source worktree status --porcelain:
+SOURCE_STATUS_ENTRIES=0

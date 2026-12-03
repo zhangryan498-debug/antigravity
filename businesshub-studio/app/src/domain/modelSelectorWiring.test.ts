@@ -614,3 +614,135 @@ describe("Round 2 fixes: reopen reread and stale read guard", () => {
     expect(send).not.toHaveBeenCalled();
   });
 });
+describe("Round 3: settled unknown outcomes are reconciled by the next winning read", () => {
+  const controlled = () => {
+    const calls: { resolve: (value: AiModelsResponse) => void; reject: (error: unknown) => void }[] = [];
+    const loader = vi.fn(() => new Promise<AiModelsResponse>((resolve, reject) => calls.push({ resolve, reject })));
+    return { calls, loader };
+  };
+  const submittable = (c: GenerationModelController) =>
+    [canSubmitFor(c.getSnapshot(), "single"), canSubmitFor(c.getSnapshot(), "inline")];
+  const settled = async (): Promise<number> => {
+    throw apiError(502, "PROVIDER_HTTP_ERROR");
+  };
+  const unsettled = async (): Promise<number> => {
+    throw apiError(0, "NETWORK_UNREACHABLE");
+  };
+  const anthropic = () => read({ provider: "anthropic", region: "two" });
+  async function signedIn() {
+    const { calls, loader } = controlled();
+    const c = new GenerationModelController();
+    c.setIdentity({ userId: "u1", tenantId: "t1" }, loader);
+    calls[0].resolve(read());
+    await flush();
+    expect(submittable(c)).toEqual([true, true]);
+    return { c, calls };
+  }
+
+  it("P1: a reopen that overtakes the reconcile read still clears the settled outcome", async () => {
+    const { c, calls } = await signedIn();
+    expect((await c.submit(settled)).status).toBe("error");
+    expect(calls).toHaveLength(2);
+    expect(c.getSnapshot().view.blockedBy).toBe("confirming");
+    c.reopen();
+    expect(calls).toHaveLength(3);
+    calls[2].resolve(read());
+    await flush();
+    calls[1].resolve(read());
+    await flush();
+    expect(submittable(c)).toEqual([true, true]);
+    const send = vi.fn(async () => 1);
+    expect(await c.submit(send)).toEqual({ status: "ok", value: 1 });
+  });
+
+  it.each(["reload", "reopen"] as const)("P2: a %s after the reconcile read failed once clears the settled outcome", async (how) => {
+    const { c, calls } = await signedIn();
+    await c.submit(settled);
+    calls[1].reject(apiError(500, "INTERNAL_ERROR"));
+    await flush();
+    expect(submittable(c)).toEqual([false, false]);
+    c[how]();
+    expect(calls).toHaveLength(3);
+    calls[2].resolve(read());
+    await flush();
+    expect(submittable(c)).toEqual([true, true]);
+  });
+
+  it("P3: an accepted explicit pick that overtakes the reconcile read reconciles the settled outcome too", async () => {
+    const { c, calls } = await signedIn();
+    await c.submit(settled);
+    c.select("m-b");
+    expect(await c.submit(async () => 1)).toEqual({ status: "ok", value: 1 });
+    expect(calls).toHaveLength(3);
+    calls[2].resolve(read({ rememberedModel: { modelId: "m-b", displayName: "Model B", selectable: true } }));
+    await flush();
+    calls[1].resolve(read());
+    await flush();
+    expect(c.getSnapshot().view.selectedValue).toBe("m-b");
+    expect(submittable(c)).toEqual([true, true]);
+  });
+
+  it("P4: a read started after the settlement that returns to the tuple clears it on arrival", async () => {
+    const { c, calls } = await signedIn();
+    await c.submit(settled);
+    calls[1].resolve(anthropic());
+    await flush();
+    expect(c.getSnapshot().provider).toBe("anthropic");
+    c.reload();
+    calls[2].resolve(read());
+    await flush();
+    expect(c.getSnapshot().provider).toBe("openai");
+    expect(calls).toHaveLength(3);
+    expect(submittable(c)).toEqual([true, true]);
+  });
+
+  it("P4: an outcome settled after the returning read started gets its own reconcile read", async () => {
+    const { c, calls } = await signedIn();
+    let fail: (error: unknown) => void = () => undefined;
+    const running = c.submit(() => new Promise<number>((_, reject) => (fail = reject)));
+    c.reload();
+    calls[1].resolve(anthropic());
+    await flush();
+    c.reload();
+    expect(calls).toHaveLength(3);
+    fail(apiError(502, "PROVIDER_HTTP_ERROR"));
+    expect((await running).status).toBe("error");
+    expect(calls).toHaveLength(3);
+    calls[2].resolve(read());
+    await flush();
+    expect(c.getSnapshot().provider).toBe("openai");
+    expect(calls).toHaveLength(4);
+    expect(submittable(c)).toEqual([false, false]);
+    calls[3].resolve(read());
+    await flush();
+    expect(submittable(c)).toEqual([true, true]);
+  });
+
+  it("CF-6: an unsettled unknown outcome stays confirming across reopen, reload and a tuple round trip", async () => {
+    const { c, calls } = await signedIn();
+    await c.submit(unsettled);
+    expect(calls).toHaveLength(1);
+    const confirming = () => {
+      expect(c.getSnapshot()).toMatchObject({ mode: "a1", provider: "openai" });
+      expect(c.getSnapshot().view.blockedBy).toBe("confirming");
+      expect(submittable(c)).toEqual([false, false]);
+    };
+    confirming();
+    c.reopen();
+    calls[1].resolve(read());
+    await flush();
+    confirming();
+    c.reload();
+    calls[2].resolve(read());
+    await flush();
+    confirming();
+    c.reload();
+    calls[3].resolve(anthropic());
+    await flush();
+    c.reload();
+    calls[4].resolve(read());
+    await flush();
+    confirming();
+    expect(calls).toHaveLength(5);
+  });
+});

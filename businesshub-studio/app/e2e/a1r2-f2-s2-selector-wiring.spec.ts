@@ -654,3 +654,31 @@ test.describe("A1r2 F2-S2 Round 2: reopen rereads the saved choice", () => {
     expect(stubs.external).toEqual([]);
   });
 });
+test.describe("A1r2 F2-S2 Round 3: a settled unknown outcome is reconciled by the next reread", () => {
+  test("after D4-11 whose reconcile read fails, reopening the inline editor restores preset submit", async ({ page }) => {
+    const s = server();
+    const stubs = await setupServer(page, s);
+    await selected(page, "使用租户默认");
+    const accept = stubs.submitReply;
+    stubs.submitReply = () => fail(502, "PROVIDER_HTTP_ERROR", "upstream replied HTTP 401");
+    s.failReads = true;
+    const reads = stubs.modelReads;
+    await single(page).click();
+    await expect(page.getByTestId("cloud-error-banner")).toContainText("拒绝了模型 Model A 的调用请求");
+    await expect.poll(() => stubs.modelReads).toBeGreaterThan(reads);
+    await expect(page.getByText("已授权模型列表加载失败，请刷新或重新加载后重试。")).toBeVisible();
+    await expect(single(page)).toBeDisabled();
+
+    // The server answers again: the reread made by reopening the inline editor wins and reconciles.
+    s.failReads = false;
+    stubs.submitReply = accept;
+    await toInline(page);
+    await selected(page, "使用租户默认");
+    const inline = await submitAndSettle(page, stubs, page.getByRole("button", { name: "生成详情描述建议" }));
+    expect(inline.body).toMatchObject({ provider: "openai" });
+    expect(inline.body.model).toBeUndefined();
+    await toCloud(page);
+    await expect(single(page)).toBeEnabled();
+    expect(stubs.external).toEqual([]);
+  });
+});

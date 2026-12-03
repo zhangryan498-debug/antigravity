@@ -193,6 +193,7 @@ export function submitValue<T>(result: SubmitResult<T>): T | null {
 }
 
 const withoutLocks = (state: SelectorState): SelectorState => ({ ...state, lockedBatches: {} });
+type Step = ReturnType<typeof enterContext>;
 
 export class GenerationModelController {
   private state: SelectorState;
@@ -206,6 +207,15 @@ export class GenerationModelController {
   private readonly contexts = new Map<string, ModelContext>();
   private lastContext: ModelContext | null = null;
   private nextSubmissionId = 1;
+  /**
+   * CF-6: unknown outcomes whose server processing has settled (a JSON error
+   * reply), per tuple key: submissionId -> settle order. Any read issued after
+   * a settlement may reconcile it, so the next read that wins covers it even
+   * when the first reconciliation read was superseded or failed. Unsettled
+   * unknown outcomes are never recorded here.
+   */
+  private readonly settledUnknown = new Map<string, Map<number, number>>();
+  private settleClock = 0;
   private readonly listeners = new Set<() => void>();
   private snapshot: WiringSnapshot;
 
@@ -265,6 +275,7 @@ export class GenerationModelController {
   private resetTo(mode: WiringMode): void {
     this.lastContext = null;
     this.contexts.clear();
+    this.settledUnknown.clear();
     this.state = initialSelectorState("cloud");
     this.mode = mode;
     this.probeSeq += 1;
@@ -273,11 +284,42 @@ export class GenerationModelController {
     this.emit();
   }
 
+  private recordSettled(key: string, submissionId: number): void {
+    const settled = this.settledUnknown.get(key) ?? new Map<number, number>();
+    this.settleClock += 1;
+    settled.set(submissionId, this.settleClock);
+    this.settledUnknown.set(key, settled);
+  }
+
+  /**
+   * Settled unknown outcomes still open on `key` in `state`, settled no later
+   * than `settledBy`. Outcomes a read already cleared are forgotten.
+   */
+  private settledIds(key: string, state: SelectorState = this.state, settledBy = Number.POSITIVE_INFINITY): number[] {
+    const settled = this.settledUnknown.get(key);
+    if (!settled) return [];
+    const open = new Set((state.entries[key]?.unknown ?? []).map((u) => u.id));
+    const ids: number[] = [];
+    for (const [id, at] of settled) {
+      if (!open.has(id)) settled.delete(id);
+      else if (at <= settledBy) ids.push(id);
+    }
+    if (settled.size === 0) this.settledUnknown.delete(key);
+    return ids;
+  }
+
+  /** A read issued now starts after every recorded settlement, so it also reconciles them (one GET). */
+  private withSettled(step: Step, context: ModelContext, extra: number[] = []): Step {
+    const ids = this.settledIds(contextKey(context), step.state);
+    return ids.length > 0 ? reconcileCurrent(step.state, context, [...ids, ...extra]) : step;
+  }
+
   private async probe(seq: number, loader: ModelsLoader): Promise<void> {
+    const started = this.settleClock;
     try {
       const read = await loader();
       if (seq !== this.probeSeq) return;
-      this.applyFresh(read);
+      this.applyFresh(read, started);
     } catch (error) {
       if (seq !== this.probeSeq) return;
       this.applyProbeError(error);
@@ -285,16 +327,30 @@ export class GenerationModelController {
     this.emit();
   }
 
-  /** Enter the tuple the read names and apply that same read to its load token. */
-  private applyFresh(read: AiModelsResponse): void {
+  /**
+   * Enter the tuple the read names and apply that same read to its load token.
+   * The read started after every settlement up to `startedSettleSeq`, so it
+   * also clears those unknown outcomes on this tuple; one settled after it
+   * started gets its own reconciliation read at once.
+   */
+  private applyFresh(read: AiModelsResponse, startedSettleSeq: number): void {
     const [userId, tenantId] = JSON.parse(this.identity ?? "[]") as [string, string];
     const context = contextFromModels(userId, tenantId, read);
-    this.contexts.set(contextKey(context), context);
+    const key = contextKey(context);
+    this.contexts.set(key, context);
     this.lastContext = context;
-    const step = enterContext(this.state, context);
+    let step = enterContext(this.state, context);
+    const covered = this.settledIds(key, step.state, startedSettleSeq);
+    if (covered.length > 0) step = reconcileCurrent(step.state, context, covered);
     const token = step.effects[0]?.token;
     this.state = token ? loadSucceeded(step.state, token, toServerState(read)) : step.state;
     this.mode = "a1";
+    const later = this.settledIds(key);
+    if (later.length > 0) {
+      const reconcile = reconcileCurrent(this.state, context, later);
+      this.state = reconcile.state;
+      this.runEffects(reconcile.effects);
+    }
   }
 
   private applyProbeError(error: unknown): void {
@@ -327,12 +383,13 @@ export class GenerationModelController {
         this.mode === "a1" &&
         this.state.current === effect.token.key &&
         this.state.latestLoad[effect.token.key] === effect.token.seq;
+      const started = this.settleClock;
       loader().then(
         (read) => {
           if (!isCurrentLatest()) return;
           if (read.provider !== effect.context.provider || read.region !== effect.context.region) {
             // The server moved this tenant to another tuple: a context switch.
-            this.applyFresh(read);
+            this.applyFresh(read, started);
           } else {
             this.state = loadSucceeded(this.state, effect.token, toServerState(read));
           }
@@ -349,7 +406,10 @@ export class GenerationModelController {
     }
   }
 
-  /** Ordinary reread (never clears an unknown outcome); re-probes after a failed or forbidden read. */
+  /**
+   * Reread (clears only server-settled unknown outcomes, never an unsettled
+   * one); re-probes after a failed or forbidden read.
+   */
   readonly reload = (): void => {
     if (this.mode === "failed" || this.mode === "forbidden") {
       if (this.identity) this.resetTo("probing");
@@ -357,7 +417,8 @@ export class GenerationModelController {
     }
     const context = this.currentContext();
     if (this.mode !== "a1" || !context) return;
-    const step = reloadCurrent(this.state, context);
+    const settled = this.settledIds(contextKey(context));
+    const step = reloadCurrent(this.state, context, settled.length > 0 ? { reconcile: settled } : undefined);
     this.state = step.state;
     this.emit();
     this.runEffects(step.effects);
@@ -390,7 +451,7 @@ export class GenerationModelController {
     }
     const context = this.currentContext();
     if (this.mode !== "a1" || !context) return;
-    const step = enterContext(this.state, context);
+    const step = this.withSettled(enterContext(this.state, context), context);
     this.state = step.state;
     this.emit();
     this.runEffects(step.effects);
@@ -427,7 +488,9 @@ export class GenerationModelController {
       const value = await send(request, context.provider);
       // Signed out or switched while this request was in flight: the new identity owns the state.
       if (idSeq !== this.identitySeq) return { status: "ok", value };
-      const step = generationAccepted(this.state, key, request, revision, submissionId);
+      const accepted = generationAccepted(this.state, key, request, revision, submissionId);
+      // The one post-acceptance reread also reconciles earlier settled unknown outcomes on this tuple.
+      const step = accepted.effects.length > 0 ? this.withSettled(accepted, context, [submissionId]) : accepted;
       this.state = step.state;
       this.runEffects(step.effects);
       return { status: "ok", value };
@@ -436,7 +499,9 @@ export class GenerationModelController {
       const failure = classifySubmitError(error, kind);
       this.state = generationRejected(this.state, key, failure.outcome, submissionId);
       if (failure.outcome === "unknown" && failure.reconcileNow) {
-        const step = reconcileCurrent(this.state, context, [submissionId]);
+        // Server processing has settled: remembered, so whichever read wins next reconciles it.
+        this.recordSettled(key, submissionId);
+        const step = reconcileCurrent(this.state, context, this.settledIds(key));
         this.state = step.state;
         this.runEffects(step.effects);
       }

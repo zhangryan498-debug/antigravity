@@ -11,6 +11,7 @@ import {
   applyLoadFailed,
   applyLoaded,
   applyNoAccess,
+  applyReadOnlyFailed,
   applySaveFailed,
   applySaved,
   beginLoad,
@@ -20,6 +21,9 @@ import {
   deriveSettingsView,
   initialSettingsState,
   pickModel,
+  runLoad,
+  runSave,
+  settingsBodyMounted,
   type AiSettingsClient,
   type AiSettingsPayload,
   type SettingsAccess,
@@ -41,6 +45,12 @@ const payload = (over: Partial<AiSettingsPayload> = {}): AiSettingsPayload => ({
   defaultUnavailable: false,
   ...over,
 });
+const westPayload = (): AiSettingsPayload =>
+  payload({
+    region: "west",
+    eligibleModels: [{ modelId: "C", displayName: "Model C" }],
+    effectiveDefault: { modelId: "C", displayName: "Model C", source: "tenant" },
+  });
 
 const KEY = "t-1|u-1|tenant:manage";
 const tok = (seq: number, extra: object = {}) => ({ contextKey: KEY, seq, ...extra });
@@ -51,6 +61,32 @@ const html = (state: SettingsState) =>
     createElement(DefaultModelSettingsView, { view: deriveSettingsView(state), onPick: () => {}, onSave: () => {}, onRetry: () => {} }),
   );
 const radioValues = (markup: string) => [...markup.matchAll(/type="radio"[^>]*value="([^"]+)"/g)].map((m) => m[1]);
+const cell = (markup: string, testId: string) => new RegExp(`data-testid="${testId}"[^>]*>([^<]*)<`).exec(markup)?.[1];
+const occurrences = (markup: string, text: string) => markup.split(text).length - 1;
+const err = (statusCode: number, code: string) => new CloudApiError({ statusCode, code, message: "x" });
+
+/** Drives runLoad/runSave against one local state, the same way the container does. */
+function harness(client: AiSettingsClient, permissions: string[]) {
+  const s = session(permissions);
+  const key = contextKeyOf(s);
+  const access = accessFor(permissions);
+  let state = initialSettingsState(key, access);
+  let seq = 0;
+  const dispatch = (update: (x: SettingsState) => SettingsState) => {
+    state = update(state);
+  };
+  return {
+    state: () => state,
+    view: () => deriveSettingsView(state),
+    markup: () => html(state),
+    load: () => runLoad(client, s, { contextKey: key, seq: ++seq }, access, dispatch),
+    pick: (modelId: string) => dispatch((x) => pickModel(x, modelId)),
+    save: () => {
+      const t = { contextKey: key, seq: ++seq, provider: state.data?.provider, region: state.data?.region };
+      return runSave(client, s, t, state.pending ?? "", dispatch, () => seq === t.seq);
+    },
+  };
+}
 
 let fetchSpy: ReturnType<typeof vi.fn>;
 beforeEach(() => {
@@ -82,7 +118,7 @@ describe("F1-S1 states (8)", () => {
     const s = loaded(payload(), "read");
     const m = html(s);
     expect(deriveSettingsView(s).kind).toBe("read-only");
-    expect(m).toContain(d4.readOnly);
+    expect(occurrences(m, d4.readOnly)).toBe(1);
     expect(m).toMatch(/<fieldset[^>]*disabled/);
     expect(m).not.toContain(copy.save);
     expect(pickModel(s, "m-b")).toBe(s);
@@ -142,19 +178,30 @@ describe("F1-S1 states (8)", () => {
     expect(m).toContain(copy.retry);
   });
 
-  it("8 save failure: error codes map to Copy-1 rows; 403 downgrades to read-only", () => {
+  it("8 save failure: error codes map to Copy-1 rows; 403 always clears stale data", () => {
     const saving = beginSave(pickModel(loaded(), "m-b"), tok(2, { provider: "openai", region: "cn-test" }));
-    const err = (statusCode: number, code: string) => new CloudApiError({ statusCode, code, message: "x" });
     const notAllowed = applySaveFailed(saving, tok(2), err(422, "LLM_MODEL_NOT_ALLOWED"));
     expect(deriveSettingsView(notAllowed).kind).toBe("save-failed");
     expect(html(notAllowed)).toContain(d4.notAllowed("Model B"));
     expect(applySaveFailed(saving, tok(2), err(422, "LLM_MODEL_UNAVAILABLE")).save.message).toBe(d4.unavailable("Model B"));
     expect(applySaveFailed(saving, tok(2), err(500, "INTERNAL")).save.message).toBe(copy.saveFailed);
     expect(applySaveFailed(saving, tok(2), new Error("boom")).save.message).toBe(copy.saveFailed);
-    const denied = applySaveFailed(saving, tok(2), err(403, "PERMISSION_DENIED"));
-    expect(denied.access).toBe("read");
-    expect(denied.save.message).toBe(d4.readOnly);
     expect(applySaveFailed(saving, tok(2), err(409, "LLM_ROUTE_CHANGED")).reloadRequested).toBe(true);
+    // PERMISSION_DENIED while ai:generate is held: stale route dropped, back to loading for /ai/models.
+    const readable = applySaveFailed(saving, tok(2), err(403, "PERMISSION_DENIED"), true);
+    expect(readable).toMatchObject({ access: "read", phase: "loading", data: null, pending: null });
+    expect(radioValues(html(readable))).toEqual([]);
+    // TENANT_ACCESS_DENIED, or no ai:generate: everything revoked.
+    for (const denied of [
+      applySaveFailed(saving, tok(2), err(403, "TENANT_ACCESS_DENIED"), true),
+      applySaveFailed(saving, tok(2), err(403, "PERMISSION_DENIED"), false),
+    ]) {
+      expect(denied).toMatchObject({ access: "none", phase: "ready", data: null, pending: null });
+      expect(denied.save).toEqual({ status: "failed", message: d4.readOnly });
+    }
+    // A failed read-only re-read: 403 revokes, anything else is a load failure that keeps D4-07B.
+    expect(applyReadOnlyFailed(readable, tok(2), err(403, "TENANT_ACCESS_DENIED")).access).toBe("none");
+    expect(applyReadOnlyFailed(readable, tok(2), new Error("x"))).toMatchObject({ phase: "load-failed", save: { message: d4.readOnly } });
   });
 });
 
@@ -192,7 +239,7 @@ describe("F1-S1 obsolete responses are discarded", () => {
     expect(applyLoaded(s, tok(2), payload()).data).not.toBeNull();
   });
 
-  it("a save response for another provider/region is discarded and a reload is requested", () => {
+  it("a save response for another region is discarded and a reload is requested", () => {
     const t = tok(2, { provider: "openai", region: "cn-test" });
     const s = beginSave(pickModel(loaded(), "m-b"), t);
     const moved = applySaved(s, t, payload({ region: "cn-other" }));
@@ -202,6 +249,123 @@ describe("F1-S1 obsolete responses are discarded", () => {
     const afterSwitch = beginLoad(s, { contextKey: "t-2|u-1|tenant:manage", seq: 3 }, "manage");
     expect(applySaved(afterSwitch, t, payload())).toBe(afterSwitch);
     expect(applySaveFailed(afterSwitch, t, new Error("x"))).toBe(afterSwitch);
+  });
+
+  it("a save response for another provider (same region) is discarded and a reload is requested", () => {
+    const t = tok(2, { provider: "openai", region: "cn-test" });
+    const s = beginSave(pickModel(loaded(), "m-b"), t);
+    const moved = applySaved(s, t, payload({ provider: "anthropic", region: "cn-test" }));
+    expect(moved.data?.provider).toBe("openai");
+    expect(moved.data?.region).toBe("cn-test");
+    expect(moved.save.status).toBe("idle");
+    expect(moved.reloadRequested).toBe(true);
+    expect(deriveSettingsView(moved).kind).not.toBe("saved");
+  });
+});
+
+describe("F1-S1 save 403 never leaves pre-revocation data visible", () => {
+  it("403 TENANT_ACCESS_DENIED: 1 PATCH, 0 model reads, no options, provider/region blank, D4-07B alert", async () => {
+    const client: AiSettingsClient = {
+      readSettings: vi.fn(async () => payload()),
+      readModels: vi.fn(async () => westPayload()),
+      saveDefault: vi.fn(async () => {
+        throw err(403, "TENANT_ACCESS_DENIED");
+      }),
+    };
+    const h = harness(client, ["tenant:manage", "ai:generate"]);
+    await h.load();
+    h.pick("m-b");
+    await h.save();
+    const m = h.markup();
+    expect(client.saveDefault).toHaveBeenCalledTimes(1);
+    expect(client.readModels).not.toHaveBeenCalled();
+    expect(h.view().kind).toBe("save-failed");
+    expect(radioValues(m)).toEqual([]);
+    expect(cell(m, "api-settings-provider")).toBe("—");
+    expect(cell(m, "api-settings-region")).toBe("—");
+    expect(m).toContain(`<p role="alert">${d4.readOnly}</p>`);
+    expect(occurrences(m, d4.readOnly)).toBe(1);
+  });
+
+  it("403 PERMISSION_DENIED with ai:generate: 1 PATCH, 1 model read, only the new west/C route shown", async () => {
+    const client: AiSettingsClient = {
+      readSettings: vi.fn(async () => payload()),
+      readModels: vi.fn(async () => westPayload()),
+      saveDefault: vi.fn(async () => {
+        throw err(403, "PERMISSION_DENIED");
+      }),
+    };
+    const h = harness(client, ["tenant:manage", "ai:generate"]);
+    await h.load();
+    h.pick("m-b");
+    await h.save();
+    const m = h.markup();
+    expect(client.saveDefault).toHaveBeenCalledTimes(1);
+    expect(client.readModels).toHaveBeenCalledTimes(1);
+    expect(h.state()).toMatchObject({ access: "read", phase: "ready", pending: null });
+    expect(radioValues(m)).toEqual(["C"]);
+    expect(m).toMatch(/<input(?=[^>]*value="C")(?=[^>]*checked="")[^>]*>/);
+    expect(cell(m, "api-settings-region")).toBe("west");
+    expect(m).toMatch(/<fieldset[^>]*disabled/);
+    expect(m).toContain(`<p role="alert">${d4.readOnly}</p>`);
+    expect(m).not.toContain(copy.save);
+  });
+
+  it("initial read: 403 TENANT_ACCESS_DENIED skips the model read; a model-read 403 is no access, not a load failure", async () => {
+    const tenantDenied: AiSettingsClient = {
+      readSettings: vi.fn(async () => {
+        throw err(403, "TENANT_ACCESS_DENIED");
+      }),
+      readModels: vi.fn(async () => payload()),
+      saveDefault: vi.fn(),
+    };
+    const a = harness(tenantDenied, ["tenant:manage", "ai:generate"]);
+    await a.load();
+    expect(tenantDenied.readModels).not.toHaveBeenCalled();
+    expect(a.state()).toMatchObject({ access: "none", phase: "ready", data: null });
+    const modelsDenied: AiSettingsClient = {
+      readSettings: vi.fn(async () => payload()),
+      readModels: vi.fn(async () => {
+        throw err(403, "PERMISSION_DENIED");
+      }),
+      saveDefault: vi.fn(),
+    };
+    const b = harness(modelsDenied, ["ai:generate"]);
+    await b.load();
+    expect(b.view().kind).toBe("read-only");
+    expect(b.state()).toMatchObject({ access: "none", data: null });
+  });
+});
+
+describe("F1-S1 malformed responses are load failures", () => {
+  const clientFor = (body: string, contentType: string) =>
+    createAiSettingsClient("", (async () => new Response(body, { status: 200, headers: { "Content-Type": contentType } })) as unknown as typeof fetch);
+
+  it("HTTP 200 HTML enters load-failed with D4-08 and retry", async () => {
+    const client = clientFor("<html>unavailable</html>", "text/html");
+    await expect(client.readSettings(session(["tenant:manage"]))).rejects.toMatchObject({ statusCode: 200, code: "INVALID_RESPONSE" });
+    const h = harness(client, ["tenant:manage"]);
+    await h.load();
+    expect(h.view().kind).toBe("load-failed");
+    expect(h.markup()).toContain(d4.loadFailed);
+    expect(h.markup()).toContain(copy.retry);
+  });
+
+  it("JSON without eligibleModels enters load-failed", async () => {
+    const { eligibleModels: _dropped, ...rest } = payload();
+    void _dropped;
+    const h = harness(clientFor(JSON.stringify(rest), "application/json"), ["tenant:manage"]);
+    await h.load();
+    expect(h.view().kind).toBe("load-failed");
+    expect(radioValues(h.markup())).toEqual([]);
+  });
+
+  it("valid eligibleModels: [] still renders empty", async () => {
+    const body = JSON.stringify(payload({ eligibleModels: [], effectiveDefault: null, defaultUnavailable: true }));
+    const h = harness(clientFor(body, "application/json"), ["tenant:manage"]);
+    await h.load();
+    expect(h.view().kind).toBe("empty");
+    expect(h.markup()).toContain(copy.empty);
   });
 });
 
@@ -244,11 +408,50 @@ describe("F1-S1 mounting", () => {
     const m = renderToStaticMarkup(createElement(ApiSettingsSection, { session: session(["tenant:manage"]), client }));
     expect(m).toContain(copy.heading);
     expect(m).toContain('aria-expanded="false"');
+    expect(m).not.toContain("data-state=");
     expect(radioValues(m)).toEqual([]);
     expect(client.readSettings).not.toHaveBeenCalled();
   });
   it("the settings container first paints the loading state", () => {
     const m = renderToStaticMarkup(createElement(DefaultModelSettings, { session: session(["tenant:manage"]), client }));
     expect(m).toContain('data-state="loading"');
+  });
+  it("mount policy: nothing before first open; stays mounted across collapse; resets on context change", () => {
+    expect(settingsBodyMounted(false, null, KEY)).toBe(false);
+    expect(settingsBodyMounted(true, null, KEY)).toBe(true);
+    expect(settingsBodyMounted(false, KEY, KEY)).toBe(true);
+    expect(settingsBodyMounted(false, KEY, "t-2|u-1|tenant:manage")).toBe(false);
+  });
+  it("an in-flight save survives collapse and re-expand: 1 GET, 1 PATCH, B checked and saved", async () => {
+    let releaseSave: (p: AiSettingsPayload) => void = () => {};
+    const delayed: AiSettingsClient = {
+      readSettings: vi.fn(async () => payload()),
+      readModels: vi.fn(async () => payload()),
+      saveDefault: vi.fn(() => new Promise<AiSettingsPayload>((resolve) => (releaseSave = resolve))),
+    };
+    const h = harness(delayed, ["tenant:manage", "ai:generate"]);
+    let open = false;
+    let openedKey: string | null = null;
+    const toggle = () => {
+      open = !open;
+      openedKey = KEY;
+    };
+    expect(settingsBodyMounted(open, openedKey, KEY)).toBe(false);
+    expect(delayed.readSettings).not.toHaveBeenCalled();
+    toggle(); // expand: first mount loads once
+    await h.load();
+    h.pick("m-b");
+    const saving = h.save();
+    expect(h.view().saving).toBe(true);
+    toggle(); // collapse
+    expect(settingsBodyMounted(open, openedKey, KEY)).toBe(true);
+    toggle(); // re-expand: same instance, no second load
+    expect(settingsBodyMounted(open, openedKey, KEY)).toBe(true);
+    releaseSave(payload({ effectiveDefault: { modelId: "m-b", displayName: "Model B", source: "tenant" } }));
+    await saving;
+    expect(h.view()).toMatchObject({ kind: "saved", selected: "m-b" });
+    expect(h.markup()).toMatch(/<input(?=[^>]*value="m-b")(?=[^>]*checked="")[^>]*>/);
+    expect(delayed.readSettings).toHaveBeenCalledTimes(1);
+    expect(delayed.saveDefault).toHaveBeenCalledTimes(1);
   });
 });

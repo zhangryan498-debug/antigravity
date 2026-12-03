@@ -3,8 +3,9 @@
 //   GET   /api/v1/tenants/:tenantId/ai/settings  (tenant:manage)
 //   PATCH /api/v1/tenants/:tenantId/ai/settings  { defaultModel }  (tenant:manage)
 //   GET   /api/v1/tenants/:tenantId/ai/models    (ai:generate) - read-only fallback
+// 403 TENANT_ACCESS_DENIED = not a member; 403 PERMISSION_DENIED = missing permission.
 // Only provider, region, the eligible list and the effective default are kept;
-// every other response field is dropped on read.
+// every other response field is dropped on read, and malformed bodies are rejected.
 import {
   CloudApiError,
   getAiModels,
@@ -56,16 +57,37 @@ export const F1_INTERIM_COPY = {
 // ---------------------------------------------------------------------------
 // Client (no shared helper is exported by cloudClient, so a minimal one lives here)
 
-function pickPayload(raw: unknown): AiSettingsPayload {
-  const r = (raw ?? {}) as Partial<AiSettingsPayload>;
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
+}
+
+function isModelEntry(value: unknown): boolean {
+  const r = asRecord(value);
+  return Boolean(r && typeof r.modelId === "string" && r.modelId !== "" && typeof r.displayName === "string");
+}
+
+function invalidResponse(statusCode: number, message: string): CloudApiError {
+  return new CloudApiError({ statusCode, code: "INVALID_RESPONSE", message });
+}
+
+/** Validates the five contract fields; anything malformed is a load failure, `eligibleModels: []` stays valid. */
+export function pickPayload(raw: unknown, statusCode = 200): AiSettingsPayload {
+  const r = asRecord(raw);
+  const valid =
+    r !== null &&
+    typeof r.provider === "string" && r.provider !== "" &&
+    typeof r.region === "string" && r.region !== "" &&
+    Array.isArray(r.eligibleModels) && r.eligibleModels.every(isModelEntry) &&
+    typeof r.defaultUnavailable === "boolean" &&
+    (r.effectiveDefault === null || isModelEntry(r.effectiveDefault));
+  if (!r || !valid) throw invalidResponse(statusCode, "Invalid settings response");
+  const models = r.eligibleModels as Array<{ modelId: string; displayName: string }>;
   return {
-    provider: String(r.provider ?? ""),
-    region: String(r.region ?? ""),
-    eligibleModels: Array.isArray(r.eligibleModels)
-      ? r.eligibleModels.map(({ modelId, displayName }) => ({ modelId, displayName }))
-      : [],
-    effectiveDefault: r.effectiveDefault ?? null,
-    defaultUnavailable: Boolean(r.defaultUnavailable),
+    provider: r.provider as string,
+    region: r.region as string,
+    eligibleModels: models.map(({ modelId, displayName }) => ({ modelId, displayName })),
+    effectiveDefault: r.effectiveDefault as AiSettingsPayload["effectiveDefault"],
+    defaultUnavailable: r.defaultUnavailable as boolean,
   };
 }
 
@@ -87,10 +109,11 @@ async function settingsRequest(
     throw new CloudApiError({ statusCode: 0, code: "NETWORK_UNREACHABLE", message: "network", retryable: true });
   }
   let data: unknown = null;
+  let parsed = true;
   try {
     data = await res.json();
   } catch {
-    data = null;
+    parsed = false;
   }
   if (!res.ok) {
     const err = (data as { error?: { code?: string; message?: string } } | null)?.error;
@@ -101,7 +124,8 @@ async function settingsRequest(
       traceId: res.headers.get("X-Trace-Id") ?? undefined,
     });
   }
-  return pickPayload(data);
+  if (!parsed) throw invalidResponse(res.status, "Invalid JSON response");
+  return pickPayload(data, res.status);
 }
 
 export function createAiSettingsClient(baseUrl = "", fetchImpl?: typeof fetch): AiSettingsClient {
@@ -111,6 +135,14 @@ export function createAiSettingsClient(baseUrl = "", fetchImpl?: typeof fetch): 
     saveDefault: (session, modelId) =>
       settingsRequest(session, "PATCH", { defaultModel: modelId }, baseUrl, fetchImpl),
   };
+}
+
+export function isForbidden(error: unknown): boolean {
+  return error instanceof CloudApiError && error.statusCode === 403;
+}
+
+export function isTenantDenied(error: unknown): boolean {
+  return error instanceof CloudApiError && error.statusCode === 403 && error.code === "TENANT_ACCESS_DENIED";
 }
 
 // ---------------------------------------------------------------------------
@@ -126,6 +158,11 @@ export function accessFor(permissions: readonly string[]): SettingsAccess {
 /** Tenant + user + permissions; provider/region are checked per response. */
 export function contextKeyOf(session: CloudSession): string {
   return [session.tenant.id, session.user.id, [...session.permissions].sort().join(",")].join("|");
+}
+
+/** The settings body stays mounted after the first open for this context, so collapsing never drops an in-flight save. */
+export function settingsBodyMounted(open: boolean, openedKey: string | null, contextKey: string): boolean {
+  return open || openedKey === contextKey;
 }
 
 export type RequestToken = { contextKey: string; seq: number; provider?: string; region?: string };
@@ -160,21 +197,53 @@ export function applyLoaded(state: SettingsState, token: RequestToken, payload: 
   return { ...state, phase: "ready", data: payload, pending: null };
 }
 
-/** No readable source (neither tenant:manage nor ai:generate): read-only notice only. */
+/** No readable source (neither tenant:manage nor ai:generate, or denied): read-only notice only. */
 export function applyNoAccess(state: SettingsState, token: RequestToken): SettingsState {
   if (!isCurrent(state, token)) return state;
-  return { ...state, access: "none", phase: "ready", data: null };
+  return { ...state, access: "none", phase: "ready", data: null, pending: null };
 }
 
 /** A 403 on the settings read downgrades to the read-only route (same token). */
 export function applyForbidden(state: SettingsState, token: RequestToken, fallback: "read" | "none"): SettingsState {
   if (!isCurrent(state, token)) return state;
-  return fallback === "none" ? { ...state, access: "none", phase: "ready", data: null } : { ...state, access: "read" };
+  return fallback === "none" ? applyNoAccess(state, token) : { ...state, access: "read" };
 }
 
 export function applyLoadFailed(state: SettingsState, token: RequestToken): SettingsState {
   if (!isCurrent(state, token)) return state;
   return { ...state, phase: "load-failed", data: null };
+}
+
+/** Access is gone: drop every pre-revocation value and show D4-07B as the save outcome. */
+export function applyRevoked(state: SettingsState, token: RequestToken): SettingsState {
+  if (!isCurrent(state, token)) return state;
+  return {
+    ...state,
+    access: "none",
+    phase: "ready",
+    data: null,
+    pending: null,
+    save: { status: "failed", message: D4_SETTINGS_COPY.readOnly },
+  };
+}
+
+/** Read-only route returned after a save 403: show only the fresh route and list. */
+export function applyReadOnlyLoaded(state: SettingsState, token: RequestToken, payload: AiSettingsPayload): SettingsState {
+  if (!isCurrent(state, token)) return state;
+  return {
+    ...state,
+    access: "read",
+    phase: "ready",
+    data: payload,
+    pending: null,
+    save: { status: "failed", message: D4_SETTINGS_COPY.readOnly },
+  };
+}
+
+export function applyReadOnlyFailed(state: SettingsState, token: RequestToken, error: unknown): SettingsState {
+  if (!isCurrent(state, token)) return state;
+  if (isForbidden(error)) return applyRevoked(state, token);
+  return { ...state, phase: "load-failed", data: null, pending: null, save: { status: "failed", message: D4_SETTINGS_COPY.readOnly } };
 }
 
 export function pickModel(state: SettingsState, modelId: string): SettingsState {
@@ -207,11 +276,17 @@ function modelLabel(state: SettingsState, modelId: string | null): string {
   return hit?.displayName ?? D4_SETTINGS_COPY.unknownModel;
 }
 
-export function applySaveFailed(state: SettingsState, token: RequestToken, error: unknown): SettingsState {
+/**
+ * `canRead` = the session still holds `ai:generate`. A 403 always clears stale data:
+ * TENANT_ACCESS_DENIED (or no ai:generate) revokes everything; PERMISSION_DENIED with
+ * ai:generate goes back to loading until the caller re-reads `/ai/models` once.
+ */
+export function applySaveFailed(state: SettingsState, token: RequestToken, error: unknown, canRead = false): SettingsState {
   if (!isCurrent(state, token)) return state;
   const e = error instanceof CloudApiError ? error : null;
   if (e?.statusCode === 403) {
-    return { ...state, access: "read", pending: null, save: { status: "failed", message: D4_SETTINGS_COPY.readOnly } };
+    if (isTenantDenied(e) || !canRead) return applyRevoked(state, token);
+    return { ...state, access: "read", phase: "loading", data: null, pending: null, save: { status: "idle" } };
   }
   if (e?.code === "LLM_ROUTE_CHANGED") {
     return { ...state, save: { status: "idle" }, reloadRequested: true };
@@ -223,6 +298,79 @@ export function applySaveFailed(state: SettingsState, token: RequestToken, error
         ? D4_SETTINGS_COPY.unavailable(modelLabel(state, state.pending))
         : F1_INTERIM_COPY.saveFailed;
   return { ...state, save: { status: "failed", message } };
+}
+
+// ---------------------------------------------------------------------------
+// Flows (React-free so the request counts are unit-testable)
+
+export type SettingsDispatch = (update: (state: SettingsState) => SettingsState) => void;
+
+export async function runLoad(
+  client: AiSettingsClient,
+  session: CloudSession,
+  token: RequestToken,
+  access: SettingsAccess,
+  dispatch: SettingsDispatch,
+): Promise<void> {
+  dispatch((s) => beginLoad(s, token, access));
+  if (access === "none") {
+    dispatch((s) => applyNoAccess(s, token));
+    return;
+  }
+  const readModels = async () => {
+    let payload: AiSettingsPayload;
+    try {
+      payload = await client.readModels(session);
+    } catch (e) {
+      dispatch((s) => (isForbidden(e) ? applyNoAccess(s, token) : applyLoadFailed(s, token)));
+      return;
+    }
+    dispatch((s) => applyLoaded(s, token, payload));
+  };
+  if (access === "read") return readModels();
+  let payload: AiSettingsPayload;
+  try {
+    payload = await client.readSettings(session);
+  } catch (e) {
+    if (!isForbidden(e)) {
+      dispatch((s) => applyLoadFailed(s, token));
+      return;
+    }
+    const fallback = !isTenantDenied(e) && session.permissions.includes("ai:generate") ? "read" : "none";
+    dispatch((s) => applyForbidden(s, token, fallback));
+    if (fallback === "read") await readModels();
+    return;
+  }
+  dispatch((s) => applyLoaded(s, token, payload));
+}
+
+export async function runSave(
+  client: AiSettingsClient,
+  session: CloudSession,
+  token: RequestToken,
+  modelId: string,
+  dispatch: SettingsDispatch,
+  isLatest: () => boolean,
+): Promise<void> {
+  dispatch((s) => beginSave(s, token));
+  let saved: AiSettingsPayload;
+  try {
+    saved = await client.saveDefault(session, modelId);
+  } catch (e) {
+    const canRead = session.permissions.includes("ai:generate");
+    dispatch((s) => applySaveFailed(s, token, e, canRead));
+    if (!isForbidden(e) || isTenantDenied(e) || !canRead || !isLatest()) return;
+    let fresh: AiSettingsPayload;
+    try {
+      fresh = await client.readModels(session);
+    } catch (err) {
+      dispatch((s) => applyReadOnlyFailed(s, token, err));
+      return;
+    }
+    dispatch((s) => applyReadOnlyLoaded(s, token, fresh));
+    return;
+  }
+  dispatch((s) => applySaved(s, token, saved));
 }
 
 // ---------------------------------------------------------------------------

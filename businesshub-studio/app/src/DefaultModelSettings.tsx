@@ -1,26 +1,21 @@
 // A1r2 F1-S1: minimal "API settings" section - provider and region shown as
 // read-only text, plus the tenant "Default model" control. The model list is a
-// radio group (no <option>/role="option"), so it never collides with the D4
-// generation selector's option locators on the same page.
+// radio group, so it never collides with the D4 generation selector's
+// listbox locators on the same page.
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import { CloudApiError, type CloudSession } from "./domain/cloudClient";
+import type { CloudSession } from "./domain/cloudClient";
 import {
   D4_SETTINGS_COPY as d4,
   F1_INTERIM_COPY as copy,
   accessFor,
-  applyForbidden,
-  applyLoadFailed,
-  applyLoaded,
-  applyNoAccess,
-  applySaveFailed,
-  applySaved,
-  beginLoad,
-  beginSave,
   contextKeyOf,
   createAiSettingsClient,
   deriveSettingsView,
   initialSettingsState,
   pickModel,
+  runLoad,
+  runSave,
+  settingsBodyMounted,
   type AiSettingsClient,
   type RequestToken,
   type SettingsView,
@@ -39,6 +34,8 @@ export function DefaultModelSettingsView({
 }) {
   const id = useId();
   const helpId = `${id}-help`;
+  // D4-07B is shown once: as the alert when it is the save outcome, otherwise as the notice chip.
+  const showReadOnlyChip = view.readOnly && view.kind !== "loading" && view.message !== d4.readOnly;
   return (
     <div className="default-model-settings" data-state={view.kind} style={{ display: "grid", gap: 12 }}>
       <dl style={{ display: "grid", gridTemplateColumns: "max-content 1fr", gap: "4px 12px", margin: 0 }}>
@@ -54,7 +51,7 @@ export function DefaultModelSettingsView({
           <button type="button" onClick={onRetry}>{copy.retry}</button>
         </div>
       )}
-      {view.readOnly && view.kind !== "loading" && <p className="status-chip status-neutral">{d4.readOnly}</p>}
+      {showReadOnlyChip && <p className="status-chip status-neutral">{d4.readOnly}</p>}
       {view.showList && (
         <fieldset disabled={view.readOnly || view.saving} aria-describedby={helpId} style={{ border: 0, padding: 0, margin: 0 }}>
           <legend>{d4.label}</legend>
@@ -111,33 +108,7 @@ export function DefaultModelSettings({
 
   const load = useCallback(() => {
     const token: RequestToken = { contextKey, seq: ++seqRef.current };
-    const current = sessionRef.current;
-    setState((s) => beginLoad(s, token, access));
-    if (access === "none") {
-      setState((s) => applyNoAccess(s, token));
-      return;
-    }
-    const readModels = () =>
-      client.readModels(current).then(
-        (p) => setState((s) => applyLoaded(s, token, p)),
-        () => setState((s) => applyLoadFailed(s, token)),
-      );
-    if (access === "read") {
-      void readModels();
-      return;
-    }
-    client.readSettings(current).then(
-      (p) => setState((s) => applyLoaded(s, token, p)),
-      (e: unknown) => {
-        if (e instanceof CloudApiError && e.statusCode === 403) {
-          const fallback = current.permissions.includes("ai:generate") ? "read" : "none";
-          setState((s) => applyForbidden(s, token, fallback));
-          if (fallback === "read") void readModels();
-          return;
-        }
-        setState((s) => applyLoadFailed(s, token));
-      },
-    );
+    void runLoad(client, sessionRef.current, token, access, setState);
   }, [client, contextKey, access]);
 
   useEffect(() => {
@@ -152,11 +123,7 @@ export function DefaultModelSettings({
     const { pending, data } = state;
     if (!pending || !data) return;
     const token: RequestToken = { contextKey, seq: ++seqRef.current, provider: data.provider, region: data.region };
-    setState((s) => beginSave(s, token));
-    client.saveDefault(sessionRef.current, pending).then(
-      (p) => setState((s) => applySaved(s, token, p)),
-      (e: unknown) => setState((s) => applySaveFailed(s, token, e)),
-    );
+    void runSave(client, sessionRef.current, token, pending, setState, () => seqRef.current === token.seq);
   };
 
   const view = useMemo(() => deriveSettingsView(state), [state]);
@@ -170,20 +137,32 @@ export function DefaultModelSettings({
   );
 }
 
-/** Collapsed by default: nothing is requested or rendered until opened. */
+/**
+ * Collapsed by default: nothing is requested or rendered until first opened. After
+ * that the settings stay mounted (only hidden) for the same context, so collapsing
+ * never drops an in-flight save; a context change remounts cleanly.
+ */
 export function ApiSettingsSection({ session, client }: { session: CloudSession; client?: AiSettingsClient }) {
+  const contextKey = contextKeyOf(session);
   const [open, setOpen] = useState(false);
+  const [openedKey, setOpenedKey] = useState<string | null>(null);
   const id = useId();
+  const toggle = () => {
+    setOpen((v) => !v);
+    setOpenedKey(contextKey);
+  };
   return (
     <section className="card" aria-labelledby={`${id}-heading`} style={{ padding: 20, marginTop: 20 }}>
       <div className="card-heading">
         <h2 id={`${id}-heading`}>{copy.heading}</h2>
-        <button type="button" aria-expanded={open} aria-controls={`${id}-body`} onClick={() => setOpen((v) => !v)}>
+        <button type="button" aria-expanded={open} aria-controls={`${id}-body`} onClick={toggle}>
           {open ? copy.collapse : copy.expand}
         </button>
       </div>
       <div id={`${id}-body`} hidden={!open} style={{ marginTop: 12 }}>
-        {open && <DefaultModelSettings key={contextKeyOf(session)} session={session} client={client} />}
+        {settingsBodyMounted(open, openedKey, contextKey) && (
+          <DefaultModelSettings key={contextKey} session={session} client={client} />
+        )}
       </div>
     </section>
   );

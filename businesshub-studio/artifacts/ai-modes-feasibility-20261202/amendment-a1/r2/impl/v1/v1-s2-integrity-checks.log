@@ -1,0 +1,42 @@
+{
+  "checkedAtUtc": "2026-12-03T16:34:01.105Z",
+  "reviewInputSha256": {
+    "review-v1-s2-role1-r1.md": "13ED73EF0F0636FE7F5FEF1000897D17279B00679E1506D4D251CD7F213DB5D1",
+    "review-v1-s2-role2-r1.md": "00BC79C87D400029860D90136B8CEDD4390D05194DF4D56B6F5969A3BAEA898D",
+    "round-1-outcome-v1-s2.md": "FF51EEDD32F3DA117BE882E0A374EE18D619C371E53AF93E3D3DE32E26933231"
+  },
+  "finalS2Scan": {
+    "files": 17,
+    "patterns": 6,
+    "hits": 0,
+    "coverage": [
+      "artifacts/ai-modes-feasibility-20261202/amendment-a1/r2/impl/v1/v1-s2-arithmetic.log",
+      "artifacts/ai-modes-feasibility-20261202/amendment-a1/r2/impl/v1/v1-s2-arithmetic.mjs",
+      "artifacts/ai-modes-feasibility-20261202/amendment-a1/r2/impl/v1/v1-s2-build.log",
+      "artifacts/ai-modes-feasibility-20261202/amendment-a1/r2/impl/v1/v1-s2-check-results.json",
+      "artifacts/ai-modes-feasibility-20261202/amendment-a1/r2/impl/v1/v1-s2-contract.log",
+      "artifacts/ai-modes-feasibility-20261202/amendment-a1/r2/impl/v1/v1-s2-finalize.mjs",
+      "artifacts/ai-modes-feasibility-20261202/amendment-a1/r2/impl/v1/v1-s2-initial-preload-failure.log",
+      "artifacts/ai-modes-feasibility-20261202/amendment-a1/r2/impl/v1/v1-s2-integrity-checks.log",
+      "artifacts/ai-modes-feasibility-20261202/amendment-a1/r2/impl/v1/v1-s2-lint-corrected.log",
+      "artifacts/ai-modes-feasibility-20261202/amendment-a1/r2/impl/v1/v1-s2-lint.log",
+      "artifacts/ai-modes-feasibility-20261202/amendment-a1/r2/impl/v1/v1-s2-price-basis.md",
+      "artifacts/ai-modes-feasibility-20261202/amendment-a1/r2/impl/v1/v1-s2-price-configuration.log",
+      "artifacts/ai-modes-feasibility-20261202/amendment-a1/r2/impl/v1/v1-s2-run-checks.mjs",
+      "artifacts/ai-modes-feasibility-20261202/amendment-a1/r2/impl/v1/v1-s2-server.log",
+      "artifacts/ai-modes-feasibility-20261202/amendment-a1/r2/impl/v1/v1-s2-sources/artifact-sha256.txt",
+      "artifacts/ai-modes-feasibility-20261202/amendment-a1/r2/impl/v1/v1-s2-sources/official-excerpts.md",
+      "artifacts/ai-modes-feasibility-20261202/amendment-a1/r2/impl/v1/v1-s2-verify.mjs"
+    ]
+  },
+  "scanBasis": "Complete final staged blobs including this integrity log and manifest; independently rechecked against frozen HEAD before handoff",
+  "guards": {
+    "branch": "a1r2/v1-s2-price-basis",
+    "preservedParent": "bc37432c35ea0ef43149aa515713e1a127f18987",
+    "main": "5aec9807c82cd0f7a8a75233091e959ab40afa84",
+    "productionDiff": 0,
+    "originalV1EvidenceDiff": 0,
+    "stagedWhitespace": 0
+  },
+  "rawBlobManifest": "Every S2 file except the manifest; exact file-set equality and producer LF equality checked"
+}

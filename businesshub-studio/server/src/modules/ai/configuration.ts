@@ -1,3 +1,4 @@
+import { captureModelPrice, type ModelPrice } from "./providers.js";
 import { z } from "zod";
 import type { AiModelSelection } from "../../db/repository.js";
 import type { TenantAiModelContext } from "./models.js";
@@ -14,7 +15,7 @@ const officialRoutes = [
 export type QualifiedModelList = {
   provider: string;
   region: string;
-  models: readonly AiModelSelection[];
+  models: readonly (AiModelSelection & { price?: ModelPrice })[];
 };
 
 // No integration has the required qualification evidence yet. Do not infer
@@ -33,7 +34,10 @@ export function readAiRouteConfiguration(env: Record<string, string | undefined>
       serverModel: env[route.modelEnv]?.trim() || route.model,
       eligibleModels: route.provider === "bailian" ? [] :
         (catalog.find(item => item.provider === route.provider && item.region === route.region)?.models ?? [])
-          .map(({ modelId, displayName }) => ({ modelId, displayName })) }];
+          .flatMap(({ modelId, displayName, price }) => {
+            const applicable = captureModelPrice(price, route.provider, route.region, modelId);
+            return applicable ? [{ modelId, displayName, price: applicable }] : [];
+          }) }];
   });
 }
 

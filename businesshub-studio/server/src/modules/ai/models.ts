@@ -1,3 +1,4 @@
+import type { ModelPrice } from "./providers.js";
 import type { AiModelSelection, Repository } from "../../db/repository.js";
 
 // Server-owned, tenant-bound configuration. Only qualified models enter this list;
@@ -6,7 +7,7 @@ export type TenantAiModelContext = {
   provider: string;
   region: string;
   serverModel: string;
-  eligibleModels: readonly AiModelSelection[];
+  eligibleModels: readonly (AiModelSelection & { price?: ModelPrice })[];
 };
 
 export async function readAiModels(

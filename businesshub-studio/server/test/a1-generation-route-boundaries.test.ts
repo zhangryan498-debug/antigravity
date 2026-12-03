@@ -1,3 +1,4 @@
+import { syntheticPricedModels } from "./synthetic-model-prices.js";
 import { randomBytes } from "node:crypto";
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -28,8 +29,8 @@ async function fixture() {
     AI_TENANT_ROUTES: JSON.stringify(Object.fromEntries(actors.map(actor => [actor.tenant.id,
       { provider: actor === c ? "anthropic" : "openai", region: "global" }]))),
     AI_CREDENTIAL_KEYS: JSON.stringify({ "1": randomBytes(32).toString("hex") }) }, [
-    { provider: "openai", region: "global", models: [first, second] },
-    { provider: "anthropic", region: "global", models: [foreign] },
+    { provider: "openai", region: "global", models: syntheticPricedModels("openai", [first, second]) },
+    { provider: "anthropic", region: "global", models: syntheticPricedModels("anthropic", [foreign]) },
     { provider: "openai", region: "other-region", models: [{ modelId: "regional-only", displayName: "Regional fixture" }] },
   ]);
   const keys = actors.map(() => randomBytes(24).toString("hex"));
@@ -103,7 +104,7 @@ describe("B3-S2 authenticated route boundaries (offline)", () => {
 
   it.each(paths.flatMap(path => ["select", "reset"].map(recovery => ({ path, recovery }))))("retains a retired pin until accepted $recovery at $path", async ({ path, recovery }) => {
     const f = await fixture(); await f.repo.acceptAiModelPreference({ ...f.scope, model: second });
-    f.startup.aiConfiguredRoutes!.find(route => route.provider === "openai")!.eligibleModels = [first];
+    f.startup.aiConfiguredRoutes!.find(route => route.provider === "openai")!.eligibleModels = syntheticPricedModels("openai", [first]);
     const accept = vi.spyOn(f.repo, "acceptAiModelPreference");
     const reserve = vi.spyOn(AiRequestBudget.prototype, "reserve");
     const attempt = vi.spyOn(f.repo, "recordAiAttempt");

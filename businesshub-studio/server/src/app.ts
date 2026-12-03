@@ -1510,6 +1510,7 @@ export function createBusinessHubServer(options: ServerOptions) {
                 generatedBy: suggestion.generatedBy,
                 target: suggestion.target,
                 estimatedUsdMicros: suggestion.cost.estimatedUsdMicros,
+                pricing: selected.config.modelPrice,
               },
             });
             const payload = { suggestion };
@@ -1640,6 +1641,12 @@ export function createBusinessHubServer(options: ServerOptions) {
                     estimatedUsdMicros: gen.estimatedUsdMicros,
                   },
                   createdBy: session.user.id,
+                });
+                await repo.appendAudit({
+                  tenantId, actorId: session.user.id, actorEmail: session.user.email, actorRole: role,
+                  action: "ai.suggestion_generated", resourceType: "suggestion", resourceId: sug.id, traceId,
+                  metadata: { generatedBy: sug.generatedBy, target: sug.target,
+                    estimatedUsdMicros: sug.cost.estimatedUsdMicros, pricing: selected.config.modelPrice },
                 });
                 created.push(sug);
               } catch (err) {

@@ -1,3 +1,4 @@
+import { syntheticPricedModels } from "./synthetic-model-prices.js";
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createBusinessHubServer } from "../src/app.js";
@@ -9,7 +10,7 @@ const closes: Array<() => Promise<void>> = [];
 afterEach(async () => { vi.restoreAllMocks(); for (const close of closes.splice(0).reverse()) await close(); });
 const first = { modelId: "synthetic-1", displayName: "Synthetic One" };
 const second = { modelId: "synthetic-2", displayName: "Synthetic Two" };
-const catalog: QualifiedModelList[] = [{ provider: "openai", region: "global", models: [first, second] }];
+const catalog: QualifiedModelList[] = [{ provider: "openai", region: "global", models: syntheticPricedModels("openai", [first, second]) }];
 
 async function fixture(productionCatalog = false, overrides: Record<string, string> = {}) {
   const repo = new SqliteRepository(); closes.push(() => repo.close());

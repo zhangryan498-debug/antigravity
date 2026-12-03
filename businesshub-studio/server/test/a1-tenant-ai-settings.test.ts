@@ -1,4 +1,5 @@
-﻿import { randomBytes } from "node:crypto";
+import { syntheticPricedModels } from "./synthetic-model-prices.js";
+import { randomBytes } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,7 +14,7 @@ import { resolveTenantAiCredential } from "../src/modules/ai/settings.js";
 const closes: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const close of closes.splice(0).reverse()) await close(); vi.restoreAllMocks(); });
 const model = { modelId: "synthetic-1", displayName: "Synthetic One" };
-const catalog = [{ provider: "openai", region: "global", models: [model] }];
+const catalog = [{ provider: "openai", region: "global", models: syntheticPricedModels("openai", [model]) }];
 
 async function fixture(withKeys = true, models: readonly QualifiedModelList[] = catalog, serverModel?: string) {
   const dir = mkdtempSync(join(tmpdir(), "b2-s2b-"));
@@ -70,7 +71,7 @@ describe("B2 S2b normal HTTP settings and encrypted SQLite restart (offline)", (
     expect(resolved?.apiKey === key).toBe(true);
     expect(resolved && { ...resolved, apiKey: undefined }).toEqual({
       provider: list.body.provider, region: list.body.region, baseUrl: "https://api.openai.com/v1",
-      serverModel: list.body.effectiveDefault.modelId, eligibleModels: list.body.eligibleModels, apiKey: undefined,
+      serverModel: list.body.effectiveDefault.modelId, eligibleModels: syntheticPricedModels("openai", list.body.eligibleModels), apiKey: undefined,
     });
     expect(f.transport).not.toHaveBeenCalled(); expect(f.external).not.toHaveBeenCalled();
   });
@@ -97,8 +98,8 @@ describe("B2 S2b normal HTTP settings and encrypted SQLite restart (offline)", (
 
   it.each([false, true])("keeps the configured server default through credential-only save and restart (builtin eligible: %s)", async includeBuiltin => {
     const configured = { modelId: "configured-fixture", displayName: "Configured fixture" };
-    const models = [{ provider: "openai", region: "global", models: [configured,
-      ...(includeBuiltin ? [{ modelId: "gpt-4o-mini", displayName: "Builtin fixture" }] : [])] }];
+    const models = [{ provider: "openai", region: "global", models: syntheticPricedModels("openai", [configured,
+      ...(includeBuiltin ? [{ modelId: "gpt-4o-mini", displayName: "Builtin fixture" }] : [])]) }];
     const f = await fixture(true, models, configured.modelId);
     const expected = { effectiveDefault: { ...configured, source: "server" }, defaultUnavailable: false };
     const before = await f.request(); expect(before.status).toBe(200); expect(before.body).toMatchObject(expected);
@@ -113,7 +114,7 @@ describe("B2 S2b normal HTTP settings and encrypted SQLite restart (offline)", (
 
   it.each([false, true])("rejects an old-route admin write after a new route commits (persisted old route: %s)", async persisted => {
     const other = { modelId: "synthetic-anthropic", displayName: "Synthetic Anthropic" };
-    const f = await fixture(true, [...catalog, { provider: "anthropic", region: "global", models: [other] }], model.modelId);
+    const f = await fixture(true, [...catalog, { provider: "anthropic", region: "global", models: syntheticPricedModels("anthropic", [other]) }], model.modelId);
     if (persisted) expect((await f.request({ provider: "openai", region: "global", apiKey: randomBytes(24).toString("hex") })).status).toBe(200);
     await f.repo.upsertMemberRole({ tenantId: f.a.tenant.id, email: f.b.user.email, role: "admin" });
     f.tokens.b = await f.repo.createSession(f.b.user.id, f.a.tenant.id);

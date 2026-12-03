@@ -12,7 +12,28 @@ export const PROMPT_VERSION = "n3-v1.1";
 export const MAX_OUTPUT_TOKENS = 512;
 export const DEFAULT_CLIENT_USER_AGENT = "BusinessHub-Studio/0.3.0";
 
+// Integer microdollars per million tokens; synthetic evidence never qualifies production.
+export type ModelPrice = {
+  provider: string;
+  region: string;
+  modelId: string;
+  inputUsdMicrosPerMillionTokens: number;
+  outputUsdMicrosPerMillionTokens: number;
+  evidence: { kind: "synthetic"; reference: string } |
+    { kind: "verified"; reference: string; checkedAt: string; contractReference: string };
+};
+
+export function captureModelPrice(price: ModelPrice | undefined, provider: string, region: string, modelId: string): ModelPrice | undefined {
+  if (!price || price.provider !== provider || price.region !== region || price.modelId !== modelId ||
+      ![price.inputUsdMicrosPerMillionTokens, price.outputUsdMicrosPerMillionTokens].every(value => Number.isSafeInteger(value) && value >= 0) ||
+      !price.evidence?.reference?.trim() || !["synthetic", "verified"].includes(price.evidence.kind)) return undefined;
+  if (price.evidence.kind === "verified" && (!price.evidence.contractReference?.trim() || !Number.isFinite(Date.parse(price.evidence.checkedAt)))) return undefined;
+  return Object.freeze({ ...price, evidence: Object.freeze({ ...price.evidence }) });
+}
+
 export type ProviderEnvConfig = {
+  modelPrice?: ModelPrice;
+  modelRegion?: string;
   openaiApiKey?: string;
   openaiBaseUrl?: string;
   openaiModel?: string;
@@ -317,9 +338,9 @@ function responseText(value: unknown): string {
   return value;
 }
 
-function responseTokens(usage: unknown, field: string, fallback: number): number {
+function responseTokens(usage: unknown, field: string, fallback: number, strict = false): number {
   const value = usage === undefined ? undefined : responseRecord(usage)[field];
-  if (value === undefined) return fallback;
+  if (value === undefined) { if (strict) invalidProviderOutput(); return fallback; }
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) invalidProviderOutput();
   return value;
 }
@@ -338,7 +359,8 @@ function configuredModel(provider: Exclude<LlmProviderId, "auto">, cfg: Provider
   return "editorial-local-v1";
 }
 
-function estimateMicros(
+// Compatibility estimate for server-managed callers before tenant opt-in only.
+function legacyEstimateMicros(
   inputTokens: number,
   outputTokens: number,
   ratePer1kMicros = 600,
@@ -349,6 +371,22 @@ function estimateMicros(
   );
   if (!Number.isSafeInteger(result)) invalidProviderOutput();
   return result;
+}
+
+function pricedMicros(price: ModelPrice, inputTokens: number, outputTokens: number): number {
+  // Round the combined exact rational amount once, half up, to whole microdollars.
+  const numerator = BigInt(inputTokens) * BigInt(price.inputUsdMicrosPerMillionTokens) +
+    BigInt(outputTokens) * BigInt(price.outputUsdMicrosPerMillionTokens);
+  const rounded = (numerator + 500_000n) / 1_000_000n;
+  if (rounded > BigInt(Number.MAX_SAFE_INTEGER)) invalidProviderOutput();
+  return Number(rounded);
+}
+
+function selectedPrice(cfg: ProviderEnvConfig, provider: string, model: string): ModelPrice | undefined {
+  if (cfg.modelPrice === undefined && cfg.modelRegion === undefined) return undefined;
+  const price = captureModelPrice(cfg.modelPrice, provider, cfg.modelRegion ?? "", model);
+  if (!price) throw new LlmSuggestionError("PROVIDER_NOT_CONFIGURED", "Selected model has no applicable verified rate", false, 400);
+  return price;
 }
 
 // ===== Adapter 1: OpenAI =====
@@ -369,6 +407,7 @@ export const openAiAdapter: LlmProviderAdapter = {
       cfg.openaiBaseUrl?.trim() || "https://api.openai.com/v1"
     ).replace(/\/+$/, "");
     const model = configuredModel("openai", cfg);
+    const price = selectedPrice(cfg, "openai", model);
     const { systemPrompt, userPrompt } = buildSafePrompts(ctx);
 
     const resp = await fetchWithTimeout(
@@ -406,15 +445,15 @@ export const openAiAdapter: LlmProviderAdapter = {
     const body = await readProviderJson(resp);
     const actualModel = verifiedModelIdentity(body.model, model);
     const text = responseText(responseRecord(responseObjects(body.choices)[0].message).content);
-    const inputTokens = responseTokens(body.usage, "prompt_tokens", Math.ceil((systemPrompt.length + userPrompt.length) / 3));
-    const outputTokens = responseTokens(body.usage, "completion_tokens", Math.ceil(text.length / 3));
+    const inputTokens = responseTokens(body.usage, "prompt_tokens", Math.ceil((systemPrompt.length + userPrompt.length) / 3), Boolean(price));
+    const outputTokens = responseTokens(body.usage, "completion_tokens", Math.ceil(text.length / 3), Boolean(price));
     return {
       provider: "openai",
       model: actualModel,
       rawObject: parseJsonObjectFromText(text),
       inputTokens,
       outputTokens,
-      estimatedUsdMicros: estimateMicros(inputTokens, outputTokens, 500),
+      estimatedUsdMicros: price ? pricedMicros(price, inputTokens, outputTokens) : legacyEstimateMicros(inputTokens, outputTokens, 500),
     };
   },
 };
@@ -437,6 +476,7 @@ export const anthropicAdapter: LlmProviderAdapter = {
       cfg.anthropicBaseUrl?.trim() || "https://api.anthropic.com"
     ).replace(/\/+$/, "");
     const model = configuredModel("anthropic", cfg);
+    const price = selectedPrice(cfg, "anthropic", model);
     const { systemPrompt, userPrompt } = buildSafePrompts(ctx);
 
     const resp = await fetchWithTimeout(
@@ -473,15 +513,15 @@ export const anthropicAdapter: LlmProviderAdapter = {
     const actualModel = verifiedModelIdentity(body.model, model);
     const content = responseObjects(body.content);
     const text = responseText((content.find(c => c.type === "text") ?? content[0]).text);
-    const inputTokens = responseTokens(body.usage, "input_tokens", Math.ceil((systemPrompt.length + userPrompt.length) / 3));
-    const outputTokens = responseTokens(body.usage, "output_tokens", Math.ceil(text.length / 3));
+    const inputTokens = responseTokens(body.usage, "input_tokens", Math.ceil((systemPrompt.length + userPrompt.length) / 3), Boolean(price));
+    const outputTokens = responseTokens(body.usage, "output_tokens", Math.ceil(text.length / 3), Boolean(price));
     return {
       provider: "anthropic",
       model: actualModel,
       rawObject: parseJsonObjectFromText(text),
       inputTokens,
       outputTokens,
-      estimatedUsdMicros: estimateMicros(inputTokens, outputTokens, 800),
+      estimatedUsdMicros: price ? pricedMicros(price, inputTokens, outputTokens) : legacyEstimateMicros(inputTokens, outputTokens, 800),
     };
   },
 };
@@ -505,6 +545,7 @@ export const geminiAdapter: LlmProviderAdapter = {
       "https://generativelanguage.googleapis.com/v1beta"
     ).replace(/\/+$/, "");
     const model = configuredModel("gemini", cfg);
+    const price = selectedPrice(cfg, "gemini", model);
     const { systemPrompt, userPrompt } = buildSafePrompts(ctx);
 
     const url = `${baseUrl}/models/${encodeURIComponent(model)}:generateContent`;
@@ -543,15 +584,15 @@ export const geminiAdapter: LlmProviderAdapter = {
     const actualModel = verifiedModelIdentity(body.modelVersion, model);
     const content = responseRecord(responseObjects(body.candidates)[0].content);
     const text = responseText(responseObjects(content.parts)[0].text);
-    const inputTokens = responseTokens(body.usageMetadata, "promptTokenCount", Math.ceil((systemPrompt.length + userPrompt.length) / 3));
-    const outputTokens = responseTokens(body.usageMetadata, "candidatesTokenCount", Math.ceil(text.length / 3));
+    const inputTokens = responseTokens(body.usageMetadata, "promptTokenCount", Math.ceil((systemPrompt.length + userPrompt.length) / 3), Boolean(price));
+    const outputTokens = responseTokens(body.usageMetadata, "candidatesTokenCount", Math.ceil(text.length / 3), Boolean(price));
     return {
       provider: "gemini",
       model: actualModel,
       rawObject: parseJsonObjectFromText(text),
       inputTokens,
       outputTokens,
-      estimatedUsdMicros: estimateMicros(inputTokens, outputTokens, 350),
+      estimatedUsdMicros: price ? pricedMicros(price, inputTokens, outputTokens) : legacyEstimateMicros(inputTokens, outputTokens, 350),
     };
   },
 };
@@ -688,6 +729,8 @@ export async function runValidatedSuggestionGeneration(
   const maxChars = TARGET_FIELD_MAX_LENGTH[key] ?? 600;
   const adapter = selectProviderAdapter(requestedProvider, cfg);
   const attempt = { provider: adapter.id, model: configuredModel(adapter.id, cfg) };
+  // Reject mismatched pricing before reservation and preference acceptance.
+  if (adapter.id !== "mock") selectedPrice(cfg, adapter.id, attempt.model);
   const release = adapter.id !== "mock" ? (opts.requestBudget ?? defaultRequestBudget).reserve(opts.tenantId) : undefined;
   try {
     await opts.beforeGenerate?.();

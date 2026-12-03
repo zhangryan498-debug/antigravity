@@ -1,3 +1,4 @@
+import { syntheticPricedModels } from "./synthetic-model-prices.js";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -32,7 +33,7 @@ async function fixture(shape = "ordinary", provider: typeof providers[number] = 
   const startup = readAiStartupConfig({ [provider.toUpperCase() + "_MODEL"]: first.modelId,
     AI_TENANT_ROUTES: JSON.stringify({ [tenant.id]: { provider, region: "global" } }),
     AI_CREDENTIAL_KEYS: JSON.stringify({ "1": randomBytes(32).toString("hex") }) },
-  [{ provider, region: "global", models: [first, second] }]);
+  [{ provider, region: "global", models: syntheticPricedModels(provider, [first, second]) }]);
   const models: string[] = [];
   let deny = 0;
   let identity: "exact" | "missing" | "mismatch" = "exact";
@@ -74,7 +75,7 @@ async function fixture(shape = "ordinary", provider: typeof providers[number] = 
   expect(transport).not.toHaveBeenCalled();
   const input = (path: string, model?: unknown) => ({ ...(path === paths[0] ? { target: { kind: "site", field: "headline" } } : { maxProducts: 1 }),
     ...(model === undefined ? {} : { model }) });
-  return { repo, dbPath, scope, tenant, transport, models, request, input, set deny(value: number) { deny = value; },
+  return { repo, dbPath, scope, tenant, startup, transport, models, request, input, set deny(value: number) { deny = value; },
     set identity(value: "exact" | "missing" | "mismatch") { identity = value; },
     set responseBody(value: (model: string) => unknown) { responseBody = value; },
     set onCall(value: (() => Promise<void>) | undefined) { onCall = value; } };
@@ -285,5 +286,106 @@ describe("B3 authenticated acceptance and captured generation (offline)", () => 
     expect(f.models.length).toBeGreaterThan(1); expect(new Set(f.models)).toEqual(new Set([first.modelId]));
     expect(accept).toHaveBeenCalledTimes(1); expect(settings).not.toHaveBeenCalled();
     expect(reserve).toHaveBeenCalledTimes(f.transport.mock.calls.length);
+  });
+});
+
+function usageEnvelope(provider: typeof providers[number], model: string, input: unknown, output: unknown) {
+  const text = JSON.stringify({ content: "Priced offline result", rationale: "Synthetic arithmetic fixture" });
+  return provider === "openai" ? { model, choices: [{ message: { content: text } }], usage: { prompt_tokens: input, completion_tokens: output } }
+    : provider === "anthropic" ? { model, content: [{ type: "text", text }], usage: { input_tokens: input, output_tokens: output } }
+      : { modelVersion: model, candidates: [{ content: { parts: [{ text }] } }], usageMetadata: { promptTokenCount: input, candidatesTokenCount: output } };
+}
+
+describe("B3-S3 actual usage and synthetic applicable rates (no production qualification)", () => {
+  it.each(providers.flatMap(provider => paths.flatMap(path => [first, second].map(model => ({ provider, path, model })))))(
+    "$provider $path $model.modelId persists independently computed usage and cost", async ({ provider, path, model }) => {
+      const f = await fixture("ordinary", provider);
+      // Hand calculation: A = 13*2 + 29*7 = 229; B = 13*3 + 29*11 = 358 microdollars.
+      const expected = model.modelId === first.modelId ? 229 : 358;
+      f.responseBody = id => usageEnvelope(provider, id, 13, 29);
+      const accept = vi.spyOn(f.repo, "acceptAiModelPreference");
+      const result = await f.request(path, { ...f.input(path, model.modelId === second.modelId ? second.modelId : undefined), fields: ["description"], maxProducts: 2 });
+      expect(result.status).toBe(201);
+      const count = path === paths[0] ? 1 : 2;
+      const reopened = new SqliteRepository(f.dbPath);
+      try {
+        const rows = reopened.db.prepare("SELECT provider, model, status, input_tokens, output_tokens, estimated_usd_micros FROM ai_attempts WHERE tenant_id = ?").all(f.tenant.id);
+        expect(rows).toHaveLength(count);
+        for (const row of rows) expect({ ...row }).toEqual({ provider, model: model.modelId, status: "succeeded", input_tokens: 13, output_tokens: 29, estimated_usd_micros: expected });
+        const audits = reopened.db.prepare("SELECT resource_id, metadata_json FROM audit_logs WHERE tenant_id = ? AND action = 'ai.suggestion_generated'").all(f.tenant.id);
+        expect(audits).toHaveLength(count);
+        for (const audit of audits) {
+          const metadata = JSON.parse(String(audit.metadata_json));
+          expect(metadata.pricing).toMatchObject({ provider, region: "global", modelId: model.modelId, evidence: { kind: "synthetic" },
+            inputUsdMicrosPerMillionTokens: model.modelId === first.modelId ? 2_000_000 : 3_000_000,
+            outputUsdMicrosPerMillionTokens: model.modelId === first.modelId ? 7_000_000 : 11_000_000 });
+        }
+        const suggestions = await reopened.listSuggestions(f.tenant.id, 50);
+        expect(suggestions).toHaveLength(count);
+        for (const suggestion of suggestions) expect(suggestion.cost).toEqual({ inputTokens: 13, outputTokens: 29, estimatedUsdMicros: expected });
+        expect(await reopened.getAiModelPreference(f.scope)).toEqual(model.modelId === second.modelId ? { ...f.scope, ...second } : null);
+        console.log("B3_USAGE_SQLITE " + JSON.stringify({ provider, path, model: model.modelId, synthetic: true, expected, rows, audits, suggestions: suggestions.map(s => ({ id: s.id, generatedBy: s.generatedBy, cost: s.cost })), stubCalls: f.transport.mock.calls.length, externalCalls: 0 }));
+      } finally { await reopened.close(); }
+      expect(f.transport).toHaveBeenCalledTimes(count); expect(accept).toHaveBeenCalledTimes(1);
+    });
+
+  const invalid = [
+    { label: "missing-both", input: undefined, output: undefined },
+    { label: "missing-input", input: undefined, output: 29 },
+    { label: "missing-output", input: 13, output: undefined },
+    { label: "null", input: null, output: 29 },
+    { label: "string", input: "13", output: 29 },
+    { label: "negative", input: -1, output: 29 },
+    { label: "fraction", input: 1.5, output: 29 },
+    { label: "unsafe-token", input: Number.MAX_SAFE_INTEGER + 1, output: 29 },
+    { label: "amount-overflow", input: Number.MAX_SAFE_INTEGER, output: 29 },
+  ];
+  it.each(providers.flatMap(provider => paths.flatMap(path => invalid.map(value => ({ provider, path, ...value })))))(
+    "$provider $path rejects $label after acceptance with one attributed attempt", async ({ provider, path, input, output }) => {
+      const f = await fixture("ordinary", provider);
+      f.responseBody = model => usageEnvelope(provider, model, input, output);
+      const result = await f.request(path, f.input(path, second.modelId));
+      expect(result.status).toBe(502); expect(result.body.error.code).toBe("OUTPUT_SCHEMA_INVALID");
+      expect(await f.repo.getAiModelPreference(f.scope)).toEqual({ ...f.scope, ...second });
+      expect(await f.repo.listSuggestions(f.tenant.id, 50)).toHaveLength(0);
+      const rows = f.repo.db.prepare("SELECT provider, model, status, input_tokens, output_tokens, estimated_usd_micros FROM ai_attempts WHERE tenant_id = ?").all(f.tenant.id);
+      expect(rows.map(row => ({ ...row }))).toEqual([{ provider, model: second.modelId, status: "failed", input_tokens: 0, output_tokens: 0, estimated_usd_micros: 0 }]);
+      expect(f.transport).toHaveBeenCalledTimes(1);
+    });
+
+  it.each(providers)("$provider accepts actual zero usage and zero cost", async provider => {
+    const f = await fixture("ordinary", provider);
+    f.responseBody = model => usageEnvelope(provider, model, 0, 0);
+    expect((await f.request(paths[0], f.input(paths[0], second.modelId))).body.suggestion.cost).toEqual({ inputTokens: 0, outputTokens: 0, estimatedUsdMicros: 0 });
+    expect(await f.repo.getTodayAiSpendMicros(f.tenant.id)).toBe(0);
+  });
+
+  it.each(["missing", "foreign-region", "foreign-provider", "unsafe-rate", "foreign-model"])("rejects %s price before acceptance, reservation or traffic", async kind => {
+    const f = await fixture();
+    const route = f.startup.aiConfiguredRoutes!.find(route => route.provider === "openai")!;
+    const option = route.eligibleModels.find(option => option.modelId === second.modelId)!;
+    const price = option.price!;
+    Object.assign(option, { price: kind === "missing" ? undefined : { ...price,
+      ...(kind === "foreign-region" ? { region: "other-region" } : {}),
+      ...(kind === "foreign-provider" ? { provider: "anthropic" } : {}),
+      ...(kind === "unsafe-rate" ? { inputUsdMicrosPerMillionTokens: Number.MAX_SAFE_INTEGER + 1 } : {}),
+      ...(kind === "foreign-model" ? { modelId: first.modelId } : {}) } });
+    const accept = vi.spyOn(f.repo, "acceptAiModelPreference"); const reserve = vi.spyOn(AiRequestBudget.prototype, "reserve");
+    for (const path of paths) expect((await f.request(path, f.input(path, second.modelId))).status).toBe(409);
+    expect(accept).not.toHaveBeenCalled(); expect(reserve).not.toHaveBeenCalled(); expect(f.transport).not.toHaveBeenCalled();
+    expect(f.repo.db.prepare("SELECT count(*) AS n FROM ai_attempts").get()!.n).toBe(0);
+  });
+
+  it("captures rates and model once while defaults and the catalog change during a batch", async () => {
+    const f = await fixture();
+    f.responseBody = model => usageEnvelope("openai", model, 13, 29);
+    f.onCall = async () => {
+      await f.repo.setTenantDefaultModel(f.tenant.id, second.modelId);
+      const option = f.startup.aiConfiguredRoutes!.find(route => route.provider === "openai")!.eligibleModels[0];
+      Object.assign(option, { price: { ...option.price!, inputUsdMicrosPerMillionTokens: 999_000_000 } });
+    };
+    const result = await f.request(paths[1], { maxProducts: 2, fields: ["description"] });
+    expect(result.status).toBe(201); expect(f.models).toEqual([first.modelId, first.modelId]);
+    expect(result.body.suggestions.map((suggestion: { cost: { estimatedUsdMicros: number } }) => suggestion.cost.estimatedUsdMicros)).toEqual([229, 229]);
   });
 });

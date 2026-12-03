@@ -2,7 +2,7 @@ import type { LlmProviderId } from "../../contracts.js";
 import type { AiModelAcceptance, Repository } from "../../db/repository.js";
 import type { AiModelConfiguration, AiRouteConfiguration, QualifiedModelList } from "./configuration.js";
 import { AiSettingsError, readTenantAiContext, resolveTenantAiCredential } from "./settings.js";
-import { selectProviderAdapter, type ProviderEnvConfig } from "./providers.js";
+import { captureModelPrice, selectProviderAdapter, type ProviderEnvConfig } from "./providers.js";
 import type { CredentialKeys } from "../shopify/credentials.js";
 
 export class AiGenerationSelectionError extends Error {
@@ -28,13 +28,15 @@ export async function prepareAiGeneration(repo: Repository, tenantId: string, us
   const selectedId = explicit ? input.model : await repo.getTenantDefaultModel(tenantId) ?? context.serverModel;
   const model = context.provider === "bailian" ? undefined : context.eligibleModels.find(item => item.modelId === selectedId);
   if (!model) throw new AiGenerationSelectionError(explicit ? "LLM_MODEL_NOT_ALLOWED" : "LLM_MODEL_UNAVAILABLE");
+  const price = captureModelPrice(model.price, context.provider, context.region, model.modelId);
+  if (!price) throw new AiGenerationSelectionError("LLM_MODEL_UNAVAILABLE");
   const route = options.aiConfiguredRoutes?.find(item => item.provider === context.provider && item.region === context.region);
   if (!route || !["openai", "anthropic", "gemini"].includes(context.provider)) throw new AiGenerationSelectionError("LLM_ROUTE_UNSUPPORTED");
   const credential = settings ? await resolveTenantAiCredential(repo, tenantId, options.aiCredentialKeys, options.aiConfiguredRoutes!) : undefined;
   if (settings && !credential) throw new AiSettingsError("LLM_CREDENTIAL_UNAVAILABLE");
   if (credential && (credential.provider !== context.provider || credential.region !== context.region)) throw new AiGenerationSelectionError("LLM_ROUTE_CHANGED");
   const provider = context.provider as LlmProviderId;
-  const captured: ProviderEnvConfig = { ...config, allowMockFallback: false,
+  const captured: ProviderEnvConfig = { ...config, allowMockFallback: false, modelPrice: price, modelRegion: context.region,
     [`${provider}BaseUrl`]: route.baseUrl, [`${provider}Model`]: model.modelId,
     ...(credential ? { [`${provider}ApiKey`]: credential.apiKey } : {}) };
   selectProviderAdapter(provider, captured);

@@ -303,13 +303,27 @@ test.describe("WS1 P1-9 hit targets", () => {
           .filter((b) => b.w < 32 || b.h < 32),
       );
       expect(compact, `${view.slug}@1440 compact < 32x32`).toEqual([]);
+      // Round 5: the six 主导航 buttons keep their own 42px height.
+      const nav = page.getByRole("navigation", { name: "主导航" }).getByRole("button");
+      await expect(nav, view.slug + "@1440 主导航 buttons").toHaveCount(6);
+      for (const h of await nav.evaluateAll((els) => els.map((el) => el.getBoundingClientRect().height)))
+        expect(h, view.slug + "@1440 主导航 button height").toBeGreaterThanOrEqual(42);
+      // Round 5: every visible button outside the storefront canvas, except the
+      // compact icon / pagination / stage-switch buttons, is >= 36px tall.
       const standard = await page.evaluate(() =>
         [
           ...document.querySelectorAll<HTMLElement>(
-            "button.button, .filter-button",
+            "button, .filter-button",
           ),
         ]
           .filter((el) => el.getClientRects().length > 0)
+          .filter(
+            (el) =>
+              !el.closest(".site-canvas") &&
+              !el.matches(
+                ".icon-button, .top-avatar, .form-modal-close, .run-error-close, .insight-box button, .pagination button, .builder-toolbar-center button, .toast button:not(.toast-undo)",
+              ),
+          )
           .map((el) => ({
             c: `${el.className}|${(el.textContent ?? "").trim().slice(0, 16)}`,
             h: el.getBoundingClientRect().height,
@@ -502,10 +516,26 @@ test.describe("WS1 P1-10 names, Escape and focus return", () => {
   test("feature modals: focus inside, Escape closes, focus returns to the opener", async ({
     page,
   }) => {
+    // Round 5: clicking the heading drops focus to <body>; Escape still closes
+    // only this dialog and focus returns to the opener.
+    const headingThenEscape = async (opener: Locator, dialog: Locator) => {
+      await opener.click();
+      await expect(dialog).toBeVisible();
+      await focusInside(page, dialog);
+      await dialog.locator("h2").first().click();
+      expect(await page.evaluate(() => document.activeElement?.tagName)).toBe("BODY");
+      await page.keyboard.press("Escape");
+      await expect(dialog).toHaveCount(0);
+      await expect(opener).toBeFocused();
+    };
     await page.goto("/");
     await openView(page, /商品/);
     await escapeRoundTrip(
       page,
+      page.getByRole("button", { name: "新增商品" }).first(),
+      page.getByRole("dialog", { name: "商品编辑" }),
+    );
+    await headingThenEscape(
       page.getByRole("button", { name: "新增商品" }).first(),
       page.getByRole("dialog", { name: "商品编辑" }),
     );
@@ -524,6 +554,10 @@ test.describe("WS1 P1-10 names, Escape and focus return", () => {
     await openView(page, "站点生成");
     await escapeRoundTrip(
       page,
+      page.getByRole("button", { name: "发布前检查", exact: true }),
+      page.getByRole("dialog", { name: "发布检查" }),
+    );
+    await headingThenEscape(
       page.getByRole("button", { name: "发布前检查", exact: true }),
       page.getByRole("dialog", { name: "发布检查" }),
     );

@@ -359,15 +359,33 @@ function App() {
   // Cmd/Ctrl+Z 撤销最近一次可逆操作（商品操作优先，其次任务，AC-O4-8/AC-O7-8）；
   // 输入框内保留浏览器原生撤销。
   useEffect(() => {
+    let forwardingEscape = false;
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         // WS1 P1-10: close only the topmost layer. An Escape already handled
         // (preventDefault) by an open dialog never closes a layer below it.
-        if (event.defaultPrevented) return;
+        if (forwardingEscape || event.defaultPrevented) return;
         if (activePopover) {
           event.preventDefault();
           setActivePopover(null);
           return;
+        }
+        // Focus on <body> (e.g. after clicking a dialog heading) never reaches the
+        // topmost modal's own onKeyDown: hand this Escape to that modal once.
+        const modals = document.querySelectorAll<HTMLElement>('[role="dialog"][aria-modal="true"]');
+        const topModal = modals[modals.length - 1];
+        if (topModal && !(event.target instanceof Node && topModal.contains(event.target))) {
+          const forwarded = new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true });
+          forwardingEscape = true;
+          try {
+            topModal.dispatchEvent(forwarded);
+          } finally {
+            forwardingEscape = false;
+          }
+          if (forwarded.defaultPrevented) {
+            event.preventDefault();
+            return;
+          }
         }
         if (searchOpen) {
           event.preventDefault();

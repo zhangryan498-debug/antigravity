@@ -1513,6 +1513,7 @@ export function Catalog({
             onKeyDown={(e) => {
               if (e.key === "Escape") {
                 e.preventDefault();
+                e.stopPropagation();
                 closeEditor();
               }
             }}
@@ -3771,6 +3772,7 @@ export function Builder({
             onKeyDown={(e) => {
               if (e.key === "Escape") {
                 e.preventDefault();
+                e.stopPropagation();
                 setCheck(false);
               }
             }}

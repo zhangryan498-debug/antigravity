@@ -338,3 +338,63 @@ describe("N2 静态导出图片兼容（AC-N2-13, §8.2, D-N2-5）", () => {
     }
   });
 });
+import { renderSiteCss as renderSiteCssS17, STOREFRONT_THEME_TOKENS as THEMES_S17 } from "./staticExport";
+
+describe("WS1 slice 17 — exported storefront CSS uses --sf-* tokens only", () => {
+  const RAW = /#[0-9a-fA-F]{3,8}\b|\b(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\(|\b(?:white|black)\b/;
+  const themes = ["atelier", "soft", "objects", "monochrome", "botanica"];
+
+  function split(css: string) {
+    const noComments = css.replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, " "));
+    const rootMatch = noComments.match(/:root\s*\{([^}]*)\}/);
+    if (!rootMatch) throw new Error("no :root");
+    const rootBody = rootMatch[1];
+    const rules = noComments.replace(rootMatch[0], "");
+    const defined = new Set(Array.from(noComments.matchAll(/(--[\w-]+)\s*:/g), (m) => m[1]));
+    return { rootBody, rules, defined };
+  }
+
+  it("covers exactly the 5 supported themes", () => {
+    expect(Object.keys(THEMES_S17).sort()).toEqual([...themes].sort());
+  });
+
+  for (const theme of themes) {
+    it(`${theme}: :root defines the slice-17 tokens with the exact prior values`, () => {
+      const { rootBody } = split(renderSiteCssS17(theme));
+      const t = THEMES_S17[theme];
+      expect(rootBody).toContain("--sf-on-ink: #ffffff;");
+      expect(rootBody).toContain("--sf-arch-shadow: rgba(28, 25, 23, 0.18);");
+      expect(rootBody).toContain("--sf-arch-glyph: rgba(255, 255, 255, 0.85);");
+      expect(rootBody).toContain(`--sf-hero-art: ${t.heroArtGradient};`);
+      expect(rootBody).toContain(`--sf-arch: ${t.archGradient};`);
+      expect(rootBody).toContain(`--sf-ink: ${t.ink};`);
+      for (const p of ["sand", "sage", "clay", "stone"]) {
+        expect(rootBody).toMatch(new RegExp(`--sf-palette-${p}-color: #[0-9a-f]{6};`));
+        expect(rootBody).toMatch(new RegExp(`--sf-palette-${p}-gradient: linear-gradient\\(`));
+      }
+    });
+
+    it(`${theme}: 0 raw colour declarations outside :root custom properties`, () => {
+      const { rules } = split(renderSiteCssS17(theme));
+      const offenders = rules
+        .split(/[;{}]/)
+        .map((d) => d.trim())
+        .filter((d) => d.includes(":") && !d.startsWith("--") && RAW.test(d.slice(d.indexOf(":") + 1)));
+      expect(offenders).toEqual([]);
+    });
+
+    it(`${theme}: every var(--*) is defined and has no raw fallback`, () => {
+      const { rules, defined } = split(renderSiteCssS17(theme));
+      const refs = Array.from(rules.matchAll(/var\(\s*(--[\w-]+)\s*(,[^)]*)?\)/g));
+      expect(refs.length).toBeGreaterThan(40);
+      for (const [, name, fallback] of refs) {
+        expect(defined.has(name), name).toBe(true);
+        expect(fallback ?? "", name).not.toMatch(RAW);
+      }
+      expect(rules).toContain("color: var(--sf-on-ink)");
+      expect(rules).toContain("box-shadow: 14px 12px 26px var(--sf-arch-shadow)");
+      expect(rules).toContain(".hero-arch span { color: var(--sf-arch-glyph)");
+      expect(rules).toContain(".palette-sand { color: var(--sf-palette-sand-color); background: var(--sf-palette-sand-gradient); }");
+    });
+  }
+});

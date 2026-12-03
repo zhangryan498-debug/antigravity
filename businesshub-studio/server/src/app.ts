@@ -1587,6 +1587,9 @@ export function createBusinessHubServer(options: ServerOptions) {
 
               const spentToday = await repo.getTodayAiSpendMicros(tenantId);
               if (spentToday >= tenant.dailyBudgetUsdMicros) {
+                if (selected.acceptance && !accepted) {
+                  throw new HttpError(429, "BUDGET_EXCEEDED", "已达到租户今日 AI 成本上限");
+                }
                 skippedCount += 1;
                 continue;
               }

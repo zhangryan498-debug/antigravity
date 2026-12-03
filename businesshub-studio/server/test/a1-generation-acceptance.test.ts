@@ -373,6 +373,79 @@ describe("B3 authenticated acceptance and captured generation (offline)", () => 
     expect(f.transport).toHaveBeenCalledTimes(1);
   });
 
+  it.each([true, false].flatMap(explicit => [true, false].map(prefilled => ({ explicit, prefilled }))))(
+    "rejects unaccepted batches after a concurrent SQLite charge: explicit=$explicit prefilled=$prefilled", async ({ explicit, prefilled }) => {
+      const f = await fixture();
+      const other = new SqliteRepository(f.dbPath);
+      cleanup.push(() => other.close());
+      if (prefilled) {
+        const ws = await f.repo.getWorkspace(f.tenant.id);
+        ws.state.products[0].description = "Already filled";
+        await f.repo.saveWorkspace({ tenantId: f.tenant.id, state: ws.state, actorId: f.scope.userId, eventType: "fixture", traceId: "fixture" });
+      }
+      // The competing request costs 13*2 + 29*7 = 229 microdollars.
+      await f.repo.updateTenantBudget(f.tenant.id, { dailyBudgetUsdMicros: 229 });
+      await f.repo.acceptAiModelPreference({ ...f.scope, model: first });
+      let entered!: () => void, resume!: () => void;
+      const reachedTransport = new Promise<void>(resolve => { entered = resolve; });
+      const resumeTransport = new Promise<void>(resolve => { resume = resolve; });
+      const transport = vi.fn(async () => {
+        entered(); await resumeTransport;
+        return Response.json(usageEnvelope("openai", first.modelId, 13, 29));
+      });
+      const server = createBusinessHubServer({ repo: other, ...f.startup, providerConfig: { allowMockFallback: false }, fetchImpl: transport });
+      await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+      cleanup.push(() => new Promise<void>(resolve => { resume(); server.close(() => resolve()); server.closeAllConnections(); }));
+      const token = await other.createSession(f.scope.userId, f.tenant.id);
+      const competing = fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/api/v1/tenants/${f.tenant.id}${paths[0]}`, {
+        method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify(f.input(paths[0], first.modelId)),
+      }).then(async response => ({ status: response.status, body: await response.json() }));
+      await Promise.race([reachedTransport, competing.then(result => { throw new Error(`Single returned before transport: ${result.status}`); })]);
+      const accept = vi.spyOn(f.repo, "acceptAiModelPreference");
+      const attempt = vi.spyOn(f.repo, "recordAiAttempt");
+      const reserve = vi.spyOn(AiRequestBudget.prototype, "reserve");
+      const readSpend = f.repo.getTodayAiSpendMicros.bind(f.repo);
+      const reads: number[] = [];
+      const spend = vi.spyOn(f.repo, "getTodayAiSpendMicros").mockImplementation(async tenantId => {
+        const measured = await readSpend(tenantId);
+        reads.push(measured);
+        if (reads.length === 1) {
+          // Commit a normal HTTP request between the batch's two real balance reads.
+          resume(); expect((await competing).status).toBe(201);
+        }
+        return measured;
+      });
+      const input = { maxProducts: prefilled ? 2 : 1, fields: prefilled ? ["description", "seoTitle"] : ["description"],
+        ...(explicit ? { model: second.modelId } : {}) };
+      const result = await f.request(paths[1], input);
+      spend.mockRestore();
+      expect(reads).toEqual([0, 229]);
+      expect(result.status).toBe(429); expect(result.body.error.code).toBe("BUDGET_EXCEEDED");
+      expect(accept).not.toHaveBeenCalled(); expect(attempt).not.toHaveBeenCalled();
+      expect(reserve).not.toHaveBeenCalled(); expect(f.transport).not.toHaveBeenCalled();
+      expect(transport).toHaveBeenCalledTimes(1);
+      const single = await competing;
+      const disk = new DatabaseSync(f.dbPath, { readOnly: true });
+      try {
+        const rows = disk.prepare("SELECT model, status, estimated_usd_micros FROM ai_attempts WHERE tenant_id = ?").all(f.tenant.id);
+        expect(rows.map(row => ({ ...row }))).toEqual([{ model: first.modelId, status: "succeeded", estimated_usd_micros: 229 }]);
+        expect(disk.prepare("SELECT id FROM suggestions WHERE tenant_id = ?").all(f.tenant.id).map(row => row.id)).toEqual([single.body.suggestion.id]);
+        expect(disk.prepare("SELECT COUNT(*) AS n FROM audit_logs WHERE tenant_id = ? AND action = 'ai.suggestions_batch_generated'").get(f.tenant.id)!.n).toBe(0);
+      } finally { disk.close(); }
+      expect(await other.getAiModelPreference(f.scope)).toEqual({ ...f.scope, ...first });
+      expect(await other.getTodayAiSpendMicros(f.tenant.id)).toBe(229);
+
+      f.responseBody = model => usageEnvelope("openai", model, 13, 29);
+      await f.repo.updateTenantBudget(f.tenant.id, { dailyBudgetUsdMicros: 229 + (explicit ? 358 : 229) });
+      const partial = await f.request(paths[1], { ...input, fields: ["description", "seoTitle"] });
+      expect(partial.status).toBe(201); expect(partial.body.createdCount).toBe(1);
+      expect(partial.body.skippedCount).toBe(prefilled ? 2 : 1);
+      expect(accept).toHaveBeenCalledTimes(1); expect(attempt).toHaveBeenCalledTimes(1);
+      expect(f.transport).toHaveBeenCalledTimes(1);
+      expect(await other.getAiModelPreference(f.scope)).toEqual(explicit ? { ...f.scope, ...second } : null);
+    });
+
   it("preserves no-op batch acceptance without a request reservation", async () => {
     const f = await fixture();
     const ws = await f.repo.getWorkspace(f.tenant.id);

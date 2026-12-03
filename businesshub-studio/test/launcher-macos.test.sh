@@ -370,6 +370,341 @@ start_sentinel() {
   fi
 }
 
+# Keep the helper in the real readiness call's foreground wait. The observer
+# runs outside that group and sends only to a fully enumerated fixture group.
+readiness_int_case() (
+  local root="$WORK/readiness-int" caller=125 observer_rc=125
+  check() { printf '%s %s\n' "$1" "$2" >> "$WORK/int.results"; }
+  mkdir -p "$root"
+  make_fixture "$root" no
+  make_shims "$root/bin"
+  export BH_INT_ROOT="$root" BH_INT_SH="$SH" REAL_NODE IS_WIN
+  export BH_FIX_NPMLOG="$root/npm.log" BH_FIX_PID4180="$root/unused4180" BH_FIX_PID4173="$root/unused4173"
+  BH_INT_NATIVE="$root"
+  if [ "$IS_WIN" = yes ]; then BH_INT_NATIVE="$("$REAL_NODE" -p 'process.argv[1]' "$root")" || exit 1; fi
+  export BH_INT_NATIVE
+
+  cat > "$root/process.sh" <<'EOF'
+snapshot() {
+  if [ "$IS_WIN" = yes ]; then
+    local entry pid row native
+    for entry in /proc/[0-9]*/stat; do
+      pid=${entry#/proc/}; pid=${pid%/stat}
+      { IFS= read -r row < "$entry"; } 2>/dev/null || continue
+      row=${row##*) }
+      set -- $row
+      native=
+      { read -r native < "/proc/$pid/winpid"; } 2>/dev/null || :
+      printf '%s %s %s %s %s %s %s\n' "$pid" "$2" "$3" "$1" "$5" "$native" "${20}"
+    done
+  else
+    ps -ax -o pid= -o ppid= -o pgid= -o state= -o tty= -o pid= -o lstart=
+  fi
+}
+listener() {
+  if [ "$IS_WIN" = yes ]; then
+    netstat -ano -p TCP | awk -v addr="127.0.0.1:$1" '$2==addr && $3=="0.0.0.0:0" {print $NF}'
+  else
+    lsof -nP -a -iTCP@127.0.0.1:"$1" -sTCP:LISTEN -Fp | sed -n 's/^p//p'
+  fi
+}
+EOF
+  . "$root/process.sh"
+
+  cat > "$root/bin/node" <<EOF
+#!$SH
+case "\$1:\${2:-}" in
+  -e:*"fetch('http://127.0.0.1:4180/api/v1/health')"*)
+    printf '%s\n' "\$2" > "\$BH_INT_ROOT/probe.argv"
+    printf '%s\n' "\${BASHPID:-\$\$}" > "\$BH_INT_ROOT/probe.pid"
+    exec "\$REAL_NODE" --require "\$BH_INT_ROOT/probe.cjs" "\$@" ;;
+  dist/index.js:)
+    printf '%s\n' "\${BASHPID:-\$\$}" > "\$BH_INT_ROOT/server.pid"
+    printf 'server\n' >> "\$BH_INT_ROOT/spawns"
+    exec "\$BH_INT_SH" "\$BH_INT_ROOT/server.sh" ;;
+esac
+exec "\$REAL_NODE" "\$@"
+EOF
+  cat > "$root/probe.cjs" <<'EOF'
+require('node:fs').writeFileSync(process.env.BH_INT_NATIVE + '/probe.native', process.pid + '\n');
+EOF
+  cat > "$root/server.sh" <<'EOF'
+trap ': > "$BH_INT_ROOT/server.stop"; builtin wait "$child"; exit 0' TERM
+"$REAL_NODE" "$BH_INT_ROOT/listener.cjs" server 4180 &
+child=$!
+builtin wait "$child"
+EOF
+  cat > "$root/listener.cjs" <<'EOF'
+const fs = require('node:fs');
+const http = require('node:http');
+const [name, port] = process.argv.slice(2);
+const file = process.env.BH_INT_NATIVE + '/' + name;
+let heldProbe = false;
+const server = http.createServer((req, res) => {
+  if (name !== 'server' || req.url !== '/api/v1/health' || heldProbe) return res.end(name);
+  heldProbe = true;
+  fs.appendFileSync(file + '.http', 'pending ' + req.socket.remotePort + '\n');
+  const timer = setInterval(() => {
+    if (fs.existsSync(process.env.BH_INT_NATIVE + '/release')) finish('refusal');
+  }, 25);
+  const deadline = setTimeout(() => finish('timeout'), 14000);
+  function finish(reason) {
+    fs.appendFileSync(file + '.http', 'released ' + reason + '\n');
+    res.end(name);
+    stop();
+  }
+  function stop() {
+    clearInterval(timer);
+    clearTimeout(deadline);
+  }
+  res.on('close', () => {
+    fs.appendFileSync(file + '.http', 'connection closed\n');
+    stop();
+  });
+});
+server.listen(Number(port), '127.0.0.1', () => {
+  fs.writeFileSync(file + '.identity', process.pid + '\n');
+});
+const timer = setInterval(() => {
+  if (fs.existsSync(file + '.stop')) {
+    clearInterval(timer);
+    fs.appendFileSync(file + '.exit', 'stop requested\n');
+    server.close(() => {
+      fs.appendFileSync(file + '.exit', 'listener closed\n');
+      process.exit(0);
+    });
+    server.closeAllConnections();
+  }
+}, 25);
+setTimeout(() => {
+  fs.appendFileSync(file + '.exit', 'fixture timeout\n');
+  process.exit(0);
+}, name === 'server' ? 25000 : 40000).unref();
+EOF
+  cat > "$root/request.cjs" <<'EOF'
+const [port, body] = process.argv.slice(2);
+const req = require('node:http').get('http://127.0.0.1:' + port + '/api/v1/health', res => {
+  let text = '';
+  res.on('data', chunk => { text += chunk; });
+  res.on('end', () => {
+    console.log('HTTP', port, res.statusCode, text);
+    process.exitCode = res.statusCode === 200 && text === body ? 0 : 1;
+  });
+});
+req.setTimeout(1000, () => req.destroy(new Error('HTTP timeout')));
+req.on('error', error => { console.error(error.message); process.exitCode = 1; });
+EOF
+  cat > "$root/app/node_modules/.bin/vite" <<EOF
+#!$SH
+printf 'app\n' >> "\$BH_INT_ROOT/spawns"
+exit 81
+EOF
+  cat > "$root/bin/open" <<EOF
+#!$SH
+printf '%s\n' "\$*" >> "\$BH_INT_ROOT/browser"
+EOF
+  cp "$root/bin/open" "$root/bin/xdg-open"
+  chmod +x "$root/bin/node" "$root/bin/open" "$root/bin/xdg-open" "$root/app/node_modules/.bin/vite"
+
+  cat > "$root/driver.sh" <<'EOF'
+cd "$BH_INT_ROOT" || exit 1
+export PATH="$BH_INT_ROOT/bin:$PATH"
+. ./start-businesshub.command
+pause_on_exit() { printf 'pause\n' >> "$BH_INT_ROOT/pause"; }
+if [ "$IS_WIN" = yes ]; then
+  sleep() { read -r -t "$1" _ </dev/zero || :; }
+fi
+printf '%s\n' "${BASHPID:-$$}" > launcher.pid
+PS4='+ launcher-line ${LINENO} '
+set -x
+main
+EOF
+  cat > "$root/observer.sh" <<'EOF'
+cd "$BH_INT_ROOT" || exit 1
+observer=${BASHPID:-$$}
+. ./process.sh
+refuse() { printf 'injection refused: %s\n' "$*"; : > release; exit 4; }
+end=$((SECONDS+14))
+until [ -s launcher.pid ] && [ -s probe.native ] && [ -s server.http ] && [ -s observer.pid ]; do
+  [ "$SECONDS" -lt "$end" ] || refuse 'stage timed out'
+  sleep 0.05
+done
+read -r outer < outer.pid
+read -r observer_job < observer.pid
+read -r launcher < launcher.pid
+read -r probe < probe.pid
+read -r probe_native < probe.native
+read -r service < server.pid
+read -r listener_pid < server.identity
+for pid in "$outer" "$observer" "$launcher" "$probe" "$probe_native" "$service" "$listener_pid"; do
+  case "$pid" in ''|*[!0-9]*) refuse 'invalid PID' ;; esac
+  [ "$pid" -gt 1 ] || refuse 'invalid PID'
+done
+[ "$observer" = "$observer_job" ] || refuse 'observer PID differs from caller job'
+grep -Fq "fetch('http://127.0.0.1:4180/api/v1/health')" probe.argv || refuse 'wrong probe argv'
+grep -Eq '^\+.*wait_url http://127.0.0.1:4180/api/v1/health ' launcher.log || refuse 'wrong wait stage'
+[ "$(listener 4180)" = "$listener_pid" ] || refuse '4180 listener identity'
+snapshot > processes
+lookup() { awk -v pid="$1" '$1==pid && $4 !~ /^Z/ {print; found++} END {exit found!=1}' processes; }
+launcher_row="$(lookup "$launcher")" && probe_row="$(lookup "$probe")" &&
+  service_row="$(lookup "$service")" && observer_row="$(lookup "$observer")" &&
+  outer_row="$(lookup "$outer")" || refuse 'process identity'
+printf 'launcher %s\nprobe %s\nservice %s\nobserver %s\ncaller %s\n' \
+  "$launcher_row" "$probe_row" "$service_row" "$observer_row" "$outer_row"
+set -- $launcher_row
+[ "$2" = "$outer" ] && [ "$3" = "$launcher" ] || refuse 'launcher parent/group'
+set -- $probe_row
+[ "$2" = "$launcher" ] && [ "$6" = "$probe_native" ] || refuse 'probe parent/native identity'
+target=$3
+set -- $service_row
+[ "$2" = "$launcher" ] && [ "$3" = "$service" ] &&
+  [ "$3" != "$target" ] || refuse 'service parent/group'
+for row in "$outer_row" "$observer_row"; do
+  set -- $row
+  [ "$3" != "$target" ] || refuse 'observer/caller in target'
+done
+set -- $observer_row
+[ "$2" = "$outer" ] && [ "$3" = "$observer" ] || refuse 'observer parent/group'
+awk -v root="$service" '$2==root {print}' processes > server.children
+[ "$(awk -v pid="$listener_pid" -v group="$service" '$6==pid && $3==group && $4 !~ /^Z/' server.children | wc -l)" -eq 1 ] ||
+  refuse 'service listener is not a verified descendant'
+case "$target" in
+  "$launcher") expected="$launcher $probe"; printf 'stage=backend-http group=shared\n' ;;
+  "$probe") expected="$probe"; printf 'stage=backend-http group=helper-only\n' ;;
+  *) refuse 'unexpected target' ;;
+esac
+members="$(awk -v group="$target" '$3==group {print $1}' processes)"
+for pid in $expected; do
+  printf '%s\n' "$members" | grep -Fxq "$pid" || refuse 'missing group member'
+done
+set -- $members
+[ "$#" -eq "$(set -- $expected; printf '%s' "$#")" ] || refuse 'foreign group member'
+if grep -Eq '^(🎨.*正在启动前端|✅.*已成功启动)' launcher.log || [ -e browser ] || [ -e pause ] ||
+  ! grep -qx server spawns || [ "$(wc -l < spawns)" -ne 1 ]; then refuse 'startup advanced'; fi
+pending="$(cat server.http)"
+[[ "$pending" =~ ^pending\ [0-9]+$ ]] ||
+  refuse 'backend HTTP request is not pending'
+printf 'HTTP 4180 %s probe_native=%s listener=%s\n' "$pending" "$probe_native" "$listener_pid"
+printf 'INT group=%s members=%s\n' "$target" "$expected"
+builtin kill -INT -- "-$target"
+rc=$?
+printf 'kill_rc=%s\n' "$rc"
+[ "$rc" -eq 0 ] || : > release
+exit "$rc"
+EOF
+
+  if port_free 4180 && port_free 4173 && port_free 4199; then
+    "$REAL_NODE" "$root/listener.cjs" sentinel 4199 > "$root/sentinel.log" 2>&1 &
+    sentinel_job=$!
+    end=$((SECONDS+5))
+    until [ -s "$root/sentinel.identity" ] || [ "$SECONDS" -ge "$end" ]; do sleep 0.05; done
+    if [ -s "$root/sentinel.identity" ]; then
+      read -r sentinel < "$root/sentinel.identity"
+      if valid_pid "$sentinel"; then
+        sentinel_birth="$(proc_creation "$sentinel")"
+        printf 'sentinel before pid=%s birth=%s\n' "$sentinel" "$sentinel_birth" > "$root/sentinel.receipt"
+        sentinel_listener="$(listener 4199)"
+        printf 'listener before=%s\n' "$sentinel_listener" >> "$root/sentinel.receipt"
+        if [ -n "$sentinel_birth" ] && [ "$sentinel_listener" = "$sentinel" ] &&
+          "$REAL_NODE" "$root/request.cjs" 4199 sentinel >> "$root/sentinel.receipt" 2>&1; then
+          printf 'before=verified\n' >> "$root/sentinel.receipt"
+          # Query this subshell through a direct child. Bash 3.2 has no BASHPID.
+          outer="$(exec "$SH" -c 'echo "$PPID"')"
+          printf '%s\n' "$outer" > "$root/outer.pid"
+          set -m
+          "$SH" "$root/observer.sh" > "$root/group.log" 2>&1 &
+          observer=$!
+          printf '%s\n' "$observer" > "$root/observer.pid"
+          "$SH" "$root/driver.sh" > "$root/launcher.log" 2>&1 </dev/null
+          caller=$?
+          printf 'caller_exit=%s\n' "$caller" > "$root/caller.log"
+          snapshot > "$root/return.processes"
+          if [ -s "$root/server.children" ] &&
+            awk 'NR==FNR {pid[$1]=1; next} $1 in pid {live=1} END {exit live}' \
+              "$root/server.children" "$root/return.processes"; then
+            printf 'server_descendants=absent\n' >> "$root/caller.log"
+          fi
+          for name in server.pid probe.pid launcher.pid; do
+            if [ -s "$root/$name" ]; then
+              read -r pid < "$root/$name"
+              if valid_pid "$pid" && ! builtin kill -0 "$pid" 2>/dev/null; then
+                printf '%s absent pid=%s\n' "$name" "$pid" >> "$root/caller.log"
+              fi
+            fi
+          done
+          if [ -s "$root/server.identity" ]; then
+            read -r pid < "$root/server.identity"
+            own "$pid" native ""
+            alive "$pid"
+            printf 'server_native_pid=%s liveness_rc=%s\n' "$pid" "$?" >> "$root/caller.log"
+          fi
+          if [ -f "$root/server.exit" ]; then
+            cat "$root/server.exit" > "$root/server.return.exit"
+          fi
+          port_free 4180 >> "$root/caller.log" 2>&1
+          printf 'port4180_rc=%s\n' "$?" >> "$root/caller.log"
+          port_free 4173 >> "$root/caller.log" 2>&1
+          printf 'port4173_rc=%s\n' "$?" >> "$root/caller.log"
+          after="$(proc_creation "$sentinel")"
+          printf 'sentinel after pid=%s birth=%s\n' "$sentinel" "$after" >> "$root/sentinel.receipt"
+          sentinel_listener="$(listener 4199)"
+          printf 'listener after=%s\n' "$sentinel_listener" >> "$root/sentinel.receipt"
+          if [ "$after" = "$sentinel_birth" ] && [ "$(cat "$root/sentinel.identity")" = "$sentinel" ] &&
+            [ "$sentinel_listener" = "$sentinel" ] &&
+            "$REAL_NODE" "$root/request.cjs" 4199 sentinel >> "$root/sentinel.receipt" 2>&1; then
+            printf 'after=verified\n' >> "$root/sentinel.receipt"
+          fi
+          builtin wait "$observer"; observer_rc=$?
+          printf 'observer_exit=%s\n' "$observer_rc" >> "$root/caller.log"
+          : > "$root/server.stop"
+        fi
+      fi
+    fi
+    : > "$root/sentinel.stop"
+    builtin wait "$sentinel_job"
+    printf 'holder_exit=%s\n' "$?" >> "$root/sentinel.receipt"
+  fi
+  [ "$observer_rc" -eq 0 ] && grep -qx 'stage=backend-http group=shared' "$root/group.log"
+  check $? '#421 backend probe and launcher share verified isolated group'
+  [ "$observer_rc" -eq 0 ] && [ "$caller" -eq 130 ] &&
+    grep -qx 'kill_rc=0' "$root/group.log" && [ "$(grep -c '^INT group=' "$root/group.log")" -eq 1 ] &&
+    grep -qx 'connection closed' "$root/server.http" && ! grep -q '^released ' "$root/server.http" &&
+    grep -Eq '^🛑.*正在关闭' "$root/launcher.log" &&
+    ! grep -Eq '^(🎨.*正在启动前端|✅.*已成功启动)' "$root/launcher.log" &&
+    [ ! -e "$root/browser" ] && [ ! -e "$root/pause" ]
+  check $? '#422 one group INT returns 130 without frontend, success, browser or pause'
+  [ "$observer_rc" -eq 0 ] && [ -s "$root/spawns" ] && [ "$(cat "$root/spawns")" = server ] &&
+    grep -q '^server.pid absent pid=' "$root/caller.log" &&
+    grep -q '^probe.pid absent pid=' "$root/caller.log" &&
+    grep -q '^launcher.pid absent pid=' "$root/caller.log" &&
+    grep -Eq '^server_native_pid=[0-9]+ liveness_rc=1$' "$root/caller.log" &&
+    grep -qx 'server_descendants=absent' "$root/caller.log" &&
+    [ -s "$root/server.return.exit" ] && grep -qx 'listener closed' "$root/server.return.exit" &&
+    ! grep -qx 'fixture timeout' "$root/server.return.exit" &&
+    grep -qx 'port4180_rc=0' "$root/caller.log" && grep -qx 'port4173_rc=0' "$root/caller.log"
+  check $? '#423 server-only exec and owned processes gone with both ports free'
+  [ -s "$root/sentinel.receipt" ] && grep -qx 'before=verified' "$root/sentinel.receipt" &&
+    grep -qx 'after=verified' "$root/sentinel.receipt" && grep -qx 'holder_exit=0' "$root/sentinel.receipt"
+  check $? '#424 same sentinel identity, listener and HTTP response survives'
+  if [ -n "$BH_FIX_SCENARIOS" ]; then
+    mkdir -p "$BH_FIX_SCENARIOS/readiness-int" &&
+    cp -R "$root/." "$BH_FIX_SCENARIOS/readiness-int/" || return 1
+  fi
+  return 0
+)
+
+score_readiness_int() {
+  : > "$WORK/int.results"
+  readiness_int_case || { bad 'readiness INT fixture execution'; return; }
+  while IFS=' ' read -r rc label; do check "$rc" "$label"; done < "$WORK/int.results"
+}
+
+if [ "${BH_FIX_INT_ONLY:-}" = yes ]; then
+  score_readiness_int
+  [ "$FAIL" -eq 0 ]
+  exit $?
+fi
+
 check_started() {
   root="$1"; svc="$2"
   f="$root/$svc.pid"
@@ -2354,6 +2689,7 @@ if [ -n "${BH_FIX_FAKE_ONLY:-}" ]; then
   echo "== FAKE-ONLY EXIT: $rc (scenario_fail=$FAIL cleanup_rc=$CLEANUP_RC)"
   exit "$rc"
 fi
+score_readiness_int
 # --- T10: isolated tool resolution; production loader, no real npm calls ----
 # Each control owns its HOME. Absolute tool paths are asserted, not just logs.
 tool_case() (

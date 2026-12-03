@@ -376,8 +376,10 @@ export class GenerationModelController {
   };
 
   readonly submit = async <T>(send: SubmitSend<T>, kind: FormKind = "single"): Promise<SubmitResult<T>> => {
-    if (this.mode === "probing" && this.probing) await this.probing;
     const idSeq = this.identitySeq;
+    if (this.mode === "probing" && this.probing) await this.probing;
+    // Signed out or switched while the probe ran: the caller's session is stale.
+    if (idSeq !== this.identitySeq) return { status: "blocked" };
     if (this.mode === "legacy" || this.mode === "cli") {
       try {
         return { status: "ok", value: await send({}, null) };

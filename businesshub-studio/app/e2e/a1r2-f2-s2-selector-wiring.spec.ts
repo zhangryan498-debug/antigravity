@@ -37,7 +37,7 @@ type Stubs = {
   modelReads: number;
   bodies: { path: string; body: Record<string, unknown> }[];
   readReply: () => Fulfil;
-  submitReply: () => Fulfil;
+  submitReply: (path: string, body: Record<string, unknown>) => Fulfil | Promise<Fulfil>;
 };
 
 async function setup(page: Page, readReply: () => Fulfil): Promise<Stubs> {
@@ -52,10 +52,11 @@ async function setup(page: Page, readReply: () => Fulfil): Promise<Stubs> {
     stubs.modelReads += 1;
     return route.fulfill(stubs.readReply());
   });
-  await page.route(/\/api\/v1\/tenants\/[^/]+\/suggestions\/(batch-)?generate$/, (route) => {
+  await page.route(/\/api\/v1\/tenants\/[^/]+\/suggestions\/(batch-)?generate$/, async (route) => {
     const path = new URL(route.request().url()).pathname;
-    stubs.bodies.push({ path, body: route.request().postDataJSON() as Record<string, unknown> });
-    return route.fulfill(stubs.submitReply());
+    const body = route.request().postDataJSON() as Record<string, unknown>;
+    stubs.bodies.push({ path, body });
+    return route.fulfill(await stubs.submitReply(path, body));
   });
 
   await page.goto("/");
@@ -210,4 +211,349 @@ test.describe("A1r2 F2-S2: D4 model selector wiring", () => {
     expect(stubs.bodies[0].body.provider).not.toBe("auto");
     expect(stubs.external).toEqual([]);
   });
+});
+
+// ---- Part 2: a stateful B2 stub (accepted submits remember / clear the pin) ----
+
+type Model = { modelId: string; displayName: string };
+type Server = {
+  provider: string;
+  region: string;
+  eligible: Model[];
+  defaultId: string | null;
+  remembered: string | null;
+  labels: Record<string, string>;
+  failReads: boolean;
+  afterSubmit?: () => void;
+};
+const A: Model = { modelId: "m-a", displayName: "Model A" };
+const B: Model = { modelId: "m-b", displayName: "Model B" };
+const server = (over: Partial<Server> = {}): Server => ({
+  provider: "openai",
+  region: "cn-test",
+  eligible: [A, B],
+  defaultId: "m-a",
+  remembered: null,
+  labels: { "m-a": "Model A", "m-b": "Model B", "m-old": "Old Model" },
+  failReads: false,
+  ...over,
+});
+
+function readOf(s: Server): Fulfil {
+  if (s.failReads) return fail(500, "INTERNAL_ERROR", "boom");
+  const selectable = s.eligible.some((m) => m.modelId === s.remembered);
+  const def = s.eligible.find((m) => m.modelId === s.defaultId) ?? null;
+  return json(200, {
+    provider: s.provider,
+    region: s.region,
+    eligibleModels: s.eligible,
+    effectiveDefault: def ? { ...def, source: "tenant" } : null,
+    defaultUnavailable: def === null,
+    rememberedModel: s.remembered
+      ? { modelId: s.remembered, displayName: s.labels[s.remembered] ?? "", selectable }
+      : null,
+    rememberedUnavailable: s.remembered !== null && !selectable,
+  });
+}
+
+let suggestionSeq = 0;
+function accepted(path: string, body: Record<string, unknown>): Fulfil {
+  suggestionSeq += 1;
+  const suggestion = {
+    id: `sg-stub-${suggestionSeq}`,
+    tenantId: "stub-tenant",
+    target: { kind: "product", productId: "p-shirt", field: "description" },
+    content: "Stub copy for the shirt",
+    generatedBy: `${String(body.provider)}:${String(body.model ?? "default")}`,
+    source: "llm_suggestion",
+    promptVersion: "stub-v1",
+    reviewStatus: "pending",
+    cost: { inputTokens: 0, outputTokens: 0, estimatedUsdMicros: 0 },
+    createdBy: "stub-user",
+    createdAt: new Date().toISOString(),
+  };
+  return path.endsWith("batch-generate")
+    ? json(201, { createdCount: 1, skippedCount: 0, suggestions: [suggestion] })
+    : json(201, { suggestion });
+}
+
+async function setupServer(page: Page, s: Server): Promise<Stubs> {
+  const stubs = await setup(page, () => readOf(s));
+  stubs.submitReply = (path, body) => {
+    s.remembered = typeof body.model === "string" ? body.model : null;
+    s.afterSubmit?.();
+    return accepted(path, body);
+  };
+  return stubs;
+}
+
+const nav = (page: Page, name: string | RegExp) =>
+  page.getByRole("navigation", { name: "主导航" }).getByRole("button", { name }).click();
+/** The product editor is modal (aria-modal): close it before using the main navigation. */
+async function closeEditor(page: Page) {
+  const dialog = page.locator('[aria-modal="true"]');
+  if ((await dialog.count()) === 0) return;
+  await page.keyboard.press("Escape");
+  if ((await dialog.count()) > 0) await dialog.getByRole("button", { name: /^(取消|关闭)/ }).first().click();
+  await expect(dialog).toHaveCount(0);
+}
+async function toCloud(page: Page) {
+  await closeEditor(page);
+  await nav(page, "云端与 AI");
+  await page.getByLabel("目标商品").selectOption("p-shirt");
+  await page.getByLabel("商品目标字段").selectOption("description");
+}
+async function toInline(page: Page) {
+  await nav(page, /商品/);
+  await page.getByRole("button", { name: "编辑 Noma Linen Shirt" }).click();
+}
+const selected = (page: Page, name: string) => expect(option(page, name)).toHaveAttribute("aria-selected", "true");
+async function submitAndSettle(page: Page, stubs: Stubs, button: ReturnType<typeof single>) {
+  const reads = stubs.modelReads;
+  const sent = stubs.bodies.length;
+  await expect(button).toBeEnabled();
+  await button.click();
+  await expect.poll(() => stubs.bodies.length).toBe(sent + 1);
+  await expect.poll(() => stubs.modelReads).toBeGreaterThan(reads);
+  return stubs.bodies[sent];
+}
+
+test.describe("A1r2 F2-S2: remembered choice, reopen and reload", () => {
+  test("a remembered pin preselects on cloud and inline; accepted submits remember or clear it; unsubmitted picks are dropped", async ({ page }) => {
+    const s = server({ remembered: "m-b" });
+    const stubs = await setupServer(page, s);
+    await selected(page, "Model B");
+    await toInline(page);
+    await selected(page, "Model B");
+
+    // Unsubmitted picks never survive a reopen and send nothing.
+    await option(page, "Model A").click();
+    await selected(page, "Model A");
+    await toCloud(page);
+    await selected(page, "Model B");
+    await option(page, "使用租户默认").click();
+    await toInline(page);
+    await selected(page, "Model B");
+    await toCloud(page);
+    await selected(page, "Model B");
+    expect(stubs.bodies).toHaveLength(0);
+
+    // A pin equal to the tenant default is still sent explicitly and remembered.
+    await option(page, "Model A").click();
+    const pinA = await submitAndSettle(page, stubs, single(page));
+    expect(pinA.body).toMatchObject({ provider: "openai", model: "m-a" });
+    await toInline(page);
+    await selected(page, "Model A");
+    await toCloud(page);
+    await selected(page, "Model A");
+
+    // Submitting on the tenant default omits model and clears the pin.
+    await option(page, "使用租户默认").click();
+    const reset = await submitAndSettle(page, stubs, single(page));
+    expect(reset.body.provider).toBe("openai");
+    expect(reset.body).not.toHaveProperty("model");
+    expect(s.remembered).toBeNull();
+    await toInline(page);
+    await selected(page, "使用租户默认");
+    await toCloud(page);
+    await selected(page, "使用租户默认");
+
+    // Batch accepted with an explicit pick remembers it.
+    await option(page, "Model B").click();
+    const batchSent = await submitAndSettle(page, stubs, batch(page));
+    expect(batchSent.path).toMatch(/batch-generate$/);
+    expect(batchSent.body).toMatchObject({ provider: "openai", model: "m-b" });
+    await nav(page, /商品/);
+    await toCloud(page);
+    await selected(page, "Model B");
+
+    // Inline on the tenant default: provider is the route provider, model omitted.
+    await toInline(page);
+    await option(page, "使用租户默认").click();
+    const inline = await submitAndSettle(page, stubs, page.getByRole("button", { name: "生成详情描述建议" }));
+    expect(inline.body.provider).toBe("openai");
+    expect(inline.body).not.toHaveProperty("model");
+    await expect(page.getByRole("region", { name: "AI 候选草稿预览" })).toContainText("Stub copy for the shirt");
+    expect(stubs.external).toEqual([]);
+  });
+
+  test("an unavailable remembered model recovers via the default reset and via re-eligibility on reload", async ({ page }) => {
+    const s = server({ remembered: "m-old" });
+    const stubs = await setupServer(page, s);
+    await expect(page.getByText(/因已记住的模型不可用，已禁用生成/)).toBeVisible();
+    await expect(single(page)).toBeDisabled();
+    await option(page, "使用租户默认").click();
+    await expect(single(page)).toBeEnabled();
+    expect(stubs.bodies).toHaveLength(0);
+
+    // An unknown outcome with a server reply reconciles at once; by then the model is eligible again.
+    s.eligible = [A, B, { modelId: "m-old", displayName: "Old Model" }];
+    stubs.submitReply = () => fail(502, "PROVIDER_HTTP_ERROR", "upstream timed out");
+    await submitAndSettle(page, stubs, single(page));
+    await nav(page, /商品/);
+    await toCloud(page);
+    await selected(page, "Old Model");
+    await expect(single(page)).toBeEnabled();
+    expect(stubs.external).toEqual([]);
+  });
+
+  test("a default change on reload moves a default-following user and keeps a pinned user", async ({ page }) => {
+    const s = server();
+    const stubs = await setupServer(page, s);
+    await selected(page, "使用租户默认");
+    s.afterSubmit = () => {
+      s.defaultId = "m-b";
+    };
+    await submitAndSettle(page, stubs, single(page));
+    await expect(page.getByText("当前生效默认模型：Model B")).toBeVisible();
+    await selected(page, "使用租户默认");
+
+    // Pin equal to the current default, then the default moves away: the pin stays.
+    await option(page, "Model B").click();
+    s.afterSubmit = () => {
+      s.defaultId = "m-a";
+    };
+    const pinned = await submitAndSettle(page, stubs, single(page));
+    expect(pinned.body).toMatchObject({ model: "m-b" });
+    await selected(page, "Model B");
+    await nav(page, /商品/);
+    await toCloud(page);
+    await selected(page, "Model B");
+    expect(stubs.external).toEqual([]);
+  });
+
+  test("a provider/region change on reread switches context and drops the old list", async ({ page }) => {
+    const s = server();
+    const stubs = await setupServer(page, s);
+    await option(page, "Model B").click();
+    s.afterSubmit = () => {
+      Object.assign(s, {
+        provider: "anthropic",
+        region: "eu-test",
+        eligible: [{ modelId: "m-c", displayName: "Model C" }],
+        defaultId: "m-c",
+        remembered: null,
+        afterSubmit: undefined,
+      });
+    };
+    await submitAndSettle(page, stubs, single(page));
+    await expect(option(page, "Model C")).toBeVisible();
+    await expect(option(page, "Model B")).toHaveCount(0);
+    await expect(page.getByText("当前生效默认模型：Model C")).toBeVisible();
+    await selected(page, "使用租户默认");
+    const next = await submitAndSettle(page, stubs, single(page));
+    expect(next.body.provider).toBe("anthropic");
+    expect(next.body).not.toHaveProperty("model");
+    expect(stubs.external).toEqual([]);
+  });
+
+  test("an unavailable tenant default blocks default submit until an eligible pick (D4-09D)", async ({ page }) => {
+    const stubs = await setupServer(page, server({ defaultId: null }));
+    await expect(page.getByText(/当前生效默认模型 （未识别） 不可用，按默认模型提交已暂停/)).toBeVisible();
+    await expect(single(page)).toBeDisabled();
+    await option(page, "Model B").click();
+    await expect(single(page)).toBeEnabled();
+    expect(stubs.bodies).toHaveLength(0);
+    expect(stubs.external).toEqual([]);
+  });
+
+  test("a running batch locks the cloud selector on the captured model while inline stays selectable (D4-09C)", async ({ page }) => {
+    const s = server();
+    const stubs = await setupServer(page, s);
+    let release: () => void = () => undefined;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    stubs.submitReply = async (path, body) => {
+      await held;
+      return accepted(path, body);
+    };
+    await option(page, "Model B").click();
+    await batch(page).click();
+    await expect.poll(() => stubs.bodies.length).toBe(1);
+    await expect(listbox(page)).toHaveAttribute("aria-disabled", "true");
+    await expect(page.getByText(/已捕获的模型 Model B 在整个批量生成期间保持固定/)).toBeVisible();
+
+    await toInline(page);
+    await expect(listbox(page)).not.toHaveAttribute("aria-disabled", "true");
+    await option(page, "Model A").click();
+    await selected(page, "Model A");
+
+    release();
+    await toCloud(page);
+    await expect(listbox(page)).not.toHaveAttribute("aria-disabled", "true");
+    await expect(page.getByText(/当前有批量生成正在运行/)).toHaveCount(0);
+    expect(stubs.external).toEqual([]);
+  });
+
+  test("a reload failure with a known default allows only an explicit default submit, with the D4-12 notice first", async ({ page }) => {
+    const s = server({ remembered: "m-b" });
+    const stubs = await setupServer(page, s);
+    s.afterSubmit = () => {
+      s.failReads = true;
+    };
+    await submitAndSettle(page, stubs, single(page));
+    await expect(page.getByText("已授权模型列表加载失败，请刷新或重新加载后重试。")).toBeVisible();
+    await expect(single(page)).toBeDisabled();
+    s.afterSubmit = undefined;
+    await option(page, "使用租户默认").click();
+    await expect(page.getByText(/模型列表加载失败时仅可使用租户默认模型 Model A 提交/)).toBeVisible();
+    const sent = await submitAndSettle(page, stubs, single(page));
+    expect(sent.body.provider).toBe("openai");
+    expect(sent.body).not.toHaveProperty("model");
+    expect(stubs.external).toEqual([]);
+  });
+
+  test("409 refusals map to D4-06A / D4-06B and a batch budget refusal shows the banner", async ({ page }) => {
+    const stubs = await setup(page, () => json(200, models()));
+    await option(page, "Model B").click();
+    stubs.submitReply = () => fail(409, "LLM_MODEL_NOT_ALLOWED", "not allowed");
+    await single(page).click();
+    await expect(page.getByTestId("cloud-error-banner")).toContainText("所选模型 Model B 不在当前租户");
+    stubs.submitReply = () => fail(409, "LLM_MODEL_UNAVAILABLE", "unavailable");
+    await single(page).click();
+    await expect(page.getByTestId("cloud-error-banner")).toContainText("模型 Model B 当前不可用");
+    stubs.submitReply = () => BUDGET;
+    await batch(page).click();
+    await expect(page.getByTestId("cloud-error-banner")).toContainText("本月 AI 预算已用尽");
+    await selected(page, "Model B");
+    expect(stubs.bodies).toHaveLength(3);
+    expect(stubs.external).toEqual([]);
+  });
+
+  test("D4-06A never echoes a raw model id when the server gave no label", async ({ page }) => {
+    const stubs = await setup(page, () =>
+      json(200, models({
+        eligibleModels: [A, B, { modelId: "m-raw-zz", displayName: "" }],
+        rememberedModel: { modelId: "m-raw-zz", displayName: "", selectable: true },
+      })),
+    );
+    await expect(listbox(page)).toBeVisible();
+    stubs.submitReply = () => fail(409, "LLM_MODEL_NOT_ALLOWED", "not allowed");
+    await single(page).click();
+    await expect.poll(() => stubs.bodies.length).toBe(1);
+    expect(stubs.bodies[0].body.model).toBe("m-raw-zz");
+    const banner = page.getByTestId("cloud-error-banner");
+    await expect(banner).toContainText("所选模型 （未识别） 不在当前租户");
+    await expect(banner).not.toContainText("m-raw-zz");
+    expect(stubs.external).toEqual([]);
+  });
+});
+
+test("CLI mode shows D4-10, renders no selector and sends no model", async ({ page }) => {
+  const external: string[] = [];
+  const devOrigin = new URL(page.url() === "about:blank" ? "http://127.0.0.1:43179" : page.url()).origin;
+  await page.route("**/*", (route) => {
+    const url = new URL(route.request().url());
+    if (url.origin === devOrigin && !url.pathname.startsWith("/api")) return route.continue();
+    external.push(url.href);
+    return route.abort();
+  });
+  await page.goto("/e2e/fixtures/generation-model-field.html");
+  await expect(page.getByTestId("mode")).toHaveText("cli");
+  await expect(page.locator('p[role="status"]')).toHaveText(
+    "CLI 模式不提供模型选择器；模型由 CLI 所有者设置，任何传入的 model 字段均会被拒绝。",
+  );
+  await expect(page.getByRole("listbox")).toHaveCount(0);
+  await page.getByRole("button", { name: "Submit" }).click();
+  await expect(page.getByTestId("sent")).toHaveText('{"model":{},"provider":null}');
+  expect(external).toEqual([]);
 });

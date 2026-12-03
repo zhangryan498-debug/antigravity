@@ -135,8 +135,9 @@ function accepted(path: string, body: Record<string, unknown>): Fulfil {
 
 /**
  * Pass-through to the real local backend; only records which token belongs to which user.
- * Refuses non-loopback targets before forwarding, never follows a redirect, and refuses a
- * redirect whose Location is missing or not loopback.
+ * Refuses non-loopback targets before forwarding and never follows a redirect: every 3xx
+ * response is aborted (page.route only sees the first URL of a redirect chain), and a
+ * missing or non-loopback Location is also recorded in stub.external.
  */
 async function forwardAuth(route: Route, stub: Stub, fetchImpl: Forwarder = (r) => r.fetch({ maxRedirects: 0 })): Promise<void> {
   const url = route.request().url();
@@ -147,11 +148,8 @@ async function forwardAuth(route: Route, stub: Stub, fetchImpl: Forwarder = (r) 
   const res = await fetchImpl(route);
   if (res.status() >= 300 && res.status() < 400) {
     const target = resolveUrl(res.headers()["location"], url);
-    if (!target || !isLoopbackUrl(target)) {
-      stub.external.push(target || url);
-      return route.abort();
-    }
-    return route.fulfill({ response: res });
+    if (!target || !isLoopbackUrl(target)) stub.external.push(target || url);
+    return route.abort();
   }
   const body = (await res.json()) as { token?: string; tenant?: { id?: string } };
   const email = String((route.request().postDataJSON() as { email?: string }).email ?? "");
@@ -567,10 +565,11 @@ test.describe("A1r2 F1-S2: tenant Default model setting", () => {
   test("the loopback gate runs before every stub and auth forward, and redirects are never followed (zero-network forwarder double)", async ({ page }) => {
     const redirectTarget = "https://external.invalid/redirect-target";
     const forwarded: string[] = [];
-    const fake302 = { status: () => 302, headers: () => ({ location: redirectTarget }) } as unknown as APIResponse;
+    const fake302 = (location: string) => ({ status: () => 302, headers: () => ({ location }) }) as unknown as APIResponse;
+    const locations = [redirectTarget, "/local-complete"];
     const double: Forwarder = (route) => {
       forwarded.push(route.request().url());
-      return Promise.resolve(fake302);
+      return Promise.resolve(fake302(locations[forwarded.length - 1] ?? redirectTarget));
     };
     const seen: string[] = [];
     page.on("request", (r) => seen.push(r.url()));
@@ -614,6 +613,23 @@ test.describe("A1r2 F1-S2: tenant Default model setting", () => {
     expect(new URL(forwarded[0]).pathname).toMatch(/\/api\/v1\/auth\/login$/);
     expect(stub.external.slice(outside.length)).toEqual([redirectTarget]);
     expect(seen.filter((u) => u.startsWith("https://external.invalid/"))).toEqual([]);
+    expect(stub.who.size).toBe(0);
+
+    // A local login whose forward answers 302 to a relative (loopback) Location: still aborted,
+    // so the browser never follows the redirect past the dispatcher.
+    const externalBefore = stub.external.length;
+    const forwardedBefore = forwarded.length;
+    const relative = await page.evaluate(() =>
+      fetch("/api/v1/auth/login", { method: "POST", body: JSON.stringify({ email: "nobody@atelier.example", password: "x" }) }).then(
+        (r) => `status ${r.status}`,
+        () => "rejected",
+      ),
+    );
+    expect(relative).toBe("rejected");
+    expect(seen.filter((u) => new URL(u).pathname === "/local-complete")).toEqual([]);
+    expect(forwarded.length - forwardedBefore).toBe(1);
+    expect(new URL(forwarded[forwarded.length - 1]).pathname).toMatch(/\/api\/v1\/auth\/login$/);
+    expect(stub.external.length).toBe(externalBefore);
     expect(stub.who.size).toBe(0);
   });
 });

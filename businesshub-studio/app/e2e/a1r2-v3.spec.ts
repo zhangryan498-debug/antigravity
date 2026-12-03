@@ -1,0 +1,363 @@
+// A1r2 V3-S2: real UI -> real BusinessHub server (SQLite file) -> accepted V3-S1
+// loopback wire transport -> loopback stub. No /api/v1 route is mocked. The
+// stack runs on its own ephemeral loopback ports so the default webServer
+// stack (43181/43179) and the other specs are untouched. Synthetic credentials
+// are generated in memory per call and never logged, written or screenshotted.
+// Official-price match is out of scope (depends on V1-S2): cost is checked
+// against the fixture price table (2,000,000 in / 7,000,000 out USD micros per 1M).
+import { test, expect, request as pwRequest, type Page } from "@playwright/test";
+import { fork, spawn, type ChildProcess } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+
+type Row = { host: string; path: string; hasAuth: boolean; model: string };
+type Counts = { loopbackAttempts: number; realHostAttempts: number; adapterRequests: number; substituteAttempts: number };
+type Observation = Counts & { requests: Row[] };
+type Stub = { origin: string; close: () => Promise<void> };
+type Account = { email: string; password: string; tenantId: string; token: string };
+type Shape = "standard" | "token-plan";
+
+const PRICE_IN = 2_000_000, PRICE_OUT = 7_000_000, TOKENS_IN = 10_000, TOKENS_OUT = 10_000;
+const CALL_MICROS = (TOKENS_IN * PRICE_IN + TOKENS_OUT * PRICE_OUT) / 1_000_000; // 90,000
+const CALL_SHOWN = "$0.0900";
+const PASSWORD = "StrongPass!2026";
+const openai = (model: string): Row => ({ host: "api.openai.com", path: "/v1/chat/completions", hasAuth: true, model });
+const anthropic = (model: string): Row => ({ host: "api.anthropic.com", path: "/v1/messages", hasAuth: true, model });
+const d411 = (model: string) =>
+  `服务商 OpenAI 拒绝了模型 ${model} 的调用请求；请检查当前租户已配置的 API 凭据是否具备该服务商、区域与模型的调用权限（已保存的模型选择保持不变）。`;
+
+const stack = {
+  appDir: "", tmp: "", obsFile: "", dbPath: "", keys: "", appPort: 0, uiPort: 0,
+  stub: undefined as Stub | undefined, harness: undefined as ChildProcess | undefined, vite: undefined as ChildProcess | undefined,
+  assertWire: undefined as undefined | ((actual: Row[], expected: Row[]) => void),
+  browserExternal: [] as string[], expectedWire: 0,
+  totals: { loopbackAttempts: 0, realHostAttempts: 0, adapterRequests: 0, substituteAttempts: 0 } as Counts,
+};
+const ui = () => `http://127.0.0.1:${stack.uiPort}`;
+const guarded = new WeakSet<Page>();
+
+async function freePort(): Promise<number> {
+  return new Promise((ok, fail) => {
+    const s = createServer();
+    s.once("error", fail);
+    s.listen(0, "127.0.0.1", () => { const p = (s.address() as { port: number }).port; s.close(() => ok(p)); });
+  });
+}
+async function waitFor(url: string, timeoutMs = 60_000) {
+  const end = Date.now() + timeoutMs;
+  for (;;) {
+    try { if ((await fetch(url)).status < 500) return; } catch { /* not up yet */ }
+    if (Date.now() > end) throw new Error(`Timed out waiting for ${url}`);
+    await new Promise((r) => setTimeout(r, 250));
+  }
+}
+const observe = (): Observation => JSON.parse(readFileSync(stack.obsFile, "utf8")) as Observation;
+async function startHarness(catalog: "full" | "narrow") {
+  stack.harness = fork(join(stack.appDir, "e2e", "fixtures", "v3-harness.mjs"), [], {
+    stdio: ["ignore", "inherit", "inherit", "ipc"],
+    env: { PATH: process.env.PATH, SYSTEMROOT: process.env.SYSTEMROOT, AI_WIRE_TEST_MODE: "loopback", V3_STUB_ORIGIN: stack.stub!.origin,
+      V3_OBSERVATION_FILE: stack.obsFile, V3_DB_PATH: stack.dbPath, V3_APP_PORT: String(stack.appPort), V3_UI_ORIGIN: ui(),
+      V3_CREDENTIAL_KEYS: stack.keys, V3_CATALOG: catalog },
+  });
+  await waitFor(`http://127.0.0.1:${stack.appPort}/api/v1/health`);
+}
+async function stopHarness() {
+  const child = stack.harness;
+  if (!child) return;
+  if (child.exitCode === null) {
+    await new Promise<void>((r) => { child.once("exit", () => r()); child.send("stop"); setTimeout(() => { child.kill(); r(); }, 5_000); });
+  }
+  const last = observe();
+  for (const key of Object.keys(stack.totals) as (keyof Counts)[]) stack.totals[key] += last[key];
+  stack.harness = undefined;
+}
+async function stubConfig(body: Record<string, unknown>) {
+  const r = await fetch(`${stack.stub!.origin}/__v3/config`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  expect(r.status).toBe(200);
+}
+async function stubCounts() {
+  return (await (await fetch(`${stack.stub!.origin}/__v3/counts`)).json()) as { count: number; rejectedNonLoopback: number };
+}
+/** One expected business operation: exact wire rows, no real host, no substitute. */
+async function wireOp(expected: Row[], op: () => Promise<void>) {
+  const before = observe().requests.length;
+  await op();
+  await expect.poll(() => observe().requests.length).toBe(before + expected.length);
+  const after = observe();
+  stack.assertWire!(after.requests.slice(before), expected);
+  expect(after.realHostAttempts).toBe(0);
+  expect(after.substituteAttempts).toBe(0);
+  stack.expectedWire += expected.length;
+}
+
+// ---- real API (register, credential PATCH, reads); bearer token stays in memory ----
+const synthKey = (shape: Shape) => `${shape === "standard" ? "sk-" : "sk-sp-"}${randomBytes(24).toString("hex")}`;
+async function api(token: string | undefined, method: "GET" | "POST" | "PATCH", path: string, data?: unknown) {
+  const ctx = await pwRequest.newContext({ baseURL: ui(),
+    extraHTTPHeaders: { origin: ui(), ...(token ? { authorization: `Bearer ${token}` } : {}) } });
+  try {
+    const r = await ctx.fetch(path, { method, data });
+    return { status: r.status(), body: (await r.json().catch(() => null)) as Record<string, unknown> | null };
+  } finally { await ctx.dispose(); }
+}
+async function register(label: string): Promise<Account> {
+  const email = `v3-${label}-${Date.now()}-${randomBytes(3).toString("hex")}@atelier.example`;
+  const r = await api(undefined, "POST", "/api/v1/auth/register", { email, password: PASSWORD, displayName: `V3 ${label}`, tenantName: `V3 ${label}` });
+  expect(r.status, "register").toBe(201);
+  const body = r.body as { token: string; tenant: { id: string } };
+  return { email, password: PASSWORD, tenantId: body.tenant.id, token: body.token };
+}
+async function apiLogin(email: string, tenantId: string): Promise<Account> {
+  const r = await api(undefined, "POST", "/api/v1/auth/login", { email, password: PASSWORD });
+  expect(r.status, "login").toBe(200);
+  return { email, password: PASSWORD, tenantId, token: (r.body as { token: string }).token };
+}
+async function setRoute(acct: Account, provider: string, region: string, shape: Shape = "standard") {
+  const apiKey = synthKey(shape);
+  const r = await api(acct.token, "PATCH", `/api/v1/tenants/${acct.tenantId}/ai/settings`, { provider, region, apiKey });
+  expect(r.status, `settings PATCH ${provider}/${region}`).toBe(200);
+  expect(JSON.stringify(r.body)).not.toContain(apiKey);
+  return apiKey;
+}
+async function readModels(acct: Account) {
+  const r = await api(acct.token, "GET", `/api/v1/tenants/${acct.tenantId}/ai/models`);
+  expect(r.status).toBe(200);
+  return r.body as { rememberedModel: { modelId: string } | null; rememberedUnavailable: boolean; effectiveDefault: { modelId: string } | null };
+}
+const remembered = async (acct: Account) => (await readModels(acct)).rememberedModel?.modelId ?? null;
+
+// ---- UI ----
+const listbox = (page: Page) => page.getByRole("listbox", { name: "模型" });
+const option = (page: Page, name: string) => page.getByRole("option", { name, exact: true });
+const single = (page: Page) => page.getByRole("button", { name: "生成文案建议" });
+const batch = (page: Page) => page.getByRole("button", { name: /一键批量补齐缺内容商品建议/ });
+const bench = (page: Page) => page.getByTestId("ai-suggestion-workbench");
+
+async function uiLogin(page: Page, acct: Account) {
+  if (!guarded.has(page)) {
+    guarded.add(page);
+    await page.route("**/*", (route) => {
+      const url = new URL(route.request().url());
+      if (url.hostname === "127.0.0.1" || url.hostname === "localhost") return route.fallback();
+      stack.browserExternal.push(url.host);
+      return route.abort();
+    });
+  }
+  await page.goto(ui());
+  await page.getByRole("navigation", { name: "主导航" }).getByRole("button", { name: "云端与 AI" }).click();
+  await expect(page.getByTestId("server-health-badge")).toContainText("服务端已就绪 (SQLITE)");
+  await page.getByRole("tab", { name: "登录已有租户" }).click();
+  await page.getByLabel("邮箱账号").fill(acct.email);
+  await page.getByLabel("登录密码（至少 8 位）").fill(acct.password);
+  await page.getByRole("button", { name: "登录服务端" }).click();
+  await expect(page.getByTestId("cloud-revision-badge")).toBeVisible();
+}
+async function relogin(page: Page, acct: Account) {
+  await page.getByRole("button", { name: "断开云端会话" }).click();
+  await expect(page.getByTestId("cloud-revision-badge")).toHaveCount(0);
+  await uiLogin(page, acct);
+}
+async function openGeneration(page: Page) {
+  const badge = page.getByTestId("cloud-revision-badge");
+  if ((await badge.textContent())?.trim() === "r1") {
+    await page.getByRole("button", { name: "将当前本地数据迁入服务端" }).click();
+    await expect(badge).toHaveText("r2");
+  }
+  await page.getByLabel("目标商品").selectOption("p-shirt");
+  await page.getByLabel("商品目标字段").selectOption("description");
+  await expect(listbox(page)).toBeVisible();
+}
+const budgetBox = (page: Page) => page.getByTestId("ai-budget-box");
+const perCall = (text: string) => (text.match(/\$0\.0900/g) ?? []).length;
+/** Per-suggestion cost labels: every "$0.0900" in the workbench outside the daily-spend box. */
+const shownCosts = async (page: Page) => perCall(await bench(page).innerText()) - perCall((await budgetBox(page).allInnerTexts()).join(" "));
+
+test.describe("A1r2 V3-S2: D4 selector and generation on the local wire stub", () => {
+  test.describe.configure({ mode: "serial" });
+
+  test.beforeAll(async () => {
+    expect(CALL_MICROS).toBe(90_000);
+    stack.appDir = resolve(test.info().config.rootDir, "..");
+    const scripts = resolve(stack.appDir, "..", "scripts");
+    const { startWireStub } = (await import(pathToFileURL(join(scripts, "v3-wire-stub.mjs")).href)) as { startWireStub: (port: number) => Promise<Stub> };
+    const { assertWireOperation } = (await import(pathToFileURL(join(scripts, "v3-wire-transport.mjs")).href)) as { assertWireOperation: (a: Row[], e: Row[]) => void };
+    stack.assertWire = assertWireOperation;
+    stack.tmp = mkdtempSync(join(tmpdir(), "a1r2-v3-s2-"));
+    stack.obsFile = join(stack.tmp, "observation.json");
+    stack.dbPath = join(stack.tmp, "v3.sqlite");
+    stack.keys = JSON.stringify({ "1": randomBytes(32).toString("hex") });
+    [stack.appPort, stack.uiPort] = [await freePort(), await freePort()];
+    stack.stub = await startWireStub(0);
+    await stubConfig({ status: 200, inputTokens: TOKENS_IN, outputTokens: TOKENS_OUT, content: "V3 fixture copy", rationale: "V3 fixture rationale" });
+    await startHarness("full");
+    stack.vite = spawn(process.execPath, [join(stack.appDir, "node_modules", "vite", "bin", "vite.js"), "--host", "127.0.0.1", "--port", String(stack.uiPort), "--strictPort"],
+      { cwd: stack.appDir, stdio: "ignore", env: { ...process.env, VITE_API_PROXY_TARGET: `http://127.0.0.1:${stack.appPort}` } });
+    await waitFor(ui());
+  });
+
+  test.afterAll(async () => {
+    await stopHarness();
+    const stub = await stubCounts();
+    console.log(`[v3-egress] browserExternal=${stack.browserExternal.length} realHostAttempts=${stack.totals.realHostAttempts} substituteAttempts=${stack.totals.substituteAttempts} adapterRequests=${stack.totals.adapterRequests} expectedWireRows=${stack.expectedWire} stubRequests=${stub.count} rejectedNonLoopback=${stub.rejectedNonLoopback}`);
+    stack.vite?.kill();
+    await stack.stub?.close();
+    rmSync(stack.tmp, { recursive: true, force: true });
+    expect(stack.browserExternal).toEqual([]);
+    expect(stack.totals.realHostAttempts).toBe(0);
+    expect(stack.totals.substituteAttempts).toBe(0);
+    expect(stack.totals.adapterRequests).toBe(stack.expectedWire);
+    expect(stub.count).toBe(stack.expectedWire);
+    expect(stub.rejectedNonLoopback).toBe(0);
+  });
+
+  for (const shape of ["standard", "token-plan"] as const) {
+    test(`${shape} credential, fallback off: provider settings, default save, single + batch, visible result, cost shown == stored`, async ({ page }) => {
+      const acct = await register(shape);
+      const key = await setRoute(acct, "openai", "global", shape);
+      await uiLogin(page, acct);
+
+      await page.getByRole("button", { name: "展开 API 设置" }).click();
+      const box = page.locator(".default-model-settings");
+      await expect(box).toHaveAttribute("data-state", "editable");
+      await expect(box.getByTestId("api-settings-provider")).toContainText(/openai/i);
+      await expect(box.getByTestId("api-settings-region")).toContainText("global");
+      expect(await box.getByRole("radio").evaluateAll((els) => els.map((e) => (e as HTMLInputElement).value))).toEqual(["synthetic-first", "synthetic-second"]);
+      await box.locator('input[type=radio][value="synthetic-second"]').check();
+      await box.getByRole("button", { name: "保存默认模型" }).click();
+      await expect(box).toHaveAttribute("data-state", "saved");
+      expect((await readModels(acct)).effectiveDefault?.modelId).toBe("synthetic-second");
+
+      await openGeneration(page);
+      await expect(option(page, "使用租户默认")).toHaveAttribute("aria-selected", "true");
+      await wireOp([openai("synthetic-second")], () => single(page).click());
+      await expect(bench(page)).toContainText("V3 fixture copy");
+      await expect.poll(() => shownCosts(page)).toBe(1);
+      await expect(budgetBox(page)).toContainText("今日预估消耗：$0.0900");
+
+      await wireOp([openai("synthetic-second"), openai("synthetic-second")], () => batch(page).click());
+      await expect.poll(() => shownCosts(page)).toBe(3);
+      await expect(budgetBox(page)).toContainText("今日预估消耗：$0.2700");
+      const budget = await api(acct.token, "GET", `/api/v1/tenants/${acct.tenantId}/ai-budget`);
+      expect((budget.body as { spentTodayUsdMicros: number }).spentTodayUsdMicros).toBe(3 * CALL_MICROS);
+      expect(await page.content()).not.toContain(key);
+      expect(CALL_SHOWN).toBe("$0.0900");
+    });
+  }
+
+  test("remembered pick is isolated per tenant, user, provider and region; reset clears it on accepted generation", async ({ page }) => {
+    const owner = await register("iso-a");
+    await setRoute(owner, "openai", "global");
+    await uiLogin(page, owner);
+    await openGeneration(page);
+    await option(page, "synthetic-second").click();
+    await wireOp([openai("synthetic-second")], () => single(page).click());
+    await expect.poll(() => remembered(owner)).toBe("synthetic-second");
+    await relogin(page, owner);
+    await openGeneration(page);
+    await expect(option(page, "synthetic-second")).toHaveAttribute("aria-selected", "true");
+
+    // tenant
+    const other = await register("iso-b");
+    await setRoute(other, "openai", "global");
+    expect(await remembered(other)).toBeNull();
+
+    // user: editor in the same tenant starts on the tenant default and keeps its own pin
+    const editorEmail = `v3-editor-${Date.now()}-${randomBytes(3).toString("hex")}@atelier.example`;
+    await page.getByLabel("成员邮箱").fill(editorEmail);
+    await page.getByLabel("分配角色").selectOption("editor");
+    await page.getByLabel("初始密码（新成员适用）").fill(PASSWORD);
+    await page.getByRole("button", { name: "保存成员权限" }).click();
+    await expect.poll(async () => (await api(undefined, "POST", "/api/v1/auth/login", { email: editorEmail, password: PASSWORD })).status).toBe(200);
+    const editor = await apiLogin(editorEmail, owner.tenantId);
+    expect(await remembered(editor)).toBeNull();
+    await relogin(page, editor);
+    await openGeneration(page);
+    await expect(option(page, "使用租户默认")).toHaveAttribute("aria-selected", "true");
+    await option(page, "synthetic-first").click();
+    await wireOp([openai("synthetic-first")], () => single(page).click());
+    await expect.poll(() => remembered(editor)).toBe("synthetic-first");
+    expect(await remembered(owner)).toBe("synthetic-second");
+
+    // provider
+    await setRoute(owner, "anthropic", "global");
+    expect(await remembered(owner)).toBeNull();
+    await relogin(page, owner);
+    await openGeneration(page);
+    await expect(option(page, "使用租户默认")).toHaveAttribute("aria-selected", "true");
+    await wireOp([anthropic("synthetic-first")], () => single(page).click());
+    await setRoute(owner, "openai", "global");
+    expect(await remembered(owner)).toBe("synthetic-second");
+
+    // region
+    await setRoute(owner, "openai", "eu-west-fixture");
+    expect(await remembered(owner)).toBeNull();
+    await relogin(page, owner);
+    await openGeneration(page);
+    await expect(option(page, "使用租户默认")).toHaveAttribute("aria-selected", "true");
+    await wireOp([openai("synthetic-first")], () => single(page).click());
+    await setRoute(owner, "openai", "global");
+    expect(await remembered(owner)).toBe("synthetic-second");
+
+    // reset to the tenant default clears the pin once a generation is accepted
+    await relogin(page, owner);
+    await openGeneration(page);
+    await expect(option(page, "synthetic-second")).toHaveAttribute("aria-selected", "true");
+    await option(page, "使用租户默认").click();
+    await wireOp([openai("synthetic-first")], () => single(page).click());
+    await expect.poll(() => remembered(owner)).toBeNull();
+    await relogin(page, owner);
+    await openGeneration(page);
+    await expect(option(page, "使用租户默认")).toHaveAttribute("aria-selected", "true");
+  });
+
+  test("D4-11: 401 and 403 denials show the approved copy, one wire attempt, no substitute, pick kept", async ({ page }) => {
+    const acct = await register("deny");
+    await setRoute(acct, "openai", "global");
+    await uiLogin(page, acct);
+    await openGeneration(page);
+    await option(page, "synthetic-second").click();
+    await wireOp([openai("synthetic-second")], () => single(page).click());
+    try {
+      for (const status of [401, 403]) {
+        await stubConfig({ status });
+        await wireOp([openai("synthetic-second")], () => single(page).click());
+        await expect(page.getByTestId("cloud-error-banner")).toContainText(d411("synthetic-second"));
+        await expect(option(page, "synthetic-second")).toHaveAttribute("aria-selected", "true");
+        expect(await remembered(acct)).toBe("synthetic-second");
+      }
+    } finally {
+      await stubConfig({ status: 200 });
+    }
+  });
+
+  test("an unavailable remembered model blocks single and batch with zero wire attempts until an explicit re-pick", async ({ page }) => {
+    const acct = await register("gone");
+    await setRoute(acct, "openai", "global");
+    await uiLogin(page, acct);
+    await openGeneration(page);
+    await option(page, "synthetic-second").click();
+    await wireOp([openai("synthetic-second")], () => single(page).click());
+    await expect.poll(() => remembered(acct)).toBe("synthetic-second");
+
+    await stopHarness();
+    await startHarness("narrow");
+    expect((await readModels(acct)).rememberedUnavailable).toBe(true);
+    await relogin(page, acct);
+    await openGeneration(page);
+    await expect(page.getByText("已选模型 synthetic-second 不可用", { exact: false })).toBeVisible();
+    await expect(page.getByText(/因已记住的模型不可用，已禁用生成/)).toBeVisible();
+    await expect(single(page)).toBeDisabled();
+    await expect(batch(page)).toBeDisabled();
+    expect(observe().requests).toHaveLength(0);
+
+    await option(page, "synthetic-first").click();
+    await expect(single(page)).toBeEnabled();
+    await wireOp([openai("synthetic-first")], () => single(page).click());
+    await expect.poll(() => remembered(acct)).toBe("synthetic-first");
+    expect((await readModels(acct)).rememberedUnavailable).toBe(false);
+  });
+});

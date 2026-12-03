@@ -270,24 +270,26 @@ export function beginLoad(state: SettingsState, token: RequestToken, access: Set
 
 export function applyLoaded(state: SettingsState, token: RequestToken, payload: AiSettingsPayload): SettingsState {
   if (!isCurrent(state, token)) return state;
-  return { ...state, phase: "ready", data: payload, pending: null };
+  // A carried-over save outcome (D4-A-19) survives only where a pick and Save exist.
+  const save = state.access === "manage" && payload.eligibleModels.length > 0 ? state.save : { status: "idle" as const };
+  return { ...state, phase: "ready", data: payload, pending: null, save };
 }
 
 /** No readable source (neither tenant:manage nor ai:generate, or denied): read-only notice only. */
 export function applyNoAccess(state: SettingsState, token: RequestToken): SettingsState {
   if (!isCurrent(state, token)) return state;
-  return { ...state, access: "none", phase: "ready", data: null, pending: null };
+  return { ...state, access: "none", phase: "ready", data: null, pending: null, save: { status: "idle" } };
 }
 
 /** A 403 on the settings read downgrades to the read-only route (same token). */
 export function applyForbidden(state: SettingsState, token: RequestToken, fallback: "read" | "none"): SettingsState {
   if (!isCurrent(state, token)) return state;
-  return fallback === "none" ? applyNoAccess(state, token) : { ...state, access: "read" };
+  return fallback === "none" ? applyNoAccess(state, token) : { ...state, access: "read", save: { status: "idle" } };
 }
 
 export function applyLoadFailed(state: SettingsState, token: RequestToken): SettingsState {
   if (!isCurrent(state, token)) return state;
-  return { ...state, phase: "load-failed", data: null };
+  return { ...state, phase: "load-failed", data: null, save: { status: "idle" } };
 }
 
 /** Access is gone: drop every pre-revocation value and show D4-07B as the save outcome. */

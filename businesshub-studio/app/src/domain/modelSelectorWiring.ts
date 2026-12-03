@@ -159,6 +159,14 @@ export function classifySubmitError(error: unknown, kind: FormKind): SubmitFailu
 export const isUpstreamDenial = (error: CloudApiError): boolean =>
   error.code === "PROVIDER_HTTP_ERROR" && /\bHTTP\s*(?:401|403)\b/.test(error.message);
 
+/** Copy-1A rows for the route and credential refusals (D4-A-18..20), else null. */
+export function describeRouteOrCredentialError(error: CloudApiError): string | null {
+  if (error.code === "LLM_ROUTE_UNSUPPORTED") return D4_ADDENDUM["D4-A-18"];
+  if (error.code === "LLM_ROUTE_CHANGED") return D4_ADDENDUM["D4-A-19"];
+  if (error.code === "LLM_CREDENTIAL_UNAVAILABLE") return D4_ADDENDUM["D4-A-20"];
+  return null;
+}
+
 /** Copy-1 / Copy-1A text for a failed submission, or null to keep the existing message. */
 export function describeSubmitError(
   error: unknown,
@@ -168,9 +176,8 @@ export function describeSubmitError(
   if (error.statusCode === 403 && FORBIDDEN_CODES.has(error.code)) return D4["D4-07A"];
   if (error.code === "LLM_MODEL_NOT_ALLOWED") return fillModel(D4["D4-06A"], facts.modelLabel);
   if (error.code === "LLM_MODEL_UNAVAILABLE") return fillModel(D4["D4-06B"], facts.modelLabel);
-  if (error.code === "LLM_ROUTE_UNSUPPORTED") return D4_ADDENDUM["D4-A-18"];
-  if (error.code === "LLM_ROUTE_CHANGED") return D4_ADDENDUM["D4-A-19"];
-  if (error.code === "LLM_CREDENTIAL_UNAVAILABLE") return D4_ADDENDUM["D4-A-20"];
+  const routeOrCredential = describeRouteOrCredentialError(error);
+  if (routeOrCredential !== null) return routeOrCredential;
   if (isUpstreamDenial(error)) return fillModel(D4["D4-11"], facts.modelLabel, providerDisplay(facts.provider));
   return null;
 }
@@ -521,10 +528,13 @@ export class GenerationModelController {
     // Signed out or switched while the probe ran: the caller's session is stale.
     if (idSeq !== this.identitySeq) return { status: "blocked" };
     if (this.mode === "legacy" || this.mode === "cli") {
+      const mode = this.mode;
       try {
         return { status: "ok", value: await send({}, null) };
       } catch (error) {
-        return { status: "error", error, message: null };
+        // Legacy tenants still get the Copy-1A route/credential rows (D4-A-18..20); CLI keeps null.
+        const message = mode === "legacy" && error instanceof CloudApiError ? describeRouteOrCredentialError(error) : null;
+        return { status: "error", error, message };
       }
     }
     const view = deriveSelectorView(kind === "inline" ? withoutLocks(this.state) : this.state);

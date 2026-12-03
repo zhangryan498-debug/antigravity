@@ -12,6 +12,7 @@ import {
   sessionModelController,
   D4,
   describeSubmitError,
+  submitValue,
   fillModel,
   GenerationModelController,
   toServerState,
@@ -946,4 +947,60 @@ describe("Round 4: a same-identity re-probe after 403 keeps in-flight state", ()
       await running;
     },
   );
+});
+
+describe("Copy-2-S2 r2: legacy-mode submit refusals use the Copy-1A rows", () => {
+  const legacyRows: Array<[number, string, string]> = [
+    [409, "LLM_ROUTE_UNSUPPORTED", "当前租户配置的服务商与区域路由不受支持（仅保存 API 凭据无法启用该路由）；请由管理员改用受支持的服务商与区域后重试。"],
+    [409, "LLM_ROUTE_CHANGED", "当前租户的服务商或区域路由已变更；请重新加载最新模型列表并确认选择后重试。"],
+    [503, "LLM_CREDENTIAL_UNAVAILABLE", "当前租户已配置的 API 凭据不可用；请由管理员检查并重新保存当前服务商与区域的 API 凭据后重试。"],
+  ];
+  const renderField = (c: GenerationModelController, kind: "single" | "batch" | "inline") =>
+    renderToStaticMarkup(createElement(GenerationModelField, { id: "f", kind, snapshot: c.getSnapshot(), controller: c }));
+  const legacyController = () =>
+    ready(async () => {
+      throw apiError(409, "LLM_ROUTE_UNSUPPORTED");
+    });
+
+  for (const kind of ["single", "batch", "inline"] as const) {
+    for (const [status, code, row] of legacyRows) {
+      it(`${kind}: ${status} ${code} after a legacy probe throws its D4-A row verbatim`, async () => {
+        const c = await legacyController();
+        // The initial 409 probe is a silent legacy downgrade: no selector, no error.
+        expect(c.getSnapshot()).toMatchObject({ mode: "legacy", provider: null });
+        expect(renderField(c, kind)).toBe("");
+        const send = vi.fn(async (): Promise<number> => {
+          throw apiError(status, code);
+        });
+        const result = await c.submit(send, kind);
+        expect(send).toHaveBeenCalledTimes(1);
+        expect(send).toHaveBeenCalledWith({}, null);
+        expect(result).toMatchObject({ status: "error", message: row });
+        expect(() => submitValue(result)).toThrow(new Error(row));
+      });
+    }
+  }
+
+  it("legacy unmapped errors and CLI-mode refusals keep message null", async () => {
+    const legacy = await legacyController();
+    const unmapped = apiError(429, "BUDGET_EXCEEDED");
+    const r1 = await legacy.submit(async (): Promise<number> => {
+      throw unmapped;
+    });
+    expect(r1).toEqual({ status: "error", error: unmapped, message: null });
+    expect(() => submitValue(r1)).toThrow(unmapped);
+    const nonApi = new Error("boom");
+    const r2 = await legacy.submit(async (): Promise<number> => {
+      throw nonApi;
+    });
+    expect(r2).toEqual({ status: "error", error: nonApi, message: null });
+    const cli = new GenerationModelController({ cli: true });
+    cli.setIdentity({ userId: "u1", tenantId: "t1" }, vi.fn(async () => read()));
+    const routeError = apiError(409, "LLM_ROUTE_UNSUPPORTED");
+    const send = vi.fn(async (): Promise<number> => {
+      throw routeError;
+    });
+    expect(await cli.submit(send)).toEqual({ status: "error", error: routeError, message: null });
+    expect(send).toHaveBeenCalledWith({}, null);
+  });
 });

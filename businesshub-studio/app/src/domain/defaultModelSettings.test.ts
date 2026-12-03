@@ -217,6 +217,33 @@ describe("F1-S1 states (8)", () => {
     const reloading = beginLoad(changed, tok(3), "manage");
     expect(reloading).toMatchObject({ phase: "loading", reloadRequested: false, save: { status: "failed", message: routeChanged } });
     expect(deriveSettingsView(applyLoaded(reloading, tok(3), payload())).message).toBe(routeChanged);
+    // Round 2: the carried D4-A-19 is dropped wherever no Save button or radio pick exists.
+    const alerts = (s: SettingsState) => occurrences(html(s), 'role="alert"');
+    const failedLoad = applyLoadFailed(reloading, tok(3));
+    expect(deriveSettingsView(failedLoad)).toMatchObject({ kind: "load-failed", message: null });
+    expect(alerts(failedLoad)).toBe(1);
+    expect(occurrences(html(failedLoad), d4.loadFailed)).toBe(1);
+    expect(occurrences(html(failedLoad), routeChanged)).toBe(0);
+    const noAccess = applyNoAccess(reloading, tok(3));
+    expect(deriveSettingsView(noAccess)).toMatchObject({ kind: "read-only", message: null });
+    expect(alerts(noAccess)).toBe(0);
+    expect(occurrences(html(noAccess), d4.readOnly)).toBe(1);
+    expect(occurrences(html(noAccess), routeChanged)).toBe(0);
+    const downgraded = applyLoaded(applyForbidden(reloading, tok(3), "read"), tok(3), payload());
+    expect(deriveSettingsView(downgraded)).toMatchObject({ kind: "read-only", message: null });
+    expect(alerts(downgraded)).toBe(0);
+    expect(occurrences(html(downgraded), d4.readOnly)).toBe(1);
+    expect(occurrences(html(downgraded), routeChanged)).toBe(0);
+    const emptyList = applyLoaded(reloading, tok(3), payload({ eligibleModels: [] }));
+    expect(deriveSettingsView(emptyList)).toMatchObject({ kind: "empty", message: null });
+    expect(occurrences(html(emptyList), "当前服务商和区域没有可设为默认的模型。")).toBe(1);
+    expect(alerts(emptyList)).toBe(0);
+    // Control: editable (manage + non-empty list) keeps D4-A-19 until the user picks a model.
+    const editable = applyLoaded(reloading, tok(3), payload());
+    expect(deriveSettingsView(editable).message).toBe(routeChanged);
+    expect(alerts(editable)).toBe(1);
+    expect(occurrences(html(editable), routeChanged)).toBe(1);
+    expect(deriveSettingsView(pickModel(editable, "m-b")).message).toBeNull();
     expect(applySaveFailed(saving, tok(2), err(409, "LLM_ROUTE_UNSUPPORTED")).save.message).toBe(
       "当前租户配置的服务商与区域路由不受支持（仅保存 API 凭据无法启用该路由）；请由管理员改用受支持的服务商与区域后重试。",
     );

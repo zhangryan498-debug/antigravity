@@ -350,6 +350,13 @@ test("站点生成: 发布前检查 check-list renders check and circle icons wi
     expect(await iconName(approved)).toBe(isApproved ? "check" : "circle");
     await expectSrOnlyPrefix(saved, savedPrefix);
     await expectSrOnlyPrefix(approved, approvedPrefix);
+    // The status must reach the accessibility tree, not just the DOM text.
+    expect(await saved.ariaSnapshot()).toMatch(
+      new RegExp(`^- listitem:\\s*${savedPrefix}\\s*已保存站点草稿$`),
+    );
+    expect(await approved.ariaSnapshot()).toMatch(
+      new RegExp(`^- listitem:\\s*${approvedPrefix}\\s*至少一个已审核商品`),
+    );
     const info = page.locator(".check-group-info .check-list li");
     await expectDecorativeIcon(info, "生产域名和 BusinessHub API 尚未连接");
     expect(await iconName(info)).toBe("circle");

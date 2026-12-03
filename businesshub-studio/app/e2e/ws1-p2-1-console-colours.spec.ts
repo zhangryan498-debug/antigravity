@@ -88,32 +88,27 @@ test("WS1 P2-1: diff rows and the invalid alt field use semantic tokens", () => 
   expect(find('.image-cell-alt[aria-invalid="true"]', "border-color")).toBe("border-color: var(--red)");
 });
 
-// Blank /* */ and // comments (outside string literals) so line numbers hold.
-function stripTsComments(src: string): string {
-  let out = "";
-  let q: string | null = null;
-  for (let i = 0; i < src.length; ) {
-    const c = src[i];
-    const n = src[i + 1];
-    if (q) {
-      if (c === "\\") { out += c + (n ?? ""); i += 2; continue; }
-      if (c === q || (c === "\n" && q !== "`")) q = null;
-      out += c; i++; continue;
+// Round 5 (Role 1 R4 item 1): blank comments from the TypeScript AST trivia
+// (leading trivia of every leaf token + JSDoc nodes). Regex literals, strings,
+// templates and JSX text are tokens and stay intact; length and \n/\r kept.
+function blankTsComments(sf: ts.SourceFile, src: string): string {
+  const chars = src.split("");
+  const blankRange = (a: number, b: number) => {
+    for (let i = a; i < b; i++) if (chars[i] !== "\n" && chars[i] !== "\r") chars[i] = " ";
+  };
+  const walkTokens = (node: ts.Node): void => {
+    const kids = node.getChildren(sf);
+    if (kids.length === 0) {
+      blankRange(node.pos, node.getStart(sf, false));
+      return;
     }
-    if (c === "/" && n === "*") {
-      const e = src.indexOf("*/", i + 2);
-      const end = e < 0 ? src.length : e + 2;
-      out += src.slice(i, end).replace(/[^\n]/g, " "); i = end; continue;
+    for (const k of kids) {
+      if (ts.isJSDoc(k)) blankRange(k.pos, k.end);
+      else walkTokens(k);
     }
-    if (c === "/" && n === "/" && src[i - 1] !== ":") {
-      const e = src.indexOf("\n", i);
-      const end = e < 0 ? src.length : e;
-      out += " ".repeat(end - i); i = end; continue;
-    }
-    if (c === '"' || c === "'" || c === "`") q = c;
-    out += c; i++;
-  }
-  return out;
+  };
+  walkTokens(sf);
+  return chars.join("");
 }
 
 // 1-based inclusive line range of `export const templates = [ ... ];` (the
@@ -189,7 +184,7 @@ function walk(dir: string): string[] {
 function scanTsFile(rel: string, src: string): { hits: string[]; outOfScope: number[] } {
   const sf = ts.createSourceFile(rel, src, ts.ScriptTarget.Latest, true,
     rel.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
-  const text = stripTsComments(src);
+  const text = blankTsComments(sf, src);
   const rule = TS_OUT_OF_SCOPE.find((r) => r.file === rel);
   const exempt: Exempt = rule ? rule.prepare(src, sf, text) : () => false;
   const hits: string[] = [];
@@ -283,7 +278,22 @@ const FIXTURES: Record<string, string> = {
     "}",
     "",
   ].join("\n"),
+  // Round 5 (Role 1 R4 item 2): comment inside the property, single quotes.
+  commented: anchorsFixture('/* Storefront Preview */ "#fff"', '"#fff"'),
+  quoted: anchorsFixture("'#fff'", "'#fff'"),
+  // Round 5 (Role 1 R4 item 1): a Console button next to the Storefront anchors
+  // whose ternary holds "//" inside a string or a regex literal.
+  urlString: withButton('url.startsWith("https://")', "#fff"),
+  urlRegex: withButton("/^https:\\/\\//.test(url)", "#fff"),
+  urlStringFixed: withButton('url.startsWith("https://")', "var(--on-accent)"),
+  urlRegexFixed: withButton("/^https:\\/\\//.test(url)", "var(--on-accent)"),
 };
+function withButton(cond: string, lit: string): string {
+  return anchorsFixture('"#fff"', '"#fff"').replace(
+    "    </div>",
+    `      <button type="button" className="selection-handle" style={{ color: ${cond} ? "${lit}" : "var(--on-accent)" }}>{url}</button>\n    </div>`,
+  );
+}
 function linesOf(src: string, needle: string): number[] {
   const out: number[] = [];
   for (let i = src.indexOf(needle); i >= 0; i = src.indexOf(needle, i + 1)) out.push(src.slice(0, i).split("\n").length);
@@ -350,15 +360,37 @@ test("WS1 P2-1: planted probes - undefined var() single/multiline; TSX AST fixtu
   expect(tsHits("features.tsx", F.catalog)).toEqual([hit(F.catalog, "#fff")]);
   // mixed: one-line anchor with two raw literals flags both.
   expect(tsHits("features.tsx", F.mixed)).toEqual([hit(F.mixed, "#123456"), hit(F.mixed, "#fff")]);
+  // commented / quoted: a comment inside the property or single quotes keep the exemption.
+  expect(tsHits("features.tsx", F.commented)).toEqual([]);
+  expect(tsOut("features.tsx", F.commented)).toEqual(linesOf(F.commented, "#fff"));
+  expect(tsHits("features.tsx", F.quoted)).toEqual([]);
+  expect(tsOut("features.tsx", F.quoted)).toEqual(linesOf(F.quoted, "'#fff'"));
+  // urlString / urlRegex: "//" in a string or regex literal never hides the button's `#fff`.
+  for (const k of ["urlString", "urlRegex"]) {
+    const btn = F[k].split("\n").findIndex((l) => l.includes("selection-handle")) + 1;
+    expect(tsHits("features.tsx", F[k])).toEqual([`src/features.tsx:${btn} #fff`]);
+    expect(tsOut("features.tsx", F[k])).toEqual(linesOf(F.base, '"#fff"'));
+    expect(tsHits("features.tsx", F[`${k}Fixed`])).toEqual([]);
+    expect(tsOut("features.tsx", F[`${k}Fixed`])).toEqual(linesOf(F.base, '"#fff"'));
+  }
+  // Comment blanking keeps length, newlines, regex/string literals; blanks every comment form.
+  const cmt = 'const r = /^https:\\/\\//; // "#abc"\n/** "#def" */\nconst s = "a//b"; /* rgb( */\nconst j = <i>{/* #123 */}</i>;\n';
+  const csf = ts.createSourceFile("c.tsx", cmt, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  const blanked = blankTsComments(csf, cmt);
+  expect(blanked.length).toBe(cmt.length);
+  expect(blanked.split("\n").length).toBe(cmt.split("\n").length);
+  expect(blanked).toContain("/^https:\\/\\//;");
+  expect(blanked).toContain('"a//b";');
+  expect([...blanked.matchAll(RAW_G)]).toEqual([]);
 
-  // Production features.tsx, line-number free: blank-line shift and retirement.
+  // Production features.tsx, line-number free: a leading blank line shifts every
+  // IN_SCOPE hit and OUT_OF_SCOPE line by exactly +1 and changes nothing else.
+  // Test 4 alone gates 0 IN_SCOPE on the real file; retirement is the `retired` fixture.
   const feat = readFileSync(join(SRC, "features.tsx"), "utf8");
-  const realOut = tsOut("features.tsx", feat);
-  expect(tsHits("features.tsx", `\n${feat}`)).toEqual([]);
-  expect(tsOut("features.tsx", `\n${feat}`)).toEqual(realOut.map((l) => l + 1));
-  const retiredFeat = feat.replaceAll('color: "#fff"', 'color: "var(--on-accent)"');
-  expect(tsHits("features.tsx", retiredFeat)).toEqual([]);
-  expect(tsOut("features.tsx", retiredFeat)).toEqual([]);
+  const real = scanTsFile("features.tsx", feat);
+  const shifted = scanTsFile("features.tsx", `\n${feat}`);
+  expect(shifted.hits).toEqual(real.hits.map((h) => h.replace(/:(\d+) /, (_m, n) => `:${Number(n) + 1} `)));
+  expect(shifted.outOfScope).toEqual(real.outOfScope.map((l) => l + 1));
 });
 
 type Rgba = { r: number; g: number; b: number; a: number };

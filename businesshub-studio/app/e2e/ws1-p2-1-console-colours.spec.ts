@@ -2,6 +2,7 @@ import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, test } from "@playwright/test";
+import ts from "typescript";
 
 // WS1 slice 16 (P2-1; VS-COLOR-01/02/03/05/06, VS-ELEV-01, VS-GOV-01, VS-A11Y-01).
 // Static: Console rules outside :root and Console TS/TSX hold 0 raw colour
@@ -124,35 +125,55 @@ function templatesRange(src: string): [number, number] {
   return start < 0 || end < 0 ? [0, -1] : [start + 1, end + 1];
 }
 
-const TS_OUT_OF_SCOPE: { file: string; match: (l: string, line: number, src: string) => boolean }[] = [
-  { file: "domain/model.ts", match: (_l, n, src) => { const [a, b] = templatesRange(src); return n >= a && n <= b; } },
-  { file: "domain/staticExport.ts", match: () => true }, // exported Storefront site markup (Scope B)
-  // Storefront Preview anchor inline style, bound to the two anchor opening tags (Round 3)
-  { file: "features.tsx", match: (_l, n, src) => storefrontFffLines(src).includes(n) },
+type Exempt = (offset: number, line: number) => boolean;
+const TS_OUT_OF_SCOPE: { file: string; prepare: (src: string, sf: ts.SourceFile, text: string) => Exempt }[] = [
+  { file: "domain/model.ts", prepare: (src) => { const [a, b] = templatesRange(src); return (_o, n) => n >= a && n <= b; } },
+  { file: "domain/staticExport.ts", prepare: () => () => true }, // exported Storefront site markup (Scope B)
+  // Storefront Preview <a> style `color: "#fff"`, bound by the TSX AST (Round 4)
+  { file: "features.tsx", prepare: (_src, sf, text) => {
+    const spans = storefrontFffSpans(sf, text);
+    return (o) => spans.some(([s, e]) => o >= s && o < e);
+  } },
 ];
 
-// Round 3: 1-based inclusive line ranges of the two Storefront Preview anchor
-// opening tags (`<a` .. `>`) in features.tsx; `color: "#fff",` is exempt only
-// inside one of them and only when it occurs at most once in that anchor.
+// Round 4 (Role 1 R3 item 1): AST-exact exemption. The `<a>` JSX opening /
+// self-closing element with static className exactly "site-pdp-buy-btn" or
+// "site-hero-ext-btn" must be unique per class; only that element's own
+// `style={{ ... }}` object is inspected, it must hold exactly 1 raw colour
+// literal, and that literal must be the value of `color: "#fff"`. Returns the
+// [start, end) character spans of the exempt "#fff" string literals.
+const RAW_G = new RegExp(RAW.source, "gi");
 const STOREFRONT_ANCHORS = ["site-pdp-buy-btn", "site-hero-ext-btn"];
-function anchorRanges(src: string): [number, number][] {
-  const lines = src.split("\n");
+type JsxTag = ts.JsxOpeningElement | ts.JsxSelfClosingElement;
+const jsxAttr = (el: JsxTag, name: string) =>
+  el.attributes.properties.find((a): a is ts.JsxAttribute => ts.isJsxAttribute(a) && a.name.getText() === name);
+function storefrontFffSpans(sf: ts.SourceFile, text: string): [number, number][] {
+  const found = new Map<string, JsxTag[]>(STOREFRONT_ANCHORS.map((c) => [c, []]));
+  const visit = (node: ts.Node): void => {
+    if ((ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) && node.tagName.getText(sf) === "a") {
+      const init = jsxAttr(node, "className")?.initializer;
+      if (init && ts.isStringLiteral(init) && found.has(init.text)) found.get(init.text)!.push(node);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
   return STOREFRONT_ANCHORS.flatMap((cls): [number, number][] => {
-    const at = lines.flatMap((l, i) => (l.includes(`className="${cls}"`) ? [i] : []));
-    if (at.length !== 1) return [];
-    let s = at[0];
-    while (s >= 0 && !/^\s*<a(\s|$)/.test(lines[s])) s--;
-    let e = at[0];
-    while (e < lines.length && lines[e].trim() !== ">") e++;
-    return s < 0 || e >= lines.length ? [] : [[s + 1, e + 1]];
-  });
-}
-function storefrontFffLines(src: string): number[] {
-  const lines = src.split("\n");
-  return anchorRanges(src).flatMap(([a, b]) => {
-    const hits: number[] = [];
-    for (let n = a; n <= b; n++) if (lines[n - 1].trim() === 'color: "#fff",') hits.push(n);
-    return hits.length === 1 ? hits : [];
+    const els = found.get(cls)!;
+    if (els.length !== 1) return [];
+    const init = jsxAttr(els[0], "style")?.initializer;
+    const obj = init && ts.isJsxExpression(init) ? init.expression : undefined;
+    if (!obj || !ts.isObjectLiteralExpression(obj)) return [];
+    const start = obj.getStart(sf);
+    const raws = [...text.slice(start, obj.getEnd()).matchAll(RAW_G)];
+    if (raws.length !== 1) return [];
+    const at = start + (raws[0].index ?? 0);
+    return obj.properties.flatMap((p): [number, number][] => {
+      if (!ts.isPropertyAssignment(p) || !(ts.isIdentifier(p.name) || ts.isStringLiteral(p.name))) return [];
+      if (p.name.text !== "color" || !ts.isStringLiteral(p.initializer) || p.initializer.text !== "#fff") return [];
+      const s = p.initializer.getStart(sf);
+      const e = p.initializer.getEnd();
+      return at >= s && at < e ? [[s, e]] : [];
+    });
   });
 }
 
@@ -163,22 +184,138 @@ function walk(dir: string): string[] {
   });
 }
 
-function tsHits(rel: string, src: string): string[] {
+// Per-occurrence matching with character offsets; 1-based line from the
+// literal's offset. hits = IN_SCOPE occurrences; outOfScope = exempt lines.
+function scanTsFile(rel: string, src: string): { hits: string[]; outOfScope: number[] } {
+  const sf = ts.createSourceFile(rel, src, ts.ScriptTarget.Latest, true,
+    rel.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
+  const text = stripTsComments(src);
+  const rule = TS_OUT_OF_SCOPE.find((r) => r.file === rel);
+  const exempt: Exempt = rule ? rule.prepare(src, sf, text) : () => false;
   const hits: string[] = [];
-  stripTsComments(src).split("\n").forEach((l, i) => {
-    if (!RAW.test(l)) return;
-    if (TS_OUT_OF_SCOPE.some((r) => r.file === rel && r.match(l, i + 1, src))) return;
-    hits.push(`src/${rel}:${i + 1} ${l.trim()}`);
-  });
-  return hits;
+  const out = new Set<number>();
+  for (const m of text.matchAll(RAW_G)) {
+    const o = m.index ?? 0;
+    const line = sf.getLineAndCharacterOfPosition(o).line + 1;
+    if (exempt(o, line)) out.add(line);
+    else hits.push(`src/${rel}:${line} ${m[0]}`);
+  }
+  return { hits, outOfScope: [...out] };
 }
+const tsHits = (rel: string, src: string) => scanTsFile(rel, src).hits;
+const tsOut = (rel: string, src: string) => scanTsFile(rel, src).outOfScope;
 
 test("WS1 P2-1: 0 raw colour literals in Console TS/TSX", () => {
   const hits = walk(SRC).flatMap((f) => tsHits(relative(SRC, f).replace(/\\/g, "/"), readFileSync(f, "utf8")));
   expect(hits).toEqual([]);
 });
 
-test("WS1 P2-1: planted probes - undefined var() single/multiline and Console #fff are caught", () => {
+// Round 4 (Role 1 R3 item 2): small self-contained TSX fixtures; no production
+// line numbers, no edits to production files. Each is type-checked in memory.
+const anchorsFixture = (pdp: string, hero: string, extra: string[] = []) => [
+  "export function P21Fixture({ url }: { url: string }) {",
+  "  return (",
+  "    <div>",
+  "      <a",
+  "        href={url}",
+  '        className="site-pdp-buy-btn"',
+  "        style={{",
+  '          background: "var(--ink-900)",',
+  `          color: ${pdp},`,
+  ...extra,
+  "        }}",
+  "      >",
+  "        {url}",
+  "      </a>",
+  "      <a",
+  "        href={url}",
+  '        className="site-hero-ext-btn"',
+  "        style={{",
+  `          color: ${hero},`,
+  "        }}",
+  "      >",
+  "        {url}",
+  "      </a>",
+  "    </div>",
+  "  );",
+  "}",
+  "",
+].join("\n");
+const NEIGHBOR = [
+  "export function P21Fixture({ url }: { url: string }) {",
+  "  return (",
+  "    <div>",
+  '      <a href={url} className="site-hero-ext-btn" style={{ color: "var(--on-accent)" }}>{url}</a>',
+  "      <button",
+  '        type="button"',
+  '        className="selection-handle"',
+  "        style={{",
+  '          color: "#fff",',
+  "        }}",
+  "      >",
+  "        {url}",
+  "      </button>",
+  "    </div>",
+  "  );",
+  "}",
+  "",
+].join("\n");
+const FIXTURES: Record<string, string> = {
+  base: anchorsFixture('"#fff"', '"#fff"'),
+  blank: `\n${anchorsFixture('"#fff"', '"#fff"')}`,
+  retired: anchorsFixture('"var(--on-accent)"', '"var(--on-accent)"'),
+  duplicate: anchorsFixture('"#fff"', '"#fff"', ['          borderColor: "#fff",']),
+  neighbor: NEIGHBOR,
+  neighborFixed: NEIGHBOR.replace('          color: "#fff",\n', ""),
+  catalog: [
+    "export function Catalog({ onExport }: { onExport: () => void }) {",
+    "  return (",
+    '    <section className="catalog">',
+    '      <button type="button" className="button" onClick={onExport} style={{ color: "#fff" }} />',
+    "    </section>",
+    "  );",
+    "}",
+    "",
+  ].join("\n"),
+  mixed: [
+    "export function P21Fixture({ url }: { url: string }) {",
+    '  return <a href={url} className="site-pdp-buy-btn" style={{ background: "#123456", color: "#fff" }}>{url}</a>;',
+    "}",
+    "",
+  ].join("\n"),
+};
+function linesOf(src: string, needle: string): number[] {
+  const out: number[] = [];
+  for (let i = src.indexOf(needle); i >= 0; i = src.indexOf(needle, i + 1)) out.push(src.slice(0, i).split("\n").length);
+  return out;
+}
+// In-memory `tsc` (strict, react-jsx, app node_modules) over the fixtures.
+function typeErrors(files: Record<string, string>): string[] {
+  const key = (f: string) => f.replace(/\\/g, "/").toLowerCase();
+  const path = (k: string) => join(SRC, `__p21_${k}.tsx`).replace(/\\/g, "/");
+  const virt = new Map(Object.entries(files).map(([k, v]) => [key(path(k)), v]));
+  const options: ts.CompilerOptions = {
+    jsx: ts.JsxEmit.ReactJSX, strict: true, noEmit: true, skipLibCheck: true, types: [],
+    target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler,
+    lib: ["lib.es2022.d.ts", "lib.dom.d.ts"],
+  };
+  const host = ts.createCompilerHost(options, true);
+  const { getSourceFile, fileExists, readFile } = host;
+  host.getSourceFile = (f, lang, onError, fresh) => {
+    const code = virt.get(key(f));
+    return code !== undefined
+      ? ts.createSourceFile(f, code, lang, true, ts.ScriptKind.TSX)
+      : getSourceFile.call(host, f, lang, onError, fresh);
+  };
+  host.fileExists = (f) => virt.has(key(f)) || fileExists.call(host, f);
+  host.readFile = (f) => virt.get(key(f)) ?? readFile.call(host, f);
+  const program = ts.createProgram(Object.keys(files).map(path), options, host);
+  return ts.getPreEmitDiagnostics(program).map((d) =>
+    `${d.file?.fileName ?? ""}: ${ts.flattenDiagnosticMessageText(d.messageText, "\n")}`);
+}
+
+test("WS1 P2-1: planted probes - undefined var() single/multiline; TSX AST fixtures", () => {
+  test.setTimeout(120_000);
   // Planted strings only; app/src is read, never written.
   const base = blankCssComments(cssSrc);
   const n = base.split("\n").length;
@@ -190,21 +327,38 @@ test("WS1 P2-1: planted probes - undefined var() single/multiline and Console #f
   expect(undefinedVarRefs(single + def)).toEqual([]);
   expect(undefinedVarRefs(multi + def)).toEqual([]);
 
+  expect(typeErrors(FIXTURES)).toEqual([]);
+  const hit = (src: string, lit: string, k = 0) => `src/features.tsx:${linesOf(src, `"${lit}"`)[k]} ${lit}`;
+  const F = FIXTURES;
+  // base: both Storefront anchors' single `color: "#fff"` are exempt.
+  expect(tsHits("features.tsx", F.base)).toEqual([]);
+  expect(tsOut("features.tsx", F.base)).toEqual(linesOf(F.base, '"#fff"'));
+  // blank: a leading blank line shifts the exempt lines, nothing else changes.
+  expect(tsHits("features.tsx", F.blank)).toEqual([]);
+  expect(tsOut("features.tsx", F.blank)).toEqual(linesOf(F.base, '"#fff"').map((l) => l + 1));
+  // retired: Slice 17 migration to var(--on-accent) leaves 0 in and 0 out of scope.
+  expect(tsHits("features.tsx", F.retired)).toEqual([]);
+  expect(tsOut("features.tsx", F.retired)).toEqual([]);
+  // duplicate: a second raw colour in the pdp anchor style voids its exemption.
+  expect(tsHits("features.tsx", F.duplicate)).toEqual([hit(F.duplicate, "#fff", 0), hit(F.duplicate, "#fff", 1)]);
+  expect(tsOut("features.tsx", F.duplicate)).toEqual([linesOf(F.duplicate, '"#fff"')[2]]);
+  // neighbor: single-line hero anchor + sibling Console button `#fff` is IN_SCOPE.
+  expect(tsHits("features.tsx", F.neighbor)).toEqual([hit(F.neighbor, "#fff")]);
+  expect(tsOut("features.tsx", F.neighbor)).toEqual([]);
+  expect(tsHits("features.tsx", F.neighborFixed)).toEqual([]);
+  // catalog: `#fff` on a Console button is IN_SCOPE.
+  expect(tsHits("features.tsx", F.catalog)).toEqual([hit(F.catalog, "#fff")]);
+  // mixed: one-line anchor with two raw literals flags both.
+  expect(tsHits("features.tsx", F.mixed)).toEqual([hit(F.mixed, "#123456"), hit(F.mixed, "#fff")]);
+
+  // Production features.tsx, line-number free: blank-line shift and retirement.
   const feat = readFileSync(join(SRC, "features.tsx"), "utf8");
-  const lines = feat.split("\n");
-  expect(storefrontFffLines(feat)).toEqual([420, 490]);
-  expect(tsHits("features.tsx", feat)).toEqual([]);
-  const btn = lines.findIndex((l) => /^\s*<button\b/.test(l));
-  expect(btn).toBeGreaterThanOrEqual(0);
-  expect(anchorRanges(feat).some(([a, b]) => btn + 1 >= a && btn + 1 <= b)).toBe(false);
-  const planted = [...lines.slice(0, btn + 1), "style={{", '  color: "#fff",', "}}", ...lines.slice(btn + 1)].join("\n");
-  expect(tsHits("features.tsx", planted)).toEqual([`src/features.tsx:${btn + 3} color: "#fff",`]);
-  const dup = lines.slice();
-  dup.splice(419, 0, '                        color: "#fff",');
-  expect(tsHits("features.tsx", dup.join("\n"))).toEqual([
-    'src/features.tsx:420 color: "#fff",',
-    'src/features.tsx:421 color: "#fff",',
-  ]);
+  const realOut = tsOut("features.tsx", feat);
+  expect(tsHits("features.tsx", `\n${feat}`)).toEqual([]);
+  expect(tsOut("features.tsx", `\n${feat}`)).toEqual(realOut.map((l) => l + 1));
+  const retiredFeat = feat.replaceAll('color: "#fff"', 'color: "var(--on-accent)"');
+  expect(tsHits("features.tsx", retiredFeat)).toEqual([]);
+  expect(tsOut("features.tsx", retiredFeat)).toEqual([]);
 });
 
 type Rgba = { r: number; g: number; b: number; a: number };

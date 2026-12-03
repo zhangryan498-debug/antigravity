@@ -12,11 +12,12 @@ const catalog = ["openai", "anthropic", "gemini"].map(provider => ({ provider, r
   evidence: { kind: "synthetic", reference: "V3 offline wire fixture; not official pricing" },
 } })) }));
 const repo = new SqliteRepository(":memory:");
-const startup = readAiStartupConfig({ AI_CREDENTIAL_KEYS: JSON.stringify({ "1": randomBytes(32).toString("hex") }) }, catalog);
+const defaults = Object.fromEntries(catalog.map(route => [route.provider.toUpperCase() + "_MODEL", route.models[0].modelId]));
+const startup = readAiStartupConfig({ ...defaults, AI_CREDENTIAL_KEYS: JSON.stringify({ "1": randomBytes(32).toString("hex") }) }, catalog);
 const server = createBusinessHubServer({ repo, ...startup, appEnv: "development", fetchImpl: transport.fetchImpl,
   corsOrigin: process.env.V3_UI_ORIGIN || "http://127.0.0.1:4173",
   providerConfig: { allowMockFallback: false, openaiApiKey: "", anthropicApiKey: "", geminiApiKey: "",
     openaiBaseUrl: "https://api.openai.com/v1", anthropicBaseUrl: "https://api.anthropic.com", geminiBaseUrl: "https://generativelanguage.googleapis.com/v1beta",
     openaiModel: models[0], anthropicModel: models[0], geminiModel: models[0], requestTimeoutMs: 2000 } });
-server.listen(Number(process.env.V3_APP_PORT || 4180), "127.0.0.1", () => console.log("V3 real application ready on loopback; fallback disabled"));
+server.listen(Number(process.env.V3_APP_PORT || 4180), "127.0.0.1", () => console.log(`V3 real application ready on http://127.0.0.1:${server.address().port}; fallback disabled`));
 for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => { server.close(async () => { await repo.close(); transport.restore(); }); server.closeAllConnections(); });

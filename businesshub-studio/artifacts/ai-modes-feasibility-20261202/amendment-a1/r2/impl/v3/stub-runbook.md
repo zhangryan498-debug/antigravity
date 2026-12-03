@@ -1,35 +1,34 @@
-﻿# V3-S1 local wire fixture runbook
+﻿# V3-S1 回环 wire stub 操作说明
 
-Base: 473428f89839fa7ad8f47c3d412d5142b6ca3863. This is S1 infrastructure, not V3 acceptance or live verification.
+本片只提供 S1 测试基础设施，不表示 V3 或线上验证通过。生产源码、默认 hosts、应用接口与数据结构均未改动。
 
-## Interfaces and compatibility
+## 启动
 
-Production source changes: none. The test launcher passes the existing ServerOptions.fetchImpl. Production adapters still construct official URLs and wire bodies and parse real HTTP responses. Only the test transport redirects the allowed official routes to the explicit numeric loopback origin. Normal server startup remains unchanged.
+在 `D:/work/antigravity/businesshub-studio/.worktrees/v3-s1-wire-stub/businesshub-studio` 执行：
 
-The fixture supplies OpenAI, Anthropic and Gemini synthetic model catalogs (synthetic-first and synthetic-second), with synthetic rates of 2,000,000 input and 7,000,000 output microdollars per million tokens. This does not qualify production models. Bailian wire envelopes are supported by the stub but Bailian eligibility remains empty. Never use a real credential here.
+1. `npm --prefix server run build`。
+2. 第一终端执行 `node scripts/v3-wire-stub.mjs`。
+3. 第二终端配置环境变量后执行 `node scripts/v3-test-service.mjs`。必需变量名：`AI_WIRE_TEST_MODE`、`V3_STUB_ORIGIN`、`V3_OBSERVATION_FILE`。可选：`V3_APP_PORT`、`V3_UI_ORIGIN`；stub 可选 `V3_STUB_PORT`。按交付要求不列环境变量值；启动器首个条件规定显式测试模式，transport 首个条件规定数字回环 origin。可执行配置示例见进程自测（不含实际凭据）。
+4. 通过正常注册接口创建内存测试租户；通过真实 settings PATCH 保存运行时随机构造的普通／带计划前缀合成凭据。不要从现有账号读取凭据，不要将合成凭据写入命令行、日志、截图或文件。
 
-## Start from this worktree project directory
+启动器使用已有 ServerOptions.fetchImpl，三条启用路由和 adapter 默认模型均来自同一合格 fixture 列表。服务端默认是 synthetic-first，另有 synthetic-second；不设租户默认也可先显式选第二项，再省略 model 成功生成并清除 pin。OpenAI、Anthropic、Gemini 合成定价一致：每百万输入 token 为 2,000,000 微美元，输出为 7,000,000 微美元。这不是正式价格。Bailian 的两地区 wire 解析仅供离线 adapter 自测，客户合格列表仍为空。
 
-1. Run `npm --prefix server run build` using existing dependencies.
-2. In a terminal, run `node scripts/v3-wire-stub.mjs`.
-3. Configure these environment variable names for a second terminal: `AI_WIRE_TEST_MODE`, `V3_STUB_ORIGIN`, `V3_OBSERVATION_FILE`; optional `V3_APP_PORT`, `V3_UI_ORIGIN`. Optional stub configuration uses `V3_STUB_PORT`. Values are intentionally not listed. The explicit mode and numeric loopback validation are in scripts/v3-test-service.mjs and scripts/v3-wire-transport.mjs.
-4. Run `node scripts/v3-test-service.mjs`. It imports the built real server, binds only numeric loopback, disables fallback, uses an in-memory SQLite database and runtime-generated encryption material. It does not load saved provider credentials. The launcher is separate from the production entry point and refuses to start without its explicit test mode.
-5. Register/sign in through normal local application handlers. PATCH `/api/v1/tenants/:id/ai/settings` with provider, region and a credential constructed in the test process. Construct ordinary and plan-prefixed forms using runtime randomness, never logs, screenshots or persisted test inputs. The self-test shows the construction. Both forms go through the same real handlers and adapter.
+## 配置与计数
 
-## Configure and observe
+stub 上 POST `/__v3/config`，只接受 status、identity、inputTokens、outputTokens、content、rationale。status 200 成功；401/403 模拟拒绝，经真实 adapter 与 handler 映射为 HTTP 502 / PROVIDER_HTTP_ERROR（D4-11）。identity 未配置时回显请求模型；null 测试缺失身份；其他合成模型测试不匹配。content 空字符串测试无效 schema，超长字符串测试长度拦截。配置响应只返回 configured=true，不返回配置内容。
 
-All control endpoints live on the stub origin. POST `/__v3/config` accepts only status, identity, inputTokens, outputTokens, content and rationale. It returns only configured=true. Default success echoes the requested model identity. An explicit identity tests a matching or mismatched response; null tests missing identity. Success uses status 200. Denial uses 401 or 403; these go through the adapter to HTTP 502 / PROVIDER_HTTP_ERROR, the D4-11 upstream-denial code. Content can exercise length or empty-schema rejection. Usage is passed through the real adapter pricing calculation.
+GET `/__v3/counts` 返回 count、rejectedNonLoopback、requests。每个非控制请求在解析之前计一次，包括拒绝、未知路径、无效 JSON、缺少 model 和非法 Host。请求条目仅有 host、path、hasAuth 布尔值、model。不可识别字段替换为固定占位符；不记录 query、原始 header、正文或凭据。
 
-GET `/__v3/counts` returns count, rejectedNonLoopback and requests. Each request records exactly host, path, hasAuth (boolean) and outbound model. No header value or prompt is retained. Requests with a foreign Host are rejected before recording. Stub binds only 127.0.0.1.
+**独立观测文件** `V3_OBSERVATION_FILE` 在真实 adapter 转发前保存官方原目标，并在 stub 停止后继续记录。文件包含四个计数和 requests 数组，数组每项同样只有上述四字段。Beijing 和国际 DashScope host 分别保留；未知 host/path/model 使用固定占位符，仅公布的 fixture 模型可原样记录。
 
-The separate observation JSON file contains only loopbackAttempts, realHostAttempts, adapterRequests and substituteAttempts. Read it directly from Playwright's Node process. It remains available after stopping the stub. The test service intercepts global fetch before network, blocks real destinations and redirects, and rejects unexpected adapter routes without substitution. This guards fetch-based application transports, not arbitrary third-party raw sockets.
+Playwright 在一次预期操作前读取 requests.length，完成后重新读取文件，并调用 `assertWireOperation(after.requests.slice(beforeLength), expectedRows)`，逐项核对 host/path/hasAuth/model 及总条数。该断言可以检出允许列表内的错误地区 host、错误模型、额外尝试；拒绝后和 stub 停止后同样可用。观察记录本身不推断一次业务操作的期望，S2 必须提供精确 expectedRows，不能仅检查 substituteAttempts 为零。
 
-## Stop and clean up
+真实网络只发往数字回环；独立 fetch 观察器在网络前阻断非回环和自动重定向。未知 adapter route 被阻断并计数。此边界保护当前 fetch-based 应用路径，不声称覆盖任意第三方裸 socket。
 
-Stop the stub with Ctrl+C, then submit once through the still-running test service. Expect HTTP 502 / PROVIDER_HTTP_ERROR, with unchanged zero realHostAttempts and substituteAttempts. Stop the service with Ctrl+C. In-memory users, credentials and encryption material are discarded. Keep the allow-listed observation JSON for evidence; remove only that explicitly selected file after review. No repository data or other worktree is removed.
+## 停止与验证
 
-## Verification and boundaries
+先 Ctrl+C 停止 stub，保留服务并提交一次：应返回 502 / PROVIDER_HTTP_ERROR；独立文件增加一次原目标记录，realHostAttempts 和 substituteAttempts 仍为零。再 Ctrl+C 停止服务；内存数据库和运行时加密材料随进程丢弃。只在证据验收后删除明确指定的观察文件，不删除其他工作树或数据。
 
-`npm --prefix server test -- --run test/v3-wire-stub.test.ts`: four tests; both credential shapes cover success, exact identity, usage/cost, schema/length rejection, 401/403, safe request count, foreign Host rejection and service error after stub shutdown. Observer enforcement is separately tested using blocked destinations; these deliberate attempts are blocked before network and are separate from the two zero-attempt integration runs.
+`npm --prefix server test -- --run test/v3-wire-stub.test.ts` 覆盖两种凭据、实际子进程、默认复位、五种 wire 路由、schema、价格、身份、长度、拒绝、计数和断连。故意的错误 host/model、额外尝试和出站拦截控制测试与正常零替代用例分别报告。所有网络连接均留在回环。
 
-S2 must still drive the UI, batch, selector/reset and visible cost records. Launcher process smoke, complete provider wire matrix and repository lint remain to be verified separately if not recorded in the receipt. Do not label S1 as complete V1-V3 or start S2 before same-round dual approval.
+正常启动仍使用 `npm --prefix server start`，不导入这些测试脚本。S2 未启动；UI、batch、可见结果及费用记录仍待同轮双签后验证。

@@ -1,5 +1,6 @@
 import { createServer } from "node:http";
 import { pathToFileURL } from "node:url";
+import { observeWireRequest } from "./v3-wire-transport.mjs";
 
 export async function startWireStub(port = 0) {
   let config = { status: 200, inputTokens: 10, outputTokens: 5, content: "Fixture result", rationale: "Offline wire fixture" };
@@ -7,6 +8,12 @@ export async function startWireStub(port = 0) {
   let rejectedNonLoopback = 0;
   const server = createServer(async (req, res) => {
     const reply = (status, body) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(body)); };
+    const control = ["/__v3/counts", "/__v3/config"].includes(req.url);
+    const observation = control ? undefined : observeWireRequest(`http://127.0.0.1:${server.address().port}${req.url}`, { headers: req.headers });
+    if (observation) {
+      if (req.headers.host !== `127.0.0.1:${server.address().port}`) observation.host = "[unrecognized-host]";
+      requests.push(observation);
+    }
     if (req.socket.remoteAddress !== "127.0.0.1" || req.headers.host !== `127.0.0.1:${server.address().port}`) {
       rejectedNonLoopback++; return reply(403, { error: "Loopback only" });
     }
@@ -14,6 +21,7 @@ export async function startWireStub(port = 0) {
     let raw = "";
     try {
       for await (const chunk of req) { raw += chunk; if (Buffer.byteLength(raw) > 65536) return reply(413, { error: "Body too large" }); }
+      if (observation) observation.model = observeWireRequest(`http://127.0.0.1:${server.address().port}${req.url}`, { body: raw }).model;
       const body = JSON.parse(raw || "{}");
       if (!body || typeof body !== "object" || Array.isArray(body)) return reply(400, { error: "Invalid object" });
       if (req.method === "POST" && req.url === "/__v3/config") {
@@ -29,7 +37,6 @@ export async function startWireStub(port = 0) {
       if (req.method !== "POST" || (!new Set(["/v1/chat/completions", "/compatible-mode/v1/chat/completions", "/v1/messages"]).has(path) && !gemini)) return reply(404, { error: "Unknown wire route" });
       const model = gemini ? gemini[1] : body.model;
       if (typeof model !== "string" || !/^[a-zA-Z0-9._-]{1,100}$/.test(model)) return reply(400, { error: "Invalid model" });
-      requests.push({ host: req.headers.host, path, hasAuth: Boolean(req.headers.authorization || req.headers["x-api-key"] || req.headers["x-goog-api-key"]), model });
       if (config.status !== 200) return reply(config.status, { error: { message: "Synthetic upstream denial" } });
       const identity = config.identity === undefined ? model : config.identity;
       const text = JSON.stringify({ content: config.content, rationale: config.rationale });

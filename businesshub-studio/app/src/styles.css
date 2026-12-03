@@ -230,7 +230,7 @@ textarea,
 select {
   width: 100%;
   border: 1px solid var(--line-control);
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-md);
   background: var(--surface);
   transition: border-color .16s ease, box-shadow .16s ease, background .16s ease;
 }
@@ -2308,6 +2308,7 @@ textarea {
 }
 .faq-editor-box input,
 .faq-editor-box textarea {
+  border-radius: var(--radius-sm);
   padding: 6px 8px;
   min-height: 34px;
 }

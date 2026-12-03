@@ -749,7 +749,10 @@ export function Catalog({
   const [editing, setEditing] = useState<string | null>(null);
   // A1r2 F2-S2: inline generation shares the session-scoped selector store;
   // opening or switching the edited product reopens it on the committed choice.
-  const inlineModels = useGenerationModelSelector(cloudSession ?? null, { reopenKey: editing });
+  const inlineModels = useGenerationModelSelector(cloudSession ?? null, {
+    reopenKey: editing,
+    open: Boolean(cloudSession && editing && editing !== "new"),
+  });
   const inlineModelFieldId = useId();
   const inlineCloud = Boolean(cloudSession && editing && editing !== "new");
   const inlineBlocked = inlineCloud && !canSubmitFor(inlineModels.snapshot, "inline");

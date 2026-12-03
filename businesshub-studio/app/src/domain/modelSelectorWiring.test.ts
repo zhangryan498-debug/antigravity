@@ -121,14 +121,20 @@ describe("GenerationModelController", () => {
   });
 
   it("remembered pin is preselected, sent explicitly, and survives change + reopen", async () => {
-    const c = await ready(async () => pinnedB());
+    const loader = vi.fn(async () => pinnedB());
+    const c = await ready(loader);
     expect(c.getSnapshot().view.selectedValue).toBe("m-b");
     c.select("m-a");
     c.reopen();
+    // The reopen reread is in flight: the stale pick is gone and nothing is submittable.
+    expect(c.getSnapshot().view).toMatchObject({ selectedValue: "m-b", canSubmit: false, blockedBy: "loading" });
+    await flush();
     expect(c.getSnapshot().view.selectedValue).toBe("m-b");
     c.select(DEFAULT_VALUE);
     c.reopen();
+    await flush();
     expect(c.getSnapshot().view.selectedValue).toBe("m-b");
+    expect(loader).toHaveBeenCalledTimes(3);
     const send = vi.fn(async () => 1);
     await c.submit(send);
     expect(send).toHaveBeenCalledWith({ model: "m-b" }, "openai");
@@ -178,6 +184,8 @@ describe("GenerationModelController", () => {
     await flush();
     expect(loader).toHaveBeenCalledTimes(1);
     c.reopen();
+    await flush();
+    expect(loader).toHaveBeenCalledTimes(2);
     expect(c.getSnapshot().view).toMatchObject({ selectedValue: "m-b", lockedModel: null, canSubmit: true });
   });
 
@@ -317,7 +325,7 @@ describe("S2-a review fixes", () => {
     expect(canSubmitFor(c.getSnapshot(), "single")).toBe(true);
   });
 
-  it("the session store survives a remount: one GET, picks dropped on reopen, unknown kept", async () => {
+  it("the session store survives a remount: one probe, reopen rereads, picks dropped, unknown kept", async () => {
     resetSessionModelController();
     const loader = vi.fn(async () => pinnedB());
     const first = sessionModelController();
@@ -326,14 +334,18 @@ describe("S2-a review fixes", () => {
     first.select("m-a");
     const second = sessionModelController();
     second.setIdentity({ userId: "u1", tenantId: "t1" }, loader);
+    expect(loader).toHaveBeenCalledTimes(1);
     second.reopen();
     expect(second).toBe(first);
-    expect(loader).toHaveBeenCalledTimes(1);
+    expect(loader).toHaveBeenCalledTimes(2);
+    expect(canSubmitFor(second.getSnapshot(), "single")).toBe(false);
+    await flush();
     expect(second.getSnapshot().view.selectedValue).toBe("m-b");
     await second.submit(async () => {
       throw apiError(0, "NETWORK_UNREACHABLE");
     }, "inline");
     sessionModelController().reopen();
+    await flush();
     expect(canSubmitFor(sessionModelController().getSnapshot(), "single")).toBe(false);
     sessionModelController().setIdentity(null, null);
     expect(sessionModelController().getSnapshot().mode).toBe("legacy");
@@ -480,5 +492,125 @@ describe("pre-probe identity guard", () => {
     expect(await pending).toEqual({ status: "blocked" });
     expect(sends).toBe(0);
     expect(c.getSnapshot().mode).toBe("legacy");
+  });
+});
+
+describe("Round 2 fixes: reopen reread and stale read guard", () => {
+  const controlled = () => {
+    const calls: { resolve: (value: AiModelsResponse) => void; reject: (error: unknown) => void }[] = [];
+    const loader = vi.fn(() => new Promise<AiModelsResponse>((resolve, reject) => calls.push({ resolve, reject })));
+    return { calls, loader };
+  };
+  async function twoRereads() {
+    const { calls, loader } = controlled();
+    const c = new GenerationModelController();
+    c.setIdentity({ userId: "u1", tenantId: "t1" }, loader);
+    calls[0].resolve(read());
+    await flush();
+    c.reload();
+    c.reload();
+    expect(calls).toHaveLength(3);
+    return { c, calls };
+  }
+  const submittable = (c: GenerationModelController) =>
+    [canSubmitFor(c.getSnapshot(), "single"), canSubmitFor(c.getSnapshot(), "inline")];
+
+  it("the first open after sign-in issues one GET: a reopen during the probe is a no-op", async () => {
+    const loader = vi.fn(async () => read());
+    const c = new GenerationModelController();
+    c.setIdentity({ userId: "u1", tenantId: "t1" }, loader);
+    c.reopen();
+    await flush();
+    expect(loader).toHaveBeenCalledTimes(1);
+    expect(c.getSnapshot().mode).toBe("a1");
+  });
+
+  it("a genuine reopen rereads a choice another session changed and blocks the stale preset meanwhile", async () => {
+    let remembered: AiModelsResponse["rememberedModel"] = { modelId: "m-a", displayName: "Model A", selectable: true };
+    const loader = vi.fn(async () => read({ rememberedModel: remembered }));
+    const c = await ready(loader);
+    expect(c.getSnapshot().view.selectedValue).toBe("m-a");
+    remembered = { modelId: "m-b", displayName: "Model B", selectable: true };
+    c.reopen();
+    expect(submittable(c)).toEqual([false, false]);
+    const send = vi.fn(async () => 1);
+    expect(await c.submit(send, "inline")).toEqual({ status: "blocked" });
+    await flush();
+    expect(c.getSnapshot().view.selectedValue).toBe("m-b");
+    expect(await c.submit(send, "inline")).toEqual({ status: "ok", value: 1 });
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledWith({ model: "m-b" }, "openai");
+  });
+
+  it("a reopen keeps a running batch lock and an unknown outcome", async () => {
+    const c = await ready(async () => read());
+    let finish: () => void = () => undefined;
+    const running = c.submit(() => new Promise<number>((resolve) => (finish = () => resolve(1))), "batch");
+    expect(c.getSnapshot().view.lockedModel).toEqual({ id: "m-a", label: "Model A" });
+    c.reopen();
+    await flush();
+    expect(c.getSnapshot().view.lockedModel).toEqual({ id: "m-a", label: "Model A" });
+    finish();
+    await running;
+    await flush();
+    await c.submit(async () => {
+      throw apiError(0, "NETWORK_UNREACHABLE");
+    }, "inline");
+    c.reopen();
+    await flush();
+    expect(c.getSnapshot().mode).toBe("a1");
+    expect(canSubmitFor(c.getSnapshot(), "single")).toBe(false);
+  });
+
+  it("a reopen after a forbidden read probes again", async () => {
+    let deny = true;
+    const loader = vi.fn(async () => {
+      if (deny) throw apiError(403, "PERMISSION_DENIED");
+      return read();
+    });
+    const c = await ready(loader);
+    expect(c.getSnapshot().mode).toBe("forbidden");
+    deny = false;
+    c.reopen();
+    await flush();
+    expect(loader).toHaveBeenCalledTimes(2);
+    expect(c.getSnapshot().mode).toBe("a1");
+  });
+
+  it("(a) an older 403 after a newer 200 moved to anthropic/two never blocks the new context", async () => {
+    const { c, calls } = await twoRereads();
+    calls[2].resolve(read({ provider: "anthropic", region: "two" }));
+    await flush();
+    expect(c.getSnapshot()).toMatchObject({ mode: "a1", provider: "anthropic" });
+    calls[1].reject(apiError(403, "PERMISSION_DENIED"));
+    await flush();
+    expect(c.getSnapshot()).toMatchObject({ mode: "a1", provider: "anthropic" });
+    expect(submittable(c)).toEqual([true, true]);
+    const send = vi.fn(async () => 1);
+    expect(await c.submit(send)).toEqual({ status: "ok", value: 1 });
+    expect(send).toHaveBeenCalledWith({}, "anthropic");
+  });
+
+  it("(b) a superseded 403 in the same context after the latest 200 is discarded", async () => {
+    const { c, calls } = await twoRereads();
+    calls[2].resolve(read());
+    await flush();
+    calls[1].reject(apiError(403, "PERMISSION_DENIED"));
+    await flush();
+    expect(c.getSnapshot()).toMatchObject({ mode: "a1", provider: "openai" });
+    expect(submittable(c)).toEqual([true, true]);
+  });
+
+  it("(c) a 403 on the current latest read still blocks cloud and inline at once (D4-07A)", async () => {
+    const { c, calls } = await twoRereads();
+    calls[1].resolve(read());
+    calls[2].reject(apiError(403, "PERMISSION_DENIED"));
+    await flush();
+    expect(c.getSnapshot().mode).toBe("forbidden");
+    expect(submittable(c)).toEqual([false, false]);
+    const send = vi.fn(async () => 1);
+    expect(await c.submit(send)).toEqual({ status: "blocked" });
+    expect(await c.submit(send, "inline")).toEqual({ status: "blocked" });
+    expect(send).not.toHaveBeenCalled();
   });
 });

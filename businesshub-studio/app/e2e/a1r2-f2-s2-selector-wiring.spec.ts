@@ -618,3 +618,39 @@ test("CLI mode shows D4-10, renders no selector and sends no model", async ({ pa
   await expect(page.getByTestId("sent")).toHaveText('{"model":{},"provider":null}');
   expect(external).toEqual([]);
 });
+
+test.describe("A1r2 F2-S2 Round 2: reopen rereads the saved choice", () => {
+  test("reopening cloud and the inline editor shows a choice another session saved, and generate sends it", async ({ page }) => {
+    const s = server({ remembered: "m-a" });
+    const stubs = await setupServer(page, s);
+    await selected(page, "Model A");
+    await toInline(page);
+    await selected(page, "Model A");
+
+    // Another session's accepted submit saves Model B; reopening cloud rereads it.
+    let reads = stubs.modelReads;
+    s.remembered = "m-b";
+    await toCloud(page);
+    await selected(page, "Model B");
+    expect(stubs.modelReads).toBeGreaterThan(reads);
+    await toInline(page);
+    await selected(page, "Model B");
+    expect(stubs.bodies).toHaveLength(0);
+    const inlineB = await submitAndSettle(page, stubs, page.getByRole("button", { name: "生成详情描述建议" }));
+    expect(inlineB.body).toMatchObject({ provider: "openai", model: "m-b" });
+    expect(s.remembered).toBe("m-b");
+
+    // Another session saves Model A again; reopening only the inline editor rereads it.
+    reads = stubs.modelReads;
+    const sent = stubs.bodies.length;
+    s.remembered = "m-a";
+    await closeEditor(page);
+    await toInline(page);
+    await selected(page, "Model A");
+    expect(stubs.modelReads).toBeGreaterThan(reads);
+    expect(stubs.bodies).toHaveLength(sent);
+    const inlineA = await submitAndSettle(page, stubs, page.getByRole("button", { name: "生成详情描述建议" }));
+    expect(inlineA.body).toMatchObject({ provider: "openai", model: "m-a" });
+    expect(stubs.external).toEqual([]);
+  });
+});

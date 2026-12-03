@@ -319,20 +319,27 @@ export class GenerationModelController {
     const seq = this.probeSeq;
     if (!loader) return;
     for (const effect of effects) {
+      // Only the latest read of the active context may touch the shared state:
+      // a superseded read, or one for a context already left, is discarded
+      // whether it succeeds or fails (a late 403 never disables a newer context).
+      const isCurrentLatest = () =>
+        seq === this.probeSeq &&
+        this.mode === "a1" &&
+        this.state.current === effect.token.key &&
+        this.state.latestLoad[effect.token.key] === effect.token.seq;
       loader().then(
         (read) => {
-          if (seq !== this.probeSeq) return;
-          const latest = this.state.latestLoad[effect.token.key] === effect.token.seq;
+          if (!isCurrentLatest()) return;
           if (read.provider !== effect.context.provider || read.region !== effect.context.region) {
             // The server moved this tenant to another tuple: a context switch.
-            if (latest && this.state.current === effect.token.key) this.applyFresh(read);
+            this.applyFresh(read);
           } else {
             this.state = loadSucceeded(this.state, effect.token, toServerState(read));
           }
           this.emit();
         },
         (error: unknown) => {
-          if (seq !== this.probeSeq) return;
+          if (!isCurrentLatest()) return;
           // `ai:generate` revoked: block outright; a cached default must not stay submittable.
           if (classifyModelsReadError(error) === "forbidden") this.mode = "forbidden";
           else this.state = loadFailed(this.state, effect.token);
@@ -368,11 +375,25 @@ export class GenerationModelController {
     this.emit();
   };
 
-  /** A form (re)opens on the committed choice; an unsubmitted pick is dropped. */
+  /**
+   * A form genuinely (re)opens: the unsubmitted pick is dropped and the saved
+   * choice is reread from the server (read-only). Until that read lands the
+   * entry is loading, so a stale preset cannot be submitted; pending, unknown
+   * outcomes and batch locks carry over. During the first probe this is a
+   * no-op (one GET on the first open after sign-in).
+   */
   readonly reopen = (): void => {
-    if (this.mode !== "a1") return;
-    this.state = openForm(this.state);
+    if (this.options.cli || this.mode === "legacy" || this.mode === "probing") return;
+    if (this.mode === "failed" || this.mode === "forbidden") {
+      if (this.identity) this.resetTo("probing");
+      return;
+    }
+    const context = this.currentContext();
+    if (this.mode !== "a1" || !context) return;
+    const step = enterContext(this.state, context);
+    this.state = step.state;
     this.emit();
+    this.runEffects(step.effects);
   };
 
   readonly submit = async <T>(send: SubmitSend<T>, kind: FormKind = "single"): Promise<SubmitResult<T>> => {

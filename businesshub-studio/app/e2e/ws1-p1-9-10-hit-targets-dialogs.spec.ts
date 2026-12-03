@@ -102,38 +102,29 @@ async function expectNoPageOverflow(page: Page, where: string) {
   ).toBeLessThanOrEqual(0);
 }
 
-// Buttons whose accessible name would be empty (aria-labelledby, aria-label,
-// non-hidden text, img alt, title — same order as accname for buttons).
-async function unnamedButtons(page: Page): Promise<string[]> {
-  return page.evaluate(() => {
-    const textOf = (node: Node): string => {
-      if (node.nodeType === Node.TEXT_NODE) return node.textContent ?? "";
-      if (!(node instanceof Element)) return "";
-      if (node.getAttribute("aria-hidden") === "true") return "";
-      if (node instanceof HTMLImageElement) return node.alt;
-      const label = node.getAttribute("aria-label");
-      if (label && node !== document.body) return label;
-      return [...node.childNodes].map(textOf).join("");
-    };
-    return [...document.querySelectorAll<HTMLButtonElement>("button")]
-      .filter((el) => el.getClientRects().length > 0)
-      .filter((el) => {
-        const ids = el.getAttribute("aria-labelledby");
-        const byIds = ids
-          ? ids
-              .split(/\s+/)
-              .map((id) => document.getElementById(id)?.textContent ?? "")
-              .join(" ")
-          : "";
-        const name =
-          byIds.trim() ||
-          (el.getAttribute("aria-label") ?? "").trim() ||
-          [...el.childNodes].map(textOf).join("").trim() ||
-          (el.getAttribute("title") ?? "").trim();
-        return name === "";
-      })
-      .map((el) => el.outerHTML.slice(0, 160));
-  });
+// Every visible, non-aria-hidden <button> (same predicate as boxes()) must
+// have a non-empty accessible name as computed by the browser (CSS-aware).
+async function expectAllVisibleButtonsNamed(page: Page, where: string) {
+  await animationsDone(page);
+  const buttons = page.locator("button");
+  const visible = await buttons.evaluateAll((els) =>
+    els.flatMap((el, i) => {
+      const r = el.getBoundingClientRect();
+      if (r.width === 0 || r.height === 0) return [];
+      if (getComputedStyle(el).visibility === "hidden") return [];
+      if (el.closest('[aria-hidden="true"], [hidden], .sr-only')) return [];
+      return [{ i, html: el.outerHTML.slice(0, 160) }];
+    }),
+  );
+  let checked = 0;
+  for (const { i, html } of visible) {
+    await expect(
+      buttons.nth(i),
+      `${where}: visible button without an accessible name: ${html}`,
+    ).toHaveAccessibleName(/\S/);
+    checked += 1;
+  }
+  expect(checked, `${where}: visible buttons checked`).toBeGreaterThan(0);
 }
 
 async function focusInside(page: Page, dialog: Locator) {
@@ -395,7 +386,10 @@ test.describe("WS1 P1-10 names, Escape and focus return", () => {
     await page.goto("/");
     for (const view of VIEWS) {
       await openView(page, view.nav);
-      expect(await unnamedButtons(page), `${view.slug}: unnamed buttons`).toEqual([]);
+      await expectAllVisibleButtonsNamed(page, `${view.slug}@1440`);
+      await page.setViewportSize(MOBILE);
+      await settle(page);
+      await expectAllVisibleButtonsNamed(page, `${view.slug}@390`);
     }
     // Slice 15b: the 总览 .insight-box > button is named, so 0 everywhere.
     await openView(page, "总览");
@@ -406,7 +400,7 @@ test.describe("WS1 P1-10 names, Escape and focus return", () => {
       ".top-avatar",
     ]) {
       await page.locator(trigger).click();
-      expect(await unnamedButtons(page), `${trigger}: unnamed buttons`).toEqual([]);
+      await expectAllVisibleButtonsNamed(page, `${trigger} popover`);
       await page.keyboard.press("Escape");
     }
   });
@@ -583,7 +577,10 @@ test.describe("WS1 P1-10 names, Escape and focus return", () => {
     await settle(page);
     await expectTouchTargets(page, "cloud-logged-in@390");
     await expectNoPageOverflow(page, "cloud-logged-in@390");
-    expect(await unnamedButtons(page), "cloud-logged-in: unnamed buttons").toEqual([]);
+    await expectAllVisibleButtonsNamed(page, "cloud-logged-in@390");
+    await expect(page.locator(".breadcrumb-ws-btn")).toHaveAccessibleName(
+      "Noma Cloud E2E",
+    );
   });
 
   // Slice 15b (copy-slice-15.md §4.1): scoped to .insight-box > button, never

@@ -806,6 +806,9 @@ const createTask = (input: TaskInput) => {
     tasks: "任务",
     cloud: "云端与 AI",
   };
+  const workspaceLabel = cloudSession
+    ? cloudSession.tenant.name
+    : studio.site.brand || "Atelier Noma";
   const editProduct = (id: string, input: ProductInput) => {
     const updated = runEventDrivenWorkflows(updateProduct(studio, id, input));
     commit(updated);
@@ -1230,17 +1233,14 @@ const createTask = (input: TaskInput) => {
               <button
                 type="button"
                 className="breadcrumb-ws-btn"
+                aria-label={workspaceLabel}
                 onClick={() =>
                   setActivePopover((cur) =>
                     cur === "workspace" ? null : "workspace",
                   )
                 }
               >
-                <span>
-                  {cloudSession
-                    ? cloudSession.tenant.name
-                    : studio.site.brand || "Atelier Noma"}
-                </span>
+                <span>{workspaceLabel}</span>
                 <Icon name="chevron-down" size={13} />
               </button>
               <i /> <strong>{currentTitle[view]}</strong>

@@ -901,9 +901,11 @@ textarea {
 .form-field > small { color: var(--ink-500); font-size: 10px; }
 .modal-actions { display: flex; align-items: center; justify-content: flex-end; margin-top: 25px; padding-top: 17px; gap: 9px; border-top: 1px solid var(--line); }
 .check-list { display: grid; margin: 13px 0; padding: 0; gap: 7px; list-style: none; }
-.check-list li { display: flex; min-height: 34px; align-items: center; padding: 7px 9px; gap: 8px; border-radius: 7px; color: var(--ink-700); background: var(--surface-soft); font-size: 11px; }
-.check-list li::before { display: grid; width: 17px; height: 17px; flex: 0 0 auto; place-items: center; border-radius: 50%; color: var(--teal); background: var(--teal-soft); content: '✓'; font-size: 10px; font-weight: 700; }
-.check-list li.is-warning::before { color: var(--amber); background: var(--amber-soft); content: '!'; }
+.check-list li { --check-pad-x: 9px; --check-badge-bg: var(--teal-soft); --check-icon-ink: var(--teal-ink); position: relative; display: flex; min-height: 34px; align-items: center; padding: 7px var(--check-pad-x); gap: 8px; border-radius: 7px; color: var(--ink-700); background: var(--surface-soft); font-size: 11px; }
+.check-list li::before { display: block; width: 17px; height: 17px; flex: 0 0 auto; border-radius: 50%; background-color: var(--check-badge-bg); content: ''; }
+.check-list li::after { position: absolute; top: 50%; left: calc(var(--check-pad-x) + 1.5px); width: 14px; height: 14px; background-color: var(--check-icon-ink); content: ''; pointer-events: none; transform: translateY(-50%); -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m5 12 4 4L19 6'/%3E%3C/svg%3E"); mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m5 12 4 4L19 6'/%3E%3C/svg%3E"); -webkit-mask-position: center; mask-position: center; -webkit-mask-repeat: no-repeat; mask-repeat: no-repeat; -webkit-mask-size: 14px 14px; mask-size: 14px 14px; }
+.check-list li.is-warning { --check-badge-bg: var(--amber-soft); --check-icon-ink: var(--amber-ink); }
+.check-list li.is-warning::after { -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m12 3 9 17H3L12 3Z'/%3E%3Cpath d='M12 9v4'/%3E%3Cpath d='M12 17h.01'/%3E%3C/svg%3E"); mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m12 3 9 17H3L12 3Z'/%3E%3Cpath d='M12 9v4'/%3E%3Cpath d='M12 17h.01'/%3E%3C/svg%3E"); }
 .template-brief { display: grid; grid-template-columns: 116px minmax(0, 1fr); align-items: start; padding: 11px; gap: 12px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface-soft); }
 .template-brief-preview { min-height: 88px; border-radius: 7px; background: linear-gradient(145deg, #536781, #c9b9a7); }
 .template-brief-copy { display: flex; min-width: 0; flex-direction: column; }
@@ -991,7 +993,7 @@ textarea {
 .kanban-task > strong { font-size: 14px; }
 .kanban-meta { font-size: 12px; }
 .kanban-task-top > svg { margin-left: auto; color: var(--ink-400); }
-.check-list li { padding: 11px; font-size: 13px; }
+.check-list li { --check-pad-x: 11px; padding: 11px; font-size: 13px; }
 .form-modal .modal-actions { position: sticky; bottom: -28px; margin-right: -28px; margin-left: -28px; padding: 16px 28px; background: rgba(255,255,255,.98); }
 
 /* ── Responsive ─────────────────────────────────────────────────────────── */
@@ -1891,6 +1893,11 @@ textarea {
 }
 .shell-popover-list .popover-primary-action:hover {
   background: var(--indigo-deep);
+}
+.shell-popover-list button > svg {
+  display: inline-block;
+  margin-right: 6px;
+  vertical-align: -3px;
 }
 
 .scope-pill {

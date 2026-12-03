@@ -1630,7 +1630,8 @@ function App() {
                           });
                         }}
                       >
-                        ⚠ {lowStockList.length} 件商品低于阈值 {threshold}（首项：
+                        <Icon name="alert" size={16} />
+                        {lowStockList.length} 件商品低于阈值 {threshold}（首项：
                         {lowStockList[0].name}）· 去补货 →
                       </button>
                     )}
@@ -1934,7 +1935,7 @@ function App() {
                 aria-label="关闭帮助指南"
                 onClick={() => setHelpOpen(false)}
               >
-                ✕
+                <Icon name="x" size={16} />
               </button>
             </div>
             <div className="cloud-auth-tabs" role="tablist" aria-label="帮助分类">
@@ -2086,7 +2087,7 @@ function App() {
                   aria-label="关闭门面预览"
                   onClick={() => setPreviewModalOpen(false)}
                 >
-                  ✕
+                  <Icon name="x" size={16} />
                 </button>
               </div>
             </div>

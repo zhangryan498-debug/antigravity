@@ -3,7 +3,8 @@ import { readAiModelConfiguration, readAiRouteConfiguration, type QualifiedModel
 import { readAiCredentialKeys } from "./modules/ai/settings.js";
 
 export function readAiStartupConfig(env: NodeJS.ProcessEnv, catalog?: readonly QualifiedModelList[]): Pick<ServerOptions, "aiModelConfiguration" | "aiCredentialKeys" | "aiQualifiedModels" | "aiConfiguredRoutes"> {
-  return { aiConfiguredRoutes: readAiRouteConfiguration(env, catalog), aiModelConfiguration: readAiModelConfiguration(env, catalog), aiCredentialKeys: readAiCredentialKeys(env), aiQualifiedModels: catalog };
+  const aiConfiguredRoutes = readAiRouteConfiguration(env, catalog);
+  return { aiConfiguredRoutes, aiModelConfiguration: readAiModelConfiguration(env, catalog, aiConfiguredRoutes), aiCredentialKeys: readAiCredentialKeys(env), aiQualifiedModels: catalog };
 }
 
 function positiveSafeInteger(raw: string | undefined): number | undefined {

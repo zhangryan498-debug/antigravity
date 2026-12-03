@@ -18,6 +18,127 @@ const second = { modelId: "synthetic-second", displayName: "Second fixture" };
 const paths = ["/suggestions/generate", "/suggestions/batch-generate"];
 const providers = ["openai", "anthropic", "gemini"] as const;
 
+describe("B3-S3 round 3 startup route parity (offline)", () => {
+  it.each(["missing", "foreign-region"])("shares current rates across tenant modes: %s", async kind => {
+    const dir = await mkdtemp(join(tmpdir(), "b3-tenant-parity-"));
+    cleanup.push(() => rm(dir, { recursive: true, force: true }));
+    const dbPath = join(dir, "parity.sqlite");
+    const repo = new SqliteRepository(dbPath);
+    cleanup.push(() => repo.close());
+    const tenants = [];
+    for (const mode of ["env-only", "stored-settings", "unconfigured"]) {
+      const { user, tenant } = await repo.registerUserWithTenant({ email: `${mode}@fixture.invalid`,
+        password: "synthetic-password", displayName: mode, tenantName: mode });
+      const token = await repo.createSession(user.id, tenant.id);
+      const workspace = await repo.getWorkspace(tenant.id);
+      for (const product of workspace.state.products) product.description = "";
+      await repo.saveWorkspace({ tenantId: tenant.id, state: workspace.state, actorId: user.id, eventType: "fixture", traceId: "fixture" });
+      tenants.push({ mode, id: tenant.id, token });
+    }
+    const startup = readAiStartupConfig({ OPENAI_MODEL: first.modelId,
+      AI_TENANT_ROUTES: JSON.stringify({ [tenants[0].id]: { provider: "openai", region: "global" } }),
+      AI_CREDENTIAL_KEYS: JSON.stringify({ "1": randomBytes(32).toString("hex") }) },
+    [{ provider: "openai", region: "global", models: syntheticPricedModels("openai", [first, second]) }]);
+    const route = startup.aiConfiguredRoutes!.find(item => item.provider === "openai")!;
+    expect(startup.aiModelConfiguration![tenants[0].id]).toBe(route);
+    expect(Object.hasOwn(startup.aiModelConfiguration!, tenants[2].id)).toBe(false);
+    const option = route.eligibleModels.find(item => item.modelId === second.modelId)!;
+    const originalPrice = option.price!;
+    const serverKey = randomBytes(24).toString("hex"), tenantKey = randomBytes(24).toString("hex");
+    const credentials: string[] = [];
+    let onCall: (() => void) | undefined;
+    const transport = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+      expect(String(url)).toBe("https://api.openai.com/v1/chat/completions");
+      const auth = new Headers(init?.headers).get("Authorization");
+      const mode = auth === `Bearer ${serverKey}` ? "env-only" : auth === `Bearer ${tenantKey}` ? "stored-settings" : "unknown";
+      expect(mode).not.toBe("unknown"); credentials.push(mode);
+      onCall?.();
+      return Response.json(usageEnvelope("openai", JSON.parse(String(init?.body)).model, 13, 29));
+    });
+    const server = createBusinessHubServer({ repo, ...startup, appEnv: "development",
+      providerConfig: { allowMockFallback: false, openaiApiKey: serverKey, openaiModel: first.modelId,
+        openaiBaseUrl: "https://api.openai.com/v1" }, fetchImpl: transport });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    cleanup.push(() => new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections(); }));
+    const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const nativeFetch = globalThis.fetch;
+    const external = vi.fn();
+    vi.spyOn(globalThis, "fetch").mockImplementation((url, init) => {
+      if (new URL(String(url)).origin !== origin) { external(); throw new Error("External egress blocked"); }
+      return nativeFetch(url, init);
+    });
+    const request = async (tenant: typeof tenants[number], path: string, body?: unknown) => {
+      const result = await fetch(`${origin}/api/v1/tenants/${tenant.id}${path}`, {
+        method: body === undefined ? "GET" : path === "/ai/settings" ? "PATCH" : "POST",
+        headers: { Authorization: `Bearer ${tenant.token}`, "Content-Type": "application/json" },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+      const payload = await result.json();
+      expect(JSON.stringify(payload)).not.toContain(serverKey); expect(JSON.stringify(payload)).not.toContain(tenantKey);
+      return { status: result.status, body: payload };
+    };
+    const single = { target: { kind: "site", field: "headline" } };
+    const batch = { maxProducts: 2, fields: ["description"] };
+    expect((await request(tenants[2], "/ai/models")).body.error.code).toBe("LLM_ROUTE_UNSUPPORTED");
+    expect((await request(tenants[2], paths[0], { ...single, model: second.modelId })).body.error.code).toBe("LLM_MODEL_NOT_ALLOWED");
+    expect(transport).not.toHaveBeenCalled();
+    expect((await request(tenants[1], "/ai/settings", { provider: "openai", region: "global", apiKey: tenantKey })).status).toBe(200);
+    for (const tenant of tenants.slice(0, 2)) {
+      Object.assign(option, { price: originalPrice });
+      expect((await request(tenant, "/ai/settings", { defaultModel: second.modelId })).status).toBe(200);
+      const initial = await request(tenant, paths[0], { ...single, model: second.modelId });
+      expect(initial.status).toBe(201); expect(initial.body.suggestion.cost.estimatedUsdMicros).toBe(358);
+      onCall = () => { Object.assign(option, { price: { ...originalPrice, inputUsdMicrosPerMillionTokens: 6_000_000 } }); };
+      const inflight = await request(tenant, paths[1], { ...batch, model: second.modelId });
+      onCall = undefined;
+      expect(inflight.status).toBe(201);
+      expect(inflight.body.suggestions.map((s: { cost: { estimatedUsdMicros: number } }) => s.cost.estimatedUsdMicros)).toEqual([358, 358]);
+    }
+    for (const tenant of tenants.slice(0, 2)) {
+      const changed = await request(tenant, paths[0], { ...single, model: second.modelId });
+      expect(changed.status).toBe(201); expect(changed.body.suggestion.cost.estimatedUsdMicros).toBe(397);
+      const disk = new DatabaseSync(dbPath, { readOnly: true });
+      try {
+        const rows = disk.prepare("SELECT estimated_usd_micros, pricing_json FROM ai_attempts WHERE tenant_id = ? ORDER BY rowid").all(tenant.id);
+        expect(rows.map(row => row.estimated_usd_micros)).toEqual([358, 358, 358, 397]);
+        expect(rows.map(row => JSON.parse(String(row.pricing_json)).inputUsdMicrosPerMillionTokens)).toEqual([3_000_000, 3_000_000, 3_000_000, 6_000_000]);
+      } finally { disk.close(); }
+    }
+    Object.assign(option, { price: kind === "missing" ? undefined : { ...originalPrice, region: "other-region" } });
+    const beforeCalls = transport.mock.calls.length;
+    const beforeRows = repo.db.prepare("SELECT COUNT(*) AS n FROM ai_attempts").get()!.n;
+    for (const tenant of tenants.slice(0, 2)) {
+      const list = await request(tenant, "/ai/models");
+      expect(list.status).toBe(200);
+      expect(list.body).toMatchObject({ eligibleModels: [first], rememberedModel: { ...second, selectable: false },
+        rememberedUnavailable: true, defaultUnavailable: true, effectiveDefault: null });
+      const patch = await request(tenant, "/ai/settings", { defaultModel: second.modelId });
+      expect(patch.status).toBe(422); expect(patch.body.error.code).toBe("LLM_MODEL_NOT_ALLOWED");
+      for (const [path, input] of [[paths[0], single], [paths[1], batch]] as const) for (const explicit of [true, false]) {
+        const result = await request(tenant, path, { ...input, ...(explicit ? { model: second.modelId } : {}) });
+        expect(result.status).toBe(409);
+        expect(result.body.error.code).toBe(explicit ? "LLM_MODEL_NOT_ALLOWED" : "LLM_MODEL_UNAVAILABLE");
+      }
+    }
+    expect(transport).toHaveBeenCalledTimes(beforeCalls);
+    expect(repo.db.prepare("SELECT COUNT(*) AS n FROM ai_attempts").get()!.n).toBe(beforeRows);
+    Object.assign(option, { price: originalPrice });
+    for (const tenant of tenants.slice(0, 2)) {
+      expect((await request(tenant, "/ai/models")).body).toMatchObject({ rememberedModel: { ...second, selectable: true }, defaultUnavailable: false });
+      expect((await request(tenant, "/ai/settings", { defaultModel: second.modelId })).status).toBe(200);
+      for (const [path, input] of [[paths[0], single], [paths[1], batch]] as const) for (const explicit of [true, false]) {
+        expect((await request(tenant, path, { ...input, ...(explicit ? { model: second.modelId } : {}) })).status).toBe(201);
+      }
+    }
+    expect(await repo.getTenantAiSettings(tenants[0].id)).toBeNull();
+    expect(await repo.getTenantAiSettings(tenants[1].id)).not.toBeNull();
+    expect(credentials.slice(0, 6)).toEqual(["env-only", "env-only", "env-only", "stored-settings", "stored-settings", "stored-settings"]);
+    expect(external).not.toHaveBeenCalled();
+    console.log("B3_R3_TENANT_PARITY " + JSON.stringify({ kind, modes: ["env-only", "stored-settings"],
+      inflightCosts: [358, 358], newAcceptanceMicros: 397, rejectedRequests: 10, additionalTransports: 0,
+      additionalAttempts: 0, restored: true, credentialIsolation: true, unconfiguredDenied: true, externalCalls: 0 }));
+  });
+});
+
 async function fixture(shape = "ordinary", provider: typeof providers[number] = "openai") {
   const dir = await mkdtemp(join(tmpdir(), "b3-acceptance-"));
   cleanup.push(() => rm(dir, { recursive: true, force: true }));

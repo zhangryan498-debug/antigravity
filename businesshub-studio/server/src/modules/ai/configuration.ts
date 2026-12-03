@@ -50,6 +50,7 @@ export function configuredAiRoute(provider: string, region: string, catalog: rea
 export function readAiModelConfiguration(
   env: Record<string, string | undefined>,
   catalog: readonly QualifiedModelList[] = qualifiedModels,
+  routes: AiRouteConfiguration = readAiRouteConfiguration(env, catalog),
 ): AiModelConfiguration {
   const raw = env.AI_TENANT_ROUTES;
   if (raw === undefined) return {};
@@ -64,7 +65,6 @@ export function readAiModelConfiguration(
     throw new Error("AI_CONFIGURATION_INVALID: Invalid tenant route configuration");
   }
   const contexts: Record<string, TenantAiModelContext & { baseUrl: string }> = Object.create(null);
-  const routes = readAiRouteConfiguration(env, catalog);
   for (const [tenantId, selection] of Object.entries(input)) {
     const route = configuredAiRoute(selection.provider, selection.region, catalog, routes);
     if (route) contexts[tenantId] = route;

@@ -941,46 +941,50 @@ export function CloudWorkbench({
           </div>
         </div>
 
-        {health ? (
-          <div className="provider-badge-grid">
-            {(["openai", "anthropic", "gemini", "mock"] as const).map((pid) => {
-              const info = health.providers[pid];
-              return (
-                <div
-                  key={pid}
-                  className="provider-pill-card"
-                  data-testid={`provider-card-${pid}`}
-                >
-                  <div className="provider-pill-top">
-                    <strong>{PROVIDER_LABELS[pid]}</strong>
-                    <span
-                      className={`status-chip ${info.configured ? "chip-ready" : "chip-review"}`}
-                    >
-                      {pid === "mock"
-                        ? info.configured
-                          ? "开发可用"
-                          : "生产已禁用"
-                        : info.configured
-                          ? "密钥已配置"
-                          : "待配环境变量"}
+        <div
+          className="cloud-health-result"
+          aria-busy={healthLoading ? "true" : undefined}
+        >
+          {healthLoading && <SkeletonRegion lines={2} />}
+          {health ? (
+            <div className="provider-badge-grid">
+              {(["openai", "anthropic", "gemini", "mock"] as const).map((pid) => {
+                const info = health.providers[pid];
+                return (
+                  <div
+                    key={pid}
+                    className="provider-pill-card"
+                    data-testid={`provider-card-${pid}`}
+                  >
+                    <div className="provider-pill-top">
+                      <strong>{PROVIDER_LABELS[pid]}</strong>
+                      <span
+                        className={`status-chip ${info.configured ? "chip-ready" : "chip-review"}`}
+                      >
+                        {pid === "mock"
+                          ? info.configured
+                            ? "开发可用"
+                            : "生产已禁用"
+                          : info.configured
+                            ? "密钥已配置"
+                            : "待配环境变量"}
+                      </span>
+                    </div>
+                    <span className="provider-model-hint">
+                      默认模型：{info.defaultModel} · 提示词版本：
+                      {health.promptVersion}
                     </span>
                   </div>
-                  <span className="provider-model-hint">
-                    默认模型：{info.defaultModel} · 提示词版本：
-                    {health.promptVersion}
-                  </span>
-                </div>
-              );
-            })}
-          </div>
-        ) : healthLoading ? (
-          <SkeletonRegion lines={2} />
-        ) : (
-          <p className="cloud-muted-note" role="status">
-            {healthError ||
-              "当前未连接后端进程，商品、门面视觉与本地自动化功能仍可在浏览器完整使用。"}
-          </p>
-        )}
+                );
+              })}
+            </div>
+          ) : healthLoading ? null : (
+            <p className="cloud-muted-note" role="status">
+              {healthError ||
+                "当前未连接后端进程，商品、门面视觉与本地自动化功能仍可在浏览器完整使用。"}
+            </p>
+          )}
+        </div>
         <p className="cloud-security-note">
           安全边界：所有模型密钥与 Shopify Admin Token 均在 <code>server/</code>{" "}
           进程环境变量或 AES-256-GCM 加密列中隔离存储，前端与审计日志零明文暴露。
@@ -1018,6 +1022,8 @@ export function CloudWorkbench({
             <button
               type="button"
               className="button button-primary"
+              disabled={Boolean(busy)}
+              aria-busy={busy === `revoke-${revokeConflictPrompt.sug.id}` ? "true" : undefined}
               onClick={() =>
                 void handleSuggestionAction(
                   revokeConflictPrompt.sug,
@@ -1330,7 +1336,7 @@ export function CloudWorkbench({
                     type="submit"
                     className="button button-primary"
                     aria-busy={busy === "shopify-save" ? "true" : undefined}
-                    disabled={busy === "shopify-save"}
+                    disabled={Boolean(busy)}
                   >
                     <BusyLabel busy={busy === "shopify-save"} idle="保存连接配置" active="保存中…" />
                   </button>
@@ -1338,7 +1344,7 @@ export function CloudWorkbench({
                     type="button"
                     className="button button-secondary"
                     aria-busy={busy === "shopify-oauth" ? "true" : undefined}
-                    disabled={busy === "shopify-oauth"}
+                    disabled={Boolean(busy)}
                     onClick={() => void handleGenerateOAuthUrl()}
                   >
                     生成 OAuth 2.0 授权链接
@@ -1643,7 +1649,7 @@ export function CloudWorkbench({
                     type="submit"
                     className="button button-primary"
                     aria-busy={busy === "sched-save" ? "true" : undefined}
-                    disabled={busy === "sched-save"}
+                    disabled={Boolean(busy)}
                   >
                     保存云端调度配置
                   </button>
@@ -1651,7 +1657,7 @@ export function CloudWorkbench({
                     type="button"
                     className="button button-secondary"
                     aria-busy={busy === "sched-run" ? "true" : undefined}
-                    disabled={busy === "sched-run"}
+                    disabled={Boolean(busy)}
                     onClick={() => void handleRunServerSchedulerNow()}
                   >
                     <BusyLabel busy={busy === "sched-run"} idle="立即执行云端巡检与自动核销" active="正在执行云端巡检…" />
@@ -1692,7 +1698,7 @@ export function CloudWorkbench({
                       type="button"
                       className="button button-secondary"
                       aria-busy={busy === "budget" ? "true" : undefined}
-                      disabled={busy === "budget"}
+                      disabled={Boolean(busy)}
                       onClick={handleToggleCircuit}
                     >
                       {budget.aiCircuitOpen
@@ -2008,7 +2014,7 @@ export function CloudWorkbench({
                       type="submit"
                       className="button button-secondary"
                       aria-busy={busy === "member" ? "true" : undefined}
-                      disabled={busy === "member"}
+                      disabled={Boolean(busy)}
                     >
                       保存成员权限
                     </button>

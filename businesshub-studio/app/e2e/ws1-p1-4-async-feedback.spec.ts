@@ -25,6 +25,7 @@ import {
 const OUT = process.env.WS1_SCREENS_DIR;
 const DEMO = "**/api/v1/auth/demo-session";
 const GENERATE = "**/api/v1/tenants/*/suggestions/generate";
+const BUDGET = "**/api/v1/tenants/*/ai-budget";
 
 async function shot(page: Page, name: string) {
   if (!OUT) return;
@@ -346,6 +347,95 @@ test.describe("WS1 P1-4 async feedback", () => {
       await expect(generate).toBeEnabled();
       await expect(generate).toHaveAccessibleName("生成文案建议");
       await expect(page.locator(".suggestion-queue [data-skeleton]")).toHaveCount(0);
+    }
+  });
+
+  // Round 2, Item 1: every claimBusy-serialized control is disabled while any
+  // busy key is held, so a pending AI generation blocks the budget toggle.
+  test("serialized controls: budget toggle disabled while AI generation is pending, single PATCH after release", async ({
+    page,
+  }) => {
+    // Suite isolation: the PATCH never reaches the shared E2E demo tenant, so
+    // aiCircuitOpen stays false for every later spec.
+    let patches = 0;
+    await page.route(BUDGET, async (route) => {
+      if (route.request().method() !== "PATCH") return route.fallback();
+      patches += 1;
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ tenant: {} }),
+      });
+    });
+    await page.goto("/");
+    await connectDemo(page);
+    await page.getByLabel("选择大模型接口").selectOption("mock");
+    const generate = page.locator(
+      '[data-testid="ai-suggestion-workbench"] form button[type="submit"]',
+    );
+    const toggle = page
+      .getByTestId("ai-budget-box")
+      .getByRole("button", { name: "开启 AI 成本熔断" });
+    await expect(generate).toBeEnabled();
+    await expect(toggle).toBeEnabled();
+
+    const gate = await holdRoute(page, GENERATE, "POST");
+    await generate.click();
+    await gate.waitForHit();
+    await expect(generate).toHaveAttribute("aria-busy", "true");
+    await expect(toggle).toBeDisabled();
+    await expect(toggle).not.toHaveAttribute("aria-busy", "true");
+    await toggle.evaluate((el) => (el as HTMLButtonElement).click());
+    await page.waitForTimeout(150);
+    expect(patches).toBe(0);
+
+    await gate.release("continue");
+    await expect(generate).not.toHaveAttribute("aria-busy", "true");
+    await expect(toggle).toBeEnabled();
+    await toggle.click();
+    await expect.poll(() => patches).toBe(1);
+    await expect(toggle).not.toHaveAttribute("aria-busy", "true");
+    await expect(toggle).toBeEnabled();
+    await page.waitForTimeout(150);
+    expect(patches).toBe(1);
+  });
+
+  // Round 2, Item 2: manual health refresh keeps the prior provider cards and
+  // shows a skeleton inside a persistent aria-busy result region.
+  test("manual health refresh: busy region, skeleton over prior cards, settle on 200 and 500", async ({
+    page,
+  }) => {
+    const initial = page.waitForResponse(
+      (r) => r.url().includes("/api/v1/health") && r.request().method() === "GET",
+    );
+    await page.goto("/");
+    await openCloud(page);
+    expect((await initial).status()).toBe(200);
+    const card = page.locator(".cloud-health-card");
+    const region = card.locator(".cloud-health-result");
+    const mock = page.getByTestId("provider-card-mock");
+    await expect(mock).toBeVisible();
+    await expect(card.locator('[aria-busy="true"]')).toHaveCount(0);
+    await expect(card.locator("[data-skeleton]")).toHaveCount(0);
+    const refresh = page.getByRole("button", { name: "刷新服务状态" });
+
+    for (const outcome of ["continue", "fail"] as const) {
+      const gate = await holdRoute(page, "**/api/v1/health", "GET");
+      await refresh.click();
+      await gate.waitForHit();
+      await expect(refresh).toHaveAttribute("aria-busy", "true");
+      await expect(refresh).toBeDisabled();
+      await expect(region).toHaveAttribute("aria-busy", "true");
+      await expect(
+        region.locator('[data-skeleton][aria-hidden="true"]').first(),
+      ).toBeVisible();
+      await expect(mock).toBeVisible();
+      if (outcome === "continue") await shot(page, "slice-11-health-refresh.png");
+      await gate.release(outcome);
+      await expect(card.locator('[aria-busy="true"]')).toHaveCount(0);
+      await expect(card.locator("[data-skeleton]")).toHaveCount(0);
+      if (outcome === "continue") await expect(mock).toBeVisible();
+      else await expect(card.locator(".cloud-muted-note")).toBeVisible();
     }
   });
 });

@@ -125,7 +125,7 @@ test.describe("WS1 P0-1 (3): control boundary contrast >= 3.0", () => {
   test("product form fields: measured set, then rest/hover ratios", async ({ page }) => {
     await resetIsolatedStorage(page);
     await openView(page, /商品/);
-    await page.getByRole("button", { name: "＋ 新增商品" }).click();
+    await page.getByRole("button", { name: "新增商品", exact: true }).click();
     const modal = page
       .locator(".form-modal")
       .filter({ has: page.getByRole("heading", { name: "新增商品" }) });

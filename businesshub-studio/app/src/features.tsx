@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { BusyLabel, SkeletonRegion } from "./AsyncFeedback";
 import { EmptyState } from "./EmptyState";
+import { Icon } from "./Icon";
 import { formatInlineSuggestionError } from "./p14ErrorCopy";
 import { createPortal } from "react-dom";
 import {
@@ -1085,7 +1086,8 @@ export function Catalog({
             className="button button-primary"
             onClick={() => openEditor("new", false)}
           >
-            ＋ 新增商品
+            <Icon name="plus" size={16} />
+            新增商品
           </button>
         </div>
       </div>
@@ -1420,7 +1422,8 @@ export function Catalog({
                     className="button button-primary"
                     onClick={() => openEditor("new", false)}
                   >
-                    ＋ 新增商品
+                    <Icon name="plus" size={16} />
+                    新增商品
                   </button>
                 }
               />
@@ -2832,7 +2835,10 @@ export function Builder({
   // 错误条＋重试：模态打开时渲染在模态内（避免被模态背板拦截点击），关闭时渲染在页面级。
   const exportErrorBar = exportError ? (
     <div className="export-banner export-error" role="alert" data-testid="export-error">
-      <span>⚠ {exportError}</span>
+      <span>
+        <Icon name="alert" size={16} />
+        {exportError}
+      </span>
       <button
         className="button button-secondary"
         data-testid="export-retry"
@@ -2954,7 +2960,10 @@ export function Builder({
           role="alert"
           data-testid="restore-storage-error"
         >
-          <span>⚠ {restoreStorageError.message}</span>
+          <span>
+            <Icon name="alert" size={16} />
+            {restoreStorageError.message}
+          </span>
           <button
             type="button"
             className="button button-secondary"
@@ -3328,7 +3337,8 @@ export function Builder({
                       setDraft({ ...draft, faqItems: nextFaqs });
                     }}
                   >
-                    ＋ 添加问答
+                    <Icon name="plus" size={14} />
+                    添加问答
                   </button>
                 )}
               </div>
@@ -3710,11 +3720,15 @@ export function Builder({
             <div className="check-group">
               <strong className="check-group-title">本地快照必检项</strong>
               <ul className="check-list">
-                <li>{state.site.generated ? "✓" : "○"} 已保存站点草稿</li>
                 <li>
-                  {selectedProducts.length && staleDraftProducts.length === 0
-                    ? "✓"
-                    : "○"}{" "}
+                  <Icon name={state.site.generated ? "check" : "circle"} size={14} />
+                  已保存站点草稿
+                </li>
+                <li>
+                  <Icon
+                    name={selectedProducts.length && staleDraftProducts.length === 0 ? "check" : "circle"}
+                    size={14}
+                  />
                   至少一个已审核商品
                   {staleDraftProducts.length > 0
                     ? `（有 ${staleDraftProducts.length} 件需重新审核）`
@@ -3725,7 +3739,10 @@ export function Builder({
             <div className="check-group check-group-info">
               <strong className="check-group-title">外部环境说明（不计入本地阻断）</strong>
               <ul className="check-list">
-                <li>○ 生产域名和 BusinessHub API 尚未连接</li>
+                <li>
+                  <Icon name="circle" size={14} />
+                  生产域名和 BusinessHub API 尚未连接
+                </li>
               </ul>
             </div>
             <div className="modal-actions">
@@ -3751,7 +3768,8 @@ export function Builder({
       )}
       {exportSuccess && (
         <div className="export-banner export-success" role="status" data-testid="export-success">
-          ✓ {exportSuccess}
+          <Icon name="check" size={16} />
+          {exportSuccess}
         </div>
       )}
       {!exportOpen && exportErrorBar}
@@ -3814,12 +3832,14 @@ export function Builder({
             </ul>
             {exportPreview.missingImageCount > 0 && (
               <p className="export-warning" role="alert" data-testid="export-missing-images">
-                ⚠ {exportPreview.missingImageCount} 张图片文件缺失，导出将使用色块
+                <Icon name="alert" size={16} />
+                {exportPreview.missingImageCount} 张图片文件缺失，导出将使用色块
               </p>
             )}
             {!exportUrlCheck.url && (
               <p className="export-warning" role="status">
-                ⚠ 部署前需补全域名，sitemap 才会被搜索引擎识别（未达搜索引擎收录条件）
+                <Icon name="alert" size={16} />
+                部署前需补全域名，sitemap 才会被搜索引擎识别（未达搜索引擎收录条件）
               </p>
             )}
             <label className="field-label">
@@ -3837,7 +3857,10 @@ export function Builder({
               填写后 sitemap 与 robots 生成完整 URL；不填则用相对占位，部署前需补全域名。
             </span>
             {exportUrlCheck.error && (
-              <p className="export-warning" role="alert">⚠ {exportUrlCheck.error}</p>
+              <p className="export-warning" role="alert">
+                <Icon name="alert" size={16} />
+                {exportUrlCheck.error}
+              </p>
             )}
             {exportErrorBar}
             <div className="modal-actions">
@@ -4081,9 +4104,8 @@ export function Flows({
                         })
                       }
                     >
-                      {f.config?.autoRunOnChange
-                        ? "✓ 目录变更时自动巡检"
-                        : "○ 目录变更时自动巡检"}
+                      <Icon name={f.config?.autoRunOnChange ? "check" : "circle"} size={14} />
+                      目录变更时自动巡检
                     </button>
                   </div>
                 )}
@@ -4369,7 +4391,8 @@ export function Board({
           className="button button-primary"
           onClick={() => setModal({ mode: "create" })}
         >
-          ＋ 新建任务
+          <Icon name="plus" size={16} />
+          新建任务
         </button>
       </div>
       {taskFilter && (
@@ -4452,7 +4475,8 @@ export function Board({
                       )}
                       {t.autoResolvedAt && (
                         <span className="kanban-meta" style={{ color: "var(--teal)" }}>
-                          ✓ 已由巡检自动核销（{dateLabel(t.autoResolvedAt)}）
+                          <Icon name="check" size={14} />
+                          已由巡检自动核销（{dateLabel(t.autoResolvedAt)}）
                         </span>
                       )}
                       <div className="kanban-actions">
@@ -4520,10 +4544,11 @@ export function Board({
                       <button
                         type="button"
                         className="kanban-add"
-                        aria-label={`＋ 新建任务（${taskStateLabels[s]}列）`}
+                        aria-label={`新建任务（${taskStateLabels[s]}列）`}
                         onClick={() => setModal({ mode: "create" })}
                       >
-                        ＋ 新建任务
+                        <Icon name="plus" size={14} />
+                        新建任务
                       </button>
                     }
                   />
@@ -4708,7 +4733,7 @@ function TaskModal({
             aria-label="关闭浮层"
             onClick={onClose}
           >
-            ✕
+            <Icon name="x" size={16} />
           </button>
         </div>
         {mode === "create" && (

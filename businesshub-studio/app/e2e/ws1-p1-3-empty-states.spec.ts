@@ -176,8 +176,8 @@ const ACTIVITY = {
   guidance: "生成站点草稿或试运行一条自动化后，这里会显示最近动作。",
   action: null,
 };
-// Pre-Slice-13 rendered label keeps "＋ " (copy.md §2.1, M-5).
-const CATALOG_EMPTY = { title: "还没有商品", guidance: "先添加一件商品，才能生成站点。", action: "＋ 新增商品" };
+// Slice 13 renders the plus as a decorative <Icon>; the label has no glyph (copy.md §2.1, M-5).
+const CATALOG_EMPTY = { title: "还没有商品", guidance: "先添加一件商品，才能生成站点。", action: "新增商品" };
 const NO_MATCH_TITLE = "没有匹配商品";
 const noMatch = (status: string, preview?: string) =>
   preview === undefined
@@ -199,8 +199,8 @@ const RUNS_7B = "先启用一个自动化流程后即可运行，这里会记录
 const RUNS_7C = "当前没有可用自动化流程，导入含流程的备份后即可运行并记录结果。";
 const KANBAN_GUIDANCE = "通过新建任务或自动化创建的任务均先进入待处理，推进卡片状态即可转入进行中或已完成。";
 const KANBAN_TITLES = ["暂无待处理任务", "暂无进行中任务", "暂无已完成任务"];
-// Pre-Slice-13 rendered label keeps "＋ " (copy.md §2.1, M-13).
-const KANBAN_ACTION = "＋ 新建任务";
+// Slice 13 renders the plus as a decorative <Icon>; the label has no glyph (copy.md §2.1, M-13).
+const KANBAN_ACTION = "新建任务";
 const AUDIT = {
   title: "暂无审计记录",
   guidance: "连接云端租户并执行成员变更、文案采纳或渠道同步后，这里会自动记录审计流水。",
@@ -233,7 +233,7 @@ test("P1-3 #1-#3, #5 (pending=0), #6, #7a, #8: fully empty local workspace", asy
     });
     await expect(columns.nth(i).getByRole("button")).toHaveAttribute(
       "aria-label",
-      `＋ 新建任务（${KANBAN_TITLES[i].slice(2, 5)}列）`,
+      `新建任务（${KANBAN_TITLES[i].slice(2, 5)}列）`,
     );
   }
 

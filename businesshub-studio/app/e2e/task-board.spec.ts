@@ -46,7 +46,7 @@ function card(page: Page, label: "待处理" | "进行中" | "已完成", title:
 }
 
 async function openCreateModal(page: Page) {
-  await page.getByRole("button", { name: "＋ 新建任务" }).first().click();
+  await page.getByRole("button", { name: "新建任务", exact: true }).first().click();
   await expect(page.getByRole("dialog", { name: "新建任务" })).toBeVisible();
 }
 
@@ -161,7 +161,7 @@ test("AC-O4-3 modal traps focus, Esc closes and returns focus to trigger", async
   await page.keyboard.press("Escape");
   await expect(page.getByRole("dialog", { name: "新建任务" })).toHaveCount(0);
   await expect(
-    page.getByRole("button", { name: "＋ 新建任务" }).first(),
+    page.getByRole("button", { name: "新建任务", exact: true }).first(),
   ).toBeFocused();
 });
 
@@ -329,7 +329,7 @@ test("AC-O4-13 empty column guidance and 390px stacked sticky layout", async ({
   await page.getByRole("button", { name: `推进任务：${title}` }).click();
   await expect(column(page, "待处理")).toContainText("暂无待处理任务");
   await expect(
-    column(page, "待处理").getByRole("button", { name: "＋ 新建任务" }),
+    column(page, "待处理").getByRole("button", { name: "新建任务（待处理列）" }),
   ).toBeVisible();
   // 390px：单列纵向堆叠。
   await page.setViewportSize({ width: 390, height: 844 });
@@ -348,6 +348,13 @@ test("AC-O4-13 empty column guidance and 390px stacked sticky layout", async ({
   expect(Math.abs(boxes[1].x - boxes[2].x)).toBeLessThan(2);
   expect(boxes[1].y).toBeGreaterThan(boxes[0].y + boxes[0].height - 2);
   expect(boxes[2].y).toBeGreaterThan(boxes[1].y + boxes[1].height - 2);
+  // M-13: the migrated empty-column create action stays a >=44x44 target at 390px.
+  const addBox = await column(page, "待处理")
+    .getByRole("button", { name: "新建任务（待处理列）" })
+    .boundingBox();
+  expect(addBox).not.toBeNull();
+  expect(addBox!.width).toBeGreaterThanOrEqual(44);
+  expect(addBox!.height).toBeGreaterThanOrEqual(44);
   // 动作按钮触控尺寸 ≥44×44。
   const actions = page.locator(".kanban-action");
   const actionCount = await actions.count();

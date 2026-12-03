@@ -13,7 +13,7 @@ test("merchant workflow persists catalog, site snapshot and automation tasks", a
     .getByRole("navigation", { name: "主导航" })
     .getByRole("button", { name: /商品/ })
     .click();
-  await page.getByRole("button", { name: "＋ 新增商品" }).click();
+  await page.getByRole("button", { name: "新增商品", exact: true }).click();
   await page.getByLabel("商品名称", { exact: true }).fill("Studio Tray");
   await page.getByLabel("SKU", { exact: true }).fill("TRAY-001");
   await page.getByLabel("分类", { exact: true }).fill("Home");
@@ -74,7 +74,7 @@ test("input validation failure shows alert and keeps catalog unchanged", async (
     .click();
   const rows = page.locator(".product-table tbody tr");
   const before = await rows.count();
-  await page.getByRole("button", { name: "＋ 新增商品" }).click();
+  await page.getByRole("button", { name: "新增商品", exact: true }).click();
   // name shorter than the 2-character minimum passes native validation but
   // fails the Zod schema, surfacing the inline role=alert error.
   await page.getByLabel("商品名称", { exact: true }).fill("X");

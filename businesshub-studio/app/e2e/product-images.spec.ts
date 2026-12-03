@@ -51,7 +51,7 @@ test.describe("N2 本地商品图片上传与保存（AC-N2-1 … AC-N2-14）", 
   }) => {
     await resetIsolatedStorage(page);
     await openProducts(page);
-    await page.getByRole("button", { name: "＋ 新增商品" }).click();
+    await page.getByRole("button", { name: "新增商品", exact: true }).click();
 
     // D-N2-1: 上传区显式说明未剥离 EXIF 及可能含定位或设备信息的隐私风险
     const imageHint = page.locator("#product-image-hint");
@@ -145,7 +145,7 @@ test.describe("N2 本地商品图片上传与保存（AC-N2-1 … AC-N2-14）", 
   }) => {
     await resetIsolatedStorage(page);
     await openProducts(page);
-    await page.getByRole("button", { name: "＋ 新增商品" }).click();
+    await page.getByRole("button", { name: "新增商品", exact: true }).click();
     await page.getByLabel("商品名称", { exact: true }).fill("Quota Lamp");
     await page.getByLabel("SKU", { exact: true }).fill("LAMP-Q-01");
     await page.getByLabel("分类", { exact: true }).fill("Lighting");
@@ -225,7 +225,7 @@ test.describe("N2 本地商品图片上传与保存（AC-N2-1 … AC-N2-14）", 
   test("AC-N2-9: 上传 3 张中途取消保留已完成项且表单不变", async ({ page }) => {
     await resetIsolatedStorage(page);
     await openProducts(page);
-    await page.getByRole("button", { name: "＋ 新增商品" }).click();
+    await page.getByRole("button", { name: "新增商品", exact: true }).click();
     await page.getByLabel("商品名称", { exact: true }).fill("Cancel Vase");
 
     // 第 1 张快速完成，第 2 张放慢 1200ms 以便确定性在中途点击「取消上传」

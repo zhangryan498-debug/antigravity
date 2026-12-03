@@ -123,7 +123,7 @@ test("AC-N5-3a/3b/3c: 零商品、筛选无结果、无已审核商品三类空�
   const catEmpty = page.getByTestId("catalog-empty");
   await expect(catEmpty).toContainText("还没有商品");
   await expect(catEmpty).not.toContainText("调整筛选条件");
-  await expect(catEmpty.getByRole("button", { name: "＋ 新增商品" })).toBeVisible();
+  await expect(catEmpty.getByRole("button", { name: "新增商品", exact: true })).toBeVisible();
 
   // AC-N5-3b & AC-N5-3c: 有商品但 0 已审核（全部为 review）
   const noReady = createSeed();

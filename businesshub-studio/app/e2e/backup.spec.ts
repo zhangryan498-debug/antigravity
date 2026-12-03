@@ -14,7 +14,7 @@ async function addProbeProduct(page: import("@playwright/test").Page) {
     .getByRole("navigation", { name: "主导航" })
     .getByRole("button", { name: /商品/ })
     .click();
-  await page.getByRole("button", { name: "＋ 新增商品" }).click();
+  await page.getByRole("button", { name: "新增商品", exact: true }).click();
   await page.getByLabel("商品名称", { exact: true }).fill("Backup Probe");
   await page.getByLabel("SKU", { exact: true }).fill("BKP-001");
   await page.getByLabel("分类", { exact: true }).fill("Home");

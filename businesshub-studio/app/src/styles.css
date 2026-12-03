@@ -2412,3 +2412,11 @@ textarea {
     white-space: normal;
   }
 }
+
+/* WS1 slice 13 (P1-5 part 2): decorative inline <Icon> inside features.tsx text. */
+.export-success { justify-content: flex-start; gap: 8px; }
+.export-banner > span > svg, .export-warning > svg, .thumb-action-link > svg, .kanban-meta > svg, .auto-run-switch > svg { display: inline-block; margin-inline-end: 4px; vertical-align: -3px; }
+.export-banner > svg, .check-list li > svg, .kanban-add > svg { flex: 0 0 auto; }
+@media (max-width: 800px) {
+  .kanban-add { min-width: 44px; min-height: 44px; }
+}

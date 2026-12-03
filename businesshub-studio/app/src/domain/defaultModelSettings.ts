@@ -160,9 +160,18 @@ export function contextKeyOf(session: CloudSession): string {
   return [session.tenant.id, session.user.id, [...session.permissions].sort().join(",")].join("|");
 }
 
-/** The settings body stays mounted after the first open for this context, so collapsing never drops an in-flight save. */
-export function settingsBodyMounted(open: boolean, openedKey: string | null, contextKey: string): boolean {
-  return open || openedKey === contextKey;
+/**
+ * The settings body is mounted while open. While collapsed it stays mounted only if a save
+ * is in flight for this context, so an idle reopen always mounts fresh and re-reads.
+ */
+export function settingsBodyMounted(open: boolean, savingKey: string | null, contextKey: string): boolean {
+  return open || savingKey === contextKey;
+}
+
+/** Next in-flight save key: set when a save starts, cleared only by the save for the same context. */
+export function trackSaving(current: string | null, key: string, inFlight: boolean): string | null {
+  if (inFlight) return key;
+  return current === key ? null : current;
 }
 
 export type RequestToken = { contextKey: string; seq: number; provider?: string; region?: string };
@@ -311,6 +320,7 @@ export async function runLoad(
   token: RequestToken,
   access: SettingsAccess,
   dispatch: SettingsDispatch,
+  isLatest: () => boolean = () => true,
 ): Promise<void> {
   dispatch((s) => beginLoad(s, token, access));
   if (access === "none") {
@@ -338,7 +348,8 @@ export async function runLoad(
     }
     const fallback = !isTenantDenied(e) && session.permissions.includes("ai:generate") ? "read" : "none";
     dispatch((s) => applyForbidden(s, token, fallback));
-    if (fallback === "read") await readModels();
+    // A late 403 from a replaced context (unmount, tenant switch) must not trigger a fallback read.
+    if (fallback === "read" && isLatest()) await readModels();
     return;
   }
   dispatch((s) => applyLoaded(s, token, payload));

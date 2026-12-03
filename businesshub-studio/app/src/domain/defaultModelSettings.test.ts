@@ -24,6 +24,7 @@ import {
   runLoad,
   runSave,
   settingsBodyMounted,
+  trackSaving,
   type AiSettingsClient,
   type AiSettingsPayload,
   type SettingsAccess,
@@ -416,11 +417,14 @@ describe("F1-S1 mounting", () => {
     const m = renderToStaticMarkup(createElement(DefaultModelSettings, { session: session(["tenant:manage"]), client }));
     expect(m).toContain('data-state="loading"');
   });
-  it("mount policy: nothing before first open; stays mounted across collapse; resets on context change", () => {
+  it("mount policy: mounted while open; while collapsed only for a save in flight in this context", async () => {
     expect(settingsBodyMounted(false, null, KEY)).toBe(false);
     expect(settingsBodyMounted(true, null, KEY)).toBe(true);
     expect(settingsBodyMounted(false, KEY, KEY)).toBe(true);
     expect(settingsBodyMounted(false, KEY, "t-2|u-1|tenant:manage")).toBe(false);
+    expect(trackSaving(null, KEY, true)).toBe(KEY);
+    expect(trackSaving(KEY, KEY, false)).toBeNull();
+    expect(trackSaving("t-2|u-1|tenant:manage", KEY, false)).toBe("t-2|u-1|tenant:manage");
   });
   it("an in-flight save survives collapse and re-expand: 1 GET, 1 PATCH, B checked and saved", async () => {
     let releaseSave: (p: AiSettingsPayload) => void = () => {};
@@ -430,28 +434,144 @@ describe("F1-S1 mounting", () => {
       saveDefault: vi.fn(() => new Promise<AiSettingsPayload>((resolve) => (releaseSave = resolve))),
     };
     const h = harness(delayed, ["tenant:manage", "ai:generate"]);
-    let open = false;
-    let openedKey: string | null = null;
-    const toggle = () => {
-      open = !open;
-      openedKey = KEY;
-    };
-    expect(settingsBodyMounted(open, openedKey, KEY)).toBe(false);
+    let savingKey: string | null = null;
+    expect(settingsBodyMounted(false, savingKey, KEY)).toBe(false);
     expect(delayed.readSettings).not.toHaveBeenCalled();
-    toggle(); // expand: first mount loads once
-    await h.load();
+    await h.load(); // expand: mount loads once
     h.pick("m-b");
-    const saving = h.save();
+    savingKey = trackSaving(savingKey, KEY, true);
+    const saving = h.save().finally(() => {
+      savingKey = trackSaving(savingKey, KEY, false);
+    });
     expect(h.view().saving).toBe(true);
-    toggle(); // collapse
-    expect(settingsBodyMounted(open, openedKey, KEY)).toBe(true);
-    toggle(); // re-expand: same instance, no second load
-    expect(settingsBodyMounted(open, openedKey, KEY)).toBe(true);
+    expect(settingsBodyMounted(false, savingKey, KEY)).toBe(true); // collapse: stays mounted
+    expect(settingsBodyMounted(true, savingKey, KEY)).toBe(true); // re-expand: same instance
     releaseSave(payload({ effectiveDefault: { modelId: "m-b", displayName: "Model B", source: "tenant" } }));
     await saving;
     expect(h.view()).toMatchObject({ kind: "saved", selected: "m-b" });
     expect(h.markup()).toMatch(/<input(?=[^>]*value="m-b")(?=[^>]*checked="")[^>]*>/);
     expect(delayed.readSettings).toHaveBeenCalledTimes(1);
     expect(delayed.saveDefault).toHaveBeenCalledTimes(1);
+    expect(savingKey).toBeNull();
+    expect(settingsBodyMounted(false, savingKey, KEY)).toBe(false); // settled: an idle collapse unmounts
+  });
+});
+
+/** One mounted container instance; `unmount` mirrors its cleanup effect (bumps seq). */
+function instance(client: AiSettingsClient, s: CloudSession) {
+  const key = contextKeyOf(s);
+  const access = accessFor(s.permissions);
+  let state = initialSettingsState(key, access);
+  let seq = 0;
+  const dispatch = (update: (x: SettingsState) => SettingsState) => {
+    state = update(state);
+  };
+  return {
+    key,
+    view: () => deriveSettingsView(state),
+    markup: () => html(state),
+    load: () => {
+      const t = { contextKey: key, seq: ++seq };
+      return runLoad(client, s, t, access, dispatch, () => seq === t.seq);
+    },
+    pick: (modelId: string) => dispatch((x) => pickModel(x, modelId)),
+    save: () => {
+      const t = { contextKey: key, seq: ++seq, provider: state.data?.provider, region: state.data?.region };
+      return runSave(client, s, t, state.pending ?? "", dispatch, () => seq === t.seq);
+    },
+    unmount: () => {
+      seq += 1;
+    },
+  };
+}
+
+describe("F1-S1 context lifecycle", () => {
+  const perms = ["tenant:manage", "ai:generate"];
+  const model = (prefix: string, id: string) => ({ modelId: id, displayName: `${prefix} ${id}` });
+  const east = () =>
+    payload({ region: "east", eligibleModels: [model("East", "A"), model("East", "B")], effectiveDefault: { ...model("East", "A"), source: "tenant" } });
+  const west = () =>
+    payload({ region: "west", eligibleModels: [model("West", "C"), model("West", "B")], effectiveDefault: { ...model("West", "C"), source: "tenant" } });
+
+  it("idle collapse unmounts; reopening after a route change shows only the new route, 0 PATCH before the fresh read", async () => {
+    let routeWest = false;
+    const client: AiSettingsClient = {
+      readSettings: vi.fn(async () => (routeWest ? west() : east())),
+      readModels: vi.fn(async () => east()),
+      saveDefault: vi.fn(async () => west()),
+    };
+    const s = session(perms);
+    const first = instance(client, s);
+    await first.load();
+    expect(radioValues(first.markup())).toEqual(["A", "B"]);
+    expect(settingsBodyMounted(false, null, first.key)).toBe(false); // idle collapse: unmounted
+    first.unmount();
+    routeWest = true; // server route changes while collapsed
+    const reopened = instance(client, s); // re-expand mounts fresh
+    const reading = reopened.load();
+    expect(reopened.view()).toMatchObject({ kind: "loading", canSave: false });
+    expect(radioValues(reopened.markup())).toEqual([]);
+    await reading;
+    const m = reopened.markup();
+    expect(client.saveDefault).not.toHaveBeenCalled();
+    expect(client.readSettings).toHaveBeenCalledTimes(2);
+    expect(cell(m, "api-settings-region")).toBe("west");
+    expect(radioValues(m)).toEqual(["C", "B"]);
+    expect(m).toMatch(/<input(?=[^>]*value="C")(?=[^>]*checked="")[^>]*>/);
+  });
+
+  it("a late T1 GET 403 PERMISSION_DENIED after switching to T2 makes 0 T1 fallback reads", async () => {
+    let rejectT1: (e: unknown) => void = () => {};
+    const fallbacks: string[] = [];
+    const client: AiSettingsClient = {
+      readSettings: vi.fn((s: CloudSession) =>
+        s.tenant.id === "T1" ? new Promise<AiSettingsPayload>((_, reject) => (rejectT1 = reject)) : Promise.resolve(west()),
+      ),
+      readModels: vi.fn(async (s: CloudSession) => {
+        fallbacks.push(s.tenant.id);
+        return west();
+      }),
+      saveDefault: vi.fn(),
+    };
+    const t1 = instance(client, session(perms, "T1"));
+    const lateT1 = t1.load();
+    t1.unmount(); // switch to T2
+    const t2 = instance(client, session(perms, "T2"));
+    await t2.load();
+    rejectT1(err(403, "PERMISSION_DENIED"));
+    await lateT1;
+    expect(fallbacks).toEqual([]);
+    expect(radioValues(t2.markup())).toEqual(["C", "B"]);
+    expect(cell(t2.markup(), "api-settings-region")).toBe("west");
+    // The current instance still falls back exactly once on its own 403.
+    const current: AiSettingsClient = { ...client, readSettings: vi.fn(async () => Promise.reject(err(403, "PERMISSION_DENIED"))) };
+    await instance(current, session(perms, "T3")).load();
+    expect(fallbacks).toEqual(["T3"]);
+  });
+
+  it("a late T1 PATCH 403 PERMISSION_DENIED after switching to T2 makes 0 T1 fallback reads", async () => {
+    let rejectSave: (e: unknown) => void = () => {};
+    const fallbacks: string[] = [];
+    const client: AiSettingsClient = {
+      readSettings: vi.fn(async (s: CloudSession) => (s.tenant.id === "T1" ? east() : west())),
+      readModels: vi.fn(async (s: CloudSession) => {
+        fallbacks.push(s.tenant.id);
+        return west();
+      }),
+      saveDefault: vi.fn(() => new Promise<AiSettingsPayload>((_, reject) => (rejectSave = reject))),
+    };
+    const t1 = instance(client, session(perms, "T1"));
+    await t1.load();
+    t1.pick("B");
+    const lateSave = t1.save();
+    t1.unmount(); // switch to T2
+    const t2 = instance(client, session(perms, "T2"));
+    await t2.load();
+    rejectSave(err(403, "PERMISSION_DENIED"));
+    await lateSave;
+    expect(client.saveDefault).toHaveBeenCalledTimes(1);
+    expect(fallbacks).toEqual([]);
+    expect(radioValues(t2.markup())).toEqual(["C", "B"]);
+    expect(cell(t2.markup(), "api-settings-region")).toBe("west");
   });
 });

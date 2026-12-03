@@ -417,7 +417,7 @@ export function InteractiveStorefrontCanvas({
                       className="site-pdp-buy-btn"
                       style={{
                         background: tokens.ink,
-                        color: "#fff",
+                        color: "var(--shop-on-ink)",
                         borderRadius: radiusPx,
                       }}
                     >
@@ -487,7 +487,7 @@ export function InteractiveStorefrontCanvas({
                       className="site-hero-ext-btn"
                       style={{
                         background: tokens.ink,
-                        color: "#fff",
+                        color: "var(--shop-on-ink)",
                         borderRadius: radiusPx,
                       }}
                     >

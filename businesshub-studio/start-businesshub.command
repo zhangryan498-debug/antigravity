@@ -164,6 +164,7 @@ BH_OWN_PIDS=""
 BH_REGISTERING=0
 BH_EXIT_STATUS=""
 BH_INTERRUPTED_SPAWN=""
+BH_READINESS_SUSPENDED_MONITOR=0
 
 request_exit() {
   BH_EXIT_STATUS="${BH_EXIT_STATUS:-$1}"
@@ -272,6 +273,10 @@ cleanup() {
   local pid BH_CLEANUP_PIDS="$BH_OWN_PIDS" interrupted="$BH_INTERRUPTED_SPAWN"
   BH_OWN_PIDS=""
   BH_INTERRUPTED_SPAWN=""
+  if [ "$BH_READINESS_SUSPENDED_MONITOR" -eq 1 ]; then
+    [[ "$-" == *m* ]] || set -m
+    BH_READINESS_SUSPENDED_MONITOR=0
+  fi
   for pid in $BH_CLEANUP_PIDS; do
     if own_job_active "$pid"; then
       kill_own_tree "$pid"
@@ -305,17 +310,34 @@ wait_url() {
   local url="$1"
   local retries="${2:-40}"
   local pid="${3:-}"
-  local i=0
+  local i=0 status result=1
+  # Keep the foreground probe and retry sleep in the launcher's terminal group.
+  if [[ "$-" == *m* ]]; then
+    BH_READINESS_SUSPENDED_MONITOR=1
+    set +m
+  fi
   while [ "$i" -lt "$retries" ]; do
-    own_job_running "$pid" || return 1
-    if node -e "fetch('$url').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))" 2>/dev/null; then
-      own_job_running "$pid"
-      return $?
+    own_job_running "$pid" || break
+    node -e "fetch('$url').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))" 2>/dev/null
+    status=$?
+    # The parent trap confirms interruption. A helper can also exit 130 normally.
+    [ -z "$BH_EXIT_STATUS" ] || request_exit "$BH_EXIT_STATUS"
+    if [ "$status" -eq 0 ]; then
+      own_job_running "$pid" && result=0
+      break
     fi
     sleep 0.5
+    status=$?
+    if [ "$status" -ne 0 ] && [ -n "$BH_EXIT_STATUS" ]; then
+      request_exit "$BH_EXIT_STATUS"
+    fi
     i=$((i + 1))
   done
-  return 1
+  if [ "$BH_READINESS_SUSPENDED_MONITOR" -eq 1 ]; then
+    set -m
+    BH_READINESS_SUSPENDED_MONITOR=0
+  fi
+  return "$result"
 }
 
 # 运行时由 Node 自己加载 .env（--env-file），绝不在 shell 中 source 密钥文件，也不打印其内容。
@@ -394,7 +416,9 @@ main() {
     fail "后端服务启动失败或超时，请检查上方输出日志。"
   fi
 
+  [ -z "$BH_EXIT_STATUS" ] || request_exit "$BH_EXIT_STATUS"
   echo "🎨 正在启动前端可视化工作台 (http://127.0.0.1:4173)..."
+  [ -z "$BH_EXIT_STATUS" ] || request_exit "$BH_EXIT_STATUS"
   start_app "$ROOT_DIR"
   app_pid=$!
   if ! wait_url "http://127.0.0.1:4173" 40 "$app_pid"; then
@@ -404,6 +428,7 @@ main() {
   own_job_running "$server_pid" || fail "后端服务已退出，启动失败。"
   own_job_running "$app_pid" || fail "前端服务已退出，启动失败。"
 
+  [ -z "$BH_EXIT_STATUS" ] || request_exit "$BH_EXIT_STATUS"
   echo ""
   echo "========================================================"
   echo "✅ BusinessHub Studio v0.3.0 已成功启动！"

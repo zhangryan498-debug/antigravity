@@ -90,48 +90,19 @@ Evidence limitations: no live API verification; no official Anthropic exact-alia
 | server | 0 | v1-s2-server.log |
 | lint | 1 | v1-s2-lint.log |
 | build | 0 | v1-s2-build.log |
+| lint-corrected | 0 | v1-s2-lint-corrected.log |
 | arithmetic | 0 | v1-s2-arithmetic.log |
 
-Lint diagnostic (actual command output; production source is unchanged):
+The original producer lint failure is historical and retained in v1-s2-lint.log; its local app dependency junction had no ESLint executable. The distinct producer lint-corrected run uses the already installed V1 baseline executable and configuration against this project, with byte-equal ESLint config/package-lock guards, a scrubbed environment and the V1 egress guard. It passes without network or installation.
 
-```text
-{
-  "name": "lint",
-  "command": [
-    "node",
-    "server/test/v1-run-offline.mjs",
-    "lint"
-  ],
-  "cwd": "D:\\work\\antigravity\\.worktrees\\v1-s2-price-basis\\businesshub-studio\\",
-  "startedAtUtc": "2026-12-03T16:07:03.688Z",
-  "finishedAtUtc": "2026-12-03T16:07:03.812Z",
-  "exit": 1,
-  "signal": null,
-  "errorCode": null
-}
-V1_EGRESS {"externalAttempts":0,"rejectedAttempts":0,"controlAttempts":0,"controlRejected":0,"unexpectedAttempts":0,"delegatedTransports":0,"externalDelegations":0,"externalConnections":0,"loopbackConnections":0}
-V1_EGRESS {"externalAttempts":0,"rejectedAttempts":0,"controlAttempts":0,"controlRejected":0,"unexpectedAttempts":0,"delegatedTransports":0,"externalDelegations":0,"externalConnections":0,"loopbackConnections":0}
-node:internal/modules/cjs/loader:1607
-  throw err;
-  ^
+Only arithmetic and corrected lint were rerun for round 2. Contract (48 passed), price configuration (2 passed), backend suite (1071 passed, 1 skipped), and build are the retained producer checks with their original UTC timestamps; their source paths are unchanged.
 
-Error: Cannot find module 'D:\work\antigravity\.worktrees\v1-s2-price-basis\businesshub-studio\app\node_modules\eslint\bin\eslint.js'
-    at Module._resolveFilename (node:internal/modules/cjs/loader:1603:15)
-    at wrapResolveFilename (node:internal/modules/cjs/loader:1145:27)
-    at defaultResolveImplForCJSLoading (node:internal/modules/cjs/loader:1169:10)
-    at resolveForCJSWithHooks (node:internal/modules/cjs/loader:1196:12)
-    at Module._load (node:internal/modules/cjs/loader:1370:5)
-    at wrapModuleLoad (node:internal/modules/cjs/loader:261:19)
-    at Module.executeUserEntryPoint [as runMain] (node:internal/modules/run_main:171:5)
-    at node:internal/main/run_main_module:33:47 {
-  code: 'MODULE_NOT_FOUND',
-  requireStack: []
-}
+### Round 1 remediation cross-reference
 
-Node.js v26.13.1
+- Role 1 item 1 / Role 2 item 1: final manifest hashes raw staged Git blob Buffers, excluding itself; the independent verifier compares complete file sets, frozen raw blobs and normalized producer files. No PowerShell text recoding or global Git setting change.
+- Role 2 item 2: preserved parent, branch/main/source guards, idempotent single results section, distinct passing lint evidence and persisted complete-file scan including integrity log and manifest.
+- Review/outcome input hashes are verified by the finalizer and recorded in the integrity log. The reviewer-owned records were not edited.
 
-```
-
-Round status: partial
-Remaining: Repository lint failed; all other recorded checks passed. Formal review and model qualification remain pending.
-Next slice: Inspect the saved lint diagnostic and resolve the check invocation or report the inherited production lint blocker within the existing evidence-only scope; rerun only the affected check and append a new local evidence commit.
+Round status: complete
+Remaining: Formal round 2 acceptance and He decisions on the unchanged lifecycle/alias/configuration findings.
+Next slice: Role 1 independently reviews the new frozen evidence SHA, then the Track A cross-review chain. No model qualification is claimed.

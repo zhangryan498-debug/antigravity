@@ -1,0 +1,27 @@
+{
+  "name": "lint-corrected",
+  "command": [
+    "node",
+    "--require",
+    "D:/work/antigravity/.worktrees/v1-s2-price-basis/businesshub-studio/server/test/v1-egress.cjs",
+    "D:\\work\\antigravity\\businesshub-studio\\.worktrees\\v1-adapter-contract\\businesshub-studio\\app\\node_modules\\eslint\\bin\\eslint.js",
+    "--config",
+    "D:\\work\\antigravity\\businesshub-studio\\.worktrees\\v1-adapter-contract\\businesshub-studio\\app\\eslint.config.mjs",
+    "app/src",
+    "app/e2e",
+    "app/*.ts",
+    "app/eslint.config.mjs",
+    "server/src",
+    "server/test",
+    "scripts",
+    "--max-warnings",
+    "0"
+  ],
+  "cwd": "D:\\work\\antigravity\\.worktrees\\v1-s2-price-basis\\businesshub-studio\\",
+  "startedAtUtc": "2026-12-03T16:33:17.902Z",
+  "finishedAtUtc": "2026-12-03T16:34:01.105Z",
+  "exit": 0,
+  "signal": null,
+  "errorCode": null
+}
+V1_EGRESS {"externalAttempts":0,"rejectedAttempts":0,"controlAttempts":0,"controlRejected":0,"unexpectedAttempts":0,"delegatedTransports":0,"externalDelegations":0,"externalConnections":0,"loopbackConnections":0}

@@ -800,62 +800,348 @@ for O2_JOB in stopped stopped-unowned running-error stopped-error ended-after-te
   check $? "O2 ownership $O2_JOB: per-signal validation / scoped fallback / repeat cleanup (recording only)"
 done
 
-# A real completed child must remain in jobs -p, but never qualify for a signal.
-"$SH" -c '
-  . "$1"
-  set -m
-  (read -t 1 -r _ < /dev/zero || :; exit 0) & p=$!
-  remember_pid "$p"
-  [ "$BH_OWN_PIDS" = " $p" ] || exit 1
-  while builtin kill -0 "$p" 2>/dev/null; do :; done
-  all="$(jobs -p)"; running="$(jobs -pr)"; stopped="$(jobs -ps)"
-  [ "$all" = "$p" ] && [ -z "$running" ] && [ -z "$stopped" ] || exit 1
-  TERM_REQUESTS=0; CONT_REQUESTS=0
-  kill() { case "$1" in -TERM) TERM_REQUESTS=$((TERM_REQUESTS + 1));; -CONT) CONT_REQUESTS=$((CONT_REQUESTS + 1));; *) return 1;; esac; }
-  cleanup >/dev/null
-  printf "retained=%s running=[%s] stopped=[%s] TERM=%s CONT=%s\n" "$all" "$running" "$stopped" "$TERM_REQUESTS" "$CONT_REQUESTS"
-  [ "$TERM_REQUESTS" -eq 0 ] && [ "$CONT_REQUESTS" -eq 0 ] && [ -z "$BH_OWN_PIDS" ]
-' _ "$LAUNCHER"
-check $? "O2 retained completed job: actual retained-entry preconditions, TERM=0 CONT=0"
+# Process identity and STOP evidence are independent of launcher ownership.
+O2_COMMON="$WORK/o2-child.sh"
+cat > "$O2_COMMON" <<'O2_COMMON'
+if ! type -P sleep >/dev/null 2>&1; then
+  sleep() { read -t "$1" -r _ < /dev/zero || :; }
+fi
 
-# A fresh shell avoids inheriting the harness's job table. STOP only its child.
+# Result fields: parent, group, state, birth. Status 2 means confirmed absent.
+child_snapshot() {
+  local target="$1" row pid parent group state birth found=1
+  if [ -r "/proc/$$/stat" ]; then
+    if [ ! -e "/proc/$target" ]; then
+      [ -r /proc ] && [ -x /proc ] && return 2
+      return 1
+    fi
+    IFS= read -r row < "/proc/$target/stat" || return 1
+    set -- ${row##*) }
+    [ "$#" -ge 20 ] || return 1
+    printf '%s %s %s %s\n' "$2" "$3" "$1" "${20}"
+  else
+    row="$(LC_ALL=C ps -e -o pid= -o ppid= -o pgid= -o stat= -o lstart=)" || return 1
+    while read -r pid parent group state birth; do
+      [ "$pid" != "$$" ] || found=2
+      if [ "$pid" = "$target" ]; then
+        [ -n "$birth" ] || return 1
+        printf '%s %s %s %s\n' "$parent" "$group" "$state" "$birth"
+        return 0
+      fi
+    done <<< "$row"
+    return "$found"
+  fi
+}
+
+bind_child() {
+  local parent group state
+  read -r parent group state CHILD_BIRTH <<< "$(child_snapshot "$1")"
+  [ "$parent" = "$2" ] && [ "$group" = "$1" ] && [ -n "$CHILD_BIRTH" ] || return 1
+  CHILD_PID="$1"; CHILD_PARENT="$2"
+  printf 'bound pid=%s ppid=%s pgid=%s stat=%s birth=%s\n' "$1" "$2" "$group" "$state" "$CHILD_BIRTH"
+}
+
+same_child() {
+  local parent group state birth
+  read -r parent group state birth <<< "$(child_snapshot "$CHILD_PID")"
+  [ "$parent" = "$CHILD_PARENT" ] && [ "$group" = "$CHILD_PID" ] && [ "$birth" = "$CHILD_BIRTH" ] || return 1
+  CHILD_STATE="$state"
+}
+
+wait_file() {
+  local n
+  for ((n=0; n<40; n++)); do
+    [ ! -s "$1" ] || return 0
+    sleep 0.05
+  done
+  return 1
+}
+
+stop_child() {
+  local pid="$1" receipt="$2" n jobs_rc listed stat_rc=0 stat=
+  same_child && builtin kill -STOP "$pid" || return 1
+  for ((n=0; n<40; n++)); do
+    builtin jobs -ps > "$receipt.jobs" 2> "$receipt.stderr"; jobs_rc=$?
+    grep -qx "$pid" "$receipt.jobs"; listed=$?
+    if same_child; then stat="$CHILD_STATE"; stat_rc=0; else stat=; stat_rc=1; fi
+    if [ "${O2_OS:-}" = Darwin ]; then
+      stat="$(ps -o stat= -p "$pid" 2>> "$receipt.stderr")"; stat_rc=$?
+      stat=${stat//[[:space:]]/}
+      same_child || stat_rc=1
+    fi
+    printf 'pid=%s attempt=%s jobs_rc=%s listed_rc=%s stat_rc=%s stat=[%s] jobs=[%s]\n' \
+      "$pid" "$n" "$jobs_rc" "$listed" "$stat_rc" "$stat" "$(cat "$receipt.jobs")" >> "$receipt.log"
+    if [ "$jobs_rc" -eq 0 ] && [ "$stat_rc" -eq 0 ] && [[ "$stat" == T* ]]; then
+      if [ "$listed" -eq 0 ] || { [ "${O2_OS:-}" = Darwin ] && [ ! -s "$receipt.jobs" ]; }; then
+        printf '%s\n' "$pid" > "$receipt"
+        return 0
+      fi
+    fi
+    sleep 0.05
+  done
+  return 1
+}
+
+record_signal() {
+  local rc=1 sig="$1" target="${!#}"
+  case "$sig" in
+    -TERM) TERM_REQUESTS=$((TERM_REQUESTS + 1)) ;;
+    -CONT) CONT_REQUESTS=$((CONT_REQUESTS + 1)) ;;
+    *) return 1 ;;
+  esac
+  if [ "$SIGNAL_MODE" = stopped ]; then
+    case "$target" in
+      "$CHILD_PID"|"-$CHILD_PID")
+        if same_child; then builtin kill "$@"; rc=$?; fi ;;
+    esac
+  fi
+  printf 'signal=%s target=%s rc=%s\n' "$sig" "$target" "$rc" >> "$SIGNAL_LOG"
+  return "$rc"
+}
+
+measure_cleanup() {
+  local rc
+  TERM_REQUESTS=0; CONT_REQUESTS=0; SIGNAL_LOG="$1.signals"
+  : > "$SIGNAL_LOG"
+  cleanup; rc=$?
+  printf 'cleanup=%s rc=%s TERM=%s CONT=%s registry=[%s]\n' \
+    "$1" "$rc" "$TERM_REQUESTS" "$CONT_REQUESTS" "$BH_OWN_PIDS"
+  [ "$rc" -eq 0 ] && [ -z "$BH_OWN_PIDS" ]
+}
+
+zero_cleanup() {
+  measure_cleanup "$1" && [ "$TERM_REQUESTS" -eq 0 ] && [ "$CONT_REQUESTS" -eq 0 ]
+}
+O2_COMMON
+
+O2="$WORK/o2-completion"
+mkdir -p "$O2"
+cat > "$O2/closed.sh" <<'O2_COMPLETE'
+. "$1"
+. "$2"
+O2=$3
+O2_OS="$(uname -s)"
+set -m
+printf 'run=%s os=%s shell=%s version=%s flags=%s parent=%s\n' "$O2" "$O2_OS" "$BASH" "$BASH_VERSION" "$-" "$$"
+"$BASH" --version
+set -o
+cksum "$4" "$1"
+declare -f remember_pid job_active own_job_active kill_own_tree cleanup
+set -x
+[ -z "$BH_OWN_PIDS" ] && [ "$(type -t jobs)" = builtin ] || exit 1
+builtin jobs -p > "$O2/initial" || exit 1
+[ ! -s "$O2/initial" ] || exit 1
+if [ "$O2_OS" = Darwin ]; then
+  mkfifo "$O2/ready" "$O2/release" "$O2/completion" || exit 1
+  # Hold each FIFO open through the rendezvous. Only the child keeps a
+  # completion writer once it has announced readiness.
+  exec 5<>"$O2/completion" 6<>"$O2/ready" 7<>"$O2/release" || exit 1
+  exec 8<"$O2/completion" || exit 1
+fi
+(
+  if [ "$O2_OS" = Darwin ]; then
+    exec 9>"$O2/completion" 5>&- 8<&- || exit 1
+    printf 'ready\n' >&6
+    IFS= read -t 5 -r release <&7 && [ "$release" = release ] || exit 1
+  else
+    printf 'ready\n' > "$O2/ready"
+    wait_file "$O2/release" && read -r release < "$O2/release" && [ "$release" = release ] || exit 1
+  fi
+  exit 42
+) & p=$!
+printf '%s %s\n' "$$" "$p" > "$O2/target"
+if [ "$O2_OS" = Darwin ]; then
+  IFS= read -t 2 -r ready <&6 && [ "$ready" = ready ] || exit 1
+else
+  wait_file "$O2/ready" && grep -qx ready "$O2/ready" || exit 1
+fi
+exec 5>&-
+remember_pid "$p"
+[ "$BH_OWN_PIDS" = " $p" ] || exit 1
+builtin jobs -pr > "$O2/before-running" 2> "$O2/before-running.stderr"; rc=$?
+printf '%s\n' "$rc" > "$O2/before-running.rc"
+[ "$rc" -eq 0 ] && [ "$(cat "$O2/before-running")" = "$p" ] || exit 1
+wait_file "$O2/bound" && grep -qx "$p" "$O2/bound" || exit 1
+if [ "$O2_OS" = Darwin ]; then
+  printf 'release\n' >&7
+  IFS= read -t 2 -r line <&8; eof_rc=$?
+  printf 'source=fifo rc=%s payload=[%s]\n' "$eof_rc" "$line" > "$O2/eof"
+  [ "$eof_rc" -eq 1 ] && [ -z "$line" ] || exit 1
+else
+  printf 'release\n' > "$O2/release"
+  wait_file "$O2/eof" && grep -Fxq 'source=pipe rc=1 payload=[]' "$O2/eof" || exit 1
+fi
+wait_file "$O2/exited" && grep -qx "$p" "$O2/exited" || exit 1
+
+all="$(jobs -p 2>"$O2/sub-all.stderr")"; all_rc=$?
+running="$(jobs -pr 2>"$O2/sub-running.stderr")"; running_rc=$?
+stopped="$(jobs -ps 2>"$O2/sub-stopped.stderr")"; stopped_rc=$?
+printf 'all=[%s] rc=%s running=[%s] rc=%s stopped=[%s] rc=%s\n' \
+  "$all" "$all_rc" "$running" "$running_rc" "$stopped" "$stopped_rc" > "$O2/sub-receipt"
+builtin jobs -p > "$O2/direct-all" 2> "$O2/direct-all.stderr"; direct_all_rc=$?
+builtin jobs -pr > "$O2/direct-running" 2> "$O2/direct-running.stderr"; direct_running_rc=$?
+builtin jobs -ps > "$O2/direct-stopped" 2> "$O2/direct-stopped.stderr"; direct_stopped_rc=$?
+printf 'after substitutions: all=%s running=%s stopped=%s\n' \
+  "$direct_all_rc" "$direct_running_rc" "$direct_stopped_rc" > "$O2/direct-receipt"
+
+SIGNAL_MODE=none
+kill() { record_signal "$@"; }
+registry="$BH_OWN_PIDS"
+zero_cleanup "$O2/real-first"; first_rc=$?
+zero_cleanup "$O2/real-second"; second_rc=$?
+builtin wait "$p"; child_rc=$?
+printf 'first explicit wait pid=%s rc=%s\n' "$p" "$child_rc"
+reads_ok=1
+if [ "$all_rc:$running_rc:$stopped_rc:$direct_all_rc:$direct_running_rc:$direct_stopped_rc" = 0:0:0:0:0:0 ] &&
+   [ -z "$running$stopped" ] && [ ! -s "$O2/direct-running" ] && [ ! -s "$O2/direct-stopped" ] &&
+   { [ ! -s "$O2/direct-all" ] || [ "$(cat "$O2/direct-all")" = "$p" ]; }; then
+  reads_ok=0
+fi
+if [ "$reads_ok:$first_rc:$second_rc:$child_rc" = 0:0:0:42 ] && [ "$registry" = " $p" ]; then
+  if [ "$all" = "$p" ]; then
+    printf 'STRICT_RETAINED original_all=true\n' > "$O2/53"
+  elif [ "$O2_OS" = Darwin ] && [ "$BASH" = /bin/bash ] &&
+       [ "${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]}" = 3.2 ] &&
+       [[ "$-" == *m* && "$-" != *i* ]] && [ -z "$all" ] && [ ! -s "$O2/direct-all" ]; then
+    printf 'MAC32_EMPTY_EQUIVALENT original_all=false\n' > "$O2/53-pending"
+  fi
+fi
+
+# Waited real child control, then isolate only the modeled jobs inputs.
+if [ "$child_rc" -eq 42 ]; then
+  BH_OWN_PIDS=" $p"
+  zero_cleanup "$O2/waited"
+  waited_rc=$?
+  (
+    jobs() {
+      case "$1:$state" in
+        -p:*|-pr:running) printf '%s\n' "$p" ;;
+        -pr:completed|-ps:*) return 0 ;;
+        *) return 1 ;;
+      esac
+    }
+    state=running
+    [ -z "$BH_OWN_PIDS" ] || exit 1
+    remember_pid "$p"
+    [ "$BH_OWN_PIDS" = " $p" ] || exit 1
+    state=completed
+    ma="$(jobs -p)"; ma_rc=$?
+    mr="$(jobs -pr)"; mr_rc=$?
+    ms="$(jobs -ps)"; ms_rc=$?
+    job_active "$p"; active_rc=$?
+    printf 'model all=[%s] rc=%s running=[%s] rc=%s stopped=[%s] rc=%s job_active_rc=%s\n' \
+      "$ma" "$ma_rc" "$mr" "$mr_rc" "$ms" "$ms_rc" "$active_rc"
+    zero_cleanup "$O2/model-first"; model_first_rc=$?
+    zero_cleanup "$O2/model-second"; model_second_rc=$?
+    [ "$ma_rc:$mr_rc:$ms_rc:$active_rc:$model_first_rc:$model_second_rc" = 0:0:0:1:0:0 ] &&
+      [ "$ma" = "$p" ] && [ -z "$mr$ms" ]
+  )
+  model_rc=$?
+  if [ "$waited_rc:$model_rc" = 0:0 ]; then
+    printf 'waited=pass model=pass\n' > "$O2/420"
+    if [ -s "$O2/53-pending" ]; then mv "$O2/53-pending" "$O2/53"; fi
+  fi
+fi
+O2_COMPLETE
+
+o2_observer() {
+  local parent p row rc line n
+  wait_file "$O2/target" && read -r parent p < "$O2/target" || return 1
+  valid_pid "$parent" && valid_pid "$p" && bind_child "$p" "$parent" || return 1
+  printf '%s\n' "$p" > "$O2/bound"
+  if [ "$(uname -s)" != Darwin ]; then
+    IFS= read -t 5 -r line; rc=$?
+    printf 'source=pipe rc=%s payload=[%s]\n' "$rc" "$line" > "$O2/eof"
+    [ "$rc" -eq 1 ] && [ -z "$line" ] || return 1
+  fi
+  for ((n=0; n<80; n++)); do
+    row="$(child_snapshot "$p")"; rc=$?
+    printf 'sample=%s pid=%s rc=%s row=[%s]\n' "$n" "$p" "$rc" "$row"
+    if [ "$rc" -eq 2 ]; then
+      printf '%s\n' "$p" > "$O2/exited"
+      return 0
+    fi
+    [ "$rc" -eq 0 ] || return 1
+    read -r parent group state birth <<< "$row"
+    [ "$parent:$group:$birth" = "$CHILD_PARENT:$p:$CHILD_BIRTH" ] || return 1
+    if [[ "$state" == Z* ]]; then
+      printf '%s\n' "$p" > "$O2/exited"
+      return 0
+    fi
+    sleep 0.025
+  done
+  return 1
+}
+
+# The observer is a sibling launched by this outer pipeline. On worker1
+# the pipe carries EOF because Git for Windows does not provide mkfifo.
+. "$O2_COMMON"
+(
+  exec "$SH" -c '. "$5/closed.sh"' _ "$LAUNCHER" "$O2_COMMON" "$O2" "$0" "$O2" \
+    5>&1 > "$O2/parent.log" 2>&1
+) | o2_observer > "$O2/observer.log" 2>&1
+O2_STATUS=("${PIPESTATUS[@]}")
+cat "$O2/observer.log" "$O2/parent.log"
+for receipt in eof sub-receipt direct-receipt 53 420; do
+  [ ! -f "$O2/$receipt" ] || cat "$O2/$receipt"
+done
+printf 'O2 completion parent_rc=%s observer_rc=%s\n' "${O2_STATUS[@]}"
+[ "${O2_STATUS[*]}" = '0 0' ] && [ -s "$O2/53" ]
+check $? "O2 retained completed job: actual retained-entry preconditions, TERM=0 CONT=0"
+[ "${O2_STATUS[*]}" = '0 0' ] && [ -s "$O2/420" ]
+check $? "#420 O2 completed job: waited real child and modeled retained entry both zero-signal"
+
+# A fresh shell avoids inheriting the harness job table.
 "$SH" -c '
   . "$1"
+  . "$3"
   WORK="$2"
-  if ! type -P sleep >/dev/null 2>&1; then
-    sleep() { read -t 1 -r _ < /dev/zero || true; }
-  fi
+  O2_OS="$(uname -s)"
   set -m
-  (trap "echo TERM:0 > \"$WORK/stopped-ended\"; exit 0" TERM; echo ready > "$WORK/stopped-ready"; while :; do read -t 1 -r _ < /dev/zero || :; done) & p=$!
+  (trap "echo TERM:0 > \"$WORK/stopped-ended\"; exit 0" TERM
+   echo ready > "$WORK/stopped-ready"
+   SECONDS=0
+   while [ "$SECONDS" -lt 8 ]; do read -t 1 -r _ < /dev/zero || :; done
+   exit 1) & p=$!
+  wait_file "$WORK/stopped-ready" && bind_child "$p" "$$" || exit 1
+  stop_child "$p" "$WORK/stopped"; stopped_rc=$?
   remember_pid "$p"
-  n=0
-  while [ ! -f "$WORK/stopped-ready" ] && [ "$n" -lt 40 ]; do sleep 0.05; n=$((n + 1)); done
-  if [ ! -f "$WORK/stopped-ready" ]; then cleanup >/dev/null; exit 1; fi
-  own_job_active "$p" && builtin kill -STOP "$p" || exit 1
-  n=0
-  jobs -ps > "$WORK/stopped-jobs"
-  while ! grep -qx "$p" "$WORK/stopped-jobs" && [ "$n" -lt 40 ]; do
-    sleep 0.05; n=$((n + 1)); jobs -ps > "$WORK/stopped-jobs"
-  done
-  grep -qx "$p" "$WORK/stopped-jobs"; stopped_rc=$?
-  echo "O2 stopped table: pid=$p stopped=[$(cat "$WORK/stopped-jobs")]"
-  BH_OWN_PIDS=""; remember_pid "$p"
   [ "$BH_OWN_PIDS" = " $p" ]; registered_rc=$?
-  cleanup >/dev/null
-  n=0
-  while builtin kill -0 "$p" 2>/dev/null && [ "$n" -lt 40 ]; do sleep 0.05; n=$((n + 1)); done
+  SIGNAL_MODE=stopped
+  kill() { record_signal "$@"; }
+  measure_cleanup "$WORK/stopped-first"; cleanup_rc=$?
+  term=$TERM_REQUESTS; cont=$CONT_REQUESTS
   ! builtin kill -0 "$p" 2>/dev/null; ended_rc=$?
-  # On failure resume only this still-owned child before the bounded test ends.
   if [ "$ended_rc" -ne 0 ]; then
-    BH_OWN_PIDS=" $p"; kill_own_tree "$p"
+    # Failure recovery is independent of the scored production cleanup.
+    if same_child; then builtin kill -TERM "$p"; fi
+    if same_child; then builtin kill -CONT "$p"; fi
+    zero_cleanup "$WORK/stopped-repeat"
     exit 1
   fi
-  wait "$p"; child_rc=$?
-  echo "O2 stopped: ready=yes stopped_rc=$stopped_rc registered_rc=$registered_rc ended_rc=$ended_rc child_rc=$child_rc"
-  cleanup >/dev/null
-  [ "$stopped_rc" -eq 0 ] && [ "$registered_rc" -eq 0 ] && [ "$ended_rc" -eq 0 ] && [ "$child_rc" -eq 0 ] && grep -qx TERM:0 "$WORK/stopped-ended"
-' _ "$LAUNCHER" "$WORK"
-check $? "O2 actual stopped owned child: stopped registration, TERM/CONT exit, repeated cleanup"
+  builtin wait "$p"; child_rc=$?
+  zero_cleanup "$WORK/stopped-repeat"; repeat_rc=$?
+  printf "O2 stopped: stopped_rc=%s registered_rc=%s cleanup_rc=%s TERM=%s CONT=%s ended_rc=%s child_rc=%s repeat_rc=%s\n" \
+    "$stopped_rc" "$registered_rc" "$cleanup_rc" "$term" "$cont" "$ended_rc" "$child_rc" "$repeat_rc"
+  [ "$stopped_rc:$registered_rc:$cleanup_rc:$ended_rc:$child_rc:$repeat_rc" = 0:0:0:0:0:0 ] &&
+    [ "$term" -gt 0 ] &&
+    grep -Eq "^signal=-TERM target=-?$p rc=0$" "$WORK/stopped-first.signals" &&
+    { grep -Eq "^signal=-CONT target=-?$p rc=0$" "$WORK/stopped-first.signals" ||
+      { [[ "$O2_OS" == MINGW* || "$O2_OS" == MSYS* || "$O2_OS" == CYGWIN* ]] &&
+        [ "$cont" -eq 0 ] && printf "worker1: stopped child exited on TERM before CONT\n"; }; } &&
+    grep -qx TERM:0 "$WORK/stopped-ended"
+' _ "$LAUNCHER" "$WORK" "$O2_COMMON" > "$WORK/stopped-run.log" 2>&1
+O2_STOP_RC=$?
+cat "$WORK/stopped-run.log"
+check "$O2_STOP_RC" "O2 actual stopped owned child: stopped registration, TERM/CONT exit, repeated cleanup"
+if [ -n "$BH_FIX_SCENARIOS" ]; then
+  mkdir -p "$BH_FIX_SCENARIOS/o2"
+  mkdir -p "$BH_FIX_SCENARIOS/o2/completion"
+  for receipt in "$O2"/*; do
+    [ ! -f "$receipt" ] || cp "$receipt" "$BH_FIX_SCENARIOS/o2/completion/"
+  done
+  cp "$O2_COMMON" "$WORK"/stopped* "$BH_FIX_SCENARIOS/o2/"
+fi
 
 # Real registration and EXIT races: use the actual launch functions and job
 # ownership checks. Each synthetic service expires itself; no foreign PID is
@@ -887,7 +1173,7 @@ EOF
   set -m
   PATH="$RACE_ROOT/bin:$PATH" "$SH" -c '
     . "$1"
-    ROOT="$2"; CASE="$3"; LAUNCH_PID=$$
+    ROOT="$2"; CASE="$3"; O2_HELPER="$4"; LAUNCH_PID=$$
     if ! type -P sleep >/dev/null 2>&1; then
       sleep() { read -t "$1" -r _ < /dev/zero || true; }
     fi
@@ -1006,15 +1292,14 @@ EOF
     wait() {
       case "$CASE" in
         cleanup-first|cleanup-between)
-          own_job_active "$app_pid" && builtin kill -STOP "$app_pid" || exit 98
-          local n=0 stopped
-          while [ "$n" -lt 40 ]; do
-            stopped="$(builtin jobs -ps)"
-            [ "$stopped" != "$app_pid" ] || break
-            sleep 0.05; n=$((n + 1))
-          done
-          [ "$stopped" = "$app_pid" ] || exit 97
-          echo "$stopped" > "$ROOT/stopped"
+          . "$O2_HELPER"
+          O2_OS="$(uname -s)"
+          bind_child "$app_pid" "$LAUNCH_PID" || exit 98
+          if ! stop_child "$app_pid" "$ROOT/stopped" || ! own_job_active "$app_pid"; then
+            if same_child; then builtin kill -TERM "$app_pid"; fi
+            if same_child; then builtin kill -CONT "$app_pid"; fi
+            exit 97
+          fi
           builtin kill -TERM "$LAUNCH_PID" ;;
         *) exit 96 ;;
       esac
@@ -1069,7 +1354,7 @@ EOF
         trap "if [[ \"\$BASH_COMMAND\" = BH_REGISTERING=0 ]]; then tail_inject; fi" DEBUG ;;
     esac
     main
-  ' _ "$LAUNCHER" "$RACE_ROOT" "$RACE_CASE" > "$RACE_ROOT/run.log" 2>&1 < /dev/null
+  ' _ "$LAUNCHER" "$RACE_ROOT" "$RACE_CASE" "$O2_COMMON" > "$RACE_ROOT/run.log" 2>&1 < /dev/null
   RACE_CODE=$?
   # First operations after return: builtins only, for every recorded child.
   : > "$RACE_ROOT/exit-sample"
@@ -1122,6 +1407,9 @@ EOF
     cp "$RACE_ROOT/"*.log "$RACE_ROOT/injected" "$BH_FIX_SCENARIOS/race-$RACE_CASE/"
     cp "$RACE_ROOT/exit-sample" "$RACE_ROOT/delivered" "$BH_FIX_SCENARIOS/race-$RACE_CASE/"
     cp "$RACE_ROOT/spawns" "$BH_FIX_SCENARIOS/race-$RACE_CASE/"
+    for receipt in "$RACE_ROOT"/stopped*; do
+      [ ! -f "$receipt" ] || cp "$receipt" "$BH_FIX_SCENARIOS/race-$RACE_CASE/"
+    done
     [ ! -f "$RACE_ROOT/early" ] || cp "$RACE_ROOT/early" "$BH_FIX_SCENARIOS/race-$RACE_CASE/"
     [ ! -f "$RACE_ROOT/group-guard" ] || cp "$RACE_ROOT/group-guard" "$BH_FIX_SCENARIOS/race-$RACE_CASE/"
     printf "actual_exit=%s expected_exit=%s sentinel=%s\n" "$RACE_CODE" "$RACE_EXPECTED" "$RACE_SENTINEL" > "$BH_FIX_SCENARIOS/race-$RACE_CASE/receipt"

@@ -1,4 +1,5 @@
-import { blockedSockets } from './v2-offline-guard.mjs';
+import { blockedSockets, socketCounts, setHarnessOrigin, harnessIngress } from './v2-offline-guard.mjs';
+import { formatWithOptions } from 'node:util';
 import { Socket } from 'node:net';
 import { randomBytes } from 'node:crypto';
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
@@ -13,6 +14,10 @@ import { resolveTenantAiCredential } from '../src/modules/ai/settings.js';
 import { syntheticPricedModels } from './synthetic-model-prices.js';
 
 const cleanup: Array<() => Promise<void>> = [];
+const render = (...args: unknown[]) => formatWithOptions({ depth: null, maxArrayLength: null, maxStringLength: null, customInspect: false, getters: false }, ...args);
+function assertNoSecrets(value: unknown, secrets: string[]) {
+  expect(secrets.some(secret => render(value).includes(secret)), 'V2 plaintext exposure check').toBe(false);
+}
 afterEach(async () => {
   try { for (const close of cleanup.splice(0).reverse()) await close(); }
   finally { vi.restoreAllMocks(); }
@@ -25,6 +30,9 @@ const input = (path: string) => ({ model: models[0].modelId, ...(path === paths[
 
 async function fixture(provider: typeof providers[number]) {
   const socketBaseline = blockedSockets();
+  const connectionBaseline = socketCounts();
+  setHarnessOrigin('http://127.0.0.1:1');
+  cleanup.push(async () => { setHarnessOrigin(undefined); });
   const dir = mkdtempSync(join(tmpdir(), 'v2-isolation-'));
   cleanup.push(async () => { rmSync(dir, { recursive: true, force: true }); });
   const dbPath = join(dir, 'v2.sqlite');
@@ -42,13 +50,10 @@ async function fixture(provider: typeof providers[number]) {
   const encryption = randomBytes(32).toString('hex');
   const secrets = [...keys, encryption];
   const captures: string[] = [];
-  const assertClean = (value: unknown) => {
-    const text = typeof value === 'string' ? value : JSON.stringify(value);
-    expect(secrets.some(secret => text?.includes(secret))).toBe(false);
-  };
+  const assertClean = (value: unknown) => assertNoSecrets(value, secrets);
   const output = console.log.bind(console);
   for (const method of ['log', 'warn', 'error', 'info', 'debug'] as const) {
-    vi.spyOn(console, method).mockImplementation((...args: unknown[]) => { captures.push(args.map(String).join(' ')); });
+    vi.spyOn(console, method).mockImplementation((...args: unknown[]) => { captures.push(render(...args)); });
   }
   const startup = readAiStartupConfig({ [provider.toUpperCase() + '_MODEL']: models[0].modelId,
     AI_TENANT_ROUTES: JSON.stringify(Object.fromEntries(actors.map(actor => [actor.tenant.id, { provider, region: 'global' }]))),
@@ -56,13 +61,18 @@ async function fixture(provider: typeof providers[number]) {
   [{ provider, region: 'global', models: syntheticPricedModels(provider, models) }]);
   const calls: Array<{ owner: number; provider: string; model: string }> = [];
   let denial = 0;
+  let transportAttempts = 0;
   const transport: typeof fetch = async (url, init) => {
+    transportAttempts++;
     const headers = new Headers(init?.headers);
     const owner = keys.findIndex(key => headers.get(provider === 'openai' ? 'Authorization' : provider === 'anthropic' ? 'x-api-key' : 'x-goog-api-key') === (provider === 'openai' ? `Bearer ${key}` : key));
     expect(owner >= 0).toBe(true);
     const body = JSON.parse(String(init?.body));
-    const model = provider === 'gemini' ? decodeURIComponent(String(url).split('/models/')[1].split(':')[0]) : body.model;
-    expect(String(url)).toBe(provider === 'openai' ? 'https://api.openai.com/v1/chat/completions' : provider === 'anthropic' ? 'https://api.anthropic.com/v1/messages' : `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`);
+    let model;
+    try { model = provider === 'gemini' ? decodeURIComponent(String(url).split('/models/')[1].split(':')[0]) : body.model; }
+    catch { throw new Error('V2 invalid transport model'); }
+    expect(String(url) === (provider === 'openai' ? 'https://api.openai.com/v1/chat/completions' : provider === 'anthropic' ? 'https://api.anthropic.com/v1/messages' : `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`)).toBe(true);
+    assertClean(model);
     expect(model).toBe(models[0].modelId);
     calls.push({ owner, provider, model });
     // Deliberately hostile upstream body must never survive into application captures.
@@ -78,23 +88,26 @@ async function fixture(provider: typeof providers[number]) {
   let external = 0;
   const nativeFetch = globalThis.fetch;
   vi.spyOn(globalThis, 'fetch').mockImplementation((url, init) => {
-    if (new URL(String(url)).origin !== origin) { external++; throw new Error('V2 external fetch blocked'); }
+    let requestOrigin;
+    try { requestOrigin = new URL(String(url)).origin; } catch { external++; throw new Error('V2 invalid fetch URL blocked'); }
+    if (requestOrigin !== origin) { external++; throw new Error('V2 external fetch blocked'); }
     return nativeFetch(url, init);
   });
   let server = createBusinessHubServer({ repo, ...startup, fetchImpl: transport, providerConfig: { allowMockFallback: false } });
   const start = async () => {
     await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
     origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    setHarnessOrigin(origin);
   };
   const stop = () => new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections(); });
   await start();
   cleanup.push(async () => { await stop(); await repo.close(); });
   async function request(path: string, body?: unknown, actor = actors[0], tenant = actor.tenant.id, auth = actor.token) {
-    const response = await fetch(`${origin}/api/v1/tenants/${tenant}${path}`, {
+    const response = await harnessIngress(origin, () => fetch(`${origin}/api/v1/tenants/${tenant}${path}`, {
       method: body === undefined ? 'GET' : path === '/ai/settings' ? 'PATCH' : 'POST',
       headers: { Authorization: `Bearer ${auth}`, 'Content-Type': 'application/json' },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-    });
+    }));
     const text = await response.text(); assertClean(text);
     captures.push(text); assertClean([...response.headers]);
     return { status: response.status, body: JSON.parse(text) };
@@ -117,12 +130,40 @@ async function fixture(provider: typeof providers[number]) {
     return { scannedRows: rows, scannedCaptures: captures.length, plaintextHits: 0 };
   }
   return { actors, keys, startup, calls, request, snapshot, scan, output, assertClean,
+    get transportAttempts() { return transportAttempts; },
+    get connections() { const now = socketCounts(); return Object.fromEntries(Object.entries(now).map(([key, value]) => [key, Number(value) - connectionBaseline[key as keyof typeof now]])); },
     get blockedExternalSockets() { return blockedSockets() - socketBaseline; }, get repo() { return repo; }, get external() { return external; }, set denial(value: number) { denial = value; },
     async restart() { await stop(); await repo.close(); repo = new SqliteRepository(dbPath);
       server = createBusinessHubServer({ repo, ...startup, fetchImpl: transport, providerConfig: { allowMockFallback: false } }); await start(); } };
 }
 
 describe('V2 real settings, SQLite restart and isolation (external sockets blocked)', () => {
+  it('detects structured console markers with non-disclosing failure diagnostics', () => {
+    const marker = 'harmless-structured-control-marker';
+    const captures: string[] = [];
+    vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => { captures.push(render(...args)); });
+    console.log('control %o', { nested: { value: marker } });
+    expect(captures.some(text => text.includes(marker))).toBe(true);
+    let diagnostic = '';
+    try { assertNoSecrets(captures, [marker]); } catch (error) { diagnostic = render(error); }
+    expect(diagnostic.length > 0).toBe(true);
+    expect(diagnostic.includes(marker)).toBe(false);
+    assertNoSecrets(['harmless clean control'], [marker]);
+  });
+
+  it('counts and blocks unexpected local attempts before connecting, including the ingress port', () => {
+    const before = socketCounts();
+    setHarnessOrigin('http://127.0.0.1:1');
+    try {
+      expect(() => new Socket().connect({ host: '127.0.0.1', port: 1 })).toThrow('V2 unexpected local socket blocked');
+      expect(() => harnessIngress('http://127.0.0.1:1', () => new Socket().connect({ host: '127.0.0.1', port: 2 }))).toThrow('V2 unexpected local socket blocked');
+      const after = socketCounts();
+      expect(after.attempts - before.attempts).toBe(2);
+      expect(after.unexpectedLocal - before.unexpectedLocal).toBe(2);
+      expect(after.ingress - before.ingress).toBe(0);
+    } finally { setHarnessOrigin(undefined); }
+  });
+
   it('blocks external sockets synchronously before any DNS or network activity', () => {
     const before = blockedSockets();
     expect(() => new Socket().connect({ host: 'egress-probe.invalid', port: 443 })).toThrow('V2 external socket blocked');
@@ -134,6 +175,7 @@ describe('V2 real settings, SQLite restart and isolation (external sockets block
     const lists: unknown[] = [];
     const statuses: number[] = [];
     const ciphertexts: string[] = [];
+    const setupListConnections: unknown[] = [];
     for (const [i, actor] of f.actors.slice(0, 2).entries()) {
       const saved = await f.request('/ai/settings', { provider, region: 'global', apiKey: f.keys[i], defaultModel: models[0].modelId }, actor);
       statuses.push(saved.status); expect(saved.status).toBe(200);
@@ -143,6 +185,9 @@ describe('V2 real settings, SQLite restart and isolation (external sockets block
       expect(row?.encryptedCredential === f.keys[i]).toBe(false); f.assertClean(row);
       ciphertexts.push(row!.encryptedCredential);
       lists.push((await f.request('/ai/models', undefined, actor)).body.eligibleModels);
+      expect(f.transportAttempts).toBe(0); expect(f.external).toBe(0);
+      expect(f.connections.unexpectedLocal).toBe(0); expect(f.connections.external).toBe(0);
+      setupListConnections.push({ shape: actor.name, ...f.connections, transportAttempts: f.transportAttempts });
     }
     expect(statuses).toEqual([200, 200]); expect(lists).toEqual([models, models]);
     expect(f.calls.length).toBe(0); expect(f.external).toBe(0); expect(f.blockedExternalSockets).toBe(0);
@@ -157,9 +202,10 @@ describe('V2 real settings, SQLite restart and isolation (external sockets block
       expect(resolved?.provider).toBe(provider); expect(resolved?.region).toBe('global');
     }
     const empty = f.actors[2];
-    expect(await resolveTenantAiCredential(f.repo, empty.tenant.id, f.startup.aiCredentialKeys, f.startup.aiConfiguredRoutes!)).toBeUndefined();
+    expect((await resolveTenantAiCredential(f.repo, empty.tenant.id, f.startup.aiCredentialKeys, f.startup.aiConfiguredRoutes!)) === undefined).toBe(true);
     expect((await f.request('/ai/settings', undefined, empty)).body.credential).toEqual({ configured: false, masked: null });
     expect(f.calls.length).toBe(0); expect(f.external).toBe(0); expect(f.blockedExternalSockets).toBe(0);
+    expect(f.transportAttempts).toBe(0); expect(f.connections.unexpectedLocal).toBe(0);
     const before = f.snapshot();
     for (const [i, actor] of f.actors.slice(0, 2).entries()) {
       const patch = { provider, region: 'global', apiKey: f.keys[i], defaultModel: null };
@@ -170,9 +216,9 @@ describe('V2 real settings, SQLite restart and isolation (external sockets block
       for (const path of paths) expect((await f.request(path, input(path), actor, target.tenant.id)).status).toBe(403);
     }
     expect((await f.request('/ai/settings', { defaultModel: null }, f.actors[1], f.actors[0].tenant.id)).status).toBe(403);
-    expect(f.snapshot()).toEqual(before);
+    expect(JSON.stringify(f.snapshot()) === JSON.stringify(before)).toBe(true);
     expect(f.repo.db.prepare('SELECT COUNT(*) AS n FROM tenant_ai_settings').get()!.n).toBe(2);
-    expect(await f.repo.getTenantAiSettings(empty.tenant.id)).toBeNull();
+    expect((await f.repo.getTenantAiSettings(empty.tenant.id)) === null).toBe(true);
     expect(f.calls.length).toBe(0);
     for (const [i, actor] of f.actors.slice(0, 2).entries()) {
       for (const path of paths) {
@@ -196,11 +242,12 @@ describe('V2 real settings, SQLite restart and isolation (external sockets block
       f.denial = 0;
     }
     expect(f.external).toBe(0); expect(f.blockedExternalSockets).toBe(0);
+    expect(f.connections.unexpectedLocal).toBe(0); expect(f.connections.ingress > 0).toBe(true);
     expect(f.calls).toHaveLength(14);
     for (const [i, actor] of f.actors.slice(0, 2).entries()) expect((await f.repo.getTenantAiSettings(actor.tenant.id))?.encryptedCredential === ciphertexts[i]).toBe(true);
     const scan = f.scan();
     f.output('V2_CASE ' + JSON.stringify({ provider, region: 'global', eligibleModels: models.map(m => m.modelId), generatedModel: models[0].modelId, shapes: ['ordinary', 'token-plan'], saveStatuses: statuses,
-      setupListAttempts: 0, unauthorizedNewRows: 0, unauthorizedStateUnchanged: true, successfulSingle: 2, successfulBatch: 2,
+      setupListAttempts: setupListConnections, connections: f.connections, transportAttempts: f.transportAttempts, unauthorizedNewRows: 0, unauthorizedStateUnchanged: true, successfulSingle: 2, successfulBatch: 2,
       sanitizedDenials: 8, stubCalls: f.calls.length, externalCalls: f.external, blockedExternalSockets: f.blockedExternalSockets, substituteAttempts: 0, ...scan }));
   });
 });

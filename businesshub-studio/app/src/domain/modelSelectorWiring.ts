@@ -1,0 +1,391 @@
+// A1r2 F2-S2: wires the F2-S1 selector state (./modelSelector) to the B2/B3
+// API. One controller per generation form, so each form keeps its own draft
+// and only the batch form is ever locked. No storage and no preference
+// writes: the server commits the preference at generation acceptance.
+import {
+  CloudApiError,
+  type AiModelsResponse,
+} from "./cloudClient";
+import {
+  contextKey,
+  deriveSelectorView,
+  enterContext,
+  generationAccepted,
+  generationRejected,
+  generationSubmitted,
+  initialSelectorState,
+  loadFailed,
+  loadSucceeded,
+  lockBatch,
+  openForm,
+  reconcileCurrent,
+  reloadCurrent,
+  selectModel,
+  type FailureOutcome,
+  type GenerationModelField,
+  type ModelContext,
+  type ModelSelectorServerState,
+  type SelectorEffect,
+  type SelectorState,
+  type SelectorView,
+} from "./modelSelector";
+
+/** Copy-1 (`d4-copy.md`, accepted round 3) generation-surface rows, verbatim. */
+export const D4 = {
+  "D4-02A": "使用租户默认",
+  "D4-02B": "当前生效默认模型：{model}",
+  "D4-03": "已选模型 {model} 不可用。请选择符合条件的模型；若当前默认模型可用，也可选择「使用租户默认」。",
+  "D4-04": "生成请求受理后将记住本次模型选择（包括切回「使用租户默认」）；仅切换选项而不发起生成不会更改已保存的选择。",
+  "D4-05": "唯一符合条件的模型：{model}；仍可重置为「使用租户默认」。",
+  "D4-06A": "所选模型 {model} 不在当前租户、服务商与区域的已授权列表中；请从列表中改选可用模型后重试。",
+  "D4-06B": "模型 {model} 当前不可用；请从列表中改选可用模型后重试。",
+  "D4-07A": "缺少 ai:generate 权限，当前用户无法执行 AI 生成。",
+  "D4-08": "已授权模型列表加载失败，请刷新或重新加载后重试。",
+  "D4-09A": "当前服务商和区域没有符合条件的可用模型，已禁用生成。",
+  "D4-09B": "因已记住的模型不可用，已禁用生成。请选择符合条件的模型以重新启用提交；若当前默认模型可用，也可选择「使用租户默认」。",
+  "D4-09C": "当前有批量生成正在运行；选择器已锁定，已捕获的模型 {model} 在整个批量生成期间保持固定。",
+  "D4-09D": "当前生效默认模型 {model} 不可用，按默认模型提交已暂停；请选择符合条件的模型，或待管理员更新默认模型后再试。",
+  "D4-10": "CLI 模式不提供模型选择器；模型由 CLI 所有者设置，任何传入的 model 字段均会被拒绝。",
+  "D4-11": "服务商 {provider} 拒绝了模型 {model} 的调用请求；请检查当前租户已配置的 API 凭据是否具备该服务商、区域与模型的调用权限（已保存的模型选择保持不变）。",
+  "D4-12": "模型列表加载失败时仅可使用租户默认模型 {model} 提交；该生成请求受理后，将清除你在当前租户、服务商与区域下已记住的模型选择。",
+} as const;
+
+/** Copy-1 `{model}` fallback when server metadata has no label (CF-4). */
+export const UNKNOWN_MODEL_LABEL = "（未识别）";
+
+/** `{model}` only ever comes from server-returned metadata, never caller input. */
+export function fillModel(template: string, label: string | null | undefined, provider?: string): string {
+  return template
+    .replace("{model}", label ? label : UNKNOWN_MODEL_LABEL)
+    .replace("{provider}", provider ?? "");
+}
+
+const PROVIDER_DISPLAY: Record<string, string> = {
+  openai: "OpenAI",
+  anthropic: "Anthropic",
+  gemini: "Google Gemini",
+  bailian: "Bailian",
+};
+export const providerDisplay = (provider: string): string => PROVIDER_DISPLAY[provider] ?? provider;
+
+/** CF-1: the locked B2 read (`server/src/modules/ai/models.ts:36-45`) to the F2-S1 adapter type. */
+export function toServerState(read: AiModelsResponse): ModelSelectorServerState {
+  const remembered = read.rememberedModel;
+  return {
+    eligible: read.eligibleModels.map((m) => ({ id: m.modelId, label: m.displayName })),
+    effectiveDefault: read.effectiveDefault
+      ? { id: read.effectiveDefault.modelId, label: read.effectiveDefault.displayName, source: read.effectiveDefault.source }
+      : null,
+    rememberedModel: remembered && remembered.selectable && !read.rememberedUnavailable ? remembered.modelId : null,
+    rememberedUnavailable:
+      remembered && read.rememberedUnavailable
+        ? { id: remembered.modelId, lastLabel: remembered.displayName, rememberedUnavailable: true }
+        : null,
+  };
+}
+
+/** W-1: the tuple comes from the read itself; the server owns provider and region. */
+export const contextFromModels = (userId: string, tenantId: string, read: AiModelsResponse): ModelContext => ({
+  userId,
+  tenantId,
+  provider: read.provider,
+  region: read.region,
+});
+
+const FORBIDDEN_CODES = new Set(["PERMISSION_DENIED", "TENANT_ACCESS_DENIED", "MEMBERSHIP_REQUIRED"]);
+
+/**
+ * G-1: `409 LLM_ROUTE_UNSUPPORTED` on the read means a legacy server-managed
+ * tenant (no A1 model context); the forms keep their pre-A1 behaviour.
+ */
+export function classifyModelsReadError(error: unknown): "legacy" | "forbidden" | "failed" {
+  if (!(error instanceof CloudApiError)) return "failed";
+  if (error.statusCode === 409 && error.code === "LLM_ROUTE_UNSUPPORTED") return "legacy";
+  if (error.statusCode === 403) return "forbidden";
+  return "failed";
+}
+
+/** Definite pre-acceptance refusals (B3 `app.ts`, `acceptance.ts`): nothing was committed. */
+const REFUSED_CODES = new Set([
+  ...FORBIDDEN_CODES,
+  "CSRF_ORIGIN_MISMATCH",
+  "LLM_MODEL_NOT_ALLOWED",
+  "LLM_MODEL_UNAVAILABLE",
+  "LLM_ROUTE_UNSUPPORTED",
+  "LLM_ROUTE_CHANGED",
+  "VALIDATION_FAILED",
+  "LLM_CREDENTIAL_UNAVAILABLE",
+  "AI_CIRCUIT_OPEN",
+  "BUDGET_EXCEEDED",
+]);
+
+export type FormKind = "single" | "batch" | "inline";
+export type SubmitFailure = { outcome: FailureOutcome; reconcileNow: boolean };
+
+/**
+ * CF-6. A server JSON error envelope means the handler has settled, so an
+ * "unknown" outcome may be reconciled at once. Without one (network drop,
+ * abort, proxy 502/504) the server may still be working: no reconcile now.
+ */
+export function classifySubmitError(error: unknown, kind: FormKind): SubmitFailure {
+  if (!(error instanceof CloudApiError) || error.statusCode === 0 || error.code.startsWith("HTTP_")) {
+    return { outcome: "unknown", reconcileNow: false };
+  }
+  if (REFUSED_CODES.has(error.code)) return { outcome: "refused", reconcileNow: false };
+  // Single: the request budget is reserved before acceptance. Batch: a later
+  // item can hit it after the first item committed the preference.
+  if (error.code === "PROVIDER_RATE_LIMITED" && kind !== "batch") return { outcome: "refused", reconcileNow: false };
+  return { outcome: "unknown", reconcileNow: true };
+}
+
+export const isUpstreamDenial = (error: CloudApiError): boolean =>
+  error.code === "PROVIDER_HTTP_ERROR" && /HTTP\s*(?:401|403)\b/.test(error.message);
+
+/** Copy-1 text for a failed submission, or null to keep the existing message. */
+export function describeSubmitError(
+  error: unknown,
+  facts: { modelLabel: string | undefined; provider: string },
+): string | null {
+  if (!(error instanceof CloudApiError)) return null;
+  if (error.statusCode === 403 && FORBIDDEN_CODES.has(error.code)) return D4["D4-07A"];
+  if (error.code === "LLM_MODEL_NOT_ALLOWED") return fillModel(D4["D4-06A"], facts.modelLabel);
+  if (error.code === "LLM_MODEL_UNAVAILABLE") return fillModel(D4["D4-06B"], facts.modelLabel);
+  if (isUpstreamDenial(error)) return fillModel(D4["D4-11"], facts.modelLabel, providerDisplay(facts.provider));
+  return null;
+}
+
+export type WiringMode = "probing" | "legacy" | "forbidden" | "failed" | "a1" | "cli";
+export type WiringSnapshot = { mode: WiringMode; view: SelectorView; provider: string | null };
+export type ModelsLoader = () => Promise<AiModelsResponse>;
+export type SubmitResult<T> =
+  | { status: "ok"; value: T }
+  | { status: "blocked" }
+  | { status: "error"; error: unknown; message: string | null };
+export type SubmitSend<T> = (model: GenerationModelField, provider: string | null) => Promise<T>;
+
+/** Returns the value, null when blocked (zero requests sent), or throws. */
+export function submitValue<T>(result: SubmitResult<T>): T | null {
+  if (result.status === "ok") return result.value;
+  if (result.status === "blocked") return null;
+  if (result.message !== null) throw new Error(result.message);
+  throw result.error;
+}
+
+export class GenerationModelController {
+  private state: SelectorState;
+  private mode: WiringMode;
+  private identity: string | null = null;
+  private loader: ModelsLoader | null = null;
+  private probeSeq = 0;
+  private probing: Promise<void> | null = null;
+  private readonly contexts = new Map<string, ModelContext>();
+  private lastContext: ModelContext | null = null;
+  private nextSubmissionId = 1;
+  private readonly listeners = new Set<() => void>();
+  private snapshot: WiringSnapshot;
+
+  constructor(
+    readonly kind: FormKind,
+    private readonly options: { cli?: boolean; onSettled?: (source: GenerationModelController) => void } = {},
+  ) {
+    this.state = initialSelectorState(options.cli ? "cli" : "cloud");
+    this.mode = options.cli ? "cli" : "legacy";
+    this.snapshot = this.compute();
+  }
+
+  readonly subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  };
+
+  readonly getSnapshot = (): WiringSnapshot => this.snapshot;
+
+  get identityKey(): string | null {
+    return this.identity;
+  }
+
+  private compute(): WiringSnapshot {
+    const context = this.currentContext();
+    return {
+      mode: this.mode,
+      view: deriveSelectorView(this.state),
+      provider: this.mode === "a1" && context ? context.provider : null,
+    };
+  }
+
+  private emit(): void {
+    this.snapshot = this.compute();
+    for (const listener of this.listeners) listener();
+  }
+
+  private currentContext(): ModelContext | null {
+    return this.state.current ? (this.contexts.get(this.state.current) ?? null) : null;
+  }
+
+  /** Signed-in user and tenant (W-1 probe key). A switch discards every older reply. */
+  readonly setIdentity = (identity: { userId: string; tenantId: string } | null, loader: ModelsLoader | null): void => {
+    this.loader = loader;
+    if (this.mode === "cli") return;
+    const next = identity ? JSON.stringify([identity.userId, identity.tenantId]) : null;
+    if (next === this.identity) return;
+    this.identity = next;
+    this.lastContext = null;
+    this.state = initialSelectorState("cloud");
+    this.mode = next ? "probing" : "legacy";
+    this.startProbe();
+  };
+
+  private startProbe(): void {
+    this.probeSeq += 1;
+    const seq = this.probeSeq;
+    this.probing = this.identity && this.loader ? this.probe(seq, this.loader) : null;
+    this.emit();
+  }
+
+  private async probe(seq: number, loader: ModelsLoader): Promise<void> {
+    try {
+      const read = await loader();
+      if (seq !== this.probeSeq) return;
+      this.applyFresh(read);
+    } catch (error) {
+      if (seq !== this.probeSeq) return;
+      this.applyProbeError(error);
+    }
+    this.emit();
+  }
+
+  /** Enter the tuple the read names and apply that same read to its load token. */
+  private applyFresh(read: AiModelsResponse): void {
+    const [userId, tenantId] = JSON.parse(this.identity ?? "[]") as [string, string];
+    const context = contextFromModels(userId, tenantId, read);
+    this.contexts.set(contextKey(context), context);
+    this.lastContext = context;
+    const step = enterContext(this.state, context);
+    const token = step.effects[0]?.token;
+    this.state = token ? loadSucceeded(step.state, token, toServerState(read)) : step.state;
+    this.mode = "a1";
+  }
+
+  private applyProbeError(error: unknown): void {
+    const kind = classifyModelsReadError(error);
+    if (kind !== "failed") {
+      this.mode = kind;
+      return;
+    }
+    const context = this.lastContext;
+    if (!context) {
+      this.mode = "failed";
+      return;
+    }
+    const step = enterContext(this.state, context);
+    const token = step.effects[0]?.token;
+    this.state = token ? loadFailed(step.state, token) : step.state;
+    this.mode = "a1";
+  }
+
+  private runEffects(effects: SelectorEffect[]): void {
+    const loader = this.loader;
+    const seq = this.probeSeq;
+    if (!loader) return;
+    for (const effect of effects) {
+      loader().then(
+        (read) => {
+          if (seq !== this.probeSeq) return;
+          const latest = this.state.latestLoad[effect.token.key] === effect.token.seq;
+          if (read.provider !== effect.context.provider || read.region !== effect.context.region) {
+            // The server moved this tenant to another tuple: a context switch.
+            if (latest && this.state.current === effect.token.key) this.applyFresh(read);
+          } else {
+            this.state = loadSucceeded(this.state, effect.token, toServerState(read));
+          }
+          this.emit();
+        },
+        () => {
+          if (seq !== this.probeSeq) return;
+          this.state = loadFailed(this.state, effect.token);
+          this.emit();
+        },
+      );
+    }
+  }
+
+  /** Ordinary reread (never clears an unknown outcome); retries the probe after a failed one. */
+  readonly reload = (): void => {
+    if (this.mode === "failed") {
+      this.mode = "probing";
+      this.startProbe();
+      return;
+    }
+    const context = this.currentContext();
+    if (this.mode !== "a1" || !context) return;
+    const step = reloadCurrent(this.state, context);
+    this.state = step.state;
+    this.emit();
+    this.runEffects(step.effects);
+  };
+
+  readonly select = (value: string): void => {
+    if (this.mode !== "a1") return;
+    this.state = selectModel(this.state, value);
+    this.emit();
+  };
+
+  /** The form (re)opens on the committed choice; an unsubmitted pick is dropped. */
+  readonly reopen = (): void => {
+    if (this.mode !== "a1") return;
+    this.state = openForm(this.state);
+    this.emit();
+  };
+
+  readonly submit = async <T>(send: SubmitSend<T>): Promise<SubmitResult<T>> => {
+    if (this.mode === "probing" && this.probing) await this.probing;
+    if (this.mode === "legacy" || this.mode === "cli") {
+      try {
+        return { status: "ok", value: await send({}, null) };
+      } catch (error) {
+        return { status: "error", error, message: null };
+      }
+    }
+    const view = deriveSelectorView(this.state);
+    const key = this.state.current;
+    const context = this.currentContext();
+    if (this.mode !== "a1" || !view.canSubmit || view.request === null || key === null || context === null) {
+      return { status: "blocked" };
+    }
+    const request = view.request;
+    const revision = view.formRevision;
+    const submissionId = this.nextSubmissionId++;
+    const batch = this.kind === "batch";
+    // CF-6: registered before any reply can arrive.
+    this.state = generationSubmitted(this.state, key, submissionId);
+    const captured = request.model ?? view.effectiveDefault?.id ?? null;
+    if (batch && captured !== null) this.state = lockBatch(this.state, captured, key);
+    this.emit();
+    try {
+      const value = await send(request, context.provider);
+      const step = generationAccepted(this.state, key, request, revision, submissionId);
+      this.state = step.state;
+      this.runEffects(step.effects);
+      this.options.onSettled?.(this);
+      return { status: "ok", value };
+    } catch (error) {
+      const failure = classifySubmitError(error, this.kind);
+      this.state = generationRejected(this.state, key, failure.outcome, submissionId);
+      if (failure.outcome === "unknown" && failure.reconcileNow) {
+        const step = reconcileCurrent(this.state, context, [submissionId]);
+        this.state = step.state;
+        this.runEffects(step.effects);
+        this.options.onSettled?.(this);
+      }
+      const entry = this.state.entries[key];
+      const modelId = request.model ?? entry?.server?.effectiveDefault?.id;
+      const modelLabel = modelId === undefined ? undefined : entry?.labels[modelId];
+      return { status: "error", error, message: describeSubmitError(error, { modelLabel, provider: context.provider }) };
+    } finally {
+      if (batch) this.state = lockBatch(this.state, null, key);
+      this.emit();
+    }
+  };
+}

@@ -539,6 +539,31 @@ export async function updateAiBudget(
   );
 }
 
+/** B2 `GET /ai/models` read (`server/src/modules/ai/models.ts`). */
+export type AiModelsResponse = {
+  provider: string;
+  region: string;
+  eligibleModels: Array<{ modelId: string; displayName: string }>;
+  effectiveDefault: { modelId: string; displayName: string; source: "server" | "tenant" } | null;
+  defaultUnavailable: boolean;
+  rememberedModel: { modelId: string; displayName: string; selectable: boolean } | null;
+  rememberedUnavailable: boolean;
+};
+
+export async function getAiModels(
+  session: CloudSession,
+  baseUrl = "",
+  fetchImpl?: typeof fetch,
+): Promise<AiModelsResponse> {
+  return requestJson(
+    `/api/v1/tenants/${encodeURIComponent(session.tenant.id)}/ai/models`,
+    {
+      token: session.token,
+      baseUrl,
+      fetchImpl,
+    },
+  );
+}
 export async function listSuggestions(
   session: CloudSession,
   baseUrl = "",
@@ -558,7 +583,10 @@ export async function generateSuggestion(
   session: CloudSession,
   input: {
     target: SuggestionTarget;
-    provider: ProviderChoice;
+    /** `ProviderChoice` on legacy tenants; the server-named provider in A1 mode. */
+    provider: string;
+    /** A1: present only when a model is pinned; omitted for the tenant default. */
+    model?: string;
     tone?: string;
     language?: string;
   },
@@ -581,7 +609,8 @@ export async function generateSuggestion(
 export async function batchGenerateSuggestions(
   session: CloudSession,
   input: {
-    provider: ProviderChoice;
+    provider: string;
+    model?: string;
     fields?: Array<"description" | "seoTitle">;
     maxProducts?: number;
     tone?: string;

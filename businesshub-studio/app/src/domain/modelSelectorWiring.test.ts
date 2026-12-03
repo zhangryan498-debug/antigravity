@@ -1,0 +1,290 @@
+import { describe, expect, it, vi } from "vitest";
+import { CloudApiError, type AiModelsResponse } from "./cloudClient";
+import { DEFAULT_VALUE } from "./modelSelector";
+import {
+  classifyModelsReadError,
+  classifySubmitError,
+  D4,
+  describeSubmitError,
+  fillModel,
+  GenerationModelController,
+  toServerState,
+  UNKNOWN_MODEL_LABEL,
+  type ModelsLoader,
+} from "./modelSelectorWiring";
+import { D4_SELECTOR_COPY } from "../useGenerationModelSelector";
+
+const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+const apiError = (statusCode: number, code: string, message = code) =>
+  new CloudApiError({ statusCode, code, message });
+
+function read(over: Partial<AiModelsResponse> = {}): AiModelsResponse {
+  return {
+    provider: "openai",
+    region: "us",
+    eligibleModels: [
+      { modelId: "m-a", displayName: "Model A" },
+      { modelId: "m-b", displayName: "Model B" },
+    ],
+    effectiveDefault: { modelId: "m-a", displayName: "Model A", source: "tenant" },
+    defaultUnavailable: false,
+    rememberedModel: null,
+    rememberedUnavailable: false,
+    ...over,
+  };
+}
+
+const pinnedB = () =>
+  read({ rememberedModel: { modelId: "m-b", displayName: "Model B", selectable: true } });
+
+async function ready(kind: "single" | "batch" | "inline", loader: ModelsLoader) {
+  const c = new GenerationModelController(kind);
+  c.setIdentity({ userId: "u1", tenantId: "t1" }, loader);
+  await flush();
+  return c;
+}
+
+describe("Copy-1 rows (verbatim)", () => {
+  const lengths: Record<keyof typeof D4, number> = {
+    "D4-02A": 6, "D4-02B": 16, "D4-03": 51, "D4-04": 53, "D4-05": 32, "D4-06A": 49,
+    "D4-06B": 32, "D4-07A": 33, "D4-08": 24, "D4-09A": 26, "D4-09B": 58, "D4-09C": 48,
+    "D4-09D": 58, "D4-10": 49, "D4-11": 87, "D4-12": 66,
+  };
+  it("matches the Copy-1 UTF-16 lengths", () => {
+    for (const [id, text] of Object.entries(D4)) expect([id, text.length]).toEqual([id, lengths[id as keyof typeof D4]]);
+  });
+  it("never mentions plan keys or billing type", () => {
+    const all = Object.values(D4).join("\n");
+    for (const banned of [/Token Plan/i, /Coding Plan/i, /plan key/i, /billing/i, /LLM_KEY_TYPE_NOT_ALLOWED/, /套餐/])
+      expect(all).not.toMatch(banned);
+  });
+  it("fills {model} from metadata only, with the Copy-1 fallback", () => {
+    expect(fillModel(D4["D4-06B"], "Model A")).toBe("模型 Model A 当前不可用；请从列表中改选可用模型后重试。");
+    expect(fillModel(D4["D4-06B"], undefined)).toContain(UNKNOWN_MODEL_LABEL);
+    expect(D4_SELECTOR_COPY.useDefault("Model A")).toBe("使用租户默认");
+  });
+});
+
+describe("adapter and classifiers", () => {
+  it("maps the B2 read to the F2-S1 server state", () => {
+    const stale = toServerState(
+      read({ rememberedModel: { modelId: "old", displayName: "Old", selectable: false }, rememberedUnavailable: true }),
+    );
+    expect(stale.rememberedModel).toBeNull();
+    expect(stale.rememberedUnavailable).toEqual({ id: "old", lastLabel: "Old", rememberedUnavailable: true });
+    expect(toServerState(pinnedB()).rememberedModel).toBe("m-b");
+    expect(toServerState(read()).eligible[1]).toEqual({ id: "m-b", label: "Model B" });
+  });
+  it("classifies the models read (G-1 legacy, 403, other)", () => {
+    expect(classifyModelsReadError(apiError(409, "LLM_ROUTE_UNSUPPORTED"))).toBe("legacy");
+    expect(classifyModelsReadError(apiError(403, "PERMISSION_DENIED"))).toBe("forbidden");
+    expect(classifyModelsReadError(apiError(500, "INTERNAL"))).toBe("failed");
+    expect(classifyModelsReadError(new TypeError("x"))).toBe("failed");
+  });
+  it("classifies submit failures per CF-6", () => {
+    expect(classifySubmitError(apiError(409, "LLM_MODEL_NOT_ALLOWED"), "single")).toEqual({ outcome: "refused", reconcileNow: false });
+    expect(classifySubmitError(apiError(429, "BUDGET_EXCEEDED"), "batch").outcome).toBe("refused");
+    expect(classifySubmitError(apiError(429, "PROVIDER_RATE_LIMITED"), "single").outcome).toBe("refused");
+    expect(classifySubmitError(apiError(429, "PROVIDER_RATE_LIMITED"), "batch")).toEqual({ outcome: "unknown", reconcileNow: true });
+    expect(classifySubmitError(apiError(502, "PROVIDER_HTTP_ERROR", "HTTP 401"), "single")).toEqual({ outcome: "unknown", reconcileNow: true });
+    expect(classifySubmitError(apiError(0, "NETWORK_UNREACHABLE"), "single")).toEqual({ outcome: "unknown", reconcileNow: false });
+    expect(classifySubmitError(apiError(504, "HTTP_504"), "inline")).toEqual({ outcome: "unknown", reconcileNow: false });
+  });
+  it("maps errors to Copy-1 rows with server labels", () => {
+    const facts = { modelLabel: "Model B", provider: "openai" };
+    expect(describeSubmitError(apiError(403, "PERMISSION_DENIED"), facts)).toBe(D4["D4-07A"]);
+    expect(describeSubmitError(apiError(409, "LLM_MODEL_NOT_ALLOWED"), facts)).toBe(fillModel(D4["D4-06A"], "Model B"));
+    expect(describeSubmitError(apiError(502, "PROVIDER_HTTP_ERROR", "Provider returned HTTP 403"), facts)).toBe(
+      fillModel(D4["D4-11"], "Model B", "OpenAI"),
+    );
+    expect(describeSubmitError(apiError(429, "BUDGET_EXCEEDED"), facts)).toBeNull();
+    expect(describeSubmitError(apiError(409, "LLM_MODEL_UNAVAILABLE"), { modelLabel: undefined, provider: "x" })).toContain(UNKNOWN_MODEL_LABEL);
+  });
+});
+
+describe("GenerationModelController", () => {
+  it("first use preselects the tenant default and omits model (one GET)", async () => {
+    const loader = vi.fn(async () => read());
+    const c = await ready("single", loader);
+    expect(c.getSnapshot()).toMatchObject({ mode: "a1", provider: "openai" });
+    expect(c.getSnapshot().view.selectedValue).toBe(DEFAULT_VALUE);
+    expect(loader).toHaveBeenCalledTimes(1);
+    const send = vi.fn(async () => "ok");
+    expect(await c.submit(send)).toEqual({ status: "ok", value: "ok" });
+    expect(send).toHaveBeenCalledWith({}, "openai");
+  });
+
+  it("remembered pin is preselected, sent explicitly, and survives change + reopen", async () => {
+    const c = await ready("inline", async () => pinnedB());
+    expect(c.getSnapshot().view.selectedValue).toBe("m-b");
+    c.select("m-a");
+    c.reopen();
+    expect(c.getSnapshot().view.selectedValue).toBe("m-b");
+    c.select(DEFAULT_VALUE);
+    c.reopen();
+    expect(c.getSnapshot().view.selectedValue).toBe("m-b");
+    const send = vi.fn(async () => 1);
+    await c.submit(send);
+    expect(send).toHaveBeenCalledWith({ model: "m-b" }, "openai");
+  });
+
+  it("rememberedUnavailable blocks submit with zero requests until re-picked", async () => {
+    const c = await ready("single", async () =>
+      read({ rememberedModel: { modelId: "old", displayName: "Old", selectable: false }, rememberedUnavailable: true }),
+    );
+    const view = c.getSnapshot().view;
+    expect(view.blockedBy).toBe("remembered-unavailable");
+    expect(view.unavailable).toEqual({ id: "old", lastLabel: "Old" });
+    expect(view.options.map((o) => o.value)).not.toContain("old");
+    const send = vi.fn(async () => 1);
+    expect(await c.submit(send)).toEqual({ status: "blocked" });
+    expect(send).not.toHaveBeenCalled();
+    c.select("m-a");
+    expect(c.getSnapshot().view.canSubmit).toBe(true);
+  });
+
+  it("locks only the batch selector while the batch runs (D4-09C)", async () => {
+    const c = await ready("batch", async () => read());
+    let seen: unknown = null;
+    await c.submit(async () => {
+      seen = c.getSnapshot().view.lockedModel;
+      return 1;
+    });
+    expect(seen).toEqual({ id: "m-a", label: "Model A" });
+    expect(c.getSnapshot().view.lockedModel).toBeNull();
+    expect(D4_SELECTOR_COPY.locked("Model A")).toContain("Model A");
+  });
+
+  it.each([
+    [apiError(409, "LLM_MODEL_NOT_ALLOWED"), "batch"],
+    [apiError(409, "LLM_MODEL_UNAVAILABLE"), "single"],
+    [apiError(403, "PERMISSION_DENIED"), "single"],
+    [apiError(429, "BUDGET_EXCEEDED"), "single"],
+    [apiError(429, "BUDGET_EXCEEDED"), "batch"],
+  ] as const)("refusal %s on %s keeps the committed pin and rereads nothing", async (error, kind) => {
+    const loader = vi.fn(async () => pinnedB());
+    const c = await ready(kind, loader);
+    c.select("m-a");
+    const result = await c.submit(async () => {
+      throw error;
+    });
+    expect(result.status).toBe("error");
+    await flush();
+    expect(loader).toHaveBeenCalledTimes(1);
+    c.reopen();
+    expect(c.getSnapshot().view).toMatchObject({ selectedValue: "m-b", lockedModel: null, canSubmit: true });
+  });
+
+  it("upstream 401/403 shows D4-11 and reconciles at once", async () => {
+    const loader = vi.fn(async () => pinnedB());
+    const c = await ready("single", loader);
+    const result = await c.submit(async () => {
+      throw apiError(502, "PROVIDER_HTTP_ERROR", "Provider returned HTTP 401");
+    });
+    expect(result).toMatchObject({ status: "error", message: fillModel(D4["D4-11"], "Model B", "OpenAI") });
+    await flush();
+    expect(loader).toHaveBeenCalledTimes(2);
+  });
+
+  it("a network drop leaves the outcome unknown with no immediate reread", async () => {
+    const loader = vi.fn(async () => pinnedB());
+    const c = await ready("single", loader);
+    await c.submit(async () => {
+      throw apiError(0, "NETWORK_UNREACHABLE");
+    });
+    await flush();
+    expect(loader).toHaveBeenCalledTimes(1);
+    expect(c.getSnapshot().view.canSubmit).toBe(false);
+  });
+
+  it("legacy tenant (409 LLM_ROUTE_UNSUPPORTED) hides the selector and keeps the caller's provider", async () => {
+    const c = await ready("single", async () => {
+      throw apiError(409, "LLM_ROUTE_UNSUPPORTED");
+    });
+    expect(c.getSnapshot()).toMatchObject({ mode: "legacy", provider: null });
+    const send = vi.fn(async () => 1);
+    await c.submit(send);
+    expect(send).toHaveBeenCalledWith({}, null);
+  });
+
+  it("403 on the read blocks generation", async () => {
+    const c = await ready("single", async () => {
+      throw apiError(403, "PERMISSION_DENIED");
+    });
+    const send = vi.fn(async () => 1);
+    expect(c.getSnapshot().mode).toBe("forbidden");
+    expect(await c.submit(send)).toEqual({ status: "blocked" });
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("list-load error allows only an explicit default submit with the D4-12 notice", async () => {
+    let fail = false;
+    const c = await ready("single", async () => {
+      if (fail) throw apiError(500, "INTERNAL");
+      return pinnedB();
+    });
+    fail = true;
+    c.reload();
+    await flush();
+    expect(c.getSnapshot().view.blockedBy).toBe("list-error");
+    c.select(DEFAULT_VALUE);
+    const view = c.getSnapshot().view;
+    expect(view.canSubmit).toBe(true);
+    expect(view.clearsRememberedNotice).toBe(true);
+    const send = vi.fn(async () => 1);
+    await c.submit(send);
+    expect(send).toHaveBeenCalledWith({}, "openai");
+  });
+
+  it("first-load failure without a known context retries the probe on reload", async () => {
+    let fail = true;
+    const loader = vi.fn(async () => {
+      if (fail) throw apiError(503, "UNAVAILABLE");
+      return read();
+    });
+    const c = await ready("single", loader);
+    expect(c.getSnapshot().mode).toBe("failed");
+    fail = false;
+    c.reload();
+    await flush();
+    expect(c.getSnapshot().mode).toBe("a1");
+  });
+
+  it("empty list disables generation (D4-09A); a sole model is named (D4-05)", async () => {
+    const empty = await ready("single", async () => read({ eligibleModels: [], effectiveDefault: null, defaultUnavailable: true }));
+    expect(empty.getSnapshot().view.blockedBy).toBe("empty");
+    const sole = await ready("single", async () => read({ eligibleModels: [{ modelId: "m-a", displayName: "Model A" }] }));
+    expect(sole.getSnapshot().view.soleModel).toEqual({ id: "m-a", label: "Model A" });
+  });
+
+  it("a reread naming another provider/region switches context", async () => {
+    let provider = "openai";
+    const c = await ready("single", async () => read({ provider }));
+    provider = "anthropic";
+    await c.submit(async () => 1);
+    await flush();
+    expect(c.getSnapshot().provider).toBe("anthropic");
+  });
+
+  it("a stale bootstrap reply after a tenant switch is discarded", async () => {
+    let release: (value: AiModelsResponse) => void = () => undefined;
+    const c = new GenerationModelController("single");
+    c.setIdentity({ userId: "u1", tenantId: "t1" }, () => new Promise((resolve) => (release = resolve)));
+    c.setIdentity({ userId: "u1", tenantId: "t2" }, async () => read({ provider: "gemini" }));
+    await flush();
+    release(read({ provider: "openai" }));
+    await flush();
+    expect(c.getSnapshot().provider).toBe("gemini");
+  });
+
+  it("CLI mode renders no selector and never sends a model (D4-10)", async () => {
+    const loader = vi.fn(async () => read());
+    const c = new GenerationModelController("single", { cli: true });
+    c.setIdentity({ userId: "u1", tenantId: "t1" }, loader);
+    expect(c.getSnapshot()).toMatchObject({ mode: "cli", view: { rendered: false } });
+    const send = vi.fn(async () => 1);
+    await c.submit(send);
+    expect(send).toHaveBeenCalledWith({}, null);
+    expect(loader).not.toHaveBeenCalled();
+  });
+});

@@ -45,30 +45,9 @@ function scanRawShadows(src: string): RawShadow[] {
   return hits;
 }
 
-// Raw shadows explicitly outside Slice 14 scope (listed, never hidden).
-const OUT_OF_SCOPE: (RawShadow & { reason: string })[] = [
-  {
-    line: 332,
-    selector: ".workspace-avatar",
-    declaration: "inset 0 0 0 1px rgba(255, 255, 255, .18)",
-    reason:
-      "static 1px inset inner border stroke (review-slice-14-role1-r1.md:19); raw rgba deferred to P2-1 Slice 16",
-  },
-  {
-    line: 742,
-    selector: ".hero-arch",
-    declaration: "12px 10px 20px rgba(63, 72, 58, .2)",
-    reason:
-      "Scope B .site-canvas Storefront Preview artwork (visual-standard.md:18); deferred to P2-1 --shop-* sweep in Slice 16",
-  },
-  {
-    line: 743,
-    selector: ".hero-arch::after",
-    declaration: "inset 5px 0 8px rgba(53, 72, 62, .14)",
-    reason:
-      "Scope B .site-canvas Storefront Preview artwork (visual-standard.md:18); deferred to P2-1 --shop-* sweep in Slice 16",
-  },
-];
+// Raw shadows outside scope (listed, never hidden). Empty since Slice 16 (P2-1):
+// .workspace-avatar uses --alpha-white-18, .hero-arch uses --shop-* on .site-canvas.
+const OUT_OF_SCOPE: (RawShadow & { reason: string })[] = [];
 
 test("WS1 P1-8: no raw box-shadow outside :root in Slice 14 scope", () => {
   const hits = scanRawShadows(readFileSync(STYLES, "utf8"));

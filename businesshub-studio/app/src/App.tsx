@@ -1322,7 +1322,7 @@ const createTask = (input: TaskInput) => {
             <div
               className="card"
               role="alert"
-              style={{ marginBottom: 16, borderColor: "#c0392b" }}
+              style={{ marginBottom: 16, borderColor: "var(--red)" }}
             >
               <p style={{ margin: 0 }}>
                 导入失败（{importError.fileName}）：{importError.reason}

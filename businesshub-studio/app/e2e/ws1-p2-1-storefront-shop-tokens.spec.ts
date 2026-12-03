@@ -113,13 +113,17 @@ test.describe("WS1 P2-1 Scope B: storefront --shop-* tokens across 5 themes", ()
       await page.locator(".template-card", { hasText: theme.name }).click();
       await expect(page.locator(".template-card.selected", { hasText: theme.name })).toBeVisible();
       await canvas.evaluate((n) => n.scrollTo(0, 0));
-      // No CSS colour transition is involved: the canvas background/colour and
-      // the hero CTA background are inline styles written from the same
-      // STOREFRONT_THEME_TOKENS entry in one React commit. Each probe() below is
-      // a separate browser round-trip, though, so a check that only compares
-      // canvas ink with CTA background can pass on the previous theme and the
-      // later reads can straddle a commit. Wait on one atomic read of all three
-      // values matching this theme's exact tokens before sampling.
+      // React writes the canvas background/colour and the hero CTA background as
+      // inline styles from the same STOREFRONT_THEME_TOKENS entry in one commit.
+      // playwright.config.ts sets reducedMotion: "reduce", so the
+      // prefers-reduced-motion block in styles.css applies
+      // transition-duration: .01ms !important to *; with CSS's initial
+      // transition-property: all, each inline colour change starts a 0.01ms
+      // transition that briefly holds computed styles at the previous theme.
+      // A check comparing canvas ink with CTA background can therefore pass on
+      // the previous theme, and separate probe() round-trips can straddle the
+      // transition end. Wait on one atomic read of all three values matching
+      // this theme's exact tokens before sampling.
       const cta = canvas.locator("a.site-hero-ext-btn");
       await expect(cta).toBeVisible();
       const want = { bg: hexToRgb(STOREFRONT_THEME_TOKENS[theme.id].bg), ink: hexToRgb(STOREFRONT_THEME_TOKENS[theme.id].ink) };

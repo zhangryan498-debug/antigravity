@@ -244,13 +244,90 @@ test("站点生成: export-error banner keeps text and gains the decorative aler
   await expectContrast(page, [span]);
 });
 
-test("站点生成: 发布前检查 check-list renders check and circle icons, incl. .check-group-info at 0.85", async ({ page }) => {
-  for (const ready of [true, false]) {
+test("站点生成: export-missing-images warning carries the decorative alert icon", async ({ page }) => {
+  const state = readyState();
+  // Media metadata whose blob was never written to IndexedDB -> missing image.
+  state.products[0] = {
+    ...state.products[0],
+    media: [{ id: "ws1-missing-image", alt: "缺失图片", order: 0 }],
+  };
+  await seed(page, state);
+  await page.goto("/");
+  await nav(page, "站点生成");
+  await page.getByTestId("export-static-site").click();
+  const warning = page.getByTestId("export-missing-images");
+  await expectDecorativeIcon(warning);
+  await expect(warning).toContainText("张图片文件缺失，导出将使用色块");
+  await expectContrast(page, [warning]);
+});
+
+test("站点生成: restore-storage-error banner keeps text and gains the decorative alert icon", async ({ page }) => {
+  await seed(page, readyState());
+  await page.goto("/");
+  await nav(page, "站点生成");
+  await page.evaluate((key) => {
+    const orig = Storage.prototype.setItem;
+    let failOnce = true;
+    Storage.prototype.setItem = function (k: string, v: string) {
+      if (failOnce && k === key) {
+        failOnce = false;
+        throw new DOMException("quota exceeded", "QuotaExceededError");
+      }
+      return orig.call(this, k, v);
+    };
+  }, KEY);
+  await page.getByRole("button", { name: "恢复版本 #1" }).click();
+  await page.getByTestId("confirm-restore-btn").click();
+  const span = page.getByTestId("restore-storage-error").locator(":scope > span").first();
+  await expectDecorativeIcon(span);
+  await expectContrast(page, [span]);
+});
+
+// The status prefix is a visually hidden first child (existing .sr-only rule).
+async function expectSrOnlyPrefix(li: Locator, prefix: string) {
+  const span = li.locator(":scope > span.sr-only");
+  await expect(span).toHaveCount(1);
+  await expect(span).toHaveText(prefix);
+  expect(await li.evaluate((n) => n.firstElementChild?.classList.contains("sr-only"))).toBe(true);
+  const box = await span.boundingBox();
+  if (box) {
+    expect(box.width).toBeLessThanOrEqual(1);
+    expect(box.height).toBeLessThanOrEqual(1);
+  }
+  const cs = await span.evaluate((n) => {
+    const s = getComputedStyle(n);
+    const r = n.getBoundingClientRect();
+    return {
+      position: s.position,
+      overflow: s.overflow,
+      width: s.width,
+      height: s.height,
+      clip: s.clip,
+      clipPath: s.clipPath,
+      rw: r.width,
+      rh: r.height,
+    };
+  });
+  expect(cs.position).toBe("absolute");
+  expect(cs.overflow).toBe("hidden");
+  expect(cs.width).toBe("1px");
+  expect(cs.height).toBe("1px");
+  expect(cs.rw).toBeLessThanOrEqual(1);
+  expect(cs.rh).toBeLessThanOrEqual(1);
+  expect(cs.clip === "rect(0px, 0px, 0px, 0px)" || cs.clipPath === "inset(50%)").toBe(true);
+}
+
+test("站点生成: 发布前检查 check-list renders check and circle icons with sr-only status, incl. .check-group-info at 0.85", async ({ page }) => {
+  const cases = [
+    { saved: true, approved: true },
+    { saved: false, approved: true },
+    { saved: true, approved: false },
+    { saved: false, approved: false },
+  ];
+  for (const { saved: isSaved, approved: isApproved } of cases) {
     const state = readyState();
-    if (!ready) {
-      state.site = { ...state.site, generated: false };
-      state.products = state.products.map((p) => ({ ...p, status: "review" }));
-    }
+    if (!isSaved) state.site = { ...state.site, generated: false };
+    if (!isApproved) state.products = state.products.map((p) => ({ ...p, status: "review" }));
     await page.addInitScript(
       ([key, value]) => localStorage.setItem(key, value),
       [KEY, JSON.stringify(state)] as const,
@@ -258,19 +335,30 @@ test("站点生成: 发布前检查 check-list renders check and circle icons, i
     await page.goto("/");
     await nav(page, "站点生成");
     await page.getByRole("button", { name: "发布前检查", exact: true }).click();
-    const items = page.locator(".check-group:not(.check-group-info) .check-list li");
+    const list = page.locator(".check-group:not(.check-group-info) .check-list");
+    const items = list.getByRole("listitem");
     await expect(items).toHaveCount(2);
     const saved = items.filter({ hasText: "已保存站点草稿" });
     const approved = items.filter({ hasText: "至少一个已审核商品" });
-    await expectDecorativeIcon(saved, "已保存站点草稿");
+    const savedPrefix = isSaved ? "已完成：" : "待处理：";
+    const approvedPrefix = isApproved ? "已完成：" : "待处理：";
+    await expectDecorativeIcon(saved, `${savedPrefix}已保存站点草稿`);
     await expectDecorativeIcon(approved);
-    expect(await iconName(saved)).toBe(ready ? "check" : "circle");
-    expect(await iconName(approved)).toBe(ready ? "check" : "circle");
+    const approvedText = ((await approved.textContent()) ?? "").trim();
+    expect(approvedText.startsWith(`${approvedPrefix}至少一个已审核商品`)).toBe(true);
+    expect(await iconName(saved)).toBe(isSaved ? "check" : "circle");
+    expect(await iconName(approved)).toBe(isApproved ? "check" : "circle");
+    await expectSrOnlyPrefix(saved, savedPrefix);
+    await expectSrOnlyPrefix(approved, approvedPrefix);
     const info = page.locator(".check-group-info .check-list li");
     await expectDecorativeIcon(info, "生产域名和 BusinessHub API 尚未连接");
     expect(await iconName(info)).toBe("circle");
+    await expect(info.locator(".sr-only")).toHaveCount(0);
+    const confirm = page.getByRole("button", { name: "确认保存本地快照", exact: true });
+    if (isSaved && isApproved) await expect(confirm).toBeEnabled();
+    else await expect(confirm).toBeDisabled();
     await expectContrast(page, [saved, approved, info]);
-    await shot(page, `check-list-${ready ? "ready" : "pending"}`);
+    await shot(page, `check-list-${isSaved ? "saved" : "unsaved"}-${isApproved ? "approved" : "unapproved"}`);
   }
 });
 

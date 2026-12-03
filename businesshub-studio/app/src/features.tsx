@@ -3721,10 +3721,12 @@ export function Builder({
               <strong className="check-group-title">本地快照必检项</strong>
               <ul className="check-list">
                 <li>
+                  <span className="sr-only">{state.site.generated ? "已完成：" : "待处理："}</span>
                   <Icon name={state.site.generated ? "check" : "circle"} size={14} />
                   已保存站点草稿
                 </li>
                 <li>
+                  <span className="sr-only">{selectedProducts.length && staleDraftProducts.length === 0 ? "已完成：" : "待处理："}</span>
                   <Icon
                     name={selectedProducts.length && staleDraftProducts.length === 0 ? "check" : "circle"}
                     size={14}

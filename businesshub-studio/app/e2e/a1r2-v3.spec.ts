@@ -5,26 +5,34 @@
 // are generated in memory per call and never logged, written or screenshotted.
 // Official-price match is out of scope (depends on V1-S2): cost is checked
 // against the fixture price table (2,000,000 in / 7,000,000 out USD micros per 1M).
+// Round 2: tenant-only isolation (same user in two tenants), per-suggestion and
+// per-attempt cost checks, and a CDP Fetch pre-connect guard that also sees
+// every redirect hop (page.route only sees the first URL of a redirect chain).
 import { test, expect, request as pwRequest, type Page } from "@playwright/test";
 import { fork, spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createServer as createHttpServer } from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 
 type Row = { host: string; path: string; hasAuth: boolean; model: string };
 type Counts = { loopbackAttempts: number; realHostAttempts: number; adapterRequests: number; substituteAttempts: number };
 type Observation = Counts & { requests: Row[] };
 type Stub = { origin: string; close: () => Promise<void> };
-type Account = { email: string; password: string; tenantId: string; token: string };
+type Account = { email: string; password: string; tenantId: string; tenantName: string; token: string };
 type Shape = "standard" | "token-plan";
+/** One cost record: a persisted suggestion (with its rendered card text) or an ai_attempts row (with status). */
+type CostRow = { id: string; micros: number; inputTokens: number; outputTokens: number; status?: string; shown?: string };
 
 const PRICE_IN = 2_000_000, PRICE_OUT = 7_000_000, TOKENS_IN = 10_000, TOKENS_OUT = 10_000;
 const CALL_MICROS = (TOKENS_IN * PRICE_IN + TOKENS_OUT * PRICE_OUT) / 1_000_000; // 90,000
 const CALL_SHOWN = "$0.0900";
 const PASSWORD = "StrongPass!2026";
+const SESSION_KEY = "businesshub-cloud-session:v1"; // app/src/domain/cloudClient.ts:177
 const openai = (model: string): Row => ({ host: "api.openai.com", path: "/v1/chat/completions", hasAuth: true, model });
 const anthropic = (model: string): Row => ({ host: "api.anthropic.com", path: "/v1/messages", hasAuth: true, model });
 const d411 = (model: string) =>
@@ -94,6 +102,59 @@ async function wireOp(expected: Row[], op: () => Promise<void>) {
   stack.expectedWire += expected.length;
 }
 
+// ---- browser pre-connect guard (CDP Fetch, Request stage: every request and every redirect hop) ----
+const isLoopbackOrLocal = (raw: string) => {
+  const url = new URL(raw);
+  if (!/^(https?|wss?):$/.test(url.protocol)) return true; // data:, blob:, about: never reach the network
+  return url.hostname === "127.0.0.1" || url.hostname === "localhost";
+};
+async function installGuard(page: Page, sink: string[]) {
+  const cdp = await page.context().newCDPSession(page);
+  cdp.on("Fetch.requestPaused", (event: { requestId: string; request: { url: string } }) => {
+    if (isLoopbackOrLocal(event.request.url)) {
+      void cdp.send("Fetch.continueRequest", { requestId: event.requestId }).catch(() => undefined);
+      return;
+    }
+    const url = new URL(event.request.url);
+    sink.push(`${url.protocol}//${url.host}${url.pathname}`);
+    void cdp.send("Fetch.failRequest", { requestId: event.requestId, errorReason: "BlockedByClient" }).catch(() => undefined);
+  });
+  await cdp.send("Fetch.enable", { patterns: [{ urlPattern: "*", requestStage: "Request" }] });
+}
+async function ensureGuard(page: Page) {
+  if (guarded.has(page)) return;
+  guarded.add(page);
+  await installGuard(page, stack.browserExternal);
+}
+function assertNoBrowserExternal(destinations: string[]) {
+  if (destinations.length > 0) throw new Error(`browser non-loopback destinations: ${destinations.join(", ")}`);
+}
+
+// ---- cost checks: every row individually, never the sum ----
+const usd = (micros: number) => `$${(micros / 1_000_000).toFixed(4)}`;
+function assertEachCost(rows: CostRow[], count: number) {
+  if (rows.length !== count) throw new Error(`cost rows: expected ${count}, got ${rows.length}`);
+  for (const r of rows) {
+    const bad = [
+      r.micros !== CALL_MICROS && `estimatedUsdMicros ${r.micros}`,
+      r.inputTokens !== TOKENS_IN && `inputTokens ${r.inputTokens}`,
+      r.outputTokens !== TOKENS_OUT && `outputTokens ${r.outputTokens}`,
+      r.status !== undefined && r.status !== "succeeded" && `status ${r.status}`,
+      r.shown !== undefined && !r.shown.includes(`${r.inputTokens} in / ${r.outputTokens} out (${usd(r.micros)})`) && `card text ${JSON.stringify(r.shown)}`,
+    ].filter(Boolean);
+    if (bad.length > 0) throw new Error(`cost mismatch on ${r.id}: ${bad.join("; ")}`);
+  }
+}
+function attemptRows(tenantId: string): CostRow[] {
+  const db = new DatabaseSync(stack.dbPath, { readOnly: true });
+  try {
+    const rows = db.prepare("SELECT id, status, input_tokens, output_tokens, estimated_usd_micros FROM ai_attempts WHERE tenant_id = ? ORDER BY created_at, rowid")
+      .all(tenantId) as Record<string, unknown>[];
+    return rows.map((r) => ({ id: String(r.id), status: String(r.status), inputTokens: Number(r.input_tokens),
+      outputTokens: Number(r.output_tokens), micros: Number(r.estimated_usd_micros) }));
+  } finally { db.close(); }
+}
+
 // ---- real API (register, credential PATCH, reads); bearer token stays in memory ----
 const synthKey = (shape: Shape) => `${shape === "standard" ? "sk-" : "sk-sp-"}${randomBytes(24).toString("hex")}`;
 async function api(token: string | undefined, method: "GET" | "POST" | "PATCH", path: string, data?: unknown) {
@@ -108,13 +169,16 @@ async function register(label: string): Promise<Account> {
   const email = `v3-${label}-${Date.now()}-${randomBytes(3).toString("hex")}@atelier.example`;
   const r = await api(undefined, "POST", "/api/v1/auth/register", { email, password: PASSWORD, displayName: `V3 ${label}`, tenantName: `V3 ${label}` });
   expect(r.status, "register").toBe(201);
-  const body = r.body as { token: string; tenant: { id: string } };
-  return { email, password: PASSWORD, tenantId: body.tenant.id, token: body.token };
+  const body = r.body as { token: string; tenant: { id: string; name: string } };
+  return { email, password: PASSWORD, tenantId: body.tenant.id, tenantName: body.tenant.name, token: body.token };
 }
+/** Real POST /api/v1/auth/login pinned to one tenant (server/src/app.ts:975-1007). */
 async function apiLogin(email: string, tenantId: string): Promise<Account> {
-  const r = await api(undefined, "POST", "/api/v1/auth/login", { email, password: PASSWORD });
+  const r = await api(undefined, "POST", "/api/v1/auth/login", { email, password: PASSWORD, tenantId });
   expect(r.status, "login").toBe(200);
-  return { email, password: PASSWORD, tenantId, token: (r.body as { token: string }).token };
+  const body = r.body as { token: string; tenant: { id: string; name: string } };
+  expect(body.tenant.id, "login landed in the requested tenant").toBe(tenantId);
+  return { email, password: PASSWORD, tenantId, tenantName: body.tenant.name, token: body.token };
 }
 async function setRoute(acct: Account, provider: string, region: string, shape: Shape = "standard") {
   const apiKey = synthKey(shape);
@@ -136,19 +200,12 @@ const option = (page: Page, name: string) => page.getByRole("option", { name, ex
 const single = (page: Page) => page.getByRole("button", { name: "生成文案建议" });
 const batch = (page: Page) => page.getByRole("button", { name: /一键批量补齐缺内容商品建议/ });
 const bench = (page: Page) => page.getByTestId("ai-suggestion-workbench");
+const cloudNav = (page: Page) => page.getByRole("navigation", { name: "主导航" }).getByRole("button", { name: "云端与 AI" });
 
 async function uiLogin(page: Page, acct: Account) {
-  if (!guarded.has(page)) {
-    guarded.add(page);
-    await page.route("**/*", (route) => {
-      const url = new URL(route.request().url());
-      if (url.hostname === "127.0.0.1" || url.hostname === "localhost") return route.fallback();
-      stack.browserExternal.push(url.host);
-      return route.abort();
-    });
-  }
+  await ensureGuard(page);
   await page.goto(ui());
-  await page.getByRole("navigation", { name: "主导航" }).getByRole("button", { name: "云端与 AI" }).click();
+  await cloudNav(page).click();
   await expect(page.getByTestId("server-health-badge")).toContainText("服务端已就绪 (SQLITE)");
   await page.getByRole("tab", { name: "登录已有租户" }).click();
   await page.getByLabel("邮箱账号").fill(acct.email);
@@ -156,10 +213,33 @@ async function uiLogin(page: Page, acct: Account) {
   await page.getByRole("button", { name: "登录服务端" }).click();
   await expect(page.getByTestId("cloud-revision-badge")).toBeVisible();
 }
+/**
+ * The UI login form sends no tenantId (memberships[0] wins), so a tenant-pinned
+ * session comes from a real POST /api/v1/auth/login in the browser context
+ * (sets the session cookie) and is hydrated the way App.tsx:385 restores a
+ * saved session. Asserts the rendered tenant and the stored session tenant.
+ */
+async function uiTenantSession(page: Page, acct: Account) {
+  await ensureGuard(page);
+  const r = await page.request.post(`${ui()}/api/v1/auth/login`, { headers: { origin: ui() },
+    data: { email: acct.email, password: acct.password, tenantId: acct.tenantId } });
+  expect(r.status(), "tenant-pinned login").toBe(200);
+  const session = (await r.json()) as { tenant: { id: string } };
+  expect(session.tenant.id).toBe(acct.tenantId);
+  await page.goto(ui());
+  await page.evaluate(([key, value]) => sessionStorage.setItem(key, value), [SESSION_KEY, JSON.stringify(session)] as const);
+  await page.reload();
+  await cloudNav(page).click();
+  await expect(page.getByTestId("server-health-badge")).toContainText("服务端已就绪 (SQLITE)");
+  await expect(page.getByTestId("cloud-revision-badge")).toBeVisible();
+  await expect(page.getByText(acct.tenantName, { exact: false }).first()).toBeVisible();
+  expect(await page.evaluate((key) => (JSON.parse(sessionStorage.getItem(key) ?? "null") as { tenant?: { id?: string } } | null)?.tenant?.id, SESSION_KEY))
+    .toBe(acct.tenantId);
+}
 async function relogin(page: Page, acct: Account) {
   await page.getByRole("button", { name: "断开云端会话" }).click();
   await expect(page.getByTestId("cloud-revision-badge")).toHaveCount(0);
-  await uiLogin(page, acct);
+  await uiTenantSession(page, acct);
 }
 async function openGeneration(page: Page) {
   const badge = page.getByTestId("cloud-revision-badge");
@@ -172,15 +252,28 @@ async function openGeneration(page: Page) {
   await expect(listbox(page)).toBeVisible();
 }
 const budgetBox = (page: Page) => page.getByTestId("ai-budget-box");
-const perCall = (text: string) => (text.match(/\$0\.0900/g) ?? []).length;
-/** Per-suggestion cost labels: every "$0.0900" in the workbench outside the daily-spend box. */
-const shownCosts = async (page: Page) => perCall(await bench(page).innerText()) - perCall((await budgetBox(page).allInnerTexts()).join(" "));
+/** Every persisted suggestion, located by its id on the page, with its rendered card text. */
+async function suggestionRows(page: Page, acct: Account): Promise<CostRow[]> {
+  const r = await api(acct.token, "GET", `/api/v1/tenants/${acct.tenantId}/suggestions`);
+  expect(r.status, "suggestions GET").toBe(200);
+  const list = (r.body as { suggestions: { id: string; cost: { inputTokens: number; outputTokens: number; estimatedUsdMicros: number } }[] }).suggestions;
+  const rows: CostRow[] = [];
+  for (const s of list) {
+    const card = page.getByTestId(`suggestion-item-${s.id}`);
+    await expect(card).toBeVisible();
+    rows.push({ id: s.id, micros: s.cost.estimatedUsdMicros, inputTokens: s.cost.inputTokens, outputTokens: s.cost.outputTokens,
+      shown: (await card.innerText()).replace(/\s+/g, " ") });
+  }
+  return rows;
+}
+const cards = (page: Page) => bench(page).locator('[data-testid^="suggestion-item-"]');
 
 test.describe("A1r2 V3-S2: D4 selector and generation on the local wire stub", () => {
   test.describe.configure({ mode: "serial" });
 
   test.beforeAll(async () => {
     expect(CALL_MICROS).toBe(90_000);
+    expect(usd(CALL_MICROS)).toBe(CALL_SHOWN);
     stack.appDir = resolve(test.info().config.rootDir, "..");
     const scripts = resolve(stack.appDir, "..", "scripts");
     const { startWireStub } = (await import(pathToFileURL(join(scripts, "v3-wire-stub.mjs")).href)) as { startWireStub: (port: number) => Promise<Stub> };
@@ -206,7 +299,7 @@ test.describe("A1r2 V3-S2: D4 selector and generation on the local wire stub", (
     stack.vite?.kill();
     await stack.stub?.close();
     rmSync(stack.tmp, { recursive: true, force: true });
-    expect(stack.browserExternal).toEqual([]);
+    assertNoBrowserExternal(stack.browserExternal);
     expect(stack.totals.realHostAttempts).toBe(0);
     expect(stack.totals.substituteAttempts).toBe(0);
     expect(stack.totals.adapterRequests).toBe(stack.expectedWire);
@@ -215,7 +308,7 @@ test.describe("A1r2 V3-S2: D4 selector and generation on the local wire stub", (
   });
 
   for (const shape of ["standard", "token-plan"] as const) {
-    test(`${shape} credential, fallback off: provider settings, default save, single + batch, visible result, cost shown == stored`, async ({ page }) => {
+    test(`${shape} credential, fallback off: provider settings, default save, single + batch, visible result, cost shown == stored per suggestion and attempt`, async ({ page }) => {
       const acct = await register(shape);
       const key = await setRoute(acct, "openai", "global", shape);
       await uiLogin(page, acct);
@@ -233,18 +326,27 @@ test.describe("A1r2 V3-S2: D4 selector and generation on the local wire stub", (
 
       await openGeneration(page);
       await expect(option(page, "使用租户默认")).toHaveAttribute("aria-selected", "true");
+      expect(attemptRows(acct.tenantId)).toEqual([]);
+
+      // single: 1 suggestion, +1 succeeded attempt
       await wireOp([openai("synthetic-second")], () => single(page).click());
       await expect(bench(page)).toContainText("V3 fixture copy");
-      await expect.poll(() => shownCosts(page)).toBe(1);
+      await expect(cards(page)).toHaveCount(1);
+      assertEachCost(await suggestionRows(page, acct), 1);
+      await expect.poll(() => attemptRows(acct.tenantId).length).toBe(1);
+      assertEachCost(attemptRows(acct.tenantId), 1);
       await expect(budgetBox(page)).toContainText("今日预估消耗：$0.0900");
 
+      // batch: 3 suggestions in total (2 new), +2 succeeded attempts, each checked on its own
       await wireOp([openai("synthetic-second"), openai("synthetic-second")], () => batch(page).click());
-      await expect.poll(() => shownCosts(page)).toBe(3);
+      await expect(cards(page)).toHaveCount(3);
+      assertEachCost(await suggestionRows(page, acct), 3);
+      await expect.poll(() => attemptRows(acct.tenantId).length).toBe(3);
+      assertEachCost(attemptRows(acct.tenantId).slice(1), 2);
       await expect(budgetBox(page)).toContainText("今日预估消耗：$0.2700");
       const budget = await api(acct.token, "GET", `/api/v1/tenants/${acct.tenantId}/ai-budget`);
       expect((budget.body as { spentTodayUsdMicros: number }).spentTodayUsdMicros).toBe(3 * CALL_MICROS);
       expect(await page.content()).not.toContain(key);
-      expect(CALL_SHOWN).toBe("$0.0900");
     });
   }
 
@@ -260,10 +362,38 @@ test.describe("A1r2 V3-S2: D4 selector and generation on the local wire stub", (
     await openGeneration(page);
     await expect(option(page, "synthetic-second")).toHaveAttribute("aria-selected", "true");
 
-    // tenant
-    const other = await register("iso-b");
-    await setRoute(other, "openai", "global");
-    expect(await remembered(other)).toBeNull();
+    // tenant only: the SAME user joins tenant B on the SAME provider and region
+    const hostB = await register("iso-b");
+    await setRoute(hostB, "openai", "global");
+    const joined = await api(hostB.token, "POST", `/api/v1/tenants/${hostB.tenantId}/memberships`, { email: owner.email, role: "editor" });
+    expect(joined.status, "owner joins tenant B").toBe(200);
+    const ownerInA = await apiLogin(owner.email, owner.tenantId);
+    const ownerInB = await apiLogin(owner.email, hostB.tenantId);
+    expect(ownerInB.tenantName).not.toBe(ownerInA.tenantName);
+    expect(await remembered(ownerInB)).toBeNull();
+    expect(await remembered(ownerInA)).toBe("synthetic-second");
+    // tenant B's own owner moves the local workspace in (migration needs tenant:manage); no wire call
+    await relogin(page, hostB);
+    await openGeneration(page);
+    expect(await remembered(ownerInB)).toBeNull();
+    await relogin(page, ownerInB);
+    await openGeneration(page);
+    await expect(option(page, "使用租户默认")).toHaveAttribute("aria-selected", "true");
+    await option(page, "synthetic-first").click();
+    await wireOp([openai("synthetic-first")], () => single(page).click());
+    await expect.poll(() => remembered(ownerInB)).toBe("synthetic-first");
+    expect(await remembered(ownerInA)).toBe("synthetic-second");
+    await relogin(page, ownerInA);
+    await openGeneration(page);
+    await expect(option(page, "synthetic-second")).toHaveAttribute("aria-selected", "true");
+    await relogin(page, ownerInB);
+    await openGeneration(page);
+    await expect(option(page, "synthetic-first")).toHaveAttribute("aria-selected", "true");
+    expect(await remembered(ownerInA)).toBe("synthetic-second");
+    expect(await remembered(ownerInB)).toBe("synthetic-first");
+    await relogin(page, ownerInA);
+    await openGeneration(page);
+    await expect(option(page, "synthetic-second")).toHaveAttribute("aria-selected", "true");
 
     // user: editor in the same tenant starts on the tenant default and keeps its own pin
     const editorEmail = `v3-editor-${Date.now()}-${randomBytes(3).toString("hex")}@atelier.example`;
@@ -301,6 +431,7 @@ test.describe("A1r2 V3-S2: D4 selector and generation on the local wire stub", (
     await wireOp([openai("synthetic-first")], () => single(page).click());
     await setRoute(owner, "openai", "global");
     expect(await remembered(owner)).toBe("synthetic-second");
+    expect(await remembered(ownerInB)).toBe("synthetic-first");
 
     // reset to the tenant default clears the pin once a generation is accepted
     await relogin(page, owner);
@@ -309,6 +440,7 @@ test.describe("A1r2 V3-S2: D4 selector and generation on the local wire stub", (
     await option(page, "使用租户默认").click();
     await wireOp([openai("synthetic-first")], () => single(page).click());
     await expect.poll(() => remembered(owner)).toBeNull();
+    expect(await remembered(ownerInB)).toBe("synthetic-first");
     await relogin(page, owner);
     await openGeneration(page);
     await expect(option(page, "使用租户默认")).toHaveAttribute("aria-selected", "true");
@@ -359,5 +491,53 @@ test.describe("A1r2 V3-S2: D4 selector and generation on the local wire stub", (
     await wireOp([openai("synthetic-first")], () => single(page).click());
     await expect.poll(() => remembered(acct)).toBe("synthetic-first");
     expect((await readModels(acct)).rememberedUnavailable).toBe(false);
+  });
+
+  test("negative control: the per-row cost check fails on mismatched rows even when the total is unchanged", () => {
+    const good = (id: string, micros = CALL_MICROS): CostRow =>
+      ({ id, micros, inputTokens: TOKENS_IN, outputTokens: TOKENS_OUT, status: "succeeded", shown: `${TOKENS_IN} in / ${TOKENS_OUT} out (${usd(micros)})` });
+    const total = (rows: CostRow[]) => rows.reduce((sum, r) => sum + r.micros, 0);
+    expect(usd(80_000)).toBe("$0.0800");
+    expect(usd(100_000)).toBe("$0.1000");
+    const skewedBatch = [good("ctl-batch-1", 80_000), good("ctl-batch-2", 100_000)];
+    expect(total(skewedBatch)).toBe(2 * CALL_MICROS); // 180,000: the old summed check would pass
+    expect(() => assertEachCost(skewedBatch, 2)).toThrow(/cost mismatch on ctl-batch-1: estimatedUsdMicros 80000/);
+    const skewedAll = [good("ctl-single"), ...skewedBatch];
+    expect(total(skewedAll)).toBe(3 * CALL_MICROS); // 270,000: the old summed check would pass
+    expect(() => assertEachCost(skewedAll, 3)).toThrow(/cost mismatch on ctl-batch-1/);
+    const attemptsOnly = skewedBatch.map((r) => ({ id: r.id, micros: r.micros, inputTokens: r.inputTokens, outputTokens: r.outputTokens, status: r.status }));
+    expect(() => assertEachCost(attemptsOnly, 2)).toThrow(/cost mismatch on ctl-batch-1/);
+    expect(() => assertEachCost([good("ctl-ok-1"), { ...good("ctl-ok-2"), shown: `${TOKENS_IN} in / ${TOKENS_OUT} out ($0.1000)` }], 2))
+      .toThrow(/cost mismatch on ctl-ok-2: card text/);
+    expect(() => assertEachCost([good("ctl-ok-1"), good("ctl-ok-2")], 2)).not.toThrow();
+  });
+
+  test("pre-connect guard control: direct and redirected non-loopback browser requests are blocked and counted", async ({ page }) => {
+    const sink: string[] = [];
+    await installGuard(page, sink);
+    const failed: string[] = [];
+    page.on("requestfailed", (r) => failed.push(`${r.url()} ${r.failure()?.errorText ?? ""}`));
+    let hops = 0;
+    const redirector = createHttpServer((_req, res) => { hops += 1; res.writeHead(302, { location: "https://example.invalid/v3-redirect-target" }); res.end(); });
+    await new Promise<void>((ok) => redirector.listen(0, "127.0.0.1", () => ok()));
+    const port = (redirector.address() as { port: number }).port;
+    try {
+      expect(() => assertNoBrowserExternal(sink)).not.toThrow();
+      // (a) direct non-loopback request
+      await expect(page.goto("https://example.invalid/v3-direct")).rejects.toThrow(/ERR_BLOCKED_BY_CLIENT/);
+      expect(sink).toEqual(["https://example.invalid/v3-direct"]);
+      expect(() => assertNoBrowserExternal(sink)).toThrow(/example\.invalid\/v3-direct/);
+      // (b) loopback 302 -> non-loopback Location: the redirect hop is paused and failed pre-connect
+      await expect(page.goto(`http://127.0.0.1:${port}/v3-hop`)).rejects.toThrow(/ERR_BLOCKED_BY_CLIENT/);
+      expect(hops).toBe(1);
+      expect(sink).toEqual(["https://example.invalid/v3-direct", "https://example.invalid/v3-redirect-target"]);
+      expect(() => assertNoBrowserExternal(sink)).toThrow(/v3-redirect-target/);
+      expect(failed.every((line) => line.endsWith("net::ERR_BLOCKED_BY_CLIENT"))).toBe(true);
+      expect(failed.some((line) => line.startsWith("https://example.invalid/v3-redirect-target"))).toBe(true);
+    } finally {
+      await new Promise<void>((ok) => redirector.close(() => ok()));
+    }
+    // the suite-wide guard sink is separate and stays empty
+    expect(stack.browserExternal).toEqual([]);
   });
 });

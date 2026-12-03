@@ -372,7 +372,7 @@ describe("WS1 slice 17 — exported storefront CSS uses --sf-* tokens only", () 
   /** Balanced-parenthesis var(...) extractor: every var( — nested ones included. */
   function extractVarRefs(css: string): VarRef[] {
     const refs: VarRef[] = [];
-    for (const m of css.matchAll(/\bvar\(/g)) {
+    for (const m of css.matchAll(/\bvar\(/gi)) {
       const open = (m.index ?? 0) + m[0].length;
       let depth = 1;
       let comma = -1;

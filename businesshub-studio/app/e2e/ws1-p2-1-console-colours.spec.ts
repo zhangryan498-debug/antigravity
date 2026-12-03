@@ -60,14 +60,20 @@ test("WS1 P2-1: 0 raw colour literals in Console CSS rules outside :root", () =>
 test("WS1 P2-1: legacy alert hex, raw fallbacks and undefined custom properties are gone", () => {
   expect(css.filter((d) => LEGACY.some((h) => d.declaration.toLowerCase().includes(h))).map(fmt)).toEqual([]);
   expect(css.filter((d) => /var\(\s*--[\w-]+\s*,[^)]*(?:#|rgb|hsl)/i.test(d.declaration)).map(fmt)).toEqual([]);
-  const text = blankCssComments(cssSrc);
-  const defined = new Set([...text.matchAll(/(--[\w-]+)\s*:/g)].map((m) => m[1]));
-  const undefinedRefs: string[] = [];
-  text.split("\n").forEach((l, i) => {
-    for (const m of l.matchAll(/var\(\s*(--[\w-]+)/g)) if (!defined.has(m[1])) undefinedRefs.push(`styles.css:${i + 1} ${m[1]}`);
-  });
-  expect(undefinedRefs).toEqual([]);
+  expect(undefinedVarRefs(blankCssComments(cssSrc))).toEqual([]);
 });
+
+// Round 3: match var(--x) across the whole comment-blanked text (no per-line
+// split) so a multiline `var(\n  --x\n)` is caught; line from the match offset.
+function undefinedVarRefs(text: string): string[] {
+  const defined = new Set([...text.matchAll(/(--[\w-]+)\s*:/g)].map((m) => m[1]));
+  const refs: string[] = [];
+  for (const m of text.matchAll(/var\(\s*(--[\w-]+)/g)) {
+    if (defined.has(m[1])) continue;
+    refs.push(`styles.css:${text.slice(0, (m.index ?? 0) + m[0].indexOf(m[1])).split("\n").length} ${m[1]}`);
+  }
+  return refs;
+}
 
 test("WS1 P2-1: diff rows and the invalid alt field use semantic tokens", () => {
   const find = (sel: string, prop: string) =>
@@ -121,8 +127,34 @@ function templatesRange(src: string): [number, number] {
 const TS_OUT_OF_SCOPE: { file: string; match: (l: string, line: number, src: string) => boolean }[] = [
   { file: "domain/model.ts", match: (_l, n, src) => { const [a, b] = templatesRange(src); return n >= a && n <= b; } },
   { file: "domain/staticExport.ts", match: () => true }, // exported Storefront site markup (Scope B)
-  { file: "features.tsx", match: (l) => l.trim() === 'color: "#fff",' }, // Storefront Preview inline style
+  // Storefront Preview anchor inline style, bound to the two anchor opening tags (Round 3)
+  { file: "features.tsx", match: (_l, n, src) => storefrontFffLines(src).includes(n) },
 ];
+
+// Round 3: 1-based inclusive line ranges of the two Storefront Preview anchor
+// opening tags (`<a` .. `>`) in features.tsx; `color: "#fff",` is exempt only
+// inside one of them and only when it occurs at most once in that anchor.
+const STOREFRONT_ANCHORS = ["site-pdp-buy-btn", "site-hero-ext-btn"];
+function anchorRanges(src: string): [number, number][] {
+  const lines = src.split("\n");
+  return STOREFRONT_ANCHORS.flatMap((cls): [number, number][] => {
+    const at = lines.flatMap((l, i) => (l.includes(`className="${cls}"`) ? [i] : []));
+    if (at.length !== 1) return [];
+    let s = at[0];
+    while (s >= 0 && !/^\s*<a(\s|$)/.test(lines[s])) s--;
+    let e = at[0];
+    while (e < lines.length && lines[e].trim() !== ">") e++;
+    return s < 0 || e >= lines.length ? [] : [[s + 1, e + 1]];
+  });
+}
+function storefrontFffLines(src: string): number[] {
+  const lines = src.split("\n");
+  return anchorRanges(src).flatMap(([a, b]) => {
+    const hits: number[] = [];
+    for (let n = a; n <= b; n++) if (lines[n - 1].trim() === 'color: "#fff",') hits.push(n);
+    return hits.length === 1 ? hits : [];
+  });
+}
 
 function walk(dir: string): string[] {
   return readdirSync(dir).flatMap((n) => {
@@ -131,18 +163,48 @@ function walk(dir: string): string[] {
   });
 }
 
-test("WS1 P2-1: 0 raw colour literals in Console TS/TSX", () => {
+function tsHits(rel: string, src: string): string[] {
   const hits: string[] = [];
-  for (const f of walk(SRC)) {
-    const rel = relative(SRC, f).replace(/\\/g, "/");
-    const src = readFileSync(f, "utf8");
-    stripTsComments(src).split("\n").forEach((l, i) => {
-      if (!RAW.test(l)) return;
-      if (TS_OUT_OF_SCOPE.some((r) => r.file === rel && r.match(l, i + 1, src))) return;
-      hits.push(`src/${rel}:${i + 1} ${l.trim()}`);
-    });
-  }
+  stripTsComments(src).split("\n").forEach((l, i) => {
+    if (!RAW.test(l)) return;
+    if (TS_OUT_OF_SCOPE.some((r) => r.file === rel && r.match(l, i + 1, src))) return;
+    hits.push(`src/${rel}:${i + 1} ${l.trim()}`);
+  });
+  return hits;
+}
+
+test("WS1 P2-1: 0 raw colour literals in Console TS/TSX", () => {
+  const hits = walk(SRC).flatMap((f) => tsHits(relative(SRC, f).replace(/\\/g, "/"), readFileSync(f, "utf8")));
   expect(hits).toEqual([]);
+});
+
+test("WS1 P2-1: planted probes - undefined var() single/multiline and Console #fff are caught", () => {
+  // Planted strings only; app/src is read, never written.
+  const base = blankCssComments(cssSrc);
+  const n = base.split("\n").length;
+  const single = `${base}\n.p21-probe { color: var(--missing-console-ink); }\n`;
+  const multi = `${base}\n.p21-probe {\n  color: var(\n    --missing-console-ink\n  );\n}\n`;
+  const def = ":root { --missing-console-ink: #1f2937; }\n";
+  expect(undefinedVarRefs(single)).toEqual([`styles.css:${n + 1} --missing-console-ink`]);
+  expect(undefinedVarRefs(multi)).toEqual([`styles.css:${n + 3} --missing-console-ink`]);
+  expect(undefinedVarRefs(single + def)).toEqual([]);
+  expect(undefinedVarRefs(multi + def)).toEqual([]);
+
+  const feat = readFileSync(join(SRC, "features.tsx"), "utf8");
+  const lines = feat.split("\n");
+  expect(storefrontFffLines(feat)).toEqual([420, 490]);
+  expect(tsHits("features.tsx", feat)).toEqual([]);
+  const btn = lines.findIndex((l) => /^\s*<button\b/.test(l));
+  expect(btn).toBeGreaterThanOrEqual(0);
+  expect(anchorRanges(feat).some(([a, b]) => btn + 1 >= a && btn + 1 <= b)).toBe(false);
+  const planted = [...lines.slice(0, btn + 1), "style={{", '  color: "#fff",', "}}", ...lines.slice(btn + 1)].join("\n");
+  expect(tsHits("features.tsx", planted)).toEqual([`src/features.tsx:${btn + 3} color: "#fff",`]);
+  const dup = lines.slice();
+  dup.splice(419, 0, '                        color: "#fff",');
+  expect(tsHits("features.tsx", dup.join("\n"))).toEqual([
+    'src/features.tsx:420 color: "#fff",',
+    'src/features.tsx:421 color: "#fff",',
+  ]);
 });
 
 type Rgba = { r: number; g: number; b: number; a: number };

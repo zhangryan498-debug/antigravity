@@ -2870,14 +2870,15 @@ export function Builder({
   };
   useEffect(() => {
     if (!exportOpen && !unsavedPrompt) return;
-    exportModalRef.current?.focus();
+    const modal = exportModalRef.current;
+    (modal?.querySelector<HTMLElement>("button:not([disabled])") ?? modal)?.focus();
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") closeExport();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [exportOpen, unsavedPrompt]);
+  }, [exportOpen, unsavedPrompt, exportPreview]);
   const exportUrlCheck = normalizeSiteUrl(exportSiteUrl);
   // 错误条＋重试：模态打开时渲染在模态内（避免被模态背板拦截点击），关闭时渲染在页面级。
   const exportErrorBar = exportError ? (
@@ -3835,12 +3836,12 @@ export function Builder({
             className="card"
             role="dialog"
             aria-modal="true"
-            aria-label="先保存草稿"
+            aria-labelledby="export-unsaved-title"
             tabIndex={-1}
             ref={exportModalRef}
             data-testid="export-unsaved-prompt"
           >
-            <h2>先保存草稿</h2>
+            <h2 id="export-unsaved-title">先保存草稿</h2>
             <p>当前草稿有未保存改动。静态导出以已保存草稿为准，请先保存后再导出。</p>
             <div className="modal-actions">
               <button
@@ -3867,12 +3868,12 @@ export function Builder({
             className="card"
             role="dialog"
             aria-modal="true"
-            aria-label="导出静态站点"
+            aria-labelledby="export-summary-title"
             tabIndex={-1}
             ref={exportModalRef}
             data-testid="export-summary-modal"
           >
-            <h2>导出静态站点</h2>
+            <h2 id="export-summary-title">导出静态站点</h2>
             <p>生成部署无关的静态站点 zip（首页＋商品页＋CSS＋sitemap＋robots），不发布到公网。</p>
             <ul className="check-list">
               <li>品牌：{exportPreview.brand}</li>
@@ -4769,14 +4770,14 @@ function TaskModal({
         className="card"
         role="dialog"
         aria-modal="true"
-        aria-label={label}
+        aria-labelledby="task-form-title"
         onSubmit={submit}
         onKeyDown={onKeyDown}
         noValidate
       >
         <div className="form-modal-head">
           <div>
-            <h2>{label}</h2>
+            <h2 id="task-form-title">{label}</h2>
             <p>
               {mode === "create"
                 ? "标题必填；负责人、截止时间与描述可选。"

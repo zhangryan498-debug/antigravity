@@ -143,10 +143,21 @@ async function unnamedButtons(
 
 async function focusInside(page: Page, dialog: Locator) {
   await expect
-    .poll(() => dialog.evaluate((el) => el.contains(document.activeElement)), {
+    .poll(() => dialog.evaluate((el) => el !== document.activeElement && el.contains(document.activeElement)), {
       message: "initial focus inside the overlay",
     })
     .toBe(true);
+}
+
+// VS-A11Y-05: a dialog whose visible <h2> already reads exactly like its
+// accessible name is named by that heading (aria-labelledby), not aria-label.
+async function expectNamedByHeading(dialog: Locator, name: string) {
+  expect(await dialog.getAttribute("aria-label"), "aria-label removed").toBeNull();
+  const id = await dialog.getAttribute("aria-labelledby");
+  expect(id, "aria-labelledby").toBeTruthy();
+  await expect(dialog.locator(`h2[id="${id}"]`)).toHaveText(name);
+  const role = (await dialog.getAttribute("role")) as "dialog" | "alertdialog";
+  await expect(dialog.page().getByRole(role, { name, exact: true })).toBeVisible();
 }
 
 // Opens via `opener`, checks focus moved inside, presses Escape before any
@@ -156,10 +167,12 @@ async function escapeRoundTrip(
   opener: Locator,
   dialog: Locator,
   returnTo: Locator = opener,
+  namedByHeading?: string,
 ) {
   await opener.click();
   await expect(dialog).toBeVisible();
   await focusInside(page, dialog);
+  if (namedByHeading) await expectNamedByHeading(dialog, namedByHeading);
   await page.keyboard.press("Escape");
   await expect(dialog).toHaveCount(0);
   await expect(returnTo).toBeFocused();
@@ -177,6 +190,29 @@ test.describe("WS1 P1-9 hit targets", () => {
       await expectTouchTargets(page, `${view.slug}@390`);
       await expectNoPageOverflow(page, `${view.slug}@390`);
     }
+  });
+
+  test("390x844: M-13 empty todo column create action (.kanban-add)", async ({
+    page,
+  }) => {
+    await page.goto("/");
+    await openView(page, /任务/);
+    const title = "审核 Form 01 商品描述";
+    for (let i = 0; i < 2; i += 1) {
+      await page.getByRole("button", { name: `推进任务：${title}` }).click();
+    }
+    await page.setViewportSize(MOBILE);
+    await settle(page);
+    const add = page.getByRole("button", { name: "新建任务（待处理列）" });
+    await expect(add).toBeVisible();
+    await expect(add).toHaveClass(/kanban-add/);
+    await animationsDone(page);
+    const box = await add.boundingBox();
+    expect(box).not.toBeNull();
+    expect(box!.width).toBeGreaterThanOrEqual(44);
+    expect(box!.height).toBeGreaterThanOrEqual(44);
+    await expectTouchTargets(page, "tasks-empty-todo@390");
+    await expectNoPageOverflow(page, "tasks-empty-todo@390");
   });
 
   test("390x844: shell popovers, shell modals and the toast", async ({
@@ -439,11 +475,15 @@ test.describe("WS1 P1-10 names, Escape and focus return", () => {
       page,
       page.getByRole("button", { name: "新建任务", exact: true }).first(),
       page.getByRole("dialog", { name: "新建任务" }),
+      undefined,
+      "新建任务",
     );
     await escapeRoundTrip(
       page,
       page.getByRole("button", { name: "编辑任务：审核 Form 01 商品描述" }),
       page.getByRole("dialog", { name: "编辑任务" }),
+      undefined,
+      "编辑任务",
     );
   });
 
@@ -512,11 +552,47 @@ test.describe("WS1 P1-10 names, Escape and focus return", () => {
       page,
       page.getByTestId("export-static-site"),
       page.getByTestId("export-summary-modal"),
+      undefined,
+      "导出静态站点",
     );
     await escapeRoundTrip(
       page,
       page.getByRole("button", { name: /^恢复版本 #/ }).first(),
       page.getByTestId("release-restore-confirm"),
     );
+    // Dirty draft: export and restore now open their unsaved-changes dialogs.
+    await page.getByLabel("主标题", { exact: true }).fill("未保存的新标题");
+    await escapeRoundTrip(
+      page,
+      page.getByTestId("export-static-site"),
+      page.getByTestId("export-unsaved-prompt"),
+      undefined,
+      "先保存草稿",
+    );
+    await escapeRoundTrip(
+      page,
+      page.getByRole("button", { name: /^恢复版本 #/ }).first(),
+      page.getByTestId("restore-unsaved-modal"),
+    );
+    await expect(page.getByLabel("主标题", { exact: true })).toHaveValue(
+      "未保存的新标题",
+    );
+  });
+
+  test("storage-blocked alertdialog is named by its heading", async ({
+    page,
+  }) => {
+    const seed = createSeed();
+    const broken = { ...seed, site: { ...seed.site, brand: "" } };
+    await page.addInitScript(
+      ([key, value]) => {
+        if (!localStorage.getItem(key)) localStorage.setItem(key, value);
+      },
+      ["businesshub-studio:v1", JSON.stringify(broken)] as const,
+    );
+    await page.goto("/");
+    const dialog = page.getByRole("alertdialog", { name: "数据读取异常" });
+    await expect(dialog).toBeVisible();
+    await expectNamedByHeading(dialog, "数据读取异常");
   });
 });

@@ -869,9 +869,9 @@ const createTask = (input: TaskInput) => {
           className="card"
           role="alertdialog"
           aria-modal="true"
-          aria-label="数据读取异常"
+          aria-labelledby="storage-blocked-title"
         >
-          <h2>数据读取异常</h2>
+          <h2 id="storage-blocked-title">数据读取异常</h2>
           <p>
             {recoveryMessage}
             为避免覆盖你的真实数据，尚未载入演示数据。请先导出原始数据妥善保存，再确认重置。

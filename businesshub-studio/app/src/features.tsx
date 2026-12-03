@@ -790,6 +790,8 @@ export function Catalog({
     sourceLabel: string;
   } | null>(null);
   const editFormRef = useRef<HTMLFormElement>(null);
+  // WS1 P1-10：记录打开商品编辑的控件，关闭时在 React 卸载阶段直接把焦点还给它。
+  const editorOpenerRef = useRef<HTMLElement | null>(null);
 
   const imageInputRef = useRef<HTMLInputElement>(null);
   const uploadTriggerRef = useRef<HTMLLabelElement>(null);
@@ -917,6 +919,11 @@ export function Catalog({
     cancelUploadRef.current = false;
     setInlineAiPreview(null);
     setFocusUploadOnOpen(focusUpload);
+    const opener = document.activeElement;
+    editorOpenerRef.current =
+      opener instanceof HTMLElement && opener !== document.body && !opener.closest('[role="dialog"]')
+        ? opener
+        : null;
     setEditing(targetId);
   };
 
@@ -926,6 +933,33 @@ export function Catalog({
     setFocusUploadOnOpen(false);
     setUploadProgress(null);
   };
+
+  const editorOpen = Boolean(editing);
+  useEffect(() => {
+    if (!editorOpen) return;
+    const form = editFormRef.current;
+    if (form && !form.contains(document.activeElement)) {
+      form
+        .querySelector<HTMLElement>(
+          'input:not([type="hidden"]):not([disabled]), select:not([disabled]), textarea:not([disabled]), button:not([disabled])',
+        )
+        ?.focus();
+    }
+    return () => {
+      const opener = editorOpenerRef.current;
+      editorOpenerRef.current = null;
+      const active = document.activeElement;
+      // 焦点已被用户移到对话框外的其他控件时不抢回。
+      if (active && active !== document.body && active.isConnected && !active.closest('[role="dialog"]')) return;
+      const label = opener?.getAttribute("aria-label");
+      const target = opener?.isConnected
+        ? opener
+        : label
+          ? document.querySelector<HTMLElement>(`button[aria-label="${CSS.escape(label)}"]`)
+          : null;
+      target?.focus();
+    };
+  }, [editorOpen]);
 
   useEffect(() => {
     if (!editing || !focusUploadOnOpen) return;
@@ -2631,6 +2665,19 @@ export function Builder({
   });
   const [mobile, setMobile] = useState(false);
   const [check, setCheck] = useState(false);
+  // WS1 P1-10：发布检查对话框打开时焦点移入，关闭时直接还给打开它的控件。
+  const checkDialogRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!check) return;
+    const previous = document.activeElement;
+    const opener = previous instanceof HTMLElement && previous !== document.body ? previous : null;
+    checkDialogRef.current?.querySelector<HTMLElement>("button:not([disabled]), [href]")?.focus();
+    return () => {
+      const active = document.activeElement;
+      if (active && active !== document.body && active.isConnected && !active.closest('[role="dialog"]')) return;
+      if (opener?.isConnected) opener.focus();
+    };
+  }, [check]);
   const [showPending, setShowPending] = useState(false);
   // N4 静态站点导出状态机（#24）+ N2 本地图片加载与缺图提示（#41 §8.2）。
   const [exportOpen, setExportOpen] = useState(false);
@@ -3710,10 +3757,17 @@ export function Builder({
       {check && (
         <div className="form-modal">
           <div
+            ref={checkDialogRef}
             className="card"
             role="dialog"
             aria-modal="true"
             aria-label="发布检查"
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                e.preventDefault();
+                setCheck(false);
+              }
+            }}
           >
             <h2>发布前检查</h2>
             <p>只生成本地版本快照，不发布到公网。</p>

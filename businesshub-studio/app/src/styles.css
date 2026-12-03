@@ -2452,3 +2452,18 @@ textarea {
 @media (max-width: 800px) {
   .kanban-add { min-width: 44px; min-height: 44px; }
 }
+
+@media (min-width: 801px) {
+  /* ── WS1 P1-9 desktop floor (VS-SPACE-03): every button >= 32x32, standard
+     buttons and inputs >= 36px tall. :where() keeps specificity at 0 so the
+     narrow/coarse 44px floor below always wins when both media queries match;
+     !important lifts fixed compact sizes (.insight-box button, .toast button,
+     .top-avatar, .form-modal-close). */
+  :where(button) { min-width: 32px !important; min-height: 32px !important; box-sizing: border-box; }
+  :where(button.button, .filter-button, .toast .toast-undo, .inline-search) { min-height: 36px !important; box-sizing: border-box; }
+}
+@media (max-width: 800px), (pointer: coarse) {
+  /* ── WS1 P1-9 touch floor (VS-SPACE-03): buttons and row checkbox wrappers. */
+  button,
+  .row-select { min-width: 44px !important; min-height: 44px !important; box-sizing: border-box; }
+}

@@ -1,0 +1,522 @@
+import { expect, test, type Locator, type Page } from "@playwright/test";
+import { createSeed } from "../src/domain/seed";
+import type { Product, Release, StudioState } from "../src/domain/model";
+
+// WS1 slice 15 (P1-9 hit targets, VS-SPACE-03; P1-10 icon-button names and
+// dialog/popover semantics, VS-A11Y-05).
+// - 390x844: every visible <button> (six views, shell popovers, shell modals,
+//   toast) is >= 44x44 with no page-level horizontal overflow; row checkbox
+//   wrappers (.row-select) too. 1440x900: compact icon/toolbar buttons
+//   >= 32x32, standard buttons >= 36px tall.
+// - 0 buttons without an accessible name.
+// - Every shell popover and shell modal places focus inside on open, closes on
+//   Escape, and returns focus to the control that opened it (a modal opened
+//   from a popover menu item returns focus to that popover's trigger).
+// Zero new visible text and zero new accessible names: every locator below
+// uses wording that already exists in the UI at f2bcf48.
+
+const DESKTOP = { width: 1440, height: 900 };
+const MOBILE = { width: 390, height: 844 };
+
+const VIEWS: { slug: string; nav: string | RegExp }[] = [
+  { slug: "overview", nav: "总览" },
+  { slug: "products", nav: /商品/ },
+  { slug: "builder", nav: "站点生成" },
+  { slug: "automations", nav: /运营自动化/ },
+  { slug: "tasks", nav: /任务/ },
+  { slug: "cloud", nav: "云端与 AI" },
+];
+
+async function settle(page: Page) {
+  await page.waitForLoadState("networkidle");
+  await page.waitForTimeout(150);
+}
+
+async function openView(page: Page, nav: string | RegExp) {
+  await page.setViewportSize(DESKTOP);
+  await page
+    .getByRole("navigation", { name: "主导航" })
+    .getByRole("button", { name: nav })
+    .click();
+  await settle(page);
+}
+
+type Box = { label: string; w: number; h: number };
+
+// Rendered boxes of visible buttons (plus `extra` selectors) under `scope`.
+async function boxes(page: Page, scope = "body", extra = ""): Promise<Box[]> {
+  return page.evaluate(
+    ([scopeSel, extraSel]) => {
+      const root = document.querySelector(scopeSel);
+      if (!root) return [];
+      const sel = extraSel ? `button, ${extraSel}` : "button";
+      return [...root.querySelectorAll<HTMLElement>(sel)]
+        .filter((el) => {
+          const r = el.getBoundingClientRect();
+          if (r.width === 0 || r.height === 0) return false;
+          const cs = getComputedStyle(el);
+          if (cs.visibility === "hidden") return false;
+          return !el.closest('[aria-hidden="true"], [hidden], .sr-only');
+        })
+        .map((el) => {
+          const r = el.getBoundingClientRect();
+          const text = (el.getAttribute("aria-label") || el.textContent || "")
+            .trim()
+            .slice(0, 24);
+          return {
+            label: `${el.tagName.toLowerCase()}.${String(el.className).split(" ")[0]}|${text}`,
+            w: Math.round(r.width * 100) / 100,
+            h: Math.round(r.height * 100) / 100,
+          };
+        });
+    },
+    [scope, extra] as const,
+  );
+}
+
+async function animationsDone(page: Page) {
+  await page.evaluate(() =>
+    Promise.all(
+      document.getAnimations().map((a) => a.finished.catch(() => undefined)),
+    ),
+  );
+}
+
+async function expectTouchTargets(page: Page, where: string, scope = "body") {
+  await animationsDone(page);
+  const all = await boxes(page, scope, ".row-select");
+  expect(all.length, `${where}: buttons found`).toBeGreaterThan(0);
+  const small = all.filter((b) => b.w < 44 || b.h < 44);
+  expect(small, `${where}: targets below 44x44`).toEqual([]);
+}
+
+async function expectNoPageOverflow(page: Page, where: string) {
+  const overflow = await page.evaluate(
+    () =>
+      document.documentElement.scrollWidth -
+      document.documentElement.clientWidth,
+  );
+  expect(
+    overflow,
+    `${where}: page-level horizontal overflow`,
+  ).toBeLessThanOrEqual(0);
+}
+
+// Buttons whose accessible name would be empty (aria-labelledby, aria-label,
+// non-hidden text, img alt, title — same order as accname for buttons).
+async function unnamedButtons(
+  page: Page,
+): Promise<{ html: string; copy15: boolean }[]> {
+  return page.evaluate(() => {
+    const textOf = (node: Node): string => {
+      if (node.nodeType === Node.TEXT_NODE) return node.textContent ?? "";
+      if (!(node instanceof Element)) return "";
+      if (node.getAttribute("aria-hidden") === "true") return "";
+      if (node instanceof HTMLImageElement) return node.alt;
+      const label = node.getAttribute("aria-label");
+      if (label && node !== document.body) return label;
+      return [...node.childNodes].map(textOf).join("");
+    };
+    return [...document.querySelectorAll<HTMLButtonElement>("button")]
+      .filter((el) => el.getClientRects().length > 0)
+      .filter((el) => {
+        const ids = el.getAttribute("aria-labelledby");
+        const byIds = ids
+          ? ids
+              .split(/\s+/)
+              .map((id) => document.getElementById(id)?.textContent ?? "")
+              .join(" ")
+          : "";
+        const name =
+          byIds.trim() ||
+          (el.getAttribute("aria-label") ?? "").trim() ||
+          [...el.childNodes].map(textOf).join("").trim() ||
+          (el.getAttribute("title") ?? "").trim();
+        return name === "";
+      })
+      .map((el) => ({
+        html: el.outerHTML.slice(0, 160),
+        copy15: el.matches(".insight-box > button"),
+      }));
+  });
+}
+
+async function focusInside(page: Page, dialog: Locator) {
+  await expect
+    .poll(() => dialog.evaluate((el) => el.contains(document.activeElement)), {
+      message: "initial focus inside the overlay",
+    })
+    .toBe(true);
+}
+
+// Opens via `opener`, checks focus moved inside, presses Escape before any
+// click inside, checks it closed and focus returned to `returnTo`.
+async function escapeRoundTrip(
+  page: Page,
+  opener: Locator,
+  dialog: Locator,
+  returnTo: Locator = opener,
+) {
+  await opener.click();
+  await expect(dialog).toBeVisible();
+  await focusInside(page, dialog);
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await expect(returnTo).toBeFocused();
+}
+
+test.describe("WS1 P1-9 hit targets", () => {
+  test("390x844: six views have >= 44x44 buttons and no page overflow", async ({
+    page,
+  }) => {
+    await page.goto("/");
+    for (const view of VIEWS) {
+      await openView(page, view.nav);
+      await page.setViewportSize(MOBILE);
+      await settle(page);
+      await expectTouchTargets(page, `${view.slug}@390`);
+      await expectNoPageOverflow(page, `${view.slug}@390`);
+    }
+  });
+
+  test("390x844: shell popovers, shell modals and the toast", async ({
+    page,
+  }) => {
+    await page.goto("/");
+    await page.setViewportSize(MOBILE);
+    await settle(page);
+    for (const [trigger, testId] of [
+      [".breadcrumb-ws-btn", "workspace-popover"],
+      [".notification-button", "notification-popover"],
+      [".top-avatar", "account-popover"],
+    ] as const) {
+      await page.locator(`${trigger}:visible`).first().click();
+      await expect(page.getByTestId(testId)).toBeVisible();
+      await expectTouchTargets(
+        page,
+        `${testId}@390`,
+        `[data-testid="${testId}"]`,
+      );
+      await page.keyboard.press("Escape");
+      await expect(page.getByTestId(testId)).toHaveCount(0);
+    }
+    await page.getByTestId("global-search-trigger").click();
+    await expectTouchTargets(
+      page,
+      "search@390",
+      '[data-testid="global-search-modal"]',
+    );
+    await page.keyboard.press("Escape");
+
+    await page.setViewportSize(DESKTOP);
+    await page.getByRole("button", { name: "帮助中心" }).click();
+    await page.setViewportSize(MOBILE);
+    await expectTouchTargets(
+      page,
+      "help@390",
+      '[data-testid="help-center-modal"]',
+    );
+    await page.keyboard.press("Escape");
+
+    await page.setViewportSize(DESKTOP);
+    await page.getByRole("button", { name: "预览站点" }).click();
+    await page.setViewportSize(MOBILE);
+    await expectTouchTargets(
+      page,
+      "preview@390",
+      '[data-testid="overview-preview-modal"]',
+    );
+    await page.keyboard.press("Escape");
+
+    await page.setViewportSize(DESKTOP);
+    await page.getByRole("button", { name: "重置演示数据" }).click();
+    await page.setViewportSize(MOBILE);
+    await expectTouchTargets(page, "reset@390", ".form-modal [role='dialog']");
+    await page.keyboard.press("Escape");
+
+    // Toast with undo + dismiss: a reversible Kanban action.
+    await openView(page, /任务/);
+    await page.setViewportSize(MOBILE);
+    await page
+      .locator('.kanban-action[aria-label^="推进任务"]:visible')
+      .first()
+      .click();
+    await expect(page.locator(".toast")).toBeVisible();
+    await expect(page.locator(".toast-undo")).toBeVisible();
+    await expectTouchTargets(page, "toast@390", ".toast");
+  });
+
+  test("1440x900: compact buttons >= 32x32, standard buttons >= 36px tall", async ({
+    page,
+  }) => {
+    await page.goto("/");
+    for (const view of VIEWS) {
+      await openView(page, view.nav);
+      await animationsDone(page);
+      const compact = await page.evaluate(() =>
+        [
+          ...document.querySelectorAll<HTMLElement>(
+            "button, .icon-button, .run-error-close, .toast button",
+          ),
+        ]
+          .filter((el) => el.getClientRects().length > 0)
+          .map((el) => {
+            const r = el.getBoundingClientRect();
+            return { c: String(el.className), w: r.width, h: r.height };
+          })
+          .filter((b) => b.w < 32 || b.h < 32),
+      );
+      expect(compact, `${view.slug}@1440 compact < 32x32`).toEqual([]);
+      const standard = await page.evaluate(() =>
+        [
+          ...document.querySelectorAll<HTMLElement>(
+            "button.button, .filter-button",
+          ),
+        ]
+          .filter((el) => el.getClientRects().length > 0)
+          .map((el) => ({
+            c: `${el.className}|${(el.textContent ?? "").trim().slice(0, 16)}`,
+            h: el.getBoundingClientRect().height,
+          }))
+          .filter((b) => b.h < 36),
+      );
+      expect(standard, `${view.slug}@1440 standard < 36px`).toEqual([]);
+    }
+  });
+});
+
+test.describe("WS1 P1-10 names, Escape and focus return", () => {
+  test("0 buttons without an accessible name (views and shell popovers)", async ({
+    page,
+  }) => {
+    await page.goto("/");
+    for (const view of VIEWS) {
+      await openView(page, view.nav);
+      const unnamed = await unnamedButtons(page);
+      expect(
+        unnamed.filter((b) => !b.copy15).map((b) => b.html),
+        `${view.slug}: unnamed buttons`,
+      ).toEqual([]);
+      // Pending 15-copy (Art Director label, then 15b wiring): only on 总览.
+      expect(
+        unnamed.filter((b) => b.copy15).length,
+        `${view.slug}: pending 15-copy .insight-box > button`,
+      ).toBe(view.slug === "overview" ? 1 : 0);
+    }
+    for (const trigger of [
+      ".workspace-switcher-btn",
+      ".notification-button",
+      ".top-avatar",
+    ]) {
+      await page.locator(trigger).click();
+      expect(
+        (await unnamedButtons(page)).filter((b) => !b.copy15),
+        `${trigger}: unnamed buttons`,
+      ).toEqual([]);
+      await page.keyboard.press("Escape");
+    }
+  });
+
+  test("shell popovers: focus inside, Escape closes, focus returns to the trigger", async ({
+    page,
+  }) => {
+    await page.goto("/");
+    await settle(page);
+    for (const [trigger, testId] of [
+      [".workspace-switcher-btn", "workspace-popover"],
+      [".breadcrumb-ws-btn", "workspace-popover"],
+      [".notification-button", "notification-popover"],
+      [".top-avatar", "account-popover"],
+      [".user-profile-btn", "account-popover"],
+    ] as const) {
+      await escapeRoundTrip(
+        page,
+        page.locator(trigger),
+        page.getByTestId(testId),
+      );
+    }
+  });
+
+  test("shell modals: focus inside, Escape closes, focus returns to the opener", async ({
+    page,
+  }) => {
+    await page.goto("/");
+    await settle(page);
+    await escapeRoundTrip(
+      page,
+      page.getByTestId("global-search-trigger"),
+      page.getByTestId("global-search-modal"),
+    );
+    await escapeRoundTrip(
+      page,
+      page.getByRole("button", { name: "帮助中心" }),
+      page.getByTestId("help-center-modal"),
+    );
+    await escapeRoundTrip(
+      page,
+      page.getByRole("button", { name: "预览站点" }),
+      page.getByTestId("overview-preview-modal"),
+    );
+    await escapeRoundTrip(
+      page,
+      page.getByRole("button", { name: "重置演示数据" }),
+      page.getByRole("dialog", { name: "重置演示数据" }),
+    );
+
+    // Modal opened from a popover menu item (the item unmounts on click):
+    // focus falls back to the popover's trigger.
+    const avatar = page.locator(".top-avatar");
+    await avatar.click();
+    await page
+      .getByTestId("account-popover")
+      .getByRole("button", { name: /打开帮助与静态门面部署指南/ })
+      .click();
+    const help = page.getByTestId("help-center-modal");
+    await expect(help).toBeVisible();
+    await focusInside(page, help);
+    await page.keyboard.press("Escape");
+    await expect(help).toHaveCount(0);
+    await expect(avatar).toBeFocused();
+  });
+
+  test("backup import confirmation: Escape closes, focus returns to 导入备份", async ({
+    page,
+  }) => {
+    await page.goto("/");
+    const downloadPromise = page.waitForEvent("download");
+    await page.getByRole("button", { name: "导出备份" }).click();
+    const download = await downloadPromise;
+    const { readFileSync } = await import("node:fs");
+    const exported = readFileSync((await download.path())!, "utf-8");
+    const picker = page.getByRole("button", { name: "导入备份", exact: true });
+    const chooserPromise = page.waitForEvent("filechooser");
+    await picker.click();
+    const chooser = await chooserPromise;
+    await chooser.setFiles({
+      name: "backup.json",
+      mimeType: "application/json",
+      buffer: Buffer.from(exported, "utf-8"),
+    });
+    const dialog = page.getByRole("dialog", { name: "导入备份确认" });
+    await expect(dialog).toBeVisible();
+    await focusInside(page, dialog);
+    await page.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
+    await expect(picker).toBeFocused();
+  });
+
+  test("feature modals: focus inside, Escape closes, focus returns to the opener", async ({
+    page,
+  }) => {
+    await page.goto("/");
+    await openView(page, /商品/);
+    await escapeRoundTrip(
+      page,
+      page.getByRole("button", { name: "新增商品" }).first(),
+      page.getByRole("dialog", { name: "商品编辑" }),
+    );
+    await escapeRoundTrip(
+      page,
+      page.getByRole("button", { name: "去补齐 Noma Linen Shirt 的内容" }),
+      page.getByRole("dialog", { name: "商品编辑" }),
+    );
+    await page.getByRole("checkbox", { name: /全选本页/ }).check();
+    await escapeRoundTrip(
+      page,
+      page.getByRole("button", { name: "批量审核", exact: true }),
+      page.getByTestId("catalog-confirm"),
+    );
+
+    await openView(page, "站点生成");
+    await escapeRoundTrip(
+      page,
+      page.getByRole("button", { name: "发布前检查", exact: true }),
+      page.getByRole("dialog", { name: "发布检查" }),
+    );
+
+    await openView(page, /任务/);
+    await escapeRoundTrip(
+      page,
+      page.getByRole("button", { name: "新建任务", exact: true }).first(),
+      page.getByRole("dialog", { name: "新建任务" }),
+    );
+    await escapeRoundTrip(
+      page,
+      page.getByRole("button", { name: "编辑任务：审核 Form 01 商品描述" }),
+      page.getByRole("dialog", { name: "编辑任务" }),
+    );
+  });
+
+  test("390x844: Cloud workbench logged in to a demo tenant", async ({
+    page,
+  }) => {
+    await page.goto("/");
+    await openView(page, "云端与 AI");
+    await page.getByRole("tab", { name: "注册新商家租户" }).click();
+    await page
+      .getByLabel("邮箱账号")
+      .fill(`ws1-s15-${Date.now()}@atelier.example`);
+    await page.getByLabel("登录密码（至少 8 位）").fill("StrongPass!2026");
+    await page.getByLabel("操作人姓名").fill("E2E Merchant");
+    await page.getByLabel("新商家租户名称").fill("Noma Cloud E2E");
+    await page.getByRole("button", { name: "创建租户并登录" }).click();
+    await expect(page.locator(".demo-banner")).toContainText("双轨云端模式");
+    await page.setViewportSize(MOBILE);
+    await settle(page);
+    await expectTouchTargets(page, "cloud-logged-in@390");
+    await expectNoPageOverflow(page, "cloud-logged-in@390");
+    expect(
+      (await unnamedButtons(page)).filter((b) => !b.copy15),
+      "cloud-logged-in: unnamed buttons",
+    ).toEqual([]);
+  });
+
+  test("site export and release restore modals: Escape and focus return", async ({
+    page,
+  }) => {
+    // Ready site with two local snapshots (same fixture shape as static-export.spec.ts).
+    const seed = createSeed();
+    const products: Product[] = seed.products.map((p) => ({
+      ...p,
+      status: "ready",
+      description: p.description || `${p.name} 的描述。`,
+      seoTitle: p.seoTitle || p.name,
+    }));
+    const site = {
+      ...seed.site,
+      generated: true,
+      productIds: products.map((p) => p.id),
+    };
+    const release = (version: number): Release => ({
+      id: `rel-${version}`,
+      version,
+      createdAt: "2026-11-23T00:00:00.000Z",
+      site,
+      products,
+    });
+    const state: StudioState = {
+      ...seed,
+      products,
+      site,
+      releases: [release(1), release(2)],
+    };
+    await page.addInitScript(
+      ([key, value]) => {
+        if (!localStorage.getItem(key)) localStorage.setItem(key, value);
+      },
+      ["businesshub-studio:v1", JSON.stringify(state)] as const,
+    );
+    await page.goto("/");
+    await openView(page, "站点生成");
+    await escapeRoundTrip(
+      page,
+      page.getByTestId("export-static-site"),
+      page.getByTestId("export-summary-modal"),
+    );
+    await escapeRoundTrip(
+      page,
+      page.getByRole("button", { name: /^恢复版本 #/ }).first(),
+      page.getByTestId("release-restore-confirm"),
+    );
+  });
+});

@@ -23,8 +23,8 @@ const READBACK: Row = {
 };
 
 // Each kicker is located through the <h2> that directly follows it.
-// Assertions use the DOM text (textContent). Note: .eyebrow applies CSS
-// text-transform: uppercase, so "Shopify" is painted as "SHOPIFY" on screen.
+// Assertions use the DOM text (textContent). Note: since Slice 14 .eyebrow uses
+// CSS text-transform: none, so "Shopify" is painted exactly as written.
 const KICKERS: (Row & { h2: string; slug: string })[] = [
   {
     anchor: "app/src/cloudFeatures.tsx:1040",

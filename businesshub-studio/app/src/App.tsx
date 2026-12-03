@@ -22,6 +22,9 @@ import {
   useState,
   type ChangeEvent,
   type ReactNode,
+
+  useId,
+  useLayoutEffect,
 } from "react";
 import {
   addProduct,
@@ -356,9 +359,16 @@ function App() {
   // 输入框内保留浏览器原生撤销。
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        if (activePopover) {
+      if (event.key === "Escape") {        if (activePopover) {
           setActivePopover(null);
+          return;
+        }
+        if (pendingImport) {
+          setPendingImport(null);
+          return;
+        }
+        if (resetOpen) {
+          setResetOpen(false);
           return;
         }
         if (helpOpen) {
@@ -426,11 +436,121 @@ function App() {
       }
       setActivePopover(null);
     };
-    document.addEventListener("pointerdown", onPointerDown);
-    return () => document.removeEventListener("pointerdown", onPointerDown);
+    document.addEventListener("pointerdown", onPointerDown);    return () => document.removeEventListener("pointerdown", onPointerDown);
   }, [activePopover]);
-
-  const createTask = (input: TaskInput) => {
+  // WS1 P1-10（VS-A11Y-05）：popover 打开后焦点进入面板首个可操作项。
+  useEffect(() => {
+    if (!activePopover) return;
+    const frame = window.requestAnimationFrame(() => {
+      document
+        .querySelector<HTMLElement>(
+          ".shell-popover button:not([disabled]), .shell-popover a[href]",
+        )
+        ?.focus();
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [activePopover]);
+  // WS1 P1-10：记录弹层外最后获得焦点的控件；壳层弹层（popover / 模态）全部关闭后把焦点还给打开它的控件。
+  // 由 popover 菜单项打开的模态（菜单项已随 popover 卸载）回落到该 popover 的触发按钮。
+  const lastOutsideFocusRef = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    // 模态与壳层 popover 内的控件不算打开者；隐藏的文件输入框也不算（回到可见的触发按钮）。
+    const remember = (target: HTMLElement | null) => {
+      if (!target || target === document.body) return;
+      if (target.closest('[role="dialog"][aria-modal="true"], [role="alertdialog"], .shell-popover')) return;
+      if (target instanceof HTMLInputElement && target.type === "file") return;
+      lastOutsideFocusRef.current = target;
+    };
+    const onFocusIn = (event: FocusEvent) => remember(event.target as HTMLElement | null);
+    // 捕获阶段的点击也记录打开者：点击后同步打开并 autoFocus 的对话框可能抢在 focusin 之前。
+    const onClickCapture = (event: MouseEvent) =>
+      remember(
+        (event.target as Element | null)?.closest?.(
+          'button, a[href], input, select, textarea, [tabindex]:not([tabindex="-1"])',
+        ) as HTMLElement | null,
+      );
+    document.addEventListener("focusin", onFocusIn);
+    document.addEventListener("click", onClickCapture, true);
+    return () => {
+      document.removeEventListener("focusin", onFocusIn);
+      document.removeEventListener("click", onClickCapture, true);
+    };
+  }, []);
+  const shellOverlayOpen = Boolean(
+    activePopover ||
+      helpOpen ||
+      searchOpen ||
+      previewModalOpen ||
+      resetOpen ||
+      pendingImport,
+  );
+  useLayoutEffect(() => {
+    if (!shellOverlayOpen) return;
+    const opener = lastOutsideFocusRef.current;
+    return () => {
+      if (!opener) return;
+      window.requestAnimationFrame(() => {
+        const active = document.activeElement;
+        // 关闭时焦点在已卸载的弹层内会落回 body；用户已点击别处时不抢焦点。
+        if (active && active !== document.body) return;
+        if (opener.isConnected) opener.focus();
+      });
+    };
+  }, [shellOverlayOpen]);
+  // WS1 P1-10（VS-A11Y-05）：所有模态对话框（含 features.tsx 的弹层）统一的焦点管理。
+  // 打开时若焦点不在最上层对话框内，移到其已有的关闭按钮或第一个可聚焦控件；
+  // 关闭后若焦点落到 body，回到仍打开的上一层对话框，或回到打开它的控件。
+  useEffect(() => {
+    const MODAL = '[role="dialog"][aria-modal="true"], [role="alertdialog"]';
+    const FOCUSABLE =
+      'button:not([disabled]), [href], input:not([type="hidden"]):not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+    let open = new Set<Element>(document.querySelectorAll(MODAL));
+    let frame = 0;
+    const sync = () => {
+      frame = 0;
+      const now = [...document.querySelectorAll<HTMLElement>(MODAL)];
+      const added = now.some((d) => !open.has(d));
+      const removed = [...open].some((d) => !d.isConnected);
+      open = new Set(now);
+      const active = document.activeElement as HTMLElement | null;
+      const top = now[now.length - 1];
+      if (added && top && !top.contains(active)) {
+        (top.querySelector<HTMLElement>(".form-modal-close") ?? top.querySelector<HTMLElement>(FOCUSABLE) ?? top).focus();
+      } else if (removed && (!active || active === document.body)) {
+        if (top) (top.querySelector<HTMLElement>(FOCUSABLE) ?? top).focus();
+        else {
+          // 打开者若已因重渲染卸载，按其已有 aria-label 找回同一控件；
+          // 打开者在关闭后的若干帧内才可聚焦（重新布局/悬停区域）时逐帧重试，焦点被用户移走则停止。
+          const restore = (attempt: number) => {
+            const opener = lastOutsideFocusRef.current;
+            const label = opener?.getAttribute("aria-label");
+            const target = opener?.isConnected
+              ? opener
+              : label
+                ? document.querySelector<HTMLElement>(`button[aria-label="${CSS.escape(label)}"]`)
+                : null;
+            if (!target) return;
+            target.focus();
+            const current = document.activeElement;
+            if (current !== target && (!current || current === document.body) && attempt < 10) {
+              window.setTimeout(() => restore(attempt + 1), 16);
+            }
+          };
+          restore(0);
+        }
+      }
+    };
+    // 用定时任务而非 requestAnimationFrame：后台/无头页面会暂停动画帧，焦点归还不能依赖它。
+    const observer = new MutationObserver(() => {
+      if (!frame) frame = window.setTimeout(sync, 0);
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+    return () => {
+      observer.disconnect();
+      window.clearTimeout(frame);
+    };
+  }, []);
+const createTask = (input: TaskInput) => {
     try {
       commitTasks(
         addTask(studio, input),
@@ -1340,12 +1460,11 @@ function App() {
           {activePopover === "notifications" && (
             <div
               className="shell-popover notification-popover"
-              role="dialog"
-              aria-label="通知与待办行动中心"
+              role="dialog"              aria-labelledby="notification-popover-heading"
               data-testid="notification-popover"
             >
               <div className="shell-popover-head">
-                <strong>通知与待办行动中心</strong>
+                <strong id="notification-popover-heading">通知与待办行动中心</strong>
                 <span className="scope-pill">实时巡检摘要</span>
               </div>
               {(() => {
@@ -1873,18 +1992,22 @@ function ConfirmDialog({
   onCancel: () => void;
   children: ReactNode;
 }) {
+  // 标签与标题同字时以标题命名（aria-labelledby）；不同字时保留既有 aria-label，不改动可访问名称。
+  const headingId = useId();
+  const namedByHeading = label === title;
   return (
     <div className="form-modal">
       <div
         className="card"
         role="dialog"
         aria-modal="true"
-        aria-label={label}
+        aria-label={namedByHeading ? undefined : label}
+        aria-labelledby={namedByHeading ? headingId : undefined}
         onKeyDown={(event) => {
           if (event.key === "Escape") onCancel();
         }}
       >
-        <h2>{title}</h2>
+        <h2 id={headingId}>{title}</h2>
         {children}
         <div className="modal-actions">
           <button className="button button-secondary" onClick={onCancel}>

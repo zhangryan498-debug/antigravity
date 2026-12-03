@@ -1,0 +1,92 @@
+{
+  "network": "V1 guard preloaded; child environment scrubbed; Vitest envDir=false",
+  "records": [
+    {
+      "name": "contract",
+      "command": [
+        "node",
+        "server/test/v1-run-offline.mjs",
+        "focus"
+      ],
+      "cwd": "D:\\work\\antigravity\\.worktrees\\v1-s2-price-basis\\businesshub-studio\\",
+      "startedAtUtc": "2026-12-03T16:06:26.803Z",
+      "finishedAtUtc": "2026-12-03T16:06:37.996Z",
+      "exit": 0,
+      "signal": null,
+      "errorCode": null
+    },
+    {
+      "name": "price-configuration",
+      "command": [
+        "node",
+        "node_modules/vitest/vitest.mjs",
+        "run",
+        "--config",
+        "vitest.config.ts",
+        "test/a1-price-configuration.test.ts",
+        "--reporter=verbose"
+      ],
+      "cwd": "D:\\work\\antigravity\\.worktrees\\v1-s2-price-basis\\businesshub-studio\\server",
+      "startedAtUtc": "2026-12-03T16:06:37.996Z",
+      "finishedAtUtc": "2026-12-03T16:06:38.906Z",
+      "exit": 0,
+      "signal": null,
+      "errorCode": null
+    },
+    {
+      "name": "server",
+      "command": [
+        "node",
+        "server/test/v1-run-offline.mjs",
+        "server"
+      ],
+      "cwd": "D:\\work\\antigravity\\.worktrees\\v1-s2-price-basis\\businesshub-studio\\",
+      "startedAtUtc": "2026-12-03T16:06:38.906Z",
+      "finishedAtUtc": "2026-12-03T16:07:03.687Z",
+      "exit": 0,
+      "signal": null,
+      "errorCode": null
+    },
+    {
+      "name": "lint",
+      "command": [
+        "node",
+        "server/test/v1-run-offline.mjs",
+        "lint"
+      ],
+      "cwd": "D:\\work\\antigravity\\.worktrees\\v1-s2-price-basis\\businesshub-studio\\",
+      "startedAtUtc": "2026-12-03T16:07:03.688Z",
+      "finishedAtUtc": "2026-12-03T16:07:03.812Z",
+      "exit": 1,
+      "signal": null,
+      "errorCode": null
+    },
+    {
+      "name": "build",
+      "command": [
+        "node",
+        "server/test/v1-run-offline.mjs",
+        "build"
+      ],
+      "cwd": "D:\\work\\antigravity\\.worktrees\\v1-s2-price-basis\\businesshub-studio\\",
+      "startedAtUtc": "2026-12-03T16:07:03.812Z",
+      "finishedAtUtc": "2026-12-03T16:07:05.153Z",
+      "exit": 0,
+      "signal": null,
+      "errorCode": null
+    },
+    {
+      "name": "arithmetic",
+      "command": [
+        "node",
+        "D:\\work\\antigravity\\.worktrees\\v1-s2-price-basis\\businesshub-studio\\artifacts\\ai-modes-feasibility-20261202\\amendment-a1\\r2\\impl\\v1\\v1-s2-arithmetic.mjs"
+      ],
+      "cwd": "D:\\work\\antigravity\\.worktrees\\v1-s2-price-basis\\businesshub-studio\\",
+      "startedAtUtc": "2026-12-03T16:10:21.685Z",
+      "finishedAtUtc": "2026-12-03T16:10:22.928Z",
+      "exit": 0,
+      "signal": null,
+      "errorCode": null
+    }
+  ]
+}

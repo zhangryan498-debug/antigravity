@@ -1,0 +1,30 @@
+{
+  "name": "price-configuration",
+  "command": [
+    "node",
+    "node_modules/vitest/vitest.mjs",
+    "run",
+    "--config",
+    "vitest.config.ts",
+    "test/a1-price-configuration.test.ts",
+    "--reporter=verbose"
+  ],
+  "cwd": "D:\\work\\antigravity\\.worktrees\\v1-s2-price-basis\\businesshub-studio\\server",
+  "startedAtUtc": "2026-12-03T16:06:37.996Z",
+  "finishedAtUtc": "2026-12-03T16:06:38.906Z",
+  "exit": 0,
+  "signal": null,
+  "errorCode": null
+}
+
+[1m[46m RUN [49m[22m [36mv3.2.7 [39m[90mD:/work/antigravity/.worktrees/v1-s2-price-basis/businesshub-studio/server[39m
+
+ [32m✓[39m test/a1-price-configuration.test.ts[2m > [22mkeeps production unqualified and isolates rates for an identical model across regions[32m 1[2mms[22m[39m
+ [32m✓[39m test/a1-price-configuration.test.ts[2m > [22mrounds once using exact arithmetic and accepts the safe token boundary[32m 10[2mms[22m[39m
+
+[2m Test Files [22m [1m[32m1 passed[39m[22m[90m (1)[39m
+[2m      Tests [22m [1m[32m2 passed[39m[22m[90m (2)[39m
+[2m   Start at [22m 23:06:38
+[2m   Duration [22m 497ms[2m (transform 60ms, setup 0ms, collect 253ms, tests 12ms, environment 0ms, prepare 57ms)[22m
+
+V1_EGRESS {"externalAttempts":0,"rejectedAttempts":0,"controlAttempts":0,"controlRejected":0,"unexpectedAttempts":0,"delegatedTransports":0,"externalDelegations":0,"externalConnections":0,"loopbackConnections":0}

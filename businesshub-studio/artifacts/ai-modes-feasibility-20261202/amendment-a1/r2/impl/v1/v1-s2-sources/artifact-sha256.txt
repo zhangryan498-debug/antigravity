@@ -1,0 +1,14 @@
+66657A759566930DF1B90FFD3BC82E5B5F53B8FFAFDD297E81649C3439F094DC  artifacts/ai-modes-feasibility-20261202/amendment-a1/r2/impl/v1/v1-s2-arithmetic.log
+A2E64866CEDC27435E54BBB27004F741755C6B376F434B822D2DAAF251C23D6A  artifacts/ai-modes-feasibility-20261202/amendment-a1/r2/impl/v1/v1-s2-arithmetic.mjs
+D27BE639B87CA5818028D9BAB195304543F0408AC0A912B4B4831237F969B8B3  artifacts/ai-modes-feasibility-20261202/amendment-a1/r2/impl/v1/v1-s2-build.log
+ABE476FCF4B7712378ADC8C160A2314589AA9CC74DB9CD493B8425606084B49B  artifacts/ai-modes-feasibility-20261202/amendment-a1/r2/impl/v1/v1-s2-check-results.json
+408689D48F47D0A4C1E78F0922BC3BA8F40D518D965EA60AC7BF663DCC476C59  artifacts/ai-modes-feasibility-20261202/amendment-a1/r2/impl/v1/v1-s2-contract.log
+2FAF903B0310F31494E80E9B90F054228566CC6EA7BA83D19D857C1340192747  artifacts/ai-modes-feasibility-20261202/amendment-a1/r2/impl/v1/v1-s2-finalize.mjs
+443150F760B8AB60CD177284E0A715EF25B31FB5A8064D7839D825E970061FD6  artifacts/ai-modes-feasibility-20261202/amendment-a1/r2/impl/v1/v1-s2-initial-preload-failure.log
+B71DA166070AAB1D93F2E1E69C71B4953D407657613F5D227F85CBAD581154E1  artifacts/ai-modes-feasibility-20261202/amendment-a1/r2/impl/v1/v1-s2-integrity-checks.log
+88322AE941D1029920B26DE161CD6063F7A4A2B99BE0723DE98630ECAA74D78A  artifacts/ai-modes-feasibility-20261202/amendment-a1/r2/impl/v1/v1-s2-lint.log
+813778C941E0E029B6B46CA3041739CE6302AB70F54C5C5B903D67C99FD9422B  artifacts/ai-modes-feasibility-20261202/amendment-a1/r2/impl/v1/v1-s2-price-basis.md
+94EF5C31744ABE383BA3A3BD695EAF7FFAEB2CBEC697F3CA584B76913ECF21D1  artifacts/ai-modes-feasibility-20261202/amendment-a1/r2/impl/v1/v1-s2-price-configuration.log
+88830E4146D5730D9F66836CFFB6431DDA6FCEF987D45B0EAFF228BED28E626D  artifacts/ai-modes-feasibility-20261202/amendment-a1/r2/impl/v1/v1-s2-run-checks.mjs
+6A0B27E4B0D4FE12277C82FB8DD13C6BE13E54B4E13CAF7AB34A3D38024D4418  artifacts/ai-modes-feasibility-20261202/amendment-a1/r2/impl/v1/v1-s2-server.log
+72D3EF22FA1997A3D2F668F1234D8C62171AA6D998137FEE4E57C0DBE023BF75  artifacts/ai-modes-feasibility-20261202/amendment-a1/r2/impl/v1/v1-s2-sources/official-excerpts.md

@@ -583,6 +583,50 @@ test.describe("WS1 P1-10 names, Escape and focus return", () => {
     );
   });
 
+  // Slice 15b Round 3: restored cloud sessions whose tenant name is blank or
+  // missing (loadSavedCloudSession accepts both, cloudClient.ts:174-185; same
+  // states as ws1-p1-2-overview-title.spec.ts:179-183, 204-215) keep the
+  // workspace button named after the local workspace brand.
+  for (const vp of [
+    { tag: "1440x900", size: DESKTOP },
+    { tag: "390x844", size: MOBILE },
+  ]) {
+    for (const restored of ["whitespace", "missing"] as const) {
+      test(`${vp.tag}: restored cloud session, ${restored} tenant name, workspace button named`, async ({
+        page,
+      }) => {
+        await page.goto("/");
+        await openView(page, "云端与 AI");
+        await page.getByRole("tab", { name: "注册新商家租户" }).click();
+        await page
+          .getByLabel("邮箱账号")
+          .fill(`ws1-s15b-${restored}-${vp.tag}-${Date.now()}@atelier.example`);
+        await page.getByLabel("登录密码（至少 8 位）").fill("StrongPass!2026");
+        await page.getByLabel("操作人姓名").fill("E2E Merchant");
+        await page.getByLabel("新商家租户名称").fill("Noma Cloud E2E");
+        await page.getByRole("button", { name: "创建租户并登录" }).click();
+        await expect(page.locator(".demo-banner")).toContainText("双轨云端模式");
+        await page.evaluate(
+          ([k, mode]) => {
+            const s = JSON.parse(sessionStorage.getItem(k)!);
+            if (mode === "whitespace") s.tenant.name = "  ";
+            else delete s.tenant.name;
+            sessionStorage.setItem(k, JSON.stringify(s));
+          },
+          ["businesshub-cloud-session:v1", restored] as const,
+        );
+        await page.setViewportSize(vp.size);
+        await page.reload();
+        await settle(page);
+        // The restored session is live (not a fallback to the local session).
+        await expect(page.locator(".demo-banner")).toContainText("双轨云端模式");
+        const ws = page.locator(".breadcrumb-ws-btn");
+        await expect(ws).toBeVisible();
+        await expect(ws).toHaveAccessibleName("NOMA");
+        await expectAllVisibleButtonsNamed(page, `cloud-${restored}-tenant@${vp.tag}`);
+      });
+    }
+  }
   // Slice 15b (copy-slice-15.md §4.1): scoped to .insight-box > button, never
   // only an unscoped page-wide getByRole name lookup.
   const insightState = (opts: {

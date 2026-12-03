@@ -806,9 +806,16 @@ const createTask = (input: TaskInput) => {
     tasks: "任务",
     cloud: "云端与 AI",
   };
+  const defaultWorkspaceBrand = "Atelier Noma";
   const workspaceLabel = cloudSession
     ? cloudSession.tenant.name
-    : studio.site.brand || "Atelier Noma";
+    : studio.site.brand || defaultWorkspaceBrand;
+  // Accessible name falls back when a restored cloud session has a blank or
+  // missing tenant name; the visible label stays unchanged.
+  const workspaceAriaLabel =
+    cloudSession?.tenant?.name?.trim() ||
+    studio.site.brand?.trim() ||
+    defaultWorkspaceBrand;
   const editProduct = (id: string, input: ProductInput) => {
     const updated = runEventDrivenWorkflows(updateProduct(studio, id, input));
     commit(updated);
@@ -1233,7 +1240,7 @@ const createTask = (input: TaskInput) => {
               <button
                 type="button"
                 className="breadcrumb-ws-btn"
-                aria-label={workspaceLabel}
+                aria-label={workspaceAriaLabel}
                 onClick={() =>
                   setActivePopover((cur) =>
                     cur === "workspace" ? null : "workspace",

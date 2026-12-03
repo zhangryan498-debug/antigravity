@@ -163,6 +163,7 @@ require_ports_free() {
 BH_OWN_PIDS=""
 BH_REGISTERING=0
 BH_EXIT_STATUS=""
+BH_INTERRUPTED_SPAWN=""
 
 request_exit() {
   BH_EXIT_STATUS="${BH_EXIT_STATUS:-$1}"
@@ -174,9 +175,13 @@ request_exit() {
 }
 
 finish_registration() {
-  remember_pid "$1"
+  # $! was captured by the parent; an interrupted jobs substitution cannot lose it.
+  # Every later signal still requires live job-table ownership.
+  BH_OWN_PIDS="$BH_OWN_PIDS $1"
+  BH_INTERRUPTED_SPAWN="$1"
   BH_REGISTERING=0
   [ -z "$BH_EXIT_STATUS" ] || request_exit "$BH_EXIT_STATUS"
+  BH_INTERRUPTED_SPAWN=""
 }
 
 # Bash's live job table retains ownership; a recycled numeric PID is not a job.
@@ -264,13 +269,36 @@ cleanup() {
   trap '' INT TERM HUP
   echo ""
   echo "🛑 正在关闭 BusinessHub Studio 前后端服务..."
-  local pid BH_CLEANUP_PIDS="$BH_OWN_PIDS"
+  local pid BH_CLEANUP_PIDS="$BH_OWN_PIDS" interrupted="$BH_INTERRUPTED_SPAWN"
   BH_OWN_PIDS=""
+  BH_INTERRUPTED_SPAWN=""
   for pid in $BH_CLEANUP_PIDS; do
     if own_job_active "$pid"; then
       kill_own_tree "$pid"
     fi
   done
+  # Signal every root first; one slow root must not postpone another root's TERM.
+  # Never wait unboundedly on a service that ignores shutdown.
+  local deadline=$((SECONDS + 5)) remaining retry_at=$((SECONDS + 1))
+  while :; do
+    remaining=0
+    for pid in $BH_CLEANUP_PIDS; do
+      if own_job_active "$pid" && builtin kill -0 "$pid" 2>/dev/null; then
+        remaining=1
+        # A just-spawned service can cross exec/handler setup after the first TERM.
+        # Retry only that interrupted spawn, with fresh ownership for every signal.
+        if [ "$pid" = "$interrupted" ] && [ "$SECONDS" -ge "$retry_at" ] && [ "$SECONDS" -lt "$deadline" ]; then
+          kill_own_tree "$pid"
+          retry_at=$((SECONDS + 1))
+        fi
+      fi
+    done
+    [ "$remaining" -ne 0 ] || return 0
+    [ "$SECONDS" -lt "$deadline" ] || break
+    sleep 0.05
+  done
+  echo "❌ 自有服务未在关闭期限内退出。" >&2
+  return 1
 }
 
 wait_url() {

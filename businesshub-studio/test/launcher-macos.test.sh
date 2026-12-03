@@ -826,7 +826,7 @@ check $? "O2 retained completed job: actual retained-entry preconditions, TERM=0
     sleep() { read -t 1 -r _ < /dev/zero || true; }
   fi
   set -m
-  (trap "exit 0" TERM; echo ready > "$WORK/stopped-ready"; while :; do read -t 1 -r _ < /dev/zero || :; done) & p=$!
+  (trap "echo TERM:0 > \"$WORK/stopped-ended\"; exit 0" TERM; echo ready > "$WORK/stopped-ready"; while :; do read -t 1 -r _ < /dev/zero || :; done) & p=$!
   remember_pid "$p"
   n=0
   while [ ! -f "$WORK/stopped-ready" ] && [ "$n" -lt 40 ]; do sleep 0.05; n=$((n + 1)); done
@@ -853,7 +853,7 @@ check $? "O2 retained completed job: actual retained-entry preconditions, TERM=0
   wait "$p"; child_rc=$?
   echo "O2 stopped: ready=yes stopped_rc=$stopped_rc registered_rc=$registered_rc ended_rc=$ended_rc child_rc=$child_rc"
   cleanup >/dev/null
-  [ "$stopped_rc" -eq 0 ] && [ "$registered_rc" -eq 0 ] && [ "$ended_rc" -eq 0 ] && [ "$child_rc" -eq 0 ]
+  [ "$stopped_rc" -eq 0 ] && [ "$registered_rc" -eq 0 ] && [ "$ended_rc" -eq 0 ] && [ "$child_rc" -eq 0 ] && grep -qx TERM:0 "$WORK/stopped-ended"
 ' _ "$LAUNCHER" "$WORK"
 check $? "O2 actual stopped owned child: stopped registration, TERM/CONT exit, repeated cleanup"
 
@@ -864,7 +864,7 @@ RACE="$WORK/signal-races"
 mkdir -p "$RACE"
 start_sentinel 4199 "$RACE/pid4199"
 RACE_SENTINEL="$(cat "$RACE/pid4199")"
-for RACE_CASE in server-TERM server-HUP app-TERM app-HUP cleanup-first cleanup-between cleanup-fail; do
+for RACE_CASE in server-HUP-direct server-TERM-direct server-INT-direct app-HUP-direct app-TERM-direct app-INT-direct server-HUP-group server-TERM-group server-INT-group app-HUP-group app-TERM-group app-INT-group early-server-HUP-direct early-server-HUP-group tail-server-HUP-direct tail-server-HUP-group cleanup-first cleanup-between cleanup-fail; do
   RACE_ROOT="$RACE/$RACE_CASE"
   mkdir -p "$RACE_ROOT/server" "$RACE_ROOT/app/node_modules/.bin" "$RACE_ROOT/bin"
   cat > "$RACE_ROOT/bin/node" <<EOF
@@ -872,6 +872,8 @@ for RACE_CASE in server-TERM server-HUP app-TERM app-HUP cleanup-first cleanup-b
 root="$RACE_ROOT"
 svc=server
 [ "\${PWD##*/}" != app ] || svc=app
+# Model startup before a service can install its TERM handler or publish a PID.
+case "$RACE_CASE" in early-*|tail-*) read -t 2 -r _ < /dev/zero || : ;; esac
 trap 'echo TERM > "\$root/\$svc.ended"; exit 0' TERM
 echo \$\$ > "\$root/\$svc.pid"
 echo ready > "\$root/\$svc.ready"
@@ -881,9 +883,14 @@ echo expired > "\$root/\$svc.ended"
 EOF
   cp "$RACE_ROOT/bin/node" "$RACE_ROOT/app/node_modules/.bin/vite"
   chmod +x "$RACE_ROOT/bin/node" "$RACE_ROOT/app/node_modules/.bin/vite"
+  # Isolate the foreground launcher group from the harness and its sentinel.
+  set -m
   PATH="$RACE_ROOT/bin:$PATH" "$SH" -c '
     . "$1"
     ROOT="$2"; CASE="$3"; LAUNCH_PID=$$
+    if ! type -P sleep >/dev/null 2>&1; then
+      sleep() { read -t "$1" -r _ < /dev/zero || true; }
+    fi
     find_root() { printf "%s\n" "$ROOT"; }
     load_node_paths() { :; }; node_version_ok() { return 0; }
     require_ports_free() { return 0; }; init_env_file() { :; }; install_deps() { :; }
@@ -891,6 +898,26 @@ EOF
     # Keep main version display from executing the long-lived service shim.
     node_version() { echo 26.0.0; }
     node() { if [ "$1" = -v ]; then echo v26.0.0; else command node "$@"; fi; }
+    proc_group() {
+      local line rest
+      if [ -r "/proc/$1/stat" ]; then
+        IFS= read -r line < "/proc/$1/stat" || return 1
+        rest=${line#*) }; set -- $rest; REPLY=$3
+      else
+        REPLY="$(ps -o pgid= -p "$1")" || return 1
+        REPLY=${REPLY//[[:space:]]/}
+      fi
+    }
+    eval "$(declare -f finish_registration | sed "1s/finish_registration/race_finish_registration/")"
+    finish_registration() {
+      # Force a disposable jobs substitution inside the protected registration
+      # window, after the parent captured $!, before it records the child.
+      local snapshot svc=server
+      [ -z "$BH_OWN_PIDS" ] || svc=app
+      printf "%s %s\n" "$svc" "$1" >> "$ROOT/spawns"
+      snapshot="$(jobs -pr)" || :
+      race_finish_registration "$1"
+    }
     wait_url() {
       local svc=server n=0
       [ "$1" != http://127.0.0.1:4173 ] || svc=app
@@ -902,21 +929,70 @@ EOF
       if [ "$1" = -pr ] && [ ! -f "$ROOT/injected" ]; then
         local inject=no signal=HUP svc=server n=0
         case "$CASE" in
-          server-*) [ "$BH_REGISTERING" -eq 1 ] && [ -z "$BH_OWN_PIDS" ] && inject=yes; signal="${CASE#server-}" ;;
-          app-*) [ "$BH_REGISTERING" -eq 1 ] && [ -n "$BH_OWN_PIDS" ] && inject=yes; signal="${CASE#app-}" ;;
+          early-server-*) [ "$BH_REGISTERING" -eq 1 ] && [ -z "$BH_OWN_PIDS" ] && inject=yes ;;
+          server-*) [ "$BH_REGISTERING" -eq 1 ] && [ -z "$BH_OWN_PIDS" ] && inject=yes; signal="${CASE#server-}"; signal="${signal%%-*}" ;;
+          app-*) [ "$BH_REGISTERING" -eq 1 ] && [ -n "$BH_OWN_PIDS" ] && inject=yes; signal="${CASE#app-}"; signal="${signal%%-*}" ;;
           cleanup-first|cleanup-fail) [ -n "${BH_CLEANUP_PIDS:-}" ] && [ -z "$BH_OWN_PIDS" ] && inject=yes ;;
         esac
         if [ "$inject" = yes ]; then
-          # The service must have installed its TERM handler before delivery;
-          # otherwise immediate termination is correct but leaves no exit receipt.
+          # Ready cases require a TERM receipt; early cases use the parent PID.
           case "$CASE" in app-*) svc=app ;; esac
-          while [ ! -f "$ROOT/$svc.ready" ] && [ "$n" -lt 40 ]; do sleep 0.05; n=$((n + 1)); done
-          [ -f "$ROOT/$svc.ready" ] || return 1
+          case "$CASE" in
+            early-*) [ ! -f "$ROOT/$svc.ready" ] || return 92 ;;
+            *)
+              while [ ! -f "$ROOT/$svc.ready" ] && [ "$n" -lt 40 ]; do sleep 0.05; n=$((n + 1)); done
+              [ -f "$ROOT/$svc.ready" ] || return 1 ;;
+          esac
+          case "$CASE" in
+            *-group)
+              local me="${BASHPID:-}" member st members=0 service
+              [ -n "$me" ] || me="$(exec "$BASH" -c "echo \$PPID")"
+              proc_group "$LAUNCH_PID" && [ "$REPLY" = "$LAUNCH_PID" ] || return 93
+              proc_group "$me" && [ "$REPLY" = "$LAUNCH_PID" ] && [ "$me" != "$LAUNCH_PID" ] || return 93
+              if [ -d /proc/1 ] || [ -r "/proc/$me/stat" ]; then
+                for st in /proc/[0-9]*/stat; do
+                  member=${st#/proc/}; member=${member%/stat}
+                  proc_group "$member" 2>/dev/null || continue
+                  [ "$REPLY" = "$LAUNCH_PID" ] || continue
+                  case "$member" in "$LAUNCH_PID"|"$me") members=$((members+1)) ;; *) return 94 ;; esac
+                done
+              else
+                # The observer runs in its own monitored group, so ps cannot
+                # appear as an unexpected member of the launcher group.
+                set -m
+                ps -e -o pid= -o pgid= > "$ROOT/ps-groups" &
+                local observer=$!
+                builtin wait "$observer" || return 94
+                while read -r member service; do
+                  [ "$service" = "$LAUNCH_PID" ] || continue
+                  case "$member" in "$LAUNCH_PID"|"$me") members=$((members+1)) ;; *) return 94 ;; esac
+                done < "$ROOT/ps-groups"
+              fi
+              [ "$members" -eq 2 ] || return 94
+              while read -r service member; do
+                proc_group "$member" && [ "$REPLY" = "$member" ] || return 95
+              done < "$ROOT/spawns"
+              printf "launcher=%s substitution=%s checked_members=%s registering=%s\n" "$LAUNCH_PID" "$me" "$members" "$BH_REGISTERING" > "$ROOT/group-guard"
+              trap "echo received > \"$ROOT/delivered\"; exit 87" "$signal" ;;
+          esac
+          case "$CASE" in
+            early-*)
+              [ ! -f "$ROOT/$svc.ready" ] || return 92
+              printf "service=%s term_ready=no\n" "$svc" > "$ROOT/early" ;;
+          esac
           printf "case=%s signal=%s registering=%s own=[%s] snapshot=[%s]\n" "$CASE" "$signal" "$BH_REGISTERING" "$BH_OWN_PIDS" "${BH_CLEANUP_PIDS:-}" > "$ROOT/injected"
+          case "$CASE" in
+            *-group) builtin kill "-$signal" -- "-$LAUNCH_PID"; return 96 ;;
+          esac
           builtin kill "-$signal" "$LAUNCH_PID" || return 1
           echo delivered > "$ROOT/delivered"
         fi
       fi
+      # Keep interrupted registration queries failed until registration ends.
+      # Reverting only finish_registration must therefore leak the spawned job.
+      case "$CASE" in
+        *-group) [ "$BH_REGISTERING" -ne 1 ] || [ ! -f "$ROOT/injected" ] || return 1 ;;
+      esac
       builtin jobs "$@"
     }
     eval "$(declare -f kill_own_tree | sed "1s/kill_own_tree/race_kill_own_tree/")"
@@ -943,35 +1019,111 @@ EOF
         *) exit 96 ;;
       esac
     }
+    tail_inject() {
+      [ "$BH_REGISTERING" -eq 1 ] && [ ! -f "$ROOT/injected" ] || return 0
+      local current="${BASHPID:-}" svc pid service= member st members=0
+      [ -n "$current" ] || current="$(exec "$BASH" -c "echo \$PPID")"
+      [ "$current" = "$LAUNCH_PID" ] || return 0
+      while read -r svc pid; do [ "$svc" != server ] || service="$pid"; done < "$ROOT/spawns"
+      case "$service" in ""|*[!0-9]*) return 95 ;; esac
+      [ "$service" -gt 1 ] && [ ! -f "$ROOT/server.ready" ] || return 92
+      proc_group "$service" && [ "$REPLY" = "$service" ] || return 93
+      proc_group "$LAUNCH_PID" && [ "$REPLY" = "$LAUNCH_PID" ] || return 93
+      case "$CASE" in
+        *-group)
+          if [ -r "/proc/$LAUNCH_PID/stat" ]; then
+            for st in /proc/[0-9]*/stat; do
+              member=${st#/proc/}; member=${member%/stat}
+              proc_group "$member" 2>/dev/null || continue
+              [ "$REPLY" = "$LAUNCH_PID" ] || continue
+              [ "$member" = "$LAUNCH_PID" ] || return 94
+              members=$((members + 1))
+            done
+          else
+            set -m
+            ps -e -o pid= -o pgid= > "$ROOT/ps-groups" &
+            local observer=$!
+            builtin wait "$observer" || return 94
+            while read -r member pid; do
+              [ "$pid" = "$LAUNCH_PID" ] || continue
+              [ "$member" = "$LAUNCH_PID" ] || return 94
+              members=$((members + 1))
+            done < "$ROOT/ps-groups"
+          fi
+          [ "$members" -eq 1 ] || return 94
+          printf "launcher=%s checked_members=%s registering=%s boundary=BH_REGISTERING=0\n" "$LAUNCH_PID" "$members" "$BH_REGISTERING" > "$ROOT/group-guard" ;;
+      esac
+      [ ! -f "$ROOT/server.ready" ] || return 92
+      printf "service=server term_ready=no\n" > "$ROOT/early"
+      printf "case=%s before=BH_REGISTERING=0 registering=%s first=[%s] retry=[%s] parent_spawn=%s own=[%s]\n" "$CASE" "$BH_REGISTERING" "$BH_EXIT_STATUS" "$BH_INTERRUPTED_SPAWN" "$service" "$BH_OWN_PIDS" > "$ROOT/injected"
+      case "$CASE" in
+        *-group) builtin kill -HUP -- "-$LAUNCH_PID" ;;
+        *) builtin kill -HUP "$LAUNCH_PID" ;;
+      esac || return 96
+      echo delivered > "$ROOT/delivered"
+    }
+    case "$CASE" in
+      tail-*)
+        set -T
+        # Match the actual production command, not a copied registration body.
+        trap "if [[ \"\$BASH_COMMAND\" = BH_REGISTERING=0 ]]; then tail_inject; fi" DEBUG ;;
+    esac
     main
   ' _ "$LAUNCHER" "$RACE_ROOT" "$RACE_CASE" > "$RACE_ROOT/run.log" 2>&1 < /dev/null
   RACE_CODE=$?
+  # First operations after return: builtins only, for every recorded child.
+  : > "$RACE_ROOT/exit-sample"
+  while read -r RACE_SVC RACE_PID; do
+    RACE_LIVE=0; builtin kill -0 "$RACE_PID" 2>/dev/null && RACE_LIVE=1
+    RACE_END=missing; [ ! -s "$RACE_ROOT/$RACE_SVC.ended" ] || IFS= read -r RACE_END < "$RACE_ROOT/$RACE_SVC.ended"
+    printf "service=%s pid=%s live=%s end=%s sentinel_pid=%s sample=immediate-return\n" "$RACE_SVC" "$RACE_PID" "$RACE_LIVE" "$RACE_END" "$RACE_SENTINEL" >> "$RACE_ROOT/exit-sample"
+  done < "$RACE_ROOT/spawns"
+  set +m
   RACE_EXPECTED=143
-  case "$RACE_CASE" in *-HUP) RACE_EXPECTED=129 ;; cleanup-fail) RACE_EXPECTED=1 ;; esac
+  case "$RACE_CASE" in *-HUP-*) RACE_EXPECTED=129 ;; *-INT-*) RACE_EXPECTED=130 ;; cleanup-fail) RACE_EXPECTED=1 ;; esac
   [ "$RACE_CODE" -eq "$RACE_EXPECTED" ]; check $? "race $RACE_CASE: first exit=$RACE_EXPECTED (actual=$RACE_CODE)"
-  [ -s "$RACE_ROOT/injected" ] && grep -qx delivered "$RACE_ROOT/delivered"
+  [ -s "$RACE_ROOT/injected" ] && grep -Eq "^(delivered|received)$" "$RACE_ROOT/delivered"
   check $? "race $RACE_CASE: signal delivered at requested actual jobs/cleanup point"
   cat "$RACE_ROOT/injected" 2>/dev/null || :
   RACE_EXPECTED_SERVICES='server app'
-  case "$RACE_CASE" in server-*) RACE_EXPECTED_SERVICES=server ;; esac
+  case "$RACE_CASE" in server-*|early-server-*|tail-server-*) RACE_EXPECTED_SERVICES=server ;; esac
+  RACE_END_PATTERN=TERM
+  case "$RACE_CASE" in
+    early-*|tail-*)
+      RACE_END_PATTERN='(TERM|missing)'
+      grep -qx 'service=server term_ready=no' "$RACE_ROOT/early"
+      check $? "race $RACE_CASE: HUP delivered before service TERM/PID readiness" ;;
+  esac
   for RACE_SVC in $RACE_EXPECTED_SERVICES; do
-    RACE_N=0
-    while [ ! -f "$RACE_ROOT/$RACE_SVC.ended" ] && [ "$RACE_N" -lt 40 ]; do sleep 0.05; RACE_N=$((RACE_N + 1)); done
-    RACE_PID="$(cat "$RACE_ROOT/$RACE_SVC.pid" 2>/dev/null)"
-    RACE_N=0
-    while valid_pid "$RACE_PID" && builtin kill -0 "$RACE_PID" 2>/dev/null && [ "$RACE_N" -lt 40 ]; do sleep 0.05; RACE_N=$((RACE_N + 1)); done
-    valid_pid "$RACE_PID" && ! builtin kill -0 "$RACE_PID" 2>/dev/null && grep -qx TERM "$RACE_ROOT/$RACE_SVC.ended"
-    check $? "race $RACE_CASE: spawned $RACE_SVC exits from launcher TERM before self-expiry"
+    grep -Eq "^$RACE_SVC [0-9]+$" "$RACE_ROOT/spawns" &&
+      grep -Eq "^service=$RACE_SVC pid=[0-9]+ live=0 end=$RACE_END_PATTERN sentinel_pid=$RACE_SENTINEL sample=immediate-return$" "$RACE_ROOT/exit-sample"
+    check $? "race $RACE_CASE: $RACE_SVC already gone at launcher exit, before probe wait/teardown/expiry"
   done
   case "$RACE_CASE" in
-    server-*) [ ! -f "$RACE_ROOT/app.pid" ]; check $? "race $RACE_CASE: app never spawned after registration signal" ;;
+    server-*|early-server-*|tail-server-*) ! grep -q '^app ' "$RACE_ROOT/spawns"; check $? "race $RACE_CASE: app never spawned after registration signal" ;;
     cleanup-first|cleanup-between) [ -s "$RACE_ROOT/stopped" ]; check $? "race $RACE_CASE: stopped owned app included in cleanup" ;;
   esac
   [ "$(cat "$RACE/pid4199")" = "$RACE_SENTINEL" ] && controlled_live "$RACE_SENTINEL"
   check $? "race $RACE_CASE: unrelated 4199 sentinel same PID and live identity"
+  "$REAL_NODE" -e "fetch(\"http://127.0.0.1:4199\",{signal:AbortSignal.timeout(1000)}).then(async r=>process.exit(r.ok && await r.text()===\"sentinel\"?0:1)).catch(()=>process.exit(1))"
+  check $? "race $RACE_CASE: same sentinel still serves HTTP on 4199"
+  case "$RACE_CASE" in
+    tail-*)
+      IFS=' ' read -r RACE_SVC RACE_PID < "$RACE_ROOT/spawns"
+      grep -Fq "before=BH_REGISTERING=0 registering=1 first=[] retry=[$RACE_PID] parent_spawn=$RACE_PID own=[ $RACE_PID]" "$RACE_ROOT/injected"
+      check $? "race $RACE_CASE: actual registration tail injected with parent PID armed"
+      case "$RACE_CASE" in
+        *-group) grep -q "checked_members=1 registering=1 boundary=BH_REGISTERING=0" "$RACE_ROOT/group-guard" && grep -qx delivered "$RACE_ROOT/delivered"; check $? "race $RACE_CASE: isolated launcher-only group receives HUP" ;;
+      esac ;;
+    *-group) grep -q "checked_members=2 registering=1" "$RACE_ROOT/group-guard" && grep -qx received "$RACE_ROOT/delivered"; check $? "race $RACE_CASE: isolated group reaches launcher and registration substitution" ;;
+  esac
   if [ -n "$BH_FIX_SCENARIOS" ]; then
     mkdir -p "$BH_FIX_SCENARIOS/race-$RACE_CASE"
     cp "$RACE_ROOT/"*.log "$RACE_ROOT/injected" "$BH_FIX_SCENARIOS/race-$RACE_CASE/"
+    cp "$RACE_ROOT/exit-sample" "$RACE_ROOT/delivered" "$BH_FIX_SCENARIOS/race-$RACE_CASE/"
+    cp "$RACE_ROOT/spawns" "$BH_FIX_SCENARIOS/race-$RACE_CASE/"
+    [ ! -f "$RACE_ROOT/early" ] || cp "$RACE_ROOT/early" "$BH_FIX_SCENARIOS/race-$RACE_CASE/"
+    [ ! -f "$RACE_ROOT/group-guard" ] || cp "$RACE_ROOT/group-guard" "$BH_FIX_SCENARIOS/race-$RACE_CASE/"
     printf "actual_exit=%s expected_exit=%s sentinel=%s\n" "$RACE_CODE" "$RACE_EXPECTED" "$RACE_SENTINEL" > "$BH_FIX_SCENARIOS/race-$RACE_CASE/receipt"
   fi
 done
@@ -1410,6 +1562,8 @@ check $? "R17-4: runner retire failure propagates through cleanup and suite exit
 # job's successful wait status is 0; launcher shutdown 143 lives in launcher.code.
 for WST in 0 1 2 127 143; do
   (
+    # Isolate the fake's scenario count; the outer suite still retains all FAILs.
+    FAIL=0
     TREG="$(mktemp)"; : > "$TREG"; REG="$TREG"
     RT2="$(mktemp -d)"
     printf '#!/bin/sh\nexit 0\n' > "$RT2/start-businesshub.command"

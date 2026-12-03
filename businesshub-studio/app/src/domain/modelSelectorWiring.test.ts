@@ -1,9 +1,15 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
+import { GenerationModelField } from "../GenerationModelField";
 import { CloudApiError, type AiModelsResponse } from "./cloudClient";
 import { DEFAULT_VALUE } from "./modelSelector";
 import {
+  canSubmitFor,
   classifyModelsReadError,
   classifySubmitError,
+  resetSessionModelController,
+  sessionModelController,
   D4,
   describeSubmitError,
   fillModel,
@@ -37,8 +43,8 @@ function read(over: Partial<AiModelsResponse> = {}): AiModelsResponse {
 const pinnedB = () =>
   read({ rememberedModel: { modelId: "m-b", displayName: "Model B", selectable: true } });
 
-async function ready(kind: "single" | "batch" | "inline", loader: ModelsLoader) {
-  const c = new GenerationModelController(kind);
+async function ready(loader: ModelsLoader) {
+  const c = new GenerationModelController();
   c.setIdentity({ userId: "u1", tenantId: "t1" }, loader);
   await flush();
   return c;
@@ -105,7 +111,7 @@ describe("adapter and classifiers", () => {
 describe("GenerationModelController", () => {
   it("first use preselects the tenant default and omits model (one GET)", async () => {
     const loader = vi.fn(async () => read());
-    const c = await ready("single", loader);
+    const c = await ready(loader);
     expect(c.getSnapshot()).toMatchObject({ mode: "a1", provider: "openai" });
     expect(c.getSnapshot().view.selectedValue).toBe(DEFAULT_VALUE);
     expect(loader).toHaveBeenCalledTimes(1);
@@ -115,7 +121,7 @@ describe("GenerationModelController", () => {
   });
 
   it("remembered pin is preselected, sent explicitly, and survives change + reopen", async () => {
-    const c = await ready("inline", async () => pinnedB());
+    const c = await ready(async () => pinnedB());
     expect(c.getSnapshot().view.selectedValue).toBe("m-b");
     c.select("m-a");
     c.reopen();
@@ -129,7 +135,7 @@ describe("GenerationModelController", () => {
   });
 
   it("rememberedUnavailable blocks submit with zero requests until re-picked", async () => {
-    const c = await ready("single", async () =>
+    const c = await ready(async () =>
       read({ rememberedModel: { modelId: "old", displayName: "Old", selectable: false }, rememberedUnavailable: true }),
     );
     const view = c.getSnapshot().view;
@@ -144,12 +150,12 @@ describe("GenerationModelController", () => {
   });
 
   it("locks only the batch selector while the batch runs (D4-09C)", async () => {
-    const c = await ready("batch", async () => read());
+    const c = await ready(async () => read());
     let seen: unknown = null;
     await c.submit(async () => {
       seen = c.getSnapshot().view.lockedModel;
       return 1;
-    });
+    }, "batch");
     expect(seen).toEqual({ id: "m-a", label: "Model A" });
     expect(c.getSnapshot().view.lockedModel).toBeNull();
     expect(D4_SELECTOR_COPY.locked("Model A")).toContain("Model A");
@@ -163,11 +169,11 @@ describe("GenerationModelController", () => {
     [apiError(429, "BUDGET_EXCEEDED"), "batch"],
   ] as const)("refusal %s on %s keeps the committed pin and rereads nothing", async (error, kind) => {
     const loader = vi.fn(async () => pinnedB());
-    const c = await ready(kind, loader);
+    const c = await ready(loader);
     c.select("m-a");
     const result = await c.submit(async () => {
       throw error;
-    });
+    }, kind);
     expect(result.status).toBe("error");
     await flush();
     expect(loader).toHaveBeenCalledTimes(1);
@@ -177,7 +183,7 @@ describe("GenerationModelController", () => {
 
   it("upstream 401/403 shows D4-11 and reconciles at once", async () => {
     const loader = vi.fn(async () => pinnedB());
-    const c = await ready("single", loader);
+    const c = await ready(loader);
     const result = await c.submit(async () => {
       throw apiError(502, "PROVIDER_HTTP_ERROR", "Provider returned HTTP 401");
     });
@@ -188,7 +194,7 @@ describe("GenerationModelController", () => {
 
   it("a network drop leaves the outcome unknown with no immediate reread", async () => {
     const loader = vi.fn(async () => pinnedB());
-    const c = await ready("single", loader);
+    const c = await ready(loader);
     await c.submit(async () => {
       throw apiError(0, "NETWORK_UNREACHABLE");
     });
@@ -198,7 +204,7 @@ describe("GenerationModelController", () => {
   });
 
   it("legacy tenant (409 LLM_ROUTE_UNSUPPORTED) hides the selector and keeps the caller's provider", async () => {
-    const c = await ready("single", async () => {
+    const c = await ready(async () => {
       throw apiError(409, "LLM_ROUTE_UNSUPPORTED");
     });
     expect(c.getSnapshot()).toMatchObject({ mode: "legacy", provider: null });
@@ -208,7 +214,7 @@ describe("GenerationModelController", () => {
   });
 
   it("403 on the read blocks generation", async () => {
-    const c = await ready("single", async () => {
+    const c = await ready(async () => {
       throw apiError(403, "PERMISSION_DENIED");
     });
     const send = vi.fn(async () => 1);
@@ -219,7 +225,7 @@ describe("GenerationModelController", () => {
 
   it("list-load error allows only an explicit default submit with the D4-12 notice", async () => {
     let fail = false;
-    const c = await ready("single", async () => {
+    const c = await ready(async () => {
       if (fail) throw apiError(500, "INTERNAL");
       return pinnedB();
     });
@@ -242,7 +248,7 @@ describe("GenerationModelController", () => {
       if (fail) throw apiError(503, "UNAVAILABLE");
       return read();
     });
-    const c = await ready("single", loader);
+    const c = await ready(loader);
     expect(c.getSnapshot().mode).toBe("failed");
     fail = false;
     c.reload();
@@ -251,15 +257,15 @@ describe("GenerationModelController", () => {
   });
 
   it("empty list disables generation (D4-09A); a sole model is named (D4-05)", async () => {
-    const empty = await ready("single", async () => read({ eligibleModels: [], effectiveDefault: null, defaultUnavailable: true }));
+    const empty = await ready(async () => read({ eligibleModels: [], effectiveDefault: null, defaultUnavailable: true }));
     expect(empty.getSnapshot().view.blockedBy).toBe("empty");
-    const sole = await ready("single", async () => read({ eligibleModels: [{ modelId: "m-a", displayName: "Model A" }] }));
+    const sole = await ready(async () => read({ eligibleModels: [{ modelId: "m-a", displayName: "Model A" }] }));
     expect(sole.getSnapshot().view.soleModel).toEqual({ id: "m-a", label: "Model A" });
   });
 
   it("a reread naming another provider/region switches context", async () => {
     let provider = "openai";
-    const c = await ready("single", async () => read({ provider }));
+    const c = await ready(async () => read({ provider }));
     provider = "anthropic";
     await c.submit(async () => 1);
     await flush();
@@ -268,7 +274,7 @@ describe("GenerationModelController", () => {
 
   it("a stale bootstrap reply after a tenant switch is discarded", async () => {
     let release: (value: AiModelsResponse) => void = () => undefined;
-    const c = new GenerationModelController("single");
+    const c = new GenerationModelController();
     c.setIdentity({ userId: "u1", tenantId: "t1" }, () => new Promise((resolve) => (release = resolve)));
     c.setIdentity({ userId: "u1", tenantId: "t2" }, async () => read({ provider: "gemini" }));
     await flush();
@@ -279,12 +285,111 @@ describe("GenerationModelController", () => {
 
   it("CLI mode renders no selector and never sends a model (D4-10)", async () => {
     const loader = vi.fn(async () => read());
-    const c = new GenerationModelController("single", { cli: true });
+    const c = new GenerationModelController({ cli: true });
     c.setIdentity({ userId: "u1", tenantId: "t1" }, loader);
     expect(c.getSnapshot()).toMatchObject({ mode: "cli", view: { rendered: false } });
     const send = vi.fn(async () => 1);
     await c.submit(send);
     expect(send).toHaveBeenCalledWith({}, null);
     expect(loader).not.toHaveBeenCalled();
+  });
+});
+
+describe("S2-a review fixes", () => {
+  const render = (c: GenerationModelController, kind: "single" | "batch" | "inline" = "single") =>
+    renderToStaticMarkup(createElement(GenerationModelField, { id: "f", kind, snapshot: c.getSnapshot(), controller: c }));
+
+  it("fillModel inserts labels literally in one pass", () => {
+    expect(fillModel("{model}/{provider}", "a$&b$${provider}", "P")).toBe("a$&b$${provider}/P");
+  });
+
+  it("one cloud selector serves single and batch; only the cloud view shows the lock", async () => {
+    const c = await ready(async () => read());
+    let cloudLocked: unknown = null;
+    let inlineLocked: unknown = "unset";
+    await c.submit(async () => {
+      cloudLocked = c.getSnapshot().view.lockedModel;
+      inlineLocked = c.getSnapshot().inlineView.lockedModel;
+      return 1;
+    }, "batch");
+    expect(cloudLocked).toEqual({ id: "m-a", label: "Model A" });
+    expect(inlineLocked).toBeNull();
+    expect(canSubmitFor(c.getSnapshot(), "single")).toBe(true);
+  });
+
+  it("the session store survives a remount: one GET, picks dropped on reopen, unknown kept", async () => {
+    resetSessionModelController();
+    const loader = vi.fn(async () => pinnedB());
+    const first = sessionModelController();
+    first.setIdentity({ userId: "u1", tenantId: "t1" }, loader);
+    await flush();
+    first.select("m-a");
+    const second = sessionModelController();
+    second.setIdentity({ userId: "u1", tenantId: "t1" }, loader);
+    second.reopen();
+    expect(second).toBe(first);
+    expect(loader).toHaveBeenCalledTimes(1);
+    expect(second.getSnapshot().view.selectedValue).toBe("m-b");
+    await second.submit(async () => {
+      throw apiError(0, "NETWORK_UNREACHABLE");
+    }, "inline");
+    sessionModelController().reopen();
+    expect(canSubmitFor(sessionModelController().getSnapshot(), "single")).toBe(false);
+    sessionModelController().setIdentity(null, null);
+    expect(sessionModelController().getSnapshot().mode).toBe("legacy");
+    resetSessionModelController();
+  });
+
+  it("a first-load failure shows D4-08 with a retry, never the loading placeholder", async () => {
+    const c = await ready(async () => {
+      throw apiError(500, "INTERNAL");
+    });
+    const html = render(c);
+    expect(html).toContain(D4["D4-08"]);
+    expect(html).not.toContain("[Loading models]");
+    expect(canSubmitFor(c.getSnapshot(), "single")).toBe(false);
+  });
+
+  it("403 on the first read shows D4-07A without a selector", async () => {
+    const c = await ready(async () => {
+      throw apiError(403, "PERMISSION_DENIED");
+    });
+    const html = render(c);
+    expect(html).toContain(D4["D4-07A"]);
+    expect(html).not.toContain("listbox");
+  });
+
+  it("403 on a reread blocks instead of falling back to the cached default", async () => {
+    let deny = false;
+    const c = await ready(async () => {
+      if (deny) throw apiError(403, "PERMISSION_DENIED");
+      return read();
+    });
+    deny = true;
+    c.reload();
+    await flush();
+    expect(c.getSnapshot().mode).toBe("forbidden");
+    const send = vi.fn(async () => 1);
+    expect(await c.submit(send)).toEqual({ status: "blocked" });
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("CLI mode shows D4-10 and no selector", () => {
+    const html = render(new GenerationModelController({ cli: true }));
+    expect(html).toContain(D4["D4-10"]);
+    expect(html).not.toContain("listbox");
+  });
+
+  it("A1 mode shows the read-only provider and the Copy-1 selector rows", async () => {
+    const html = render(await ready(async () => read()));
+    for (const text of ["使用租户默认", fillModel(D4["D4-02B"], "Model A"), D4["D4-04"], "OpenAI", 'role="listbox"'])
+      expect(html).toContain(text);
+  });
+
+  it("legacy mode renders nothing (the form keeps its provider dropdown)", async () => {
+    const c = await ready(async () => {
+      throw apiError(409, "LLM_ROUTE_UNSUPPORTED");
+    });
+    expect(render(c)).toBe("");
   });
 });

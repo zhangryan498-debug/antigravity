@@ -1,11 +1,10 @@
 // A1r2 F2-S2: wires the F2-S1 selector state (./modelSelector) to the B2/B3
-// API. One controller per generation form, so each form keeps its own draft
-// and only the batch form is ever locked. No storage and no preference
-// writes: the server commits the preference at generation acceptance.
-import {
-  CloudApiError,
-  type AiModelsResponse,
-} from "./cloudClient";
+// API. One controller per signed-in (user, tenant) at session scope, shared by
+// the cloud form (single + batch buttons) and the inline product editor, so a
+// tab switch never drops a pending or unknown submission (CF-6). Only batch
+// submissions lock, and only the cloud form shows that lock. No storage and no
+// preference writes: the server commits the preference at acceptance.
+import { CloudApiError, type AiModelsResponse } from "./cloudClient";
 import {
   contextKey,
   deriveSelectorView,
@@ -53,11 +52,15 @@ export const D4 = {
 /** Copy-1 `{model}` fallback when server metadata has no label (CF-4). */
 export const UNKNOWN_MODEL_LABEL = "（未识别）";
 
-/** `{model}` only ever comes from server-returned metadata, never caller input. */
+/**
+ * `{model}` only ever comes from server-returned metadata, never caller input.
+ * Single pass with a replacer function: `$` patterns or a `{provider}` inside a
+ * label are inserted literally.
+ */
 export function fillModel(template: string, label: string | null | undefined, provider?: string): string {
-  return template
-    .replace("{model}", label ? label : UNKNOWN_MODEL_LABEL)
-    .replace("{provider}", provider ?? "");
+  return template.replace(/\{model\}|\{provider\}/g, (token) =>
+    token === "{model}" ? (label ? label : UNKNOWN_MODEL_LABEL) : (provider ?? ""),
+  );
 }
 
 const PROVIDER_DISPLAY: Record<string, string> = {
@@ -139,7 +142,7 @@ export function classifySubmitError(error: unknown, kind: FormKind): SubmitFailu
 }
 
 export const isUpstreamDenial = (error: CloudApiError): boolean =>
-  error.code === "PROVIDER_HTTP_ERROR" && /HTTP\s*(?:401|403)\b/.test(error.message);
+  error.code === "PROVIDER_HTTP_ERROR" && /\bHTTP\s*(?:401|403)\b/.test(error.message);
 
 /** Copy-1 text for a failed submission, or null to keep the existing message. */
 export function describeSubmitError(
@@ -155,13 +158,31 @@ export function describeSubmitError(
 }
 
 export type WiringMode = "probing" | "legacy" | "forbidden" | "failed" | "a1" | "cli";
-export type WiringSnapshot = { mode: WiringMode; view: SelectorView; provider: string | null };
+export type WiringSnapshot = {
+  mode: WiringMode;
+  /** Cloud form view: shows the batch lock (D4-09C). */
+  view: SelectorView;
+  /** Inline editor view: never locked by a running batch. */
+  inlineView: SelectorView;
+  provider: string | null;
+};
 export type ModelsLoader = () => Promise<AiModelsResponse>;
 export type SubmitResult<T> =
   | { status: "ok"; value: T }
   | { status: "blocked" }
   | { status: "error"; error: unknown; message: string | null };
 export type SubmitSend<T> = (model: GenerationModelField, provider: string | null) => Promise<T>;
+
+/** The view a form shows: only the cloud form (single + batch) carries the lock. */
+export const viewFor = (snapshot: WiringSnapshot, kind: FormKind): SelectorView =>
+  kind === "inline" ? snapshot.inlineView : snapshot.view;
+
+/** Whether the form's submit control may send (legacy and CLI keep their old path). */
+export function canSubmitFor(snapshot: WiringSnapshot, kind: FormKind): boolean {
+  if (snapshot.mode === "legacy" || snapshot.mode === "cli") return true;
+  if (snapshot.mode !== "a1") return false;
+  return viewFor(snapshot, kind).canSubmit;
+}
 
 /** Returns the value, null when blocked (zero requests sent), or throws. */
 export function submitValue<T>(result: SubmitResult<T>): T | null {
@@ -170,6 +191,8 @@ export function submitValue<T>(result: SubmitResult<T>): T | null {
   if (result.message !== null) throw new Error(result.message);
   throw result.error;
 }
+
+const withoutLocks = (state: SelectorState): SelectorState => ({ ...state, lockedBatches: {} });
 
 export class GenerationModelController {
   private state: SelectorState;
@@ -184,10 +207,7 @@ export class GenerationModelController {
   private readonly listeners = new Set<() => void>();
   private snapshot: WiringSnapshot;
 
-  constructor(
-    readonly kind: FormKind,
-    private readonly options: { cli?: boolean; onSettled?: (source: GenerationModelController) => void } = {},
-  ) {
+  constructor(private readonly options: { cli?: boolean } = {}) {
     this.state = initialSelectorState(options.cli ? "cli" : "cloud");
     this.mode = options.cli ? "cli" : "legacy";
     this.snapshot = this.compute();
@@ -211,6 +231,7 @@ export class GenerationModelController {
     return {
       mode: this.mode,
       view: deriveSelectorView(this.state),
+      inlineView: deriveSelectorView(withoutLocks(this.state)),
       provider: this.mode === "a1" && context ? context.provider : null,
     };
   }
@@ -224,23 +245,24 @@ export class GenerationModelController {
     return this.state.current ? (this.contexts.get(this.state.current) ?? null) : null;
   }
 
-  /** Signed-in user and tenant (W-1 probe key). A switch discards every older reply. */
+  /** Signed-in user and tenant (W-1 probe key). A switch or sign-out discards all older state and replies. */
   readonly setIdentity = (identity: { userId: string; tenantId: string } | null, loader: ModelsLoader | null): void => {
     this.loader = loader;
-    if (this.mode === "cli") return;
+    if (this.options.cli) return;
     const next = identity ? JSON.stringify([identity.userId, identity.tenantId]) : null;
     if (next === this.identity) return;
     this.identity = next;
-    this.lastContext = null;
-    this.state = initialSelectorState("cloud");
-    this.mode = next ? "probing" : "legacy";
-    this.startProbe();
+    this.resetTo(next ? "probing" : "legacy");
   };
 
-  private startProbe(): void {
+  private resetTo(mode: WiringMode): void {
+    this.lastContext = null;
+    this.contexts.clear();
+    this.state = initialSelectorState("cloud");
+    this.mode = mode;
     this.probeSeq += 1;
     const seq = this.probeSeq;
-    this.probing = this.identity && this.loader ? this.probe(seq, this.loader) : null;
+    this.probing = mode === "probing" && this.loader ? this.probe(seq, this.loader) : null;
     this.emit();
   }
 
@@ -302,20 +324,21 @@ export class GenerationModelController {
           }
           this.emit();
         },
-        () => {
+        (error: unknown) => {
           if (seq !== this.probeSeq) return;
-          this.state = loadFailed(this.state, effect.token);
+          // `ai:generate` revoked: block outright; a cached default must not stay submittable.
+          if (classifyModelsReadError(error) === "forbidden") this.mode = "forbidden";
+          else this.state = loadFailed(this.state, effect.token);
           this.emit();
         },
       );
     }
   }
 
-  /** Ordinary reread (never clears an unknown outcome); retries the probe after a failed one. */
+  /** Ordinary reread (never clears an unknown outcome); re-probes after a failed or forbidden read. */
   readonly reload = (): void => {
-    if (this.mode === "failed") {
-      this.mode = "probing";
-      this.startProbe();
+    if (this.mode === "failed" || this.mode === "forbidden") {
+      if (this.identity) this.resetTo("probing");
       return;
     }
     const context = this.currentContext();
@@ -332,14 +355,14 @@ export class GenerationModelController {
     this.emit();
   };
 
-  /** The form (re)opens on the committed choice; an unsubmitted pick is dropped. */
+  /** A form (re)opens on the committed choice; an unsubmitted pick is dropped. */
   readonly reopen = (): void => {
     if (this.mode !== "a1") return;
     this.state = openForm(this.state);
     this.emit();
   };
 
-  readonly submit = async <T>(send: SubmitSend<T>): Promise<SubmitResult<T>> => {
+  readonly submit = async <T>(send: SubmitSend<T>, kind: FormKind = "single"): Promise<SubmitResult<T>> => {
     if (this.mode === "probing" && this.probing) await this.probing;
     if (this.mode === "legacy" || this.mode === "cli") {
       try {
@@ -348,7 +371,7 @@ export class GenerationModelController {
         return { status: "error", error, message: null };
       }
     }
-    const view = deriveSelectorView(this.state);
+    const view = deriveSelectorView(kind === "inline" ? withoutLocks(this.state) : this.state);
     const key = this.state.current;
     const context = this.currentContext();
     if (this.mode !== "a1" || !view.canSubmit || view.request === null || key === null || context === null) {
@@ -357,7 +380,7 @@ export class GenerationModelController {
     const request = view.request;
     const revision = view.formRevision;
     const submissionId = this.nextSubmissionId++;
-    const batch = this.kind === "batch";
+    const batch = kind === "batch";
     // CF-6: registered before any reply can arrive.
     this.state = generationSubmitted(this.state, key, submissionId);
     const captured = request.model ?? view.effectiveDefault?.id ?? null;
@@ -368,16 +391,14 @@ export class GenerationModelController {
       const step = generationAccepted(this.state, key, request, revision, submissionId);
       this.state = step.state;
       this.runEffects(step.effects);
-      this.options.onSettled?.(this);
       return { status: "ok", value };
     } catch (error) {
-      const failure = classifySubmitError(error, this.kind);
+      const failure = classifySubmitError(error, kind);
       this.state = generationRejected(this.state, key, failure.outcome, submissionId);
       if (failure.outcome === "unknown" && failure.reconcileNow) {
         const step = reconcileCurrent(this.state, context, [submissionId]);
         this.state = step.state;
         this.runEffects(step.effects);
-        this.options.onSettled?.(this);
       }
       const entry = this.state.entries[key];
       const modelId = request.model ?? entry?.server?.effectiveDefault?.id;
@@ -388,4 +409,17 @@ export class GenerationModelController {
       this.emit();
     }
   };
+}
+
+let sessionController: GenerationModelController | null = null;
+
+/** The session-scoped store: one controller for every generation form in this tab. */
+export function sessionModelController(): GenerationModelController {
+  sessionController ??= new GenerationModelController();
+  return sessionController;
+}
+
+/** Test helper: forget the session-scoped store. */
+export function resetSessionModelController(): void {
+  sessionController = null;
 }

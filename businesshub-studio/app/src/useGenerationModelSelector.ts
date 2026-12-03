@@ -1,13 +1,15 @@
-// A1r2 F2-S2: React binding for one generation form's model selector.
-// One controller per form (single, batch, inline), so drafts stay per form.
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+// A1r2 F2-S2: React binding to the session-scoped model selector store.
+// Every generation form shares one controller per (user, tenant), so a tab
+// switch keeps pending and unknown submissions (CF-6); each form calls
+// `reopen()` when it mounts or its target changes, dropping unsubmitted picks.
+import { useEffect, useSyncExternalStore } from "react";
 import { MODEL_SELECTOR_PLACEHOLDER_COPY, type ModelSelectorCopy } from "./ModelSelector";
 import { getAiModels, type CloudSession } from "./domain/cloudClient";
 import {
   D4,
   fillModel,
-  GenerationModelController,
-  type FormKind,
+  sessionModelController,
+  type GenerationModelController,
   type WiringSnapshot,
 } from "./domain/modelSelectorWiring";
 
@@ -32,15 +34,10 @@ export const D4_SELECTOR_COPY: ModelSelectorCopy = {
 };
 
 export function useGenerationModelSelector(
-  kind: FormKind,
   session: CloudSession | null,
-  onSettled?: (source: GenerationModelController) => void,
+  options: { controller?: GenerationModelController; reopenKey?: unknown } = {},
 ): { controller: GenerationModelController; snapshot: WiringSnapshot } {
-  const settledRef = useRef(onSettled);
-  settledRef.current = onSettled;
-  const [controller] = useState(
-    () => new GenerationModelController(kind, { onSettled: (source) => settledRef.current?.(source) }),
-  );
+  const controller = options.controller ?? sessionModelController();
   const snapshot = useSyncExternalStore(controller.subscribe, controller.getSnapshot);
   const userId = session?.user.id ?? null;
   const tenantId = session?.tenant.id ?? null;
@@ -52,10 +49,15 @@ export function useGenerationModelSelector(
       return;
     }
     controller.setIdentity({ userId, tenantId }, () => getAiModels(session));
-    // The session object is re-created on unrelated workspace refreshes; the
-    // probe is keyed by user and tenant (W-1), and the token picks up the loader.
+    // The session object is re-created on unrelated refreshes; the probe is
+    // keyed by user and tenant (W-1), and a new token refreshes the loader.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [controller, userId, tenantId, token]);
+
+  const reopenKey = options.reopenKey;
+  useEffect(() => {
+    controller.reopen();
+  }, [controller, reopenKey]);
 
   return { controller, snapshot };
 }

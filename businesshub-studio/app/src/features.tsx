@@ -1,5 +1,8 @@
-import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { createPortal } from "react-dom";
+import { GenerationModelField } from "./GenerationModelField";
+import { useGenerationModelSelector } from "./useGenerationModelSelector";
+import { canSubmitFor, submitValue } from "./domain/modelSelectorWiring";
 import {
   productInputSchema,
   taskInputSchema,
@@ -744,6 +747,12 @@ export function Catalog({
     if (preset.query !== undefined) setQuery(preset.query);
   }, [preset]);
   const [editing, setEditing] = useState<string | null>(null);
+  // A1r2 F2-S2: inline generation shares the session-scoped selector store;
+  // opening or switching the edited product reopens it on the committed choice.
+  const inlineModels = useGenerationModelSelector(cloudSession ?? null, { reopenKey: editing });
+  const inlineModelFieldId = useId();
+  const inlineCloud = Boolean(cloudSession && editing && editing !== "new");
+  const inlineBlocked = inlineCloud && !canSubmitFor(inlineModels.snapshot, "inline");
   const [focusUploadOnOpen, setFocusUploadOnOpen] = useState(false);
   const [error, setError] = useState("");
   const [highlightCount, setHighlightCount] = useState(0);
@@ -1848,13 +1857,22 @@ export function Catalog({
                   : "本地结构化草稿模板"}
                 ）
               </span>
+              {inlineCloud ? (
+                <GenerationModelField
+                  id={inlineModelFieldId}
+                  kind="inline"
+                  snapshot={inlineModels.snapshot}
+                  controller={inlineModels.controller}
+                />
+              ) : null}
               <div className="inline-ai-actions">
                 {(["description", "seoTitle"] as const).map((field) => (
                   <button
                     key={field}
                     type="button"
                     className="button button-secondary"
-                    disabled={Boolean(inlineAiBusy)}
+                    disabled={Boolean(inlineAiBusy) || inlineBlocked}
+                    aria-describedby={inlineBlocked ? inlineModelFieldId : undefined}
                     onClick={async () => {
                       const formEl = editFormRef.current;
                       const curName =
@@ -1876,16 +1894,21 @@ export function Catalog({
                       setInlineAiBusy(field);
                       try {
                         if (cloudSession && editing && editing !== "new") {
-                          const res = await generateSuggestion(cloudSession, {
-                            target: {
-                              kind: "product",
-                              productId: editing,
-                              field,
-                            },
-                            provider: "auto",
-                            language: "zh-CN",
-                          });
-                          setInlineAiPreview({
+                          const session = cloudSession;
+                          const productId = editing;
+                          const res = submitValue(
+                            await inlineModels.controller.submit(
+                              (model, routeProvider) =>
+                                generateSuggestion(session, {
+                                  target: { kind: "product", productId, field },
+                                  provider: routeProvider ?? "auto",
+                                  ...model,
+                                  language: "zh-CN",
+                                }),
+                              "inline",
+                            ),
+                          );
+                          if (res) setInlineAiPreview({
                             field,
                             content: res.suggestion.content,
                             sourceLabel: `云端模型建议 (${res.suggestion.generatedBy})`,

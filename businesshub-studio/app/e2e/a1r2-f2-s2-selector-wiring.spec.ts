@@ -732,3 +732,46 @@ test.describe("A1r2 F2-S2 Round 4: restoring permission keeps an unconfirmed sub
     expect(stubs.external).toEqual([]);
   });
 });
+test.describe("A1r2 F2-S2 Round 5: a re-probe after permission returns shows the loading view", () => {
+  test("while the post-403 reread is held, the inline editor shows [Loading models] with no actionable option; Model B is selectable after it lands", async ({ page }) => {
+    const s = server();
+    const stubs = await setupServer(page, s);
+    await selected(page, "使用租户默认");
+
+    // Cloud generation is accepted; the reread after acceptance is refused (D4-07A).
+    stubs.readReply = () => fail(403, "PERMISSION_DENIED", "denied");
+    await submitAndSettle(page, stubs, single(page));
+    await expect(page.getByText("缺少 ai:generate 权限，当前用户无法执行 AI 生成。")).toBeVisible();
+    await expect(single(page)).toBeDisabled();
+
+    // Permission returns; the next successful read is held in flight.
+    stubs.readReply = () => readOf(s);
+    let held = 0;
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    await page.route("**/api/v1/tenants/*/ai/models", async (route) => {
+      held += 1;
+      await gate;
+      return route.fallback();
+    });
+    const sent = stubs.bodies.length;
+    const inlineGenerate = page.getByRole("button", { name: "生成详情描述建议" });
+    await toInline(page);
+    await expect.poll(() => held).toBeGreaterThan(0);
+    await expect(page.getByText("[Loading models]")).toBeVisible();
+    await expect(listbox(page)).toHaveAttribute("aria-disabled", "true");
+    await expect(listbox(page).getByRole("option")).toHaveCount(0);
+    await expect(inlineGenerate).toBeDisabled();
+    await page.waitForTimeout(300);
+    expect(stubs.bodies).toHaveLength(sent);
+
+    // The held 200 lands: Model B is selectable as normal.
+    release();
+    await expect(listbox(page)).toHaveAttribute("aria-disabled", "false");
+    await option(page, "Model B").click();
+    await selected(page, "Model B");
+    await expect(inlineGenerate).toBeEnabled();
+    expect(stubs.bodies).toHaveLength(sent);
+    expect(stubs.external).toEqual([]);
+  });
+});

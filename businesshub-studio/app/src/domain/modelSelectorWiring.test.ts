@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { GenerationModelField } from "../GenerationModelField";
 import { CloudApiError, type AiModelsResponse, type CloudSession } from "./cloudClient";
-import { DEFAULT_VALUE } from "./modelSelector";
+import { DEFAULT_VALUE, deriveSelectorView, initialSelectorState } from "./modelSelector";
 import {
   canSubmitFor,
   classifyModelsReadError,
@@ -894,4 +894,44 @@ describe("Round 4: a same-identity re-probe after 403 keeps in-flight state", ()
     expect(await c.submit(send, "inline")).toEqual({ status: "ok", value: 1 });
     expect(send).toHaveBeenCalledWith({ model: "m-b" }, "openai");
   });
+
+  it.each(["reload", "reopen"] as const)(
+    "Round 5: while the %s re-probe is in flight both views are the disabled loading view; state is restored after the 200",
+    async (how) => {
+      const { c, calls } = await signedIn();
+      expect(c.getSnapshot().view.options.length).toBeGreaterThan(0);
+      expect((await c.submit(unsettled, "inline")).status).toBe("error");
+      c.select("m-b");
+      let finish: () => void = () => undefined;
+      const running = c.submit(() => new Promise<number>((resolve) => (finish = () => resolve(1))), "batch");
+      expect(c.getSnapshot().view.lockedModel).toEqual({ id: "m-b", label: "Model B" });
+      await denied(c, calls);
+      const internal = c as unknown as { state: unknown; contexts: unknown; settledUnknown: unknown; acceptedAt: unknown };
+      const before = { state: internal.state, contexts: internal.contexts, settledUnknown: internal.settledUnknown, acceptedAt: internal.acceptedAt };
+      c[how]();
+      const probing = deriveSelectorView(initialSelectorState("cloud"));
+      expect(probing).toMatchObject({ disabled: true, options: [], blockedBy: "loading", canSubmit: false });
+      expect(c.getSnapshot()).toEqual({ mode: "probing", provider: null, view: probing, inlineView: probing });
+      expect(submittable(c)).toEqual([false, false]);
+      expect(internal.state).toBe(before.state);
+      expect(internal).toMatchObject(before);
+      c.select("m-a");
+      expect(internal.state).toBe(before.state);
+      const send = vi.fn(async () => 1);
+      // A submit during the probe waits for it; the restored unknown outcome then blocks it.
+      const waiting = c.submit(send, "inline");
+      expect(send).not.toHaveBeenCalled();
+      calls[calls.length - 1].resolve(read());
+      await flush();
+      expect(await waiting).toEqual({ status: "blocked" });
+      expect(c.getSnapshot()).toMatchObject({ mode: "a1", provider: "openai" });
+      expect(c.getSnapshot().view.options.length).toBeGreaterThan(0);
+      expect(c.getSnapshot().view.lockedModel).toEqual({ id: "m-b", label: "Model B" });
+      expect(c.getSnapshot().inlineView.blockedBy).toBe("confirming");
+      expect(await c.submit(send, "batch")).toEqual({ status: "blocked" });
+      expect(send).not.toHaveBeenCalled();
+      finish();
+      await running;
+    },
+  );
 });

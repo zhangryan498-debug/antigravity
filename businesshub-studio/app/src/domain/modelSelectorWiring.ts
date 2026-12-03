@@ -193,6 +193,8 @@ export function submitValue<T>(result: SubmitResult<T>): T | null {
 }
 
 const withoutLocks = (state: SelectorState): SelectorState => ({ ...state, lockedBatches: {} });
+/** The disabled loading view of the first probe: no options, nothing submittable. */
+const PROBING_VIEW: SelectorView = deriveSelectorView(initialSelectorState("cloud"));
 type Step = ReturnType<typeof enterContext>;
 
 export class GenerationModelController {
@@ -248,6 +250,10 @@ export class GenerationModelController {
   }
 
   private compute(): WiringSnapshot {
+    // A same-identity re-probe keeps the in-memory state (CF-6) but shows the
+    // first-probe loading view on both surfaces until the read lands, so no
+    // option looks actionable while select() ignores picks.
+    if (this.mode === "probing") return { mode: "probing", view: PROBING_VIEW, inlineView: PROBING_VIEW, provider: null };
     const context = this.currentContext();
     return {
       mode: this.mode,

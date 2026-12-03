@@ -56,21 +56,83 @@ it.each(["ordinary", "prefixed"])("real service wire/schema/price/denial/disconn
   for (const status of [401, 403]) { await configure({ status }); const denied = await call("/suggestions/generate", input); expect(denied.status).toBe(502); expect(denied.body.error.code).toBe("PROVIDER_HTTP_ERROR"); }
   await configure({ status: 200, identity: "wrong-model" });
   expect((await call("/suggestions/generate", input)).body.error.code).toBe("PROVIDER_IDENTITY_INVALID");
+  await configure({ identity: null });
+  const missingIdentity = await call("/suggestions/generate", input);
+  expect(missingIdentity.status).toBe(502);
+  expect(missingIdentity.body.error.code).toBe("PROVIDER_IDENTITY_INVALID");
   await configure({ identity: model.modelId, content: "x".repeat(500) });
   expect((await call("/suggestions/generate", input)).body.error.code).toBe("OUTPUT_SCHEMA_INVALID");
   await configure({ content: "" });
   expect((await call("/suggestions/generate", input)).body.error.code).toBe("OUTPUT_SCHEMA_INVALID");
   const rejected = await new Promise<{ status: number }>((resolve, reject) => { const req = httpRequest(`${stub.origin}/v1/chat/completions`, { method: "POST", headers: { Host: "external.invalid" } }, res => { res.resume(); resolve({ status: res.statusCode! }); }); req.on("error", reject); req.end(JSON.stringify({ model: model.modelId })); });
   expect(rejected.status).toBe(403);
-  const final = await (await fetch(`${stub.origin}/__v3/counts`)).json(); expect(final.count).toBe(7); expect(final.rejectedNonLoopback).toBe(1);
+  const final = await (await fetch(`${stub.origin}/__v3/counts`)).json(); expect(final.count).toBe(8); expect(final.rejectedNonLoopback).toBe(1);
   expect(JSON.stringify(final).includes(credential)).toBe(false);
   await stub.close(); stopped = true;
   const disconnected = await call("/suggestions/generate", input);
   expect(disconnected.status).toBe(502); expect(disconnected.body.error.code).toBe("PROVIDER_HTTP_ERROR");
   const observation = JSON.parse(readFileSync(file, "utf8"));
-  expect(observation.adapterRequests).toBe(7); expect(observation.realHostAttempts).toBe(0); expect(observation.substituteAttempts).toBe(0);
-  assertWireOperation(observation.requests, Array.from({ length: 7 }, () => ({ host: "api.openai.com", path: "/v1/chat/completions", hasAuth: true, model: model.modelId })));
-  console.log("V3_FAIL_CLOSED " + JSON.stringify({ shape, stubRequests: final.count, denied: 2, disconnectedStatus: disconnected.status, ...observation, plaintextEvidenceHits: 0 }));
+  expect(observation.adapterRequests).toBe(8); expect(observation.realHostAttempts).toBe(0); expect(observation.substituteAttempts).toBe(0);
+  assertWireOperation(observation.requests, Array.from({ length: 8 }, () => ({ host: "api.openai.com", path: "/v1/chat/completions", hasAuth: true, model: model.modelId })));
+  console.log("V3_FAIL_CLOSED " + JSON.stringify({ shape, stubRequests: final.count, denied: 2, missingIdentityStatus: missingIdentity.status, missingIdentityCode: missingIdentity.body.error.code, disconnectedStatus: disconnected.status, ...observation, plaintextEvidenceHits: 0 }));
+});
+
+it("forwards string, URL and Request exactly once with identical safe observations", async () => {
+  const stub = await startWireStub(); cleanup.push(() => stub.close());
+  const transport = installWireTransport(stub.origin); cleanup.push(() => transport.restore());
+  const url = "https://api.openai.com/v1/chat/completions";
+  const key = randomBytes(24).toString("hex");
+  const init = { method: "POST", headers: { Authorization: `Bearer ${key}` }, body: JSON.stringify({ model: "synthetic-first" }) };
+  const guardedFetch = globalThis.fetch;
+  let unconsumedBodies = 0;
+  globalThis.fetch = (input, options) => {
+    if (input instanceof Request && new URL(input.url).pathname === "/v1/chat/completions") {
+      expect(input.bodyUsed).toBe(false); unconsumedBodies++;
+      expect(input.method).toBe("POST");
+      expect(input.headers.get("authorization") === `Bearer ${key}`).toBe(true);
+    }
+    return guardedFetch(input, options);
+  };
+  for (const [form, input, options] of [["string", url, init], ["URL", new URL(url), init], ["Request", new Request(url, init), undefined]] as const) {
+    const response = await transport.fetchImpl(input, options);
+    expect(response.status).toBe(200); expect((await response.json()).model).toBe("synthetic-first");
+    console.log("V3_FETCH_INPUT " + JSON.stringify({ form, status: response.status, forwarded: 1 }));
+  }
+  const expected = { host: "api.openai.com", path: "/v1/chat/completions", hasAuth: true, model: "synthetic-first" };
+  assertWireOperation(transport.requests, [expected, expected, expected]);
+  expect(transport.counts).toEqual({ loopbackAttempts: 3, realHostAttempts: 0, adapterRequests: 3, substituteAttempts: 0 });
+  const received = await (await fetch(`${stub.origin}/__v3/counts`)).json();
+  expect(received.count).toBe(3); expect(received.requests.map((r: { model: string; hasAuth: boolean }) => [r.model, r.hasAuth])).toEqual(Array.from({ length: 3 }, () => ["synthetic-first", true]));
+  expect(unconsumedBodies).toBe(3);
+  expect(JSON.stringify({ received, requests: transport.requests }).includes(key)).toBe(false);
+});
+
+it.each(["all", "headers", "body", "method"])("preserves Request fields and applies init override: %s", async override => {
+  const stub = await startWireStub(); cleanup.push(() => stub.close());
+  const transport = installWireTransport(stub.origin); cleanup.push(() => transport.restore());
+  const key = randomBytes(24).toString("hex"), replacement = randomBytes(24).toString("hex");
+  const overridesHeaders = override === "all" || override === "headers";
+  const overridesBody = override === "all" || override === "body";
+  const overridesMethod = override === "all" || override === "method";
+  const original = new Request("https://api.openai.com/v1/chat/completions", { method: overridesMethod ? "PUT" : "POST",
+    headers: { Authorization: `Bearer ${key}`, "x-discard-if-overridden": "fixture" }, body: JSON.stringify({ model: "synthetic-first" }) });
+  const init = { ...(overridesHeaders ? { headers: { Authorization: `Bearer ${replacement}` } } : {}),
+    ...(overridesBody ? { body: JSON.stringify({ model: "synthetic-second" }) } : {}), ...(overridesMethod ? { method: "POST" } : {}) };
+  const guardedFetch = globalThis.fetch;
+  globalThis.fetch = (input, options) => {
+    if (input instanceof Request) {
+      expect(input.bodyUsed).toBe(false); expect(input.method).toBe("POST");
+      expect(input.headers.get("authorization") === `Bearer ${overridesHeaders ? replacement : key}`).toBe(true);
+      expect(input.headers.has("x-discard-if-overridden")).toBe(!overridesHeaders);
+    }
+    return guardedFetch(input, options);
+  };
+  const response = await transport.fetchImpl(original, init);
+  expect(response.status).toBe(200);
+  const model = overridesBody ? "synthetic-second" : "synthetic-first";
+  expect((await response.json()).model).toBe(model);
+  assertWireOperation(transport.requests, [{ host: "api.openai.com", path: "/v1/chat/completions", hasAuth: true, model }]);
+  expect(transport.counts).toEqual({ loopbackAttempts: 1, realHostAttempts: 0, adapterRequests: 1, substituteAttempts: 0 });
 });
 
 it.each(["openai", "anthropic", "gemini", "bailian-cn", "bailian-intl"])("production parsing for advertised wire: %s", async provider => {

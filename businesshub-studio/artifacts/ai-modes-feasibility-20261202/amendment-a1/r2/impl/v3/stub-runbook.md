@@ -25,6 +25,10 @@ Playwright 在一次预期操作前读取 requests.length，完成后重新读�
 
 真实网络只发往数字回环；独立 fetch 观察器在网络前阻断非回环和自动重定向。未知 adapter route 被阻断并计数。此边界保护当前 fetch-based 应用路径，不声称覆盖任意第三方裸 socket。
 
+## fetch 输入兼容
+
+transport 接受 string、URL、Request。使用原生 Request 合并 init 覆盖；方法、headers、body 均按 fetch 语义处理。观察读取克隆，待转发正文保持未消费。三种表示和四组覆盖参数都有回归测试；观察仍仅记录允许的四字段，不输出鉴权值或正文。identity:null 通过真实 handler 返回 502 / PROVIDER_IDENTITY_INVALID，已纳入精确次数断言。
+
 ## 停止与验证
 
 先 Ctrl+C 停止 stub，保留服务并提交一次：应返回 502 / PROVIDER_HTTP_ERROR；独立文件增加一次原目标记录，realHostAttempts 和 substituteAttempts 仍为零。再 Ctrl+C 停止服务；内存数据库和运行时加密材料随进程丢弃。只在证据验收后删除明确指定的观察文件，不删除其他工作树或数据。

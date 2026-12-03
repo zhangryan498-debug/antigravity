@@ -1,9 +1,12 @@
 BASE=473428f89839fa7ad8f47c3d412d5142b6ca3863
-CHECKPOINT_PARENT=d69960ea640f284603114992e30ca11980655617
+CHECKPOINT_PARENT=165eb2aeb072482c841eb41a8ea805ed3cab64cf
 server build EXIT=0
 lint EXIT=0
-server suite EXIT=0; 29 files passed; 1035 passed; 1 skipped; 0 failed
-focused EXIT=0; 12 passed; 0 failed
+server suite EXIT=0; 29 files passed; 1040 passed; 1 skipped; 0 failed
+focused EXIT=0; 17 passed; 0 failed
+fetch inputs string/URL/Request: each 200, 1 stub request each, 0 real hosts, 0 substitutes
+Request init overrides: all/headers/body/method PASS; forwarded bodyUsed=false
+identity:null: real handler 502 PROVIDER_IDENTITY_INVALID, counted once per credential case
 app/eslint.config.mjs SHA256=4b2ddb87e0618711048f68e56dda31132963fde7eceb3011d43564e83bc0c123 (matches donor)
 app/package-lock.json SHA256=5b0439499ce0e4e539eb126bfe1cb38414c8fe0b50f97a64f900292d4e0ad0a1 (matches donor)
 REMOTE EVIDENCE: local cached tracking refs ONLY; no live remote query under zero-external-call hold

@@ -7,22 +7,23 @@ import {
   type SelectorOption,
   type SelectorView,
 } from "./domain/modelSelector";
+import { D4, fillModel } from "./domain/modelSelectorWiring";
 
-// Placeholder UI strings until Art Director's Copy-1 lands. Brackets mark
-// every string as a placeholder so none ships by accident.
+// Default copy. Rows covered by the accepted Copy-1 table use it verbatim; the
+// bracketed rows (label, loading, confirming) have no Copy-1 row yet and stay
+// placeholders until Copy-1A / Copy-2-S2.
 export const MODEL_SELECTOR_PLACEHOLDER_COPY = {
   label: "[Model]",
-  useDefault: (model: string | null) =>
-    model ? `[Use tenant default: ${model}]` : "[Use tenant default]",
-  soleModel: (model: string) => `[Only available model: ${model}]`,
-  unavailable: (model: string) => `[Selected model is unavailable: ${model}]`,
-  clearsRemembered: "[This will clear your remembered model]",
-  empty: "[No models available]",
+  useDefault: (_model: string | null) => D4["D4-02A"],
+  soleModel: (model: string) => fillModel(D4["D4-05"], model),
+  unavailable: (model: string) => fillModel(D4["D4-03"], model),
+  clearsRemembered: (model: string | null) => fillModel(D4["D4-12"], model),
+  empty: D4["D4-09A"],
   loading: "[Loading models]",
   confirming: "[Confirming saved model]",
-  listError: "[Model list unavailable]",
-  defaultUnavailable: "[Default model is unavailable]",
-  locked: (model: string) => `[Running batch uses ${model}]`,
+  listError: D4["D4-08"],
+  defaultUnavailable: (model: string | null) => fillModel(D4["D4-09D"], model),
+  locked: (model: string) => fillModel(D4["D4-09C"], model),
 } as const;
 
 /** Copy contract. F2-S2 passes the Copy-1 zh-CN rows; omitted rows keep the placeholders. */

@@ -24,17 +24,29 @@ export type AiSettingsClient = {
   saveDefault: (session: CloudSession, modelId: string) => Promise<AiSettingsPayload>;
 };
 
+/** Settings-surface rows, verbatim from the accepted Copy-1 table (`r2/impl/copy/d4-copy.md`). */
+export const D4_SETTINGS_ROWS = {
+  "D4-01A": "默认模型",
+  "D4-01B": "仅影响使用租户默认的成员后续生成；已固定个人模型的成员保留其选择。",
+  "D4-01C": "当前默认模型 {model} 不可用；在选定新的默认模型前，成员按默认模型发起的提交已暂停。",
+  "D4-06A": "所选模型 {model} 不在当前租户、服务商与区域的已授权列表中；请从列表中改选可用模型后重试。",
+  "D4-06B": "模型 {model} 当前不可用；请从列表中改选可用模型后重试。",
+  "D4-07B": "缺少 tenant:manage 权限，当前用户无法修改租户默认模型；目前为只读视图。",
+  "D4-08": "已授权模型列表加载失败，请刷新或重新加载后重试。",
+} as const;
+
+// Replacer function, so `$` sequences in a label are inserted literally.
+const withModel = (row: string, model: string): string => row.replace("{model}", () => model);
+
 /** Copy rows used verbatim from the accepted Copy-1 table (`r2/impl/copy/d4-copy.md`). */
 export const D4_SETTINGS_COPY = {
-  label: "默认模型", // D4-01A
-  help: "仅影响使用租户默认的成员后续生成；已固定个人模型的成员保留其选择。", // D4-01B
-  unavailableDefault: (model: string) =>
-    `当前默认模型 ${model} 不可用；在选定新的默认模型前，成员按默认模型发起的提交已暂停。`, // D4-01C
-  notAllowed: (model: string) =>
-    `所选模型 ${model} 不在当前租户、服务商与区域的已授权列表中；请从列表中改选可用模型后重试。`, // D4-06A
-  unavailable: (model: string) => `模型 ${model} 当前不可用；请从列表中改选可用模型后重试。`, // D4-06B
-  readOnly: "缺少 tenant:manage 权限，当前用户无法修改租户默认模型；目前为只读视图。", // D4-07B
-  loadFailed: "已授权模型列表加载失败，请刷新或重新加载后重试。", // D4-08
+  label: D4_SETTINGS_ROWS["D4-01A"],
+  help: D4_SETTINGS_ROWS["D4-01B"],
+  unavailableDefault: (model: string) => withModel(D4_SETTINGS_ROWS["D4-01C"], model),
+  notAllowed: (model: string) => withModel(D4_SETTINGS_ROWS["D4-06A"], model),
+  unavailable: (model: string) => withModel(D4_SETTINGS_ROWS["D4-06B"], model),
+  readOnly: D4_SETTINGS_ROWS["D4-07B"],
+  loadFailed: D4_SETTINGS_ROWS["D4-08"],
   unknownModel: "（未识别）", // {model} fallback rule
 } as const;
 

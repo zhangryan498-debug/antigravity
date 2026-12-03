@@ -1,3 +1,5 @@
+import { D4_SETTINGS_COPY } from "./domain/defaultModelSettings";
+import { D4 } from "./domain/modelSelectorWiring";
 import {
   Catalog,
   Builder,
@@ -2167,6 +2169,11 @@ function App() {
                   <strong>1. 商品与多模型 AI 内容中枢：</strong>
                   在「商品」页通过手工、7 列 CSV 或 Shopify 标准 CSV 维护唯一商品事实；在商品编辑窗或「云端与 AI」页生成候选描述与 SEO 标题，所有采纳均支持逐字节无损撤销还原。
                 </p>
+                <ul>
+                  <li>{D4_SETTINGS_COPY.help}</li>
+                  <li>{D4["D4-04"]}</li>
+                  <li>{D4["D4-10"]}</li>
+                </ul>
                 <p>
                   <strong>2. 品牌视觉与站点门面工坊：</strong>
                   内置 5 套精选独立站视觉主题、圆角/密度拨盘、信任背书栏、品牌故事、FAQ 折叠问答与政策模块；画布内可直接点击商品卡片体验详情页。

@@ -61,7 +61,7 @@ test.describe("A1r2 F2-S1 ModelSelector mounted keyboard", () => {
     await page.keyboard.press("Home");
     await page.keyboard.press("Enter");
     await expect(page.getByTestId("request")).toHaveText("{}");
-    await expect(page.getByRole("option", { name: "[Use tenant default: Model A1]" })).toHaveAttribute(
+    await expect(page.getByRole("option", { name: "使用租户默认" })).toHaveAttribute(
       "aria-selected",
       "true",
     );

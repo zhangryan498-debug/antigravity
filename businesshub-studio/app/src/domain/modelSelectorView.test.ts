@@ -106,7 +106,7 @@ describe("A1r2 F2-S1 ModelSelector component", () => {
     expect(html).toContain(copy.unavailable("Old model"));
     expect(html).not.toContain(">Old model</li>");
     const reset = render(deriveSelectorView(selectModel(stale, DEFAULT_VALUE)));
-    expect(reset).toContain(copy.clearsRemembered);
+    expect(reset).toContain(copy.clearsRemembered(deriveSelectorView(selectModel(stale, DEFAULT_VALUE)).effectiveDefault?.label ?? null));
   });
 
   it("5 sole model and empty list messages", () => {

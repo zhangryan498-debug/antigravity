@@ -5,6 +5,7 @@
 import { useEffect, useSyncExternalStore } from "react";
 import { MODEL_SELECTOR_PLACEHOLDER_COPY, type ModelSelectorCopy } from "./ModelSelector";
 import { getAiModels, type CloudSession } from "./domain/cloudClient";
+import { deriveSelectorView, initialSelectorState } from "./domain/modelSelector";
 import {
   D4,
   fillModel,
@@ -33,12 +34,36 @@ export const D4_SELECTOR_COPY: ModelSelectorCopy = {
   helper: D4["D4-04"],
 };
 
+const transientSnapshot = (mode: "probing" | "legacy"): WiringSnapshot => {
+  const view = deriveSelectorView(initialSelectorState("cloud"));
+  return { mode, view, inlineView: view, provider: null };
+};
+const TRANSIENT = { probing: transientSnapshot("probing"), legacy: transientSnapshot("legacy") };
+
+/**
+ * Between a session change and the effect that hands it to the store, the
+ * store still describes the previous identity (or none). That render shows
+ * "probing" (submit disabled) for a signed-in session, never the previous
+ * tenant's state and never the legacy fallback.
+ */
+export function snapshotForSession(
+  controller: GenerationModelController,
+  session: CloudSession | null,
+  snapshot: WiringSnapshot,
+): WiringSnapshot {
+  if (controller.isCli) return snapshot;
+  const expected = session ? JSON.stringify([session.user.id, session.tenant.id]) : null;
+  if (controller.identityKey === expected) return snapshot;
+  return expected ? TRANSIENT.probing : TRANSIENT.legacy;
+}
+
 export function useGenerationModelSelector(
   session: CloudSession | null,
   options: { controller?: GenerationModelController; reopenKey?: unknown } = {},
 ): { controller: GenerationModelController; snapshot: WiringSnapshot } {
   const controller = options.controller ?? sessionModelController();
-  const snapshot = useSyncExternalStore(controller.subscribe, controller.getSnapshot);
+  const stored = useSyncExternalStore(controller.subscribe, controller.getSnapshot);
+  const snapshot = snapshotForSession(controller, session, stored);
   const userId = session?.user.id ?? null;
   const tenantId = session?.tenant.id ?? null;
   const token = session?.token ?? null;

@@ -198,6 +198,8 @@ export class GenerationModelController {
   private state: SelectorState;
   private mode: WiringMode;
   private identity: string | null = null;
+  /** Bumped on every identity change; a reply for an older identity never touches state. */
+  private identitySeq = 0;
   private loader: ModelsLoader | null = null;
   private probeSeq = 0;
   private probing: Promise<void> | null = null;
@@ -226,6 +228,10 @@ export class GenerationModelController {
     return this.identity;
   }
 
+  get isCli(): boolean {
+    return Boolean(this.options.cli);
+  }
+
   private compute(): WiringSnapshot {
     const context = this.currentContext();
     return {
@@ -252,6 +258,7 @@ export class GenerationModelController {
     const next = identity ? JSON.stringify([identity.userId, identity.tenantId]) : null;
     if (next === this.identity) return;
     this.identity = next;
+    this.identitySeq += 1;
     this.resetTo(next ? "probing" : "legacy");
   };
 
@@ -349,9 +356,15 @@ export class GenerationModelController {
     this.runEffects(step.effects);
   };
 
-  readonly select = (value: string): void => {
+  /** The inline editor is never locked by a running batch: its pick bypasses the lock and keeps it. */
+  readonly select = (value: string, kind: FormKind = "single"): void => {
     if (this.mode !== "a1") return;
-    this.state = selectModel(this.state, value);
+    if (kind === "inline") {
+      const next = selectModel(withoutLocks(this.state), value);
+      this.state = { ...next, lockedBatches: this.state.lockedBatches };
+    } else {
+      this.state = selectModel(this.state, value);
+    }
     this.emit();
   };
 
@@ -364,6 +377,7 @@ export class GenerationModelController {
 
   readonly submit = async <T>(send: SubmitSend<T>, kind: FormKind = "single"): Promise<SubmitResult<T>> => {
     if (this.mode === "probing" && this.probing) await this.probing;
+    const idSeq = this.identitySeq;
     if (this.mode === "legacy" || this.mode === "cli") {
       try {
         return { status: "ok", value: await send({}, null) };
@@ -374,7 +388,7 @@ export class GenerationModelController {
     const view = deriveSelectorView(kind === "inline" ? withoutLocks(this.state) : this.state);
     const key = this.state.current;
     const context = this.currentContext();
-    if (this.mode !== "a1" || !view.canSubmit || view.request === null || key === null || context === null) {
+    if (this.mode !== "a1" || !view.canSubmit || view.request === null || key === null || context === null || this.identity === null) {
       return { status: "blocked" };
     }
     const request = view.request;
@@ -388,11 +402,14 @@ export class GenerationModelController {
     this.emit();
     try {
       const value = await send(request, context.provider);
+      // Signed out or switched while this request was in flight: the new identity owns the state.
+      if (idSeq !== this.identitySeq) return { status: "ok", value };
       const step = generationAccepted(this.state, key, request, revision, submissionId);
       this.state = step.state;
       this.runEffects(step.effects);
       return { status: "ok", value };
     } catch (error) {
+      if (idSeq !== this.identitySeq) return { status: "error", error, message: null };
       const failure = classifySubmitError(error, kind);
       this.state = generationRejected(this.state, key, failure.outcome, submissionId);
       if (failure.outcome === "unknown" && failure.reconcileNow) {
@@ -405,7 +422,7 @@ export class GenerationModelController {
       const modelLabel = modelId === undefined ? undefined : entry?.labels[modelId];
       return { status: "error", error, message: describeSubmitError(error, { modelLabel, provider: context.provider }) };
     } finally {
-      if (batch) this.state = lockBatch(this.state, null, key);
+      if (batch && idSeq === this.identitySeq) this.state = lockBatch(this.state, null, key);
       this.emit();
     }
   };

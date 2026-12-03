@@ -2,7 +2,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { GenerationModelField } from "../GenerationModelField";
-import { CloudApiError, type AiModelsResponse } from "./cloudClient";
+import { CloudApiError, type AiModelsResponse, type CloudSession } from "./cloudClient";
 import { DEFAULT_VALUE } from "./modelSelector";
 import {
   canSubmitFor,
@@ -18,7 +18,7 @@ import {
   UNKNOWN_MODEL_LABEL,
   type ModelsLoader,
 } from "./modelSelectorWiring";
-import { D4_SELECTOR_COPY } from "../useGenerationModelSelector";
+import { D4_SELECTOR_COPY, snapshotForSession } from "../useGenerationModelSelector";
 
 const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 const apiError = (statusCode: number, code: string, message = code) =>
@@ -391,5 +391,51 @@ describe("S2-a review fixes", () => {
       throw apiError(409, "LLM_ROUTE_UNSUPPORTED");
     });
     expect(render(c)).toBe("");
+  });
+});
+
+describe("S2-b review fixes", () => {
+  const session = (userId: string, tenantId: string) =>
+    ({ token: "t", user: { id: userId }, tenant: { id: tenantId } }) as unknown as CloudSession;
+
+  it("an inline pick works while a cloud batch holds the lock", async () => {
+    const c = await ready(async () => read());
+    let inlineSelected: unknown = null;
+    let cloudLocked: unknown = null;
+    await c.submit(async () => {
+      c.select("m-b", "inline");
+      c.select("m-a");
+      inlineSelected = c.getSnapshot().inlineView.selectedValue;
+      cloudLocked = c.getSnapshot().view.lockedModel;
+      return 1;
+    }, "batch");
+    expect(inlineSelected).toBe("m-b");
+    expect(cloudLocked).toEqual({ id: "m-a", label: "Model A" });
+  });
+
+  it("before the identity effect runs, the hook shows probing or legacy, never another tenant", async () => {
+    const c = await ready(async () => read());
+    expect(snapshotForSession(c, session("u1", "t1"), c.getSnapshot())).toBe(c.getSnapshot());
+    const switched = snapshotForSession(c, session("u1", "t2"), c.getSnapshot());
+    expect(switched).toMatchObject({ mode: "probing", provider: null });
+    expect(canSubmitFor(switched, "single")).toBe(false);
+    const fresh = new GenerationModelController();
+    expect(snapshotForSession(fresh, session("u1", "t1"), fresh.getSnapshot()).mode).toBe("probing");
+    expect(snapshotForSession(c, null, c.getSnapshot()).mode).toBe("legacy");
+    const cli = new GenerationModelController({ cli: true });
+    expect(snapshotForSession(cli, session("u1", "t1"), cli.getSnapshot()).mode).toBe("cli");
+  });
+
+  it("a reply that lands after an identity switch leaves the new identity's state alone", async () => {
+    const c = await ready(async () => read());
+    let finish: () => void = () => undefined;
+    const pending = c.submit(() => new Promise<number>((resolve) => (finish = () => resolve(1))), "batch");
+    c.setIdentity({ userId: "u2", tenantId: "t2" }, async () => read({ provider: "gemini" }));
+    await flush();
+    finish();
+    expect(await pending).toEqual({ status: "ok", value: 1 });
+    await flush();
+    expect(c.getSnapshot()).toMatchObject({ mode: "a1", provider: "gemini" });
+    expect(c.getSnapshot().view).toMatchObject({ lockedModel: null, canSubmit: true, selectedValue: DEFAULT_VALUE });
   });
 });

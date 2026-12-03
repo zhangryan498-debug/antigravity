@@ -45,7 +45,7 @@ export function GenerationModelField({ id, kind, snapshot, controller }: Generat
         </p>
       ) : null}
       {snapshot.mode === "a1" || snapshot.mode === "probing" ? (
-        <ModelSelector view={viewFor(snapshot, kind)} onSelect={controller.select} copy={D4_SELECTOR_COPY} />
+        <ModelSelector view={viewFor(snapshot, kind)} onSelect={(value) => controller.select(value, kind)} copy={D4_SELECTOR_COPY} />
       ) : null}
     </div>
   );

@@ -501,7 +501,7 @@ textarea {
 
 /* ── Main / top bar ─────────────────────────────────────────────────────── */
 .main-area { min-width: 0; min-height: 100vh; flex: 1; margin-left: var(--sidebar-width); }
-.topbar { position: sticky; z-index: var(--z-sticky); top: 0; display: flex; height: var(--topbar-height); align-items: center; justify-content: space-between; padding: 0 var(--space-8); border-bottom: 1px solid var(--alpha-topbar-line); background: var(--alpha-topbar-bg); }
+.topbar { position: sticky; z-index: calc(var(--z-sticky) + 10); top: 0; display: flex; height: var(--topbar-height); align-items: center; justify-content: space-between; padding: 0 var(--space-8); border-bottom: 1px solid var(--alpha-topbar-line); background: var(--alpha-topbar-bg); }
 .topbar-left,
 .topbar-actions { display: flex; align-items: center; }
 .breadcrumb { display: flex; align-items: center; gap: 9px; color: var(--ink-500); font-size: 12px; }
@@ -1070,7 +1070,7 @@ textarea {
 .kanban-meta { font-size: 12px; }
 .kanban-task-top > svg { margin-left: auto; color: var(--ink-400); }
 .check-list li { --check-pad-x: 11px; padding: 11px; font-size: 13px; }
-.form-modal .modal-actions { position: sticky; bottom: calc(-1 * var(--space-6)); margin-right: calc(-1 * var(--space-6)); margin-left: calc(-1 * var(--space-6)); padding: var(--space-4) var(--space-6); background: var(--alpha-surface-strong); }
+.form-modal .modal-actions { position: sticky; z-index: var(--z-sticky); bottom: calc(-1 * var(--space-6)); margin-right: calc(-1 * var(--space-6)); margin-left: calc(-1 * var(--space-6)); padding: var(--space-4) var(--space-6); background: var(--alpha-surface-strong); }
 
 /* ── Responsive ─────────────────────────────────────────────────────────── */
 @media (max-width: 1260px) {
@@ -1338,7 +1338,7 @@ textarea {
 @media (max-width: 600px) {
   .kanban-grid { grid-template-columns: 1fr; margin-right: 0; padding-right: 0; overflow-x: visible; }
   .kanban-column { min-height: 0; }
-  .kanban-column-head { position: sticky; top: 0; z-index: calc(var(--z-sticky) - 5); padding-top: 8px; background: var(--surface-sunken); }
+  .kanban-column-head { position: sticky; top: 0; z-index: var(--z-sticky); padding-top: 8px; background: var(--surface-sunken); }
   .kanban-edit { min-height: 44px; }
 }
 

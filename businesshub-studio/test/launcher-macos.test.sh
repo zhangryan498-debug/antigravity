@@ -698,7 +698,7 @@ EOF
     printf 'holder_exit=%s\n' "$?" >> "$root/sentinel.receipt"
   fi
   [ "$observer_rc" -eq 0 ] && grep -qx 'stage=backend-http group=shared' "$root/group.log"
-  check $? '#421 backend probe and launcher share verified isolated group'
+  check $? "$label421"
   [ "$observer_rc" -eq 0 ] && [ "$caller" -eq 130 ] &&
     grep -qx 'kill_rc=0' "$root/group.log" && [ "$(grep -c '^INT group=' "$root/group.log")" -eq 1 ] &&
     grep -qx 'connection closed' "$root/server.http" && ! grep -q '^released ' "$root/server.http" &&
@@ -707,7 +707,7 @@ EOF
     grep -Eq '^🛑.*正在关闭' "$root/launcher.log" &&
     ! grep -Eq '^(🎨.*正在启动前端|✅.*已成功启动)' "$root/launcher.log" &&
     [ ! -e "$root/browser" ] && [ ! -e "$root/pause" ]
-  check $? '#422 one group INT returns 130 without frontend, success, browser or pause'
+  check $? "$label422"
   [ "$observer_rc" -eq 0 ] && [ -s "$root/spawns" ] && [ "$(cat "$root/spawns")" = server ] &&
     grep -q '^server.pid absent pid=' "$root/caller.log" &&
     grep -q '^probe.pid absent pid=' "$root/caller.log" &&
@@ -717,10 +717,10 @@ EOF
     [ -s "$root/server.return.exit" ] && grep -qx 'listener closed' "$root/server.return.exit" &&
     ! grep -qx 'fixture timeout' "$root/server.return.exit" &&
     grep -qx 'port4180_rc=0' "$root/caller.log" && grep -qx 'port4173_rc=0' "$root/caller.log"
-  check $? '#423 server-only exec and owned processes gone with both ports free'
+  check $? "$label423"
   [ -s "$root/sentinel.receipt" ] && grep -qx 'before=verified' "$root/sentinel.receipt" &&
     grep -qx 'after=verified' "$root/sentinel.receipt" && grep -qx 'holder_exit=0' "$root/sentinel.receipt"
-  check $? '#424 same sentinel identity, listener and HTTP response survives'
+  check $? "$label424"
   if [ -n "$BH_FIX_SCENARIOS" ]; then
     mkdir -p "$BH_FIX_SCENARIOS/readiness-int" &&
     cp -R "$root/." "$BH_FIX_SCENARIOS/readiness-int/" || return 1
@@ -729,15 +729,41 @@ EOF
 )
 
 score_readiness_int() {
-  : > "$WORK/int.results"
-  readiness_int_case || { bad 'readiness INT fixture execution'; return; }
-  while IFS=' ' read -r rc label; do check "$rc" "$label"; done < "$WORK/int.results"
+  local label421='#421 backend probe and launcher share verified isolated group'
+  local label422='#422 one group INT returns 130 without frontend, success, browser or pause'
+  local label423='#423 server-only exec and owned processes gone with both ports free'
+  local label424='#424 same sentinel identity, listener and HTTP response survives'
+  local results="$WORK/int.results" results_ready=no case_rc=0 final_newlines=0 label
+  if true > "$results"; then
+    results_ready=yes
+    readiness_int_case || case_rc=$?
+  else
+    case_rc=1
+  fi
+  if [ "$case_rc" -ne 0 ]; then
+    printf 'ERROR: readiness INT fixture execution (exit=%s)\n' "$case_rc" >&2
+  fi
+  if [ "$results_ready" = yes ] && [ -f "$results" ]; then
+    # awk also reads a final record missing its terminating newline.
+    final_newlines="$(tail -c 1 "$results" | wc -l)"
+  fi
+  for label in "$label421" "$label422" "$label423" "$label424"; do
+    if [ "$results_ready" = yes ] && [ -f "$results" ] &&
+      awk -v id="${label%% *}" -v expected="0 $label" -v final_newlines="$final_newlines" '
+        $2 == id { count++; pass = ($0 == expected); matched = NR }
+        END { exit !(count == 1 && pass && (matched < NR || final_newlines == 1)) }
+      ' "$results"; then
+      ok "$label"
+    else
+      bad "$label"
+    fi
+  done
+  return "$case_rc"
 }
 
 if [ "${BH_FIX_INT_ONLY:-}" = yes ]; then
-  score_readiness_int
-  [ "$FAIL" -eq 0 ]
-  exit $?
+  if score_readiness_int && [ "$FAIL" -eq 0 ]; then exit 0; fi
+  exit 1
 fi
 
 check_started() {
@@ -2725,6 +2751,7 @@ if [ -n "${BH_FIX_FAKE_ONLY:-}" ]; then
   exit "$rc"
 fi
 score_readiness_int
+readiness_int_rc=$?
 # --- T10: isolated tool resolution; production loader, no real npm calls ----
 # Each control owns its HOME. Absolute tool paths are asserted, not just logs.
 tool_case() (
@@ -3202,6 +3229,6 @@ echo "== RESULT: pass=$PASS fail=$FAIL"
 # R17-4: explicit cleanup with propagated failure; preserve scenario failures.
 trap - EXIT
 cleanup_test
-rc="$(combine_rc "$FAIL" "$CLEANUP_RC")"
+rc="$(combine_rc "$((FAIL + readiness_int_rc))" "$CLEANUP_RC")"
 echo "== EXIT: $rc (scenario_fail=$FAIL cleanup_rc=$CLEANUP_RC)"
 exit "$rc"

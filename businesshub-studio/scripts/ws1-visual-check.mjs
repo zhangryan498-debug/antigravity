@@ -296,8 +296,19 @@ for (const r of rules) {
 // ---------------------------------------------------------------- Check 2
 const IMPORTANT = /\s*!\s*important\s*$/i;
 
+// Custom-property cascade: an !important declaration beats an ordinary one;
+// at equal priority the later declaration in source order wins.
+function addToken(map, imp, d) {
+  if (!d.prop.startsWith('--')) return;
+  const isImp = IMPORTANT.test(d.value);
+  if (imp.has(d.prop) && !isImp) return;
+  map.set(d.prop, d.value.replace(IMPORTANT, ''));
+  if (isImp) imp.add(d.prop);
+}
+
 const rootTokens = new Map();
-for (const r of rules) if (isRootSelector(r.rawSelector)) for (const d of declarations(r)) if (d.prop.startsWith('--')) rootTokens.set(d.prop, d.value.replace(IMPORTANT, ''));
+const rootImportant = new Set();
+for (const r of rules) if (isRootSelector(r.rawSelector)) for (const d of declarations(r)) addToken(rootTokens, rootImportant, d);
 
 // `fn(args)` only when the whole value is one balanced call (so
 // `var(--a) + var(--b)` is not mistaken for a single var()); else null.
@@ -315,7 +326,8 @@ function localTokens(rule) {
   if (!rule) return null;
   if (!rule.locals) {
     rule.locals = new Map();
-    for (const d of declarations(rule)) if (d.prop.startsWith('--')) rule.locals.set(d.prop, d.value.replace(IMPORTANT, ''));
+    const imp = new Set();
+    for (const d of declarations(rule)) addToken(rule.locals, imp, d);
   }
   return rule.locals;
 }
@@ -326,6 +338,7 @@ function localTokens(rule) {
 // the cycle guard. calc() and math arguments go through calcPx().
 function resolvePx(value, rule = null, seen = new Set()) {
   const v = value.trim();
+  if (/^[+-]?(?:0+(?:\.0*)?|\.0+)$/.test(v)) return 0; // unitless zero is a valid <length>
   const m = v.match(/^(-?[\d.]+)(px|rem)$/i);
   if (m) return parseFloat(m[1]) * (m[2].toLowerCase() === 'rem' ? 16 : 1);
   const call = wholeCall(v);
@@ -346,6 +359,8 @@ function resolvePx(value, rule = null, seen = new Set()) {
   const nums = args.filter((x) => x !== null);
   if (!nums.length) return null;
   if (call.fn === 'max') return args.includes(null) ? null : Math.max(...nums);
+  // Fully resolved clamp(min, val, max) is max(min, min(val, max)) per CSS.
+  if (call.fn === 'clamp' && args.length === 3 && !args.includes(null)) return Math.max(args[0], Math.min(args[1], args[2]));
   return Math.min(...nums); // clamp()/min(): the minimum is the floor
 }
 

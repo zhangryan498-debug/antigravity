@@ -340,18 +340,36 @@ function resolvePx(value, rule = null) {
   return r ? r.n : null;
 }
 
-// Resolves a size expression to { n: px, exact }, or null. exact=false marks
-// a conservative floor (min()/clamp() with an unresolved operand, or anything
-// built on one through var()/calc()/min()/max()/clamp()), so an outer math
-// function never mistakes it for an exact input. var() looks up the declaring
-// rule's own custom properties first, then :root tokens (resolved in :root
-// scope), then its fallback; names are case-sensitive; `seen` is the cycle
-// guard. calc() and math arguments go through calcSize().
+// Provable bounds [lo, hi] in px (either may be +/-Infinity) -> the resolved
+// size, or null when neither bound is provable. lo is the provable floor;
+// when there is no provable floor (e.g. min(12px, 2vw)) n falls back to the
+// provable ceiling, the conservative known figure. exact only when lo === hi,
+// so a bounded/partial value is never mistaken for an exact constant.
+function sized(lo, hi) {
+  if (!Number.isFinite(lo) && !Number.isFinite(hi)) return null;
+  return { n: Number.isFinite(lo) ? lo : hi, exact: lo === hi, lo, hi };
+}
+const exactSize = (n) => sized(n, n);
+const UNBOUNDED = { lo: -Infinity, hi: Infinity };
+
+// Interval min()/max() of operand bounds (CSS clamp(MIN, VAL, MAX) is
+// max(MIN, min(VAL, MAX))).
+const minB = (xs) => ({ lo: Math.min(...xs.map((x) => x.lo)), hi: Math.min(...xs.map((x) => x.hi)) });
+const maxB = (xs) => ({ lo: Math.max(...xs.map((x) => x.lo)), hi: Math.max(...xs.map((x) => x.hi)) });
+
+// Resolves a size expression to { n: px, exact, lo, hi }, or null. lo/hi are
+// the provable bounds propagated through var()/calc()/min()/max()/clamp(); an
+// unresolved operand (2vw, %, an unknown var()) inside min()/max()/clamp() is
+// unbounded on both sides, so min(12px, 2vw) is [-inf, 12px] and
+// clamp(8px, clamp(12px, 2vw, 13px), 14px) is [12px, 13px]. var() looks up
+// the declaring rule's own custom properties first, then :root tokens
+// (resolved in :root scope), then its fallback; names are case-sensitive;
+// `seen` is the cycle guard. calc() and math arguments go through calcSize().
 function resolveSize(value, rule = null, seen = new Set()) {
   const v = value.trim();
-  if (/^[+-]?(?:0+(?:\.0*)?|\.0+)$/.test(v)) return { n: 0, exact: true }; // unitless zero is a valid <length>
+  if (/^[+-]?(?:0+(?:\.0*)?|\.0+)$/.test(v)) return exactSize(0); // unitless zero is a valid <length>
   const m = v.match(/^(-?[\d.]+)(px|rem)$/i);
-  if (m) return { n: parseFloat(m[1]) * (m[2].toLowerCase() === 'rem' ? 16 : 1), exact: true };
+  if (m) return exactSize(parseFloat(m[1]) * (m[2].toLowerCase() === 'rem' ? 16 : 1));
   const call = wholeCall(v);
   if (!call) return null;
   if (call.fn === 'var') {
@@ -367,25 +385,27 @@ function resolveSize(value, rule = null, seen = new Set()) {
   }
   if (call.fn === 'calc') return calcSize(call.args, rule, seen);
   const args = splitTop(call.args).map((a) => resolveSize(a, rule, seen) ?? calcSize(a, rule, seen));
-  const known = args.filter((x) => x !== null);
-  if (!known.length) return null;
-  const nums = known.map((x) => x.n);
-  const allExact = known.length === args.length && known.every((x) => x.exact);
-  if (call.fn === 'max') return args.includes(null) ? null : { n: Math.max(...nums), exact: allExact };
-  // Exact clamp(min, val, max) is max(min, min(val, max)) per CSS, applied
-  // only when all three operands are exact.
-  if (call.fn === 'clamp' && args.length === 3 && allExact) return { n: Math.max(nums[0], Math.min(nums[1], nums[2])), exact: true };
-  // clamp()/min() with partial input: the minimum of known operands is the floor.
-  return { n: Math.min(...nums), exact: allExact && call.fn === 'min' };
+  if (!args.some((x) => x !== null)) return null;
+  const b = args.map((x) => x ?? UNBOUNDED);
+  let out;
+  if (call.fn === 'max') out = maxB(b);
+  else if (call.fn === 'clamp' && b.length === 3) out = maxB([b[0], minB([b[1], b[2]])]);
+  else out = minB(b); // min(), and malformed clamp() conservatively as min()
+  return sized(out.lo, out.hi);
 }
 
-// Constant calc() arithmetic: px/rem lengths and unitless numbers with
-// + - * / and parentheses; var()/calc()/clamp()/min()/max() operands resolve
-// through resolveSize() and an approximate operand makes the result
-// approximate. Any other unit (%, vw, em, ...) is not constant: null.
-// A small recursive-descent parser; no eval.
+// Interval product; Infinity * 0 counts as 0.
+function mulB(a, b) {
+  const ps = [a.lo * b.lo, a.lo * b.hi, a.hi * b.lo, a.hi * b.hi].map((x) => (Number.isNaN(x) ? 0 : x));
+  return { lo: Math.min(...ps), hi: Math.max(...ps) };
+}
+
+// calc() arithmetic over provable bounds: px/rem lengths and unitless numbers
+// with + - * / and parentheses; var()/calc()/clamp()/min()/max() operands
+// resolve through resolveSize() and carry their [lo, hi] bounds (subtraction
+// and negative scaling swap bounds). Any other unit (%, vw, em, ...) or an
+// unresolvable operand is not provable: null. Recursive descent; no eval.
 function calcSize(expr, rule = null, seen = new Set()) {
-  let exact = true;
   const toks = [];
   for (let i = 0; i < expr.length; ) {
     const rest = expr.slice(i);
@@ -400,7 +420,8 @@ function calcSize(expr, rule = null, seen = new Set()) {
     if (m) {
       const unit = m[1].toLowerCase();
       if (unit && unit !== 'px' && unit !== 'rem') return null;
-      toks.push({ n: parseFloat(m[0]) * (unit === 'rem' ? 16 : 1), px: Boolean(unit) });
+      const n = parseFloat(m[0]) * (unit === 'rem' ? 16 : 1);
+      toks.push({ lo: n, hi: n, px: Boolean(unit) });
       i += m[0].length;
       continue;
     }
@@ -416,8 +437,7 @@ function calcSize(expr, rule = null, seen = new Set()) {
     if (expr[open + args.length + 1] !== ')') return null; // unbalanced call
     const inner = resolveSize(`${m[1]}(${args})`, rule, seen);
     if (inner === null) return null;
-    if (!inner.exact) exact = false;
-    toks.push({ n: inner.n, px: true });
+    toks.push({ lo: inner.lo, hi: inner.hi, px: true });
     i = open + args.length + 2;
   }
   let p = 0;
@@ -437,10 +457,11 @@ function calcSize(expr, rule = null, seen = new Set()) {
       if (!b) return null;
       if (op === '*') {
         if (a.px && b.px) return null;
-        a = { n: a.n * b.n, px: a.px || b.px };
+        a = { ...mulB(a, b), px: a.px || b.px };
       } else {
-        if (b.px || b.n === 0) return null;
-        a = { n: a.n / b.n, px: a.px };
+        // Only a provably constant, non-zero unitless divisor.
+        if (b.px || b.lo !== b.hi || b.lo === 0 || !Number.isFinite(b.lo)) return null;
+        a = { ...mulB(a, { lo: 1 / b.lo, hi: 1 / b.lo }), px: a.px };
       }
     }
     return a;
@@ -451,12 +472,12 @@ function calcSize(expr, rule = null, seen = new Set()) {
       const op = toks[p++];
       const b = product();
       if (!b || a.px !== b.px) return null;
-      a = { n: op === '+' ? a.n + b.n : a.n - b.n, px: a.px };
+      a = op === '+' ? { lo: a.lo + b.lo, hi: a.hi + b.hi, px: a.px } : { lo: a.lo - b.hi, hi: a.hi - b.lo, px: a.px };
     }
     return a;
   };
   const out = sum();
-  return out && out.px && p === toks.length ? { n: out.n, exact } : null;
+  return out && out.px && p === toks.length ? sized(out.lo, out.hi) : null;
 }
 
 function fontSizeOf(d) {

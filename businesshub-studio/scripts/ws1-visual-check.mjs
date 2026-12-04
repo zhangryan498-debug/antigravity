@@ -14,11 +14,14 @@
 //                  var(--*) references; raw colours in var() fallbacks.
 //   2 VS-TYPE-02   Console font-size < 11px; Console font-size < 12px outside
 //                  the signed compact pill/count/kbd tokens. Scope B
-//                  Storefront Preview miniature rules are exempt.
+//                  Storefront Preview miniature rules are exempt. Sizes
+//                  resolve through var() (rule-local custom properties, then
+//                  :root, then the fallback) and constant calc() arithmetic.
 //   3 VS-ICON-01   raw Unicode icon glyphs in production app/src/**/*.tsx
 //                  (comments excluded via AST, inline prose "A＋B" excluded)
 //                  and icon pseudo-element glyphs (content: '✓' | '!') in CSS.
-//   4 VS-COPY-01   English .eyebrow strings and internal ticket / gate IDs in
+//   4 VS-COPY-01   English .eyebrow strings and internal ticket / gate IDs or
+//                  signed spec codes (G1, P1-B, P2-10, N3, VS-GOV-01) in
 //                  visible zh-CN UI text.
 
 import fs from 'node:fs';
@@ -294,19 +297,40 @@ for (const r of rules) {
 const rootTokens = new Map();
 for (const r of rules) if (isRootSelector(r.rawSelector)) for (const d of declarations(r)) if (d.prop.startsWith('--')) rootTokens.set(d.prop, d.value);
 
-function resolvePx(value, seen = new Set()) {
+const IMPORTANT = /\s*!\s*important\s*$/i;
+
+// Custom properties declared on the rule itself (memoised per rule).
+function localTokens(rule) {
+  if (!rule) return null;
+  if (!rule.locals) {
+    rule.locals = new Map();
+    for (const d of declarations(rule)) if (d.prop.startsWith('--')) rule.locals.set(d.prop, d.value.replace(IMPORTANT, ''));
+  }
+  return rule.locals;
+}
+
+// Resolves a size expression to px, or null when it is not a constant px/rem
+// length. var() looks up the declaring rule's own custom properties first,
+// then :root tokens (resolved in :root scope), then its fallback; `seen` is
+// the cycle guard. calc() and math arguments go through calcPx().
+function resolvePx(value, rule = null, seen = new Set()) {
   const v = value.trim();
-  let m = v.match(/^var\(\s*(--[\w-]+)\s*(?:,\s*(.+))?\)$/i);
+  let m = v.match(/^var\(\s*(--[\w-]+)\s*(?:,\s*(.+))?\)$/is);
   if (m) {
     const name = m[1].toLowerCase();
-    if (rootTokens.has(name) && !seen.has(name)) return resolvePx(rootTokens.get(name), new Set([...seen, name]));
-    return m[2] ? resolvePx(m[2], seen) : null;
+    const local = localTokens(rule);
+    const isLocal = Boolean(local && local.has(name));
+    if (!seen.has(name) && (isLocal || rootTokens.has(name)))
+      return resolvePx(isLocal ? local.get(name) : rootTokens.get(name), isLocal ? rule : null, new Set([...seen, name]));
+    return m[2] ? resolvePx(m[2], rule, seen) : null;
   }
   m = v.match(/^(-?[\d.]+)(px|rem)$/i);
   if (m) return parseFloat(m[1]) * (m[2].toLowerCase() === 'rem' ? 16 : 1);
-  m = v.match(/^(clamp|min|max)\((.*)\)$/i);
+  m = v.match(/^calc\((.*)\)$/is);
+  if (m) return calcPx(m[1], rule, seen);
+  m = v.match(/^(clamp|min|max)\((.*)\)$/is);
   if (m) {
-    const args = splitTop(m[2]).map((a) => resolvePx(a, seen));
+    const args = splitTop(m[2]).map((a) => resolvePx(a, rule, seen) ?? calcPx(a, rule, seen));
     const nums = args.filter((x) => x !== null);
     if (!nums.length) return null;
     if (m[1].toLowerCase() === 'max') return args.includes(null) ? null : Math.max(...nums);
@@ -315,12 +339,87 @@ function resolvePx(value, seen = new Set()) {
   return null;
 }
 
-const IMPORTANT = /\s*!\s*important\s*$/i;
+// Constant calc() arithmetic: px/rem lengths and unitless numbers with
+// + - * / and parentheses; var()/calc()/clamp()/min()/max() operands resolve
+// through resolvePx(). Any other unit (%, vw, em, ...) is not constant: null.
+// A small recursive-descent parser; no eval.
+function calcPx(expr, rule = null, seen = new Set()) {
+  const toks = [];
+  for (let i = 0; i < expr.length; ) {
+    const rest = expr.slice(i);
+    const ws = rest.match(/^\s+/);
+    if (ws) {
+      i += ws[0].length;
+      continue;
+    }
+    const prev = toks[toks.length - 1];
+    const signOk = prev === undefined || (typeof prev === 'string' && prev !== ')');
+    let m = rest.match(signOk ? /^[+-]?(?:\d+\.?\d*|\.\d+)([a-z%]*)/i : /^(?:\d+\.?\d*|\.\d+)([a-z%]*)/i);
+    if (m) {
+      const unit = m[1].toLowerCase();
+      if (unit && unit !== 'px' && unit !== 'rem') return null;
+      toks.push({ n: parseFloat(m[0]) * (unit === 'rem' ? 16 : 1), px: Boolean(unit) });
+      i += m[0].length;
+      continue;
+    }
+    if ('+-*/()'.includes(rest[0])) {
+      toks.push(rest[0]);
+      i++;
+      continue;
+    }
+    m = rest.match(/^(var|calc|clamp|min|max)\(/i);
+    if (!m) return null;
+    const open = i + m[0].length - 1;
+    const args = balancedArgs(expr, open);
+    const px = resolvePx(`${m[1]}(${args})`, rule, seen);
+    if (px === null) return null;
+    toks.push({ n: px, px: true });
+    i = open + args.length + 2;
+  }
+  let p = 0;
+  const factor = () => {
+    const t = toks[p++];
+    if (t === '(') {
+      const e = sum();
+      return toks[p++] === ')' ? e : null;
+    }
+    return t && typeof t === 'object' ? t : null;
+  };
+  const product = () => {
+    let a = factor();
+    while (a && (toks[p] === '*' || toks[p] === '/')) {
+      const op = toks[p++];
+      const b = factor();
+      if (!b) return null;
+      if (op === '*') {
+        if (a.px && b.px) return null;
+        a = { n: a.n * b.n, px: a.px || b.px };
+      } else {
+        if (b.px || b.n === 0) return null;
+        a = { n: a.n / b.n, px: a.px };
+      }
+    }
+    return a;
+  };
+  const sum = () => {
+    let a = product();
+    while (a && (toks[p] === '+' || toks[p] === '-')) {
+      const op = toks[p++];
+      const b = product();
+      if (!b || a.px !== b.px) return null;
+      a = { n: op === '+' ? a.n + b.n : a.n - b.n, px: a.px };
+    }
+    return a;
+  };
+  const out = sum();
+  return out && out.px && p === toks.length ? out.n : null;
+}
+
 function fontSizeOf(d) {
   const value = d.value.replace(IMPORTANT, '');
   if (d.prop === 'font-size') return value;
   if (d.prop === 'font') {
-    const m = value.match(/(var\([^)]*\)|clamp\([^)]*\)|[\d.]+(?:px|rem))(?:\s*\/\s*\S+)?\s+[^\s]/i);
+    const m = value.match(/((?:var|calc|clamp|min|max)\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)|[\d.]+(?:px|rem))(?:\s*\/\s*\S+)?\s+[^\s]/i);
     return m ? m[1] : null;
   }
   return null;
@@ -344,7 +443,7 @@ function supersededBy(rule, decl, need) {
       if (!parts(later.rawSelector).includes(part)) continue;
       for (const d2 of declarations(later)) {
         const e = fontSizeOf(d2);
-        const px2 = e ? resolvePx(e) : null;
+        const px2 = e ? resolvePx(e, later) : null;
         if (px2 === null) continue;
         hit = px2 >= need ? d2.line : 0;
       }
@@ -510,7 +609,7 @@ for (const r of rules) {
   for (const d of declarations(r)) {
     const sizeExpr = fontSizeOf(d);
     if (!sizeExpr) continue;
-    const px = resolvePx(sizeExpr);
+    const px = resolvePx(sizeExpr, r);
     if (px === null || px >= 12) continue;
     const at = `${cssRel}:${d.line} ${norm(r.rawSelector)} { ${d.prop}: ${d.value} } (${px}px)`;
     if (isScopeBSelector(r.rawSelector)) {
@@ -563,7 +662,7 @@ for (const r of rules) {
 // in the TypeScript AST and never reach these nodes.
 const HIDDEN_ATTRS = new Set(['className', 'key', 'id', 'htmlFor', 'type', 'role', 'name', 'href', 'src', 'to', 'target', 'rel',
   'method', 'action', 'autoComplete', 'inputMode', 'accept', 'form', 'style', 'ref', 'testId', 'variant', 'size', 'tone', 'icon', 'value']);
-const TICKET = /\b(G[0-9]|P[0-9]-[A-Z]|N[0-9])\b/g;
+const TICKET = /\b(G[0-9]|P[0-9]-[A-Z]|P[0-9]+-[0-9]+|N[0-9]|VS-[A-Z]+-[0-9]{2,})\b/g;
 const SIGNED_ACRONYMS = new Set(['SKU', 'CSV', 'SEO', 'API', 'ZIP', 'JSON', 'Shopify']);
 
 const isProsePlus = (text, idx) =>
@@ -643,7 +742,7 @@ for (const file of tsxFiles) {
       if (!isHiddenLiteral(n)) {
         for (const m of text.matchAll(TICKET))
           fail(4, 'VS-COPY-01', fr, lineOf(start), ctx(n), `${m[0]} in ${shown}`,
-            'remove the internal ticket/gate ID from visible UI copy; describe the state in zh-CN');
+            'remove the internal ticket/gate ID or spec code from visible UI copy; describe the state in zh-CN');
         const attr = enclosingAttr(n);
         if (attr === 'eyebrow' || (inEyebrow && attr === null)) {
           const why = eyebrowFindings(text);

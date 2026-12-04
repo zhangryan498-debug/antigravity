@@ -36,15 +36,21 @@ New or changed UI code must pass all four before review sign-off:
    a defined token, and `var()` fallbacks must not carry raw colours.
 2. **VS-TYPE-02** — no Console `font-size` below 11px, and no prose, form
    field, tab or button label below 12px. 11px (`--text-xs`) is only for
-   `.status-chip`, `.search-kbd`, `.kanban-count` and `.scope-pill`.
+   `.status-chip`, `.search-kbd`, `.kanban-count` and `.scope-pill`. Sizes
+   are resolved through `var()` (custom properties on the same rule first,
+   then `:root`, then the fallback) and constant `calc()` arithmetic, so
+   `--x: 9px; font-size: var(--x)` and `calc(9px + 0px)` both count as 9px.
 3. **VS-ICON-01** — no raw Unicode icon glyphs (`⚠ ✕ ＋ ✓ ○`) used as UI
    icons in `app/src/**/*.tsx` (JSX text, labels, `aria-label`, icon
    literals), and no pseudo-element glyphs (`content: '✓'` / `'!'`) in
    `app/src/styles.css`. Use the shared inline SVG `<Icon>` instead. Code
    comments and inline prose punctuation such as `首页＋商品页＋CSS` are fine.
 4. **VS-COPY-01** — no English `.eyebrow` kickers and no internal ticket or
-   gate IDs (`G1`, `P1-B`, `N3`, …) in visible zh-CN UI. Only the acronyms
-   `SKU`, `CSV`, `SEO`, `API`, `ZIP`, `JSON` and `Shopify` may stay in ASCII.
+   gate IDs or signed work-item / spec codes (`G1`, `P1-B`, `P2-10`, `N3`,
+   `VS-GOV-01`, …) in visible zh-CN UI. Only the acronyms `SKU`, `CSV`,
+   `SEO`, `API`, `ZIP`, `JSON` and `Shopify` may stay in ASCII. Code
+   comments and hidden technical attributes (`className`, `data-*`, `id`, …)
+   are not checked.
 
 Run the gate from `businesshub-studio/`:
 
@@ -72,13 +78,20 @@ at `1440×900` and `390×844` (12 PNGs) with `app/e2e/ws1-screens.spec.ts`.
 `WS1_SCREENS_DIR` must be an absolute path **outside** the committed tree;
 without it the spec is skipped.
 
-From `businesshub-studio/app/` in PowerShell:
+From `businesshub-studio/app/` in PowerShell (after `npm ci` in `app/` and
+`server/`):
 
 ```powershell
 $env:WS1_SCREENS_DIR = "$env:TEMP\ws1-screens-$(Get-Date -Format yyyyMMdd-HHmmss)"
-npx playwright test e2e/ws1-screens.spec.ts
+npm run test:e2e -- e2e/ws1-screens.spec.ts
 Remove-Item Env:WS1_SCREENS_DIR
 ```
+
+`npm run test:e2e` first runs `npm --prefix ../server run build` and then
+Playwright, whose config starts the API from `../server/dist/index.js`. That
+build step is what makes the command work on a fresh checkout: a bare
+`npx playwright test` skips it and fails while `server/dist/` does not exist.
+The 12 PNGs land in `WS1_SCREENS_DIR`; never commit them.
 
 | # | View | Outputs |
 |---|---|---|

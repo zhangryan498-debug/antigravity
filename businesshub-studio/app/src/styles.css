@@ -1010,6 +1010,8 @@ textarea {
 .metric-label { font-size: 13px; }
 .metric-trend { margin-top: 11px; font-size: 11px; }
 .metric-value { font-variant-numeric: tabular-nums; }
+/* VS-TYPE-05: tabular numerals on aligned / live-updating numeric readouts */
+.health-score, .health-component dd, .summary-number, .price-cell, .sku, .task-count, .kanban-count, .pagination button, .run-counts, time, .cloud-budget-box > span, .cloud-revision-count, .cloud-conflict-banner code, .workspace-copy span, .product-table td:first-child, .product-table td:nth-child(3), .product-table td:nth-child(4), .product-table td:nth-child(5), .selection-row .selection-sku, .catalog-bulk-bar .bulk-count, .kanban-column-head > span, .nav-count, .media-usage-pill { font-variant-numeric: tabular-nums; }
 .metric-label svg { position: absolute; top: 23px; right: 17px; }
 .card-heading h2 { font-size: 17px; }
 .health-copy strong { font-size: 14px; }

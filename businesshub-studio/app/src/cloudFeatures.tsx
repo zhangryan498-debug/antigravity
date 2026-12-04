@@ -1206,7 +1206,7 @@ export function CloudWorkbench({
                   当前账号：{session.user.displayName} ({session.user.email}) ·
                   角色：
                   <strong>{ROLE_LABELS[session.role]}</strong> · 服务端基准版本：
-                  <strong data-testid="cloud-revision-badge">
+                  <strong className="cloud-revision-count" data-testid="cloud-revision-badge">
                     r{session.revision ?? 1}
                   </strong>
                   {hasUnsyncedLocalDiff && (

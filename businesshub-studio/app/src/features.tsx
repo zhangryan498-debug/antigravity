@@ -3,6 +3,7 @@ import { BusyLabel, SkeletonRegion } from "./AsyncFeedback";
 import { EmptyState } from "./EmptyState";
 import { Icon } from "./Icon";
 import { formatInlineSuggestionError } from "./p14ErrorCopy";
+import { ProductThumbCell } from "./ProductThumbCell";
 import { createPortal } from "react-dom";
 import {
   productInputSchema,
@@ -1312,53 +1313,16 @@ export function Catalog({
                       />
                     </td>
                     <td>
-                      <div className="product-name-cell">
-                        {cover && coverUrl ? (
-                          <img
-                            className="product-thumb product-thumb-img"
-                            src={coverUrl}
-                            alt={cover.alt}
-                          />
-                        ) : (
-                          <div className="product-thumb-wrap">
-                            <div
-                              className={`product-thumb palette-${p.palette}`}
-                              aria-hidden="true"
-                            >
-                              {p.name[0]}
-                            </div>
-                          </div>
-                        )}
-                        <div>
-                          <strong>{p.name}</strong>
-                          <span>{p.category}</span>
-                          {!cover && (
-                            <div>
-                              <button
-                                type="button"
-                                className="thumb-action-link"
-                                aria-label={`给 ${p.name} 补图`}
-                                onClick={() => openEditor(p.id, true)}
-                              >
-                                补图
-                              </button>
-                            </div>
-                          )}
-                          {isMissing && (
-                            <div className="thumb-missing-badge" role="status">
-                              <span>图片文件缺失</span>
-                              <button
-                                type="button"
-                                className="thumb-action-link"
-                                aria-label={`重新上传 ${p.name} 的图片`}
-                                onClick={() => openEditor(p.id, true)}
-                              >
-                                重新上传
-                              </button>
-                            </div>
-                          )}
-                        </div>
-                      </div>
+                      <ProductThumbCell
+                        name={p.name}
+                        category={p.category}
+                        palette={p.palette}
+                        cover={cover}
+                        coverUrl={coverUrl}
+                        isMissing={isMissing}
+                        onAddImage={() => openEditor(p.id, true)}
+                        onReupload={() => openEditor(p.id, true)}
+                      />
                     </td>
                     <td>{p.sku}</td>
                     <td>{money(p.priceCents)}</td>

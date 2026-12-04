@@ -1,0 +1,523 @@
+import { expect, test, type Page } from "@playwright/test";
+
+// WS1 Slice 20 P2-9 (VS-SPACE-04): at 360px and 390px there is no page-level
+// horizontal scroll across the six Console views (plus the live Site Builder
+// PDP state) and open modals. Wide data (.product-table) and the preview
+// canvas (.site-canvas) scroll only inside .table-wrap / .site-canvas-wrap;
+// action bars, filters and chips stay inside the viewport and wrap.
+// Each measurement is logged as `P2-9 <tag>: <json>` for the receipt.
+
+const WIDTHS = [360, 390] as const;
+const DESKTOP = { width: 1440, height: 900 };
+const PDP_PRODUCT = "Aster Daily Tote";
+const LONG_TOKEN = "SKU-" + "MOSSCANDLE".repeat(16);
+const LONG_URL =
+  "https://example.invalid/" + "very-long-unbroken-path-segment".repeat(5);
+
+async function resetIsolatedStorage(page: Page) {
+  await page.goto("/");
+  await page.evaluate(async () => {
+    window.localStorage.clear();
+    await new Promise<void>((resolve) => {
+      const req = window.indexedDB.deleteDatabase("businesshub-media:v1");
+      req.onsuccess = () => resolve();
+      req.onerror = () => resolve();
+      req.onblocked = () => resolve();
+    });
+  });
+  await page.reload();
+}
+
+async function settle(page: Page) {
+  await page.waitForLoadState("networkidle");
+  await page.evaluate(() =>
+    Promise.all(
+      document.getAnimations().map((a) => a.finished.catch(() => undefined)),
+    ),
+  );
+  await page.waitForTimeout(100);
+}
+
+// Navigate at desktop width (sidebar visible), then narrow the viewport.
+async function openView(page: Page, nav: string | RegExp, width: number) {
+  await page.setViewportSize(DESKTOP);
+  await page
+    .getByRole("navigation", { name: "主导航" })
+    .getByRole("button", { name: nav })
+    .click();
+  await page.setViewportSize({ width, height: 844 });
+  await settle(page);
+}
+
+// Navigate at the narrow width through the mobile menu.
+async function openViewNarrow(page: Page, nav: string | RegExp) {
+  await page.getByRole("button", { name: "打开菜单" }).click();
+  await page
+    .getByRole("navigation", { name: "主导航" })
+    .getByRole("button", { name: nav })
+    .click();
+  await settle(page);
+}
+
+async function fresh(page: Page) {
+  await page.setViewportSize(DESKTOP);
+  await page.reload();
+  await settle(page);
+}
+
+type Overflow = { scrollWidth: number; innerWidth: number; offenders: string[] };
+
+// Page-level overflow plus the outermost elements that stick out past the
+// viewport without being clipped by a scroll/clip container.
+async function pageOverflow(page: Page): Promise<Overflow> {
+  return page.evaluate(() => {
+    const iw = window.innerWidth;
+    const clipped = (el: Element) => {
+      for (let p = el.parentElement; p; p = p.parentElement) {
+        const ox = getComputedStyle(p).overflowX;
+        if (ox !== "visible" && p.getBoundingClientRect().right <= iw + 0.5)
+          return true;
+      }
+      return false;
+    };
+    const offenders = [...document.body.querySelectorAll<HTMLElement>("*")]
+      .filter((el) => {
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.right > iw + 0.5 && !clipped(el);
+      })
+      .filter((el) => {
+        const parent = el.parentElement;
+        if (!parent) return true;
+        return parent.getBoundingClientRect().right <= iw + 0.5 || clipped(parent);
+      })
+      .slice(0, 8)
+      .map((el) => {
+        const cls = String(el.className || "").trim().split(/\s+/)[0];
+        return `${el.tagName.toLowerCase()}${cls ? "." + cls : ""}@${Math.round(el.getBoundingClientRect().right)}`;
+      });
+    return {
+      scrollWidth: document.documentElement.scrollWidth,
+      innerWidth: iw,
+      offenders,
+    };
+  });
+}
+
+async function expectNoPageOverflow(page: Page, tag: string) {
+  const o = await pageOverflow(page);
+  console.log(`P2-9 ${tag}: ${JSON.stringify(o)}`);
+  expect(o.scrollWidth, `${tag}: ${o.offenders.join(", ")}`).toBeLessThanOrEqual(
+    o.innerWidth,
+  );
+}
+
+const BARS = [
+  ".toolbar-actions",
+  ".product-toolbar",
+  ".selection-bar",
+  ".catalog-bulk-bar",
+  ".board-filter-banner",
+  ".builder-toolbar",
+  ".builder-footer",
+  ".quick-head-actions",
+  ".row-actions",
+];
+
+// Action bars, filters and chips: visible controls outside scroll containers
+// are fully inside the viewport; visible flex-row bars wrap and can shrink.
+async function expectReachableBars(page: Page, tag: string) {
+  const r = await page.evaluate((bars) => {
+    const iw = window.innerWidth;
+    const inScroller = (el: Element) => {
+      for (let p = el.parentElement; p; p = p.parentElement) {
+        const ox = getComputedStyle(p).overflowX;
+        if (ox === "auto" || ox === "scroll") return true;
+      }
+      return false;
+    };
+    const sel =
+      'button, [class*="chip"], [class*="badge"], [class*="pill"], select, input:not([type="hidden"])';
+    const outside = [...document.querySelectorAll<HTMLElement>(sel)]
+      .filter((el) => {
+        const b = el.getBoundingClientRect();
+        if (b.width === 0 || b.height === 0) return false;
+        if (el.closest('[aria-hidden="true"], [hidden], .sr-only')) return false;
+        if (getComputedStyle(el).visibility === "hidden") return false;
+        if (inScroller(el)) return false;
+        // Closed off-canvas drawer: an ancestor sits wholly left of the viewport.
+        for (let p = el.parentElement; p; p = p.parentElement)
+          if (p.getBoundingClientRect().right <= 0) return false;
+        return b.left < -0.5 || b.right > iw + 0.5;
+      })
+      .map((el) => `${el.tagName.toLowerCase()}.${String(el.className).split(" ")[0]}`);
+    const seen: { sel: string; wrap: string; minWidth: string; dir: string }[] = [];
+    for (const s of bars)
+      for (const el of document.querySelectorAll<HTMLElement>(s)) {
+        if (el.getBoundingClientRect().width === 0) continue;
+        const cs = getComputedStyle(el);
+        if (!cs.display.includes("flex")) continue;
+        seen.push({ sel: s, wrap: cs.flexWrap, minWidth: cs.minWidth, dir: cs.flexDirection });
+      }
+    const nowrap = seen
+      .filter((b) => b.dir.startsWith("row") && b.wrap !== "wrap")
+      .map((b) => b.sel);
+    return { outside, nowrap, seen };
+  }, BARS);
+  console.log(`P2-9 ${tag} bars: ${JSON.stringify(r)}`);
+  expect(r.outside, `${tag}: controls outside the viewport`).toEqual([]);
+  expect(r.nowrap, `${tag}: flex bars without wrap`).toEqual([]);
+}
+
+async function pngBuffer(page: Page, w: number, h: number) {
+  const b64 = await page.evaluate(
+    ([cw, ch]) => {
+      const c = document.createElement("canvas");
+      c.width = cw;
+      c.height = ch;
+      const g = c.getContext("2d")!;
+      g.fillStyle = "#8a9a83";
+      g.fillRect(0, 0, cw, ch);
+      return c.toDataURL("image/png").split(",")[1];
+    },
+    [w, h] as const,
+  );
+  return Buffer.from(b64, "base64");
+}
+
+// Layout probe: swap a real 240x120 (non-square) <img class="site-pdp-main-img">
+// into the live PDP gallery. Editing a product drops it from 「站点商品选择」 in
+// this seed, so the saved-image data path cannot reach the PDP here.
+async function injectWideImage(page: Page) {
+  const b64 = (await pngBuffer(page, 240, 120)).toString("base64");
+  await page.evaluate(async (src) => {
+    const ph = document.querySelector(".site-pdp-placeholder, .site-pdp-main-img");
+    if (!ph) throw new Error("no PDP media");
+    const img = document.createElement("img");
+    img.className = "site-pdp-main-img";
+    img.alt = "宽幅帆布包正面";
+    img.src = src;
+    ph.replaceWith(img);
+    await img.decode();
+  }, `data:image/png;base64,${b64}`);
+  await expect(page.locator(".site-pdp-main-img").first()).toBeVisible();
+}
+// Editing a product drops it from 「选择上站商品」; put it back on the storefront.
+async function ensureOnStorefront(page: Page) {
+  const card = page.getByRole("button", { name: `查看商品详情：${PDP_PRODUCT}` });
+  if (await card.count()) return;
+  const box = page.getByRole("checkbox", { name: new RegExp(PDP_PRODUCT) });
+  if (await box.count()) await box.first().check({ force: true });
+  else
+    await page
+      .getByRole("button", { name: new RegExp(`^(?!查看商品详情|编辑).*${PDP_PRODUCT}`) })
+      .first()
+      .click();
+  await expect(card).toBeVisible();
+}
+
+async function expectSquareMedia(page: Page, selector: string, tag: string) {
+  const m = await page.locator(selector).first().evaluate((el) => {
+    const r = el.getBoundingClientRect();
+    const cs = getComputedStyle(el);
+    return { w: r.width, h: r.height, aspect: cs.aspectRatio, fit: cs.objectFit };
+  });
+  console.log(`P2-9 ${tag}: ${JSON.stringify(m)}`);
+  expect(Math.abs(m.w - m.h)).toBeLessThanOrEqual(1);
+  expect(m.aspect).toBe("1 / 1");
+  if (selector.includes("main-img")) expect(m.fit).toBe("cover");
+}
+
+async function expectCanvasScrollsInWrap(page: Page, scope: string, tag: string) {
+  const c = await page.locator(`${scope} .site-canvas-wrap`).first().evaluate((el) => {
+    el.scrollLeft = 120;
+    return { scrollWidth: el.scrollWidth, clientWidth: el.clientWidth, scrollLeft: el.scrollLeft };
+  });
+  console.log(`P2-9 ${tag}: ${JSON.stringify(c)}`);
+  expect(c.scrollWidth).toBeGreaterThan(c.clientWidth);
+  expect(c.scrollLeft).toBeGreaterThan(0);
+}
+
+test.describe("WS1 P2-9 narrow viewports (VS-SPACE-04)", () => {
+  test.beforeEach(async ({ page }) => {
+    await resetIsolatedStorage(page);
+  });
+
+  for (const width of WIDTHS) {
+    test(`six Console views + live Site Builder PDP (placeholder) at ${width}px`, async ({ page }) => {
+      const views: { slug: string; nav: string | RegExp }[] = [
+        { slug: "overview", nav: "总览" },
+        { slug: "products", nav: /商品/ },
+        { slug: "builder", nav: "站点生成" },
+        { slug: "automations", nav: /运营自动化/ },
+        { slug: "tasks", nav: /任务/ },
+        { slug: "cloud", nav: "云端与 AI" },
+      ];
+      for (const view of views) {
+        await openView(page, view.nav, width);
+        await expectNoPageOverflow(page, `${width} view:${view.slug}`);
+        await expectReachableBars(page, `${width} view:${view.slug}`);
+      }
+
+      await openView(page, "站点生成", width);
+      await page
+        .getByTestId("interactive-storefront-canvas")
+        .getByRole("button", { name: /查看商品详情：/ })
+        .first()
+        .click();
+      await expect(page.getByTestId("storefront-pdp-view")).toBeVisible();
+      await settle(page);
+      await expectNoPageOverflow(page, `${width} view:builder-pdp-placeholder`);
+      await expectReachableBars(page, `${width} view:builder-pdp-placeholder`);
+      await expectSquareMedia(page, ".site-pdp-placeholder", `${width} pdp-placeholder`);
+      await expectCanvasScrollsInWrap(page, "body", `${width} canvas-wrap-scroll`);
+      await expectNoPageOverflow(page, `${width} view:builder-pdp-scrolled`);
+    });
+
+    test(`PDP with a 240x120 image: desktop PDP resized to ${width}px (P2-8 path)`, async ({ page }) => {
+      await page.setViewportSize(DESKTOP);
+      await page
+        .getByRole("navigation", { name: "主导航" })
+        .getByRole("button", { name: "站点生成" })
+        .click();
+      await settle(page);
+      await page.getByRole("button", { name: `查看商品详情：${PDP_PRODUCT}` }).click();
+      await injectWideImage(page);
+      await page.setViewportSize({ width, height: 844 });
+      await settle(page);
+      await expectNoPageOverflow(page, `${width} resize:builder-pdp-wide-img`);
+      await expectSquareMedia(page, ".site-pdp-main-img", `${width} resize pdp-wide-img`);
+      await expectCanvasScrollsInWrap(page, "body", `${width} resize canvas-wrap-scroll`);
+    });
+
+    test(`PDP with a 240x120 image loaded directly at ${width}px`, async ({ page }) => {
+      await page.setViewportSize({ width, height: 844 });
+      await page.reload();
+      await openViewNarrow(page, "站点生成");
+      await expectNoPageOverflow(page, `${width} direct:builder`);
+      await page.getByRole("button", { name: `查看商品详情：${PDP_PRODUCT}` }).click();
+      await injectWideImage(page);
+      await settle(page);
+      await expectNoPageOverflow(page, `${width} direct:builder-pdp-wide-img`);
+      await expectSquareMedia(page, ".site-pdp-main-img", `${width} direct pdp-wide-img`);
+    });
+
+    test(`PDP content with long unbroken tokens stays inside the grid at ${width}px`, async ({ page }) => {
+      await openView(page, "站点生成", width);
+      await ensureOnStorefront(page);
+      await page.getByRole("button", { name: `查看商品详情：${PDP_PRODUCT}` }).click();
+      await expect(page.getByTestId("storefront-pdp-view")).toBeVisible();
+      // Layout probe: put a long SKU-like token and a long URL into the
+      // rendered PDP text, as a product description or policy could carry.
+      await page.evaluate(
+        ([token, url]) => {
+          const desc = document.querySelector(".site-pdp-desc");
+          const title = document.querySelector(".site-pdp-title");
+          if (desc) desc.textContent = `${token} ${url}`;
+          if (title) title.textContent = token;
+        },
+        [LONG_TOKEN, LONG_URL] as const,
+      );
+      await settle(page);
+      const g = await page.locator(".site-pdp-grid").first().evaluate((grid) => {
+        const gr = grid.getBoundingClientRect();
+        const kids = [...grid.children].map((k) => {
+          const r = k.getBoundingClientRect();
+          return { cls: String(k.className).split(" ")[0], right: r.right, width: r.width };
+        });
+        return {
+          gridRight: gr.right,
+          gridWidth: gr.width,
+          scrollWidth: grid.scrollWidth,
+          clientWidth: grid.clientWidth,
+          kids,
+        };
+      });
+      console.log(`P2-9 ${width} pdp-long-token: ${JSON.stringify(g)}`);
+      expect(g.scrollWidth).toBeLessThanOrEqual(g.clientWidth + 1);
+      for (const k of g.kids) expect(k.right, k.cls).toBeLessThanOrEqual(g.gridRight + 1);
+      await expectNoPageOverflow(page, `${width} view:builder-pdp-long-token`);
+    });
+
+    test(`product table scrolls inside .table-wrap at ${width}px`, async ({ page }) => {
+      await openView(page, /商品/, width);
+      const wrap = await page.locator(".table-wrap").first().evaluate((el) => {
+        el.scrollLeft = 160;
+        return {
+          scrollWidth: el.scrollWidth,
+          clientWidth: el.clientWidth,
+          scrollLeft: el.scrollLeft,
+          hasTable: !!el.querySelector(".product-table"),
+        };
+      });
+      console.log(`P2-9 ${width} table-wrap-scroll: ${JSON.stringify(wrap)}`);
+      expect(wrap.hasTable).toBe(true);
+      expect(wrap.scrollWidth).toBeGreaterThan(wrap.clientWidth);
+      expect(wrap.scrollLeft).toBeGreaterThan(0);
+      await expectNoPageOverflow(page, `${width} view:products-scrolled`);
+    });
+
+    test(`open modals at ${width}px`, async ({ page }) => {
+      const png = await pngBuffer(page, 1, 1);
+
+      // 1. Global search (shell modal).
+      await openView(page, "总览", width);
+      await page.getByRole("button", { name: "打开全局搜索（Cmd/Ctrl+K）" }).click();
+      await expect(page.getByTestId("global-search-modal")).toBeVisible();
+      await settle(page);
+      await expectNoPageOverflow(page, `${width} modal:global-search`);
+
+      // 2-3. Product editor, empty and with two uploads.
+      await fresh(page);
+      await openView(page, /商品/, width);
+      await page.getByRole("button", { name: "编辑" }).first().click();
+      const editor = page.getByRole("dialog", { name: "商品编辑" });
+      await expect(editor).toBeVisible();
+      await settle(page);
+      await expectNoPageOverflow(page, `${width} modal:product-editor`);
+      await page.locator("#product-image-input").setInputFiles([
+        { name: "m1.png", mimeType: "image/png", buffer: png },
+        { name: "m2.png", mimeType: "image/png", buffer: png },
+      ]);
+      await expect(editor.locator(".image-cell")).toHaveCount(2);
+      await settle(page);
+      await expectNoPageOverflow(page, `${width} modal:product-editor-upload`);
+
+      // 4. Bulk delete confirmation.
+      await fresh(page);
+      await openView(page, /商品/, width);
+      await page.locator(".product-table .row-select").first().click();
+      await expectReachableBars(page, `${width} products-selection`);
+      await page.getByRole("button", { name: /批量删除/ }).click();
+      await expect(page.getByTestId("catalog-confirm")).toBeVisible();
+      await settle(page);
+      await expectNoPageOverflow(page, `${width} modal:catalog-confirm`);
+
+      // 5. CSV import panel (inline, not a modal).
+      await fresh(page);
+      await openView(page, /商品/, width);
+      await page.getByRole("button", { name: "展开导入流程" }).click();
+      await settle(page);
+      await expectNoPageOverflow(page, `${width} panel:csv-import`);
+      await expectReachableBars(page, `${width} panel:csv-import`);
+
+      // 6. Task form.
+      await fresh(page);
+      await openView(page, /任务/, width);
+      await page.getByRole("button", { name: "新建任务", exact: true }).first().click();
+      await expect(page.getByRole("dialog", { name: "新建任务" })).toBeVisible();
+      await settle(page);
+      await expectNoPageOverflow(page, `${width} modal:task-form`);
+
+      // 7. Automation run detail (inline panel after a trial run).
+      await fresh(page);
+      await openView(page, /运营自动化/, width);
+      await page.getByRole("button", { name: "试运行" }).first().click();
+      await page.getByRole("button", { name: /展开运行详情/ }).first().click();
+      await expect(page.locator(".run-detail").first()).toBeVisible();
+      await settle(page);
+      await expectNoPageOverflow(page, `${width} panel:automation-run-detail`);
+      await expectReachableBars(page, `${width} panel:automation-run-detail`);
+
+      // 8. Publish check.
+      await fresh(page);
+      await openView(page, "站点生成", width);
+      await page.getByRole("button", { name: "发布前检查" }).click();
+      await expect(page.getByRole("dialog", { name: "发布检查" })).toBeVisible();
+      await settle(page);
+      await expectNoPageOverflow(page, `${width} modal:publish-check`);
+
+      // 9. Static export (unsaved prompt or summary, whichever opens).
+      await fresh(page);
+      await openView(page, "站点生成", width);
+      const saveDraft = page.getByRole("button", { name: "生成并保存草稿" });
+      if (await saveDraft.count()) {
+        await saveDraft.first().click();
+        await settle(page);
+      }
+      await page.getByTestId("export-static-site").click();
+      const exportDialog = page
+        .getByTestId("export-unsaved-prompt")
+        .or(page.getByTestId("export-summary-modal"));
+      const opened = await exportDialog
+        .first()
+        .waitFor({ state: "visible", timeout: 8000 })
+        .then(() => true, () => false);
+      console.log(`P2-9 ${width} static-export dialog opened: ${opened}`);
+      await settle(page);
+      await expectNoPageOverflow(page, `${width} ${opened ? "modal" : "after-click"}:static-export`);
+
+      // 10-11. Overview full-screen storefront preview, default and live PDP.
+      await fresh(page);
+      await openView(page, "总览", width);
+      await page.getByRole("button", { name: /预览站点/ }).first().click();
+      const preview = page.getByTestId("overview-preview-modal");
+      await expect(preview).toBeVisible();
+      await settle(page);
+      await expectNoPageOverflow(page, `${width} modal:overview-preview`);
+      await preview.getByRole("button", { name: /查看商品详情：/ }).first().click();
+      await expect(preview.getByTestId("storefront-pdp-view")).toBeVisible();
+      await settle(page);
+      await expectNoPageOverflow(page, `${width} modal:overview-preview-pdp`);
+      await expectSquareMedia(
+        page,
+        '[data-testid="overview-preview-modal"] .site-pdp-placeholder',
+        `${width} preview-pdp-placeholder`,
+      );
+      await expectCanvasScrollsInWrap(
+        page,
+        '[data-testid="overview-preview-modal"]',
+        `${width} preview-canvas-wrap-scroll`,
+      );
+      await expectNoPageOverflow(page, `${width} modal:overview-preview-pdp-scrolled`);
+    });
+
+    test(`upload modal with evicted blob keeps a >= 72px missing cell at ${width}px`, async ({ page }) => {
+      await openView(page, /商品/, width);
+      await page.getByRole("button", { name: "编辑" }).first().click();
+      const editor = page.getByRole("dialog", { name: "商品编辑" });
+      await page.locator("#product-image-input").setInputFiles([
+        { name: "m1.png", mimeType: "image/png", buffer: await pngBuffer(page, 1, 1) },
+      ]);
+      await expect(editor.locator(".image-cell")).toHaveCount(1);
+      await editor.locator(".image-cell-alt").first().fill("P2-9 alt");
+      await page.getByRole("button", { name: "保存商品" }).click();
+      await expect(editor).toBeHidden();
+
+      // Evict every blob in businesshub-media:v1, keep the product record.
+      await page.evaluate(async () => {
+        const db = await new Promise<IDBDatabase>((resolve, reject) => {
+          const req = indexedDB.open("businesshub-media:v1");
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => reject(req.error);
+        });
+        const names = [...db.objectStoreNames];
+        if (names.length) {
+          await new Promise<void>((resolve) => {
+            const tx = db.transaction(names, "readwrite");
+            names.forEach((n) => tx.objectStore(n).clear());
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => resolve();
+          });
+        }
+        db.close();
+      });
+      await page.reload();
+      await openView(page, /商品/, width);
+      await page.getByRole("button", { name: "编辑" }).first().click();
+      await expect(editor).toBeVisible();
+      const missing = editor.locator(".image-cell-missing").first();
+      await expect(missing).toBeVisible();
+      await settle(page);
+      const geom = await missing.evaluate((el) => ({
+        offsetHeight: (el as HTMLElement).offsetHeight,
+        rectHeight: el.getBoundingClientRect().height,
+        imgCount: el.querySelectorAll("img").length,
+      }));
+      console.log(`P2-9 ${width} evicted-missing-cell: ${JSON.stringify(geom)}`);
+      expect(geom.offsetHeight).toBeGreaterThanOrEqual(72);
+      expect(geom.rectHeight).toBeGreaterThanOrEqual(72);
+      expect(geom.imgCount).toBe(0);
+      await expectNoPageOverflow(page, `${width} modal:product-editor-evicted`);
+    });
+  }
+});

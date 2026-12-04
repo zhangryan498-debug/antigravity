@@ -2207,6 +2207,17 @@ textarea {
   gap: 24px;
   align-items: start;
 }
+/* P2-9 VS-SPACE-04: PDP columns may shrink; long tokens wrap, not clip */
+.site-pdp-gallery,
+.site-pdp-info {
+  min-width: 0;
+}
+.site-pdp-title,
+.site-pdp-desc,
+.site-pdp-static-note,
+.site-pdp-policy {
+  overflow-wrap: anywhere;
+}
 .site-pdp-main-img,
 .site-pdp-placeholder {
   width: 100%;
@@ -2428,7 +2439,7 @@ textarea {
 
 @media (max-width: 720px) {
   .site-pdp-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .global-search-btn span,
   .search-kbd {

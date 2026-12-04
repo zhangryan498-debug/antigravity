@@ -294,10 +294,21 @@ for (const r of rules) {
 }
 
 // ---------------------------------------------------------------- Check 2
-const rootTokens = new Map();
-for (const r of rules) if (isRootSelector(r.rawSelector)) for (const d of declarations(r)) if (d.prop.startsWith('--')) rootTokens.set(d.prop, d.value);
-
 const IMPORTANT = /\s*!\s*important\s*$/i;
+
+const rootTokens = new Map();
+for (const r of rules) if (isRootSelector(r.rawSelector)) for (const d of declarations(r)) if (d.prop.startsWith('--')) rootTokens.set(d.prop, d.value.replace(IMPORTANT, ''));
+
+// `fn(args)` only when the whole value is one balanced call (so
+// `var(--a) + var(--b)` is not mistaken for a single var()); else null.
+function wholeCall(v) {
+  const m = v.match(/^(var|calc|clamp|min|max)\(/i);
+  if (!m) return null;
+  const open = m[0].length - 1;
+  const args = balancedArgs(v, open);
+  if (v[open + args.length + 1] !== ')' || open + args.length + 2 !== v.length) return null;
+  return { fn: m[1].toLowerCase(), args };
+}
 
 // Custom properties declared on the rule itself (memoised per rule).
 function localTokens(rule) {
@@ -315,28 +326,27 @@ function localTokens(rule) {
 // the cycle guard. calc() and math arguments go through calcPx().
 function resolvePx(value, rule = null, seen = new Set()) {
   const v = value.trim();
-  let m = v.match(/^var\(\s*(--[\w-]+)\s*(?:,\s*(.+))?\)$/is);
-  if (m) {
-    const name = m[1].toLowerCase();
+  const m = v.match(/^(-?[\d.]+)(px|rem)$/i);
+  if (m) return parseFloat(m[1]) * (m[2].toLowerCase() === 'rem' ? 16 : 1);
+  const call = wholeCall(v);
+  if (!call) return null;
+  if (call.fn === 'var') {
+    const comma = call.args.indexOf(',');
+    const name = (comma < 0 ? call.args : call.args.slice(0, comma)).trim().toLowerCase();
+    const fallback = comma < 0 ? null : call.args.slice(comma + 1).trim();
+    if (!/^--[\w-]+$/.test(name)) return null;
     const local = localTokens(rule);
     const isLocal = Boolean(local && local.has(name));
     if (!seen.has(name) && (isLocal || rootTokens.has(name)))
       return resolvePx(isLocal ? local.get(name) : rootTokens.get(name), isLocal ? rule : null, new Set([...seen, name]));
-    return m[2] ? resolvePx(m[2], rule, seen) : null;
+    return fallback ? resolvePx(fallback, rule, seen) : null;
   }
-  m = v.match(/^(-?[\d.]+)(px|rem)$/i);
-  if (m) return parseFloat(m[1]) * (m[2].toLowerCase() === 'rem' ? 16 : 1);
-  m = v.match(/^calc\((.*)\)$/is);
-  if (m) return calcPx(m[1], rule, seen);
-  m = v.match(/^(clamp|min|max)\((.*)\)$/is);
-  if (m) {
-    const args = splitTop(m[2]).map((a) => resolvePx(a, rule, seen) ?? calcPx(a, rule, seen));
-    const nums = args.filter((x) => x !== null);
-    if (!nums.length) return null;
-    if (m[1].toLowerCase() === 'max') return args.includes(null) ? null : Math.max(...nums);
-    return Math.min(...nums); // clamp()/min(): the minimum is the floor
-  }
-  return null;
+  if (call.fn === 'calc') return calcPx(call.args, rule, seen);
+  const args = splitTop(call.args).map((a) => resolvePx(a, rule, seen) ?? calcPx(a, rule, seen));
+  const nums = args.filter((x) => x !== null);
+  if (!nums.length) return null;
+  if (call.fn === 'max') return args.includes(null) ? null : Math.max(...nums);
+  return Math.min(...nums); // clamp()/min(): the minimum is the floor
 }
 
 // Constant calc() arithmetic: px/rem lengths and unitless numbers with
@@ -371,6 +381,7 @@ function calcPx(expr, rule = null, seen = new Set()) {
     if (!m) return null;
     const open = i + m[0].length - 1;
     const args = balancedArgs(expr, open);
+    if (expr[open + args.length + 1] !== ')') return null; // unbalanced call
     const px = resolvePx(`${m[1]}(${args})`, rule, seen);
     if (px === null) return null;
     toks.push({ n: px, px: true });
@@ -662,7 +673,7 @@ for (const r of rules) {
 // in the TypeScript AST and never reach these nodes.
 const HIDDEN_ATTRS = new Set(['className', 'key', 'id', 'htmlFor', 'type', 'role', 'name', 'href', 'src', 'to', 'target', 'rel',
   'method', 'action', 'autoComplete', 'inputMode', 'accept', 'form', 'style', 'ref', 'testId', 'variant', 'size', 'tone', 'icon', 'value']);
-const TICKET = /\b(G[0-9]|P[0-9]-[A-Z]|P[0-9]+-[0-9]+|N[0-9]|VS-[A-Z]+-[0-9]{2,})\b/g;
+const TICKET = /\b(G[0-9]|P[0-9]-[A-Z]|P[0-9]+-[0-9]+|N[0-9]|VS-[A-Z][A-Z0-9]*-[0-9]{2,})\b/g;
 const SIGNED_ACRONYMS = new Set(['SKU', 'CSV', 'SEO', 'API', 'ZIP', 'JSON', 'Shopify']);
 
 const isProsePlus = (text, idx) =>

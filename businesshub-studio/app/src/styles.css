@@ -2212,6 +2212,8 @@ textarea {
 .site-pdp-info {
   min-width: 0;
 }
+.site-pdp-info,
+.site-pdp-info .hero-kicker,
 .site-pdp-title,
 .site-pdp-desc,
 .site-pdp-static-note,
@@ -2440,6 +2442,21 @@ textarea {
 @media (max-width: 720px) {
   .site-pdp-grid {
     grid-template-columns: minmax(0, 1fr);
+  }
+  /* P2-9 VS-SPACE-04: wrapping bars may shrink below their content width */
+  .product-toolbar,
+  .selection-bar,
+  .catalog-bulk-bar,
+  .board-filter-banner,
+  .row-actions,
+  .quick-head-actions,
+  .builder-toolbar,
+  .builder-footer,
+  .automation-row,
+  .automation-row-btns,
+  .automation-config-inline,
+  .cloud-workbench .card-heading {
+    min-width: 0;
   }
   .global-search-btn span,
   .search-kbd {

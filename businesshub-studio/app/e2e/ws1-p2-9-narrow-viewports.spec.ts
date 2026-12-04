@@ -121,6 +121,10 @@ const BARS = [
   ".builder-footer",
   ".quick-head-actions",
   ".row-actions",
+  ".automation-row",
+  ".automation-row-btns",
+  ".automation-config-inline",
+  ".cloud-workbench .card-heading",
 ];
 
 // Action bars, filters and chips: visible controls outside scroll containers
@@ -161,11 +165,13 @@ async function expectReachableBars(page: Page, tag: string) {
     const nowrap = seen
       .filter((b) => b.dir.startsWith("row") && b.wrap !== "wrap")
       .map((b) => b.sel);
-    return { outside, nowrap, seen };
+    const autoMin = seen.filter((b) => b.minWidth !== "0px").map((b) => b.sel);
+    return { outside, nowrap, autoMin, seen };
   }, BARS);
   console.log(`P2-9 ${tag} bars: ${JSON.stringify(r)}`);
   expect(r.outside, `${tag}: controls outside the viewport`).toEqual([]);
   expect(r.nowrap, `${tag}: flex bars without wrap`).toEqual([]);
+  expect(r.autoMin, `${tag}: flex bars without min-width: 0`).toEqual([]);
 }
 
 async function pngBuffer(page: Page, w: number, h: number) {
@@ -184,35 +190,46 @@ async function pngBuffer(page: Page, w: number, h: number) {
   return Buffer.from(b64, "base64");
 }
 
-// Layout probe: swap a real 240x120 (non-square) <img class="site-pdp-main-img">
-// into the live PDP gallery. Editing a product drops it from 「站点商品选择」 in
-// this seed, so the saved-image data path cannot reach the PDP here.
-async function injectWideImage(page: Page) {
-  const b64 = (await pngBuffer(page, 240, 120)).toString("base64");
-  await page.evaluate(async (src) => {
-    const ph = document.querySelector(".site-pdp-placeholder, .site-pdp-main-img");
-    if (!ph) throw new Error("no PDP media");
-    const img = document.createElement("img");
-    img.className = "site-pdp-main-img";
-    img.alt = "宽幅帆布包正面";
-    img.src = src;
-    ph.replaceWith(img);
-    await img.decode();
-  }, `data:image/png;base64,${b64}`);
-  await expect(page.locator(".site-pdp-main-img").first()).toBeVisible();
+const WIDE_ALT = "宽幅帆布包正面";
+
+// Real saved-data path (as e2e/product-images.spec.ts): edit the first
+// approved product (Aster Daily Tote), upload a 240x120 PNG with alt, save
+// (moves it to 待审核), then 审核通过 puts it back on the storefront with its
+// IndexedDB blob: image.
+async function saveWideImageAndApprove(page: Page) {
+  await page.setViewportSize(DESKTOP);
+  await page
+    .getByRole("navigation", { name: "主导航" })
+    .getByRole("button", { name: /商品/ })
+    .click();
+  await settle(page);
+  await page.getByRole("button", { name: "编辑" }).first().click();
+  await page.locator("#product-image-input").setInputFiles([
+    { name: "wide.png", mimeType: "image/png", buffer: await pngBuffer(page, 240, 120) },
+  ]);
+  await page.getByLabel("第 1 张图片描述（alt）").fill(WIDE_ALT);
+  await page.getByRole("button", { name: "保存商品" }).click();
+  await expect(page.locator(`table.product-table img[alt="${WIDE_ALT}"]`)).toBeVisible();
+  page.once("dialog", (d) => d.accept());
+  await page.getByRole("button", { name: "审核通过" }).first().click();
+  await settle(page);
 }
-// Editing a product drops it from 「选择上站商品」; put it back on the storefront.
-async function ensureOnStorefront(page: Page) {
-  const card = page.getByRole("button", { name: `查看商品详情：${PDP_PRODUCT}` });
-  if (await card.count()) return;
-  const box = page.getByRole("checkbox", { name: new RegExp(PDP_PRODUCT) });
-  if (await box.count()) await box.first().check({ force: true });
-  else
-    await page
-      .getByRole("button", { name: new RegExp(`^(?!查看商品详情|编辑).*${PDP_PRODUCT}`) })
-      .first()
-      .click();
-  await expect(card).toBeVisible();
+
+async function expectBlobPdpImg(page: Page, tag: string) {
+  const img = page.locator(".site-pdp-main-img").first();
+  await expect(img).toBeVisible();
+  await img.evaluate((el) => (el as HTMLImageElement).decode().catch(() => undefined));
+  const info = await img.evaluate((el) => {
+    const i = el as HTMLImageElement;
+    return {
+      imgSrcBlob: i.src.startsWith("blob:"),
+      alt: i.alt,
+      natural: `${i.naturalWidth}x${i.naturalHeight}`,
+    };
+  });
+  console.log(`P2-9 ${tag}: ${JSON.stringify(info)}`);
+  expect(info.imgSrcBlob).toBe(true);
+  expect(info.natural).toBe("240x120");
 }
 
 async function expectSquareMedia(page: Page, selector: string, tag: string) {
@@ -274,46 +291,50 @@ test.describe("WS1 P2-9 narrow viewports (VS-SPACE-04)", () => {
     });
 
     test(`PDP with a 240x120 image: desktop PDP resized to ${width}px (P2-8 path)`, async ({ page }) => {
-      await page.setViewportSize(DESKTOP);
+      await saveWideImageAndApprove(page);
       await page
         .getByRole("navigation", { name: "主导航" })
         .getByRole("button", { name: "站点生成" })
         .click();
       await settle(page);
       await page.getByRole("button", { name: `查看商品详情：${PDP_PRODUCT}` }).click();
-      await injectWideImage(page);
+      await expectBlobPdpImg(page, `${width} resize pdp-img-desktop`);
       await page.setViewportSize({ width, height: 844 });
       await settle(page);
       await expectNoPageOverflow(page, `${width} resize:builder-pdp-wide-img`);
+      await expectBlobPdpImg(page, `${width} resize pdp-img`);
       await expectSquareMedia(page, ".site-pdp-main-img", `${width} resize pdp-wide-img`);
       await expectCanvasScrollsInWrap(page, "body", `${width} resize canvas-wrap-scroll`);
     });
 
     test(`PDP with a 240x120 image loaded directly at ${width}px`, async ({ page }) => {
+      await saveWideImageAndApprove(page);
       await page.setViewportSize({ width, height: 844 });
       await page.reload();
       await openViewNarrow(page, "站点生成");
       await expectNoPageOverflow(page, `${width} direct:builder`);
       await page.getByRole("button", { name: `查看商品详情：${PDP_PRODUCT}` }).click();
-      await injectWideImage(page);
       await settle(page);
+      await expectBlobPdpImg(page, `${width} direct pdp-img`);
       await expectNoPageOverflow(page, `${width} direct:builder-pdp-wide-img`);
       await expectSquareMedia(page, ".site-pdp-main-img", `${width} direct pdp-wide-img`);
     });
 
     test(`PDP content with long unbroken tokens stays inside the grid at ${width}px`, async ({ page }) => {
       await openView(page, "站点生成", width);
-      await ensureOnStorefront(page);
       await page.getByRole("button", { name: `查看商品详情：${PDP_PRODUCT}` }).click();
       await expect(page.getByTestId("storefront-pdp-view")).toBeVisible();
-      // Layout probe: put a long SKU-like token and a long URL into the
-      // rendered PDP text, as a product description or policy could carry.
+      // Layout probe (the only DOM text probe left): put a long SKU-like token
+      // and a long URL into the rendered PDP kicker, title and description.
       await page.evaluate(
         ([token, url]) => {
           const desc = document.querySelector(".site-pdp-desc");
           const title = document.querySelector(".site-pdp-title");
           if (desc) desc.textContent = `${token} ${url}`;
           if (title) title.textContent = token;
+          const kicker = document.querySelector(".site-pdp-info .hero-kicker");
+          if (!kicker) throw new Error("no PDP kicker");
+          kicker.textContent = `${token} / ${token}`;
         },
         [LONG_TOKEN, LONG_URL] as const,
       );

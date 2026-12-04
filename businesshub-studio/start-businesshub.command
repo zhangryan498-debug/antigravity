@@ -164,12 +164,18 @@ BH_OWN_PIDS=""
 BH_REGISTERING=0
 BH_EXIT_STATUS=""
 BH_INTERRUPTED_SPAWN=""
-BH_READINESS_SUSPENDED_MONITOR=0
+BH_TRANSIENT_REGISTERING=0
+BH_TRANSIENT_PID=""
+BH_TRANSIENT_OWNER=""
+BH_TRANSIENT_KIND=""
+BH_TRANSIENT_BIRTH=""
+BH_TRANSIENT_FOREIGN=0
+BH_TRANSIENT_CLEANUP_FAILED=0
 
 request_exit() {
   BH_EXIT_STATUS="${BH_EXIT_STATUS:-$1}"
   # Defer during registration without making a not-yet-spawned child ignore TERM.
-  if [ "$BH_REGISTERING" -eq 0 ]; then
+  if [ "$BH_REGISTERING" -eq 0 ] && [ "$BH_TRANSIENT_REGISTERING" -eq 0 ]; then
     trap '' INT TERM HUP
     exit "$BH_EXIT_STATUS"
   fi
@@ -265,17 +271,204 @@ kill_own_tree() {
   done
 }
 
+readiness_failure() {
+  printf '❌ readiness: phase=%s helper=%s pid=%s reason=%s\n' "$1" "$2" "$3" "$4" >&2
+}
+
+readiness_abort() {
+  readiness_failure "$@"
+  exit 1
+}
+
+readiness_pid() {
+  [[ "$1" =~ ^[1-9][0-9]*$ && "$1" != 1 ]]
+}
+
+# Set the caller's process fields. Return 1 for absence and 2 for an unusable snapshot.
+readiness_process() {
+  local pid="$BH_TRANSIENT_PID" snapshot row entry seen=$'\n' owner_seen=0 found=0
+  local observed_pid ppid pgid state birth extra
+  local state_pattern='^[RIDSTUWZ][A-Za-z+<>-]*$'
+  case "$OSTYPE" in
+    msys*|cygwin*)
+      local stat_path="/proc/$pid/stat"
+      if snapshot="$(LC_ALL=C /bin/cat -- "$stat_path" 2>&1)"; then
+        [[ "$snapshot" == "$pid ("*") "* && "$snapshot" != *$'\n'* ]] || return 2
+        read -r proc_state proc_parent proc_group extra <<< "${snapshot##*) }"
+        [[ "$proc_state" =~ ^[RSDTtZXWI]$ && "$proc_parent" =~ ^[0-9]+$ &&
+           "$proc_group" =~ ^[0-9]+$ && -n "$extra" ]] || return 2
+        return 0
+      else
+        # Only a missing stat can proceed to checked process enumeration.
+        [ "$?" -eq 1 ] && [[ "$snapshot" == "/bin/cat: $stat_path: No such file or directory" ]] || return 2
+      fi
+      snapshot="$(LC_ALL=C /bin/ls -1 /proc 2>&1)" || return 2
+      while IFS= read -r entry; do
+        [[ "$entry" =~ ^[A-Za-z0-9_-]+$ && "$seen" != *$'\n'"$entry"$'\n'* ]] || return 2
+        seen="$seen$entry"$'\n'
+        [[ "$entry" != "$pid" ]] || return 2
+        [[ "$entry" != "$BH_TRANSIENT_OWNER" ]] || owner_seen=1
+      done <<< "$snapshot"
+      [ "$owner_seen" -eq 1 ] || return 2
+      return 1
+      ;;
+    darwin*)
+      snapshot="$(LC_ALL=C /bin/ps -ax -o pid= -o ppid= -o pgid= -o state= -o lstart= 2>&1)" || return 2
+      while IFS= read -r row; do
+        read -r observed_pid ppid pgid state birth <<< "$row"
+        [[ "$observed_pid" =~ ^[1-9][0-9]*$ && "$ppid" =~ ^[0-9]+$ && "$pgid" =~ ^[0-9]+$ &&
+           "$state" =~ $state_pattern &&
+           "$birth" =~ ^[A-Za-z]{3}[[:space:]]+[A-Za-z]{3}[[:space:]]+[0-9]{1,2}[[:space:]]+[0-9]{2}:[0-9]{2}:[0-9]{2}[[:space:]]+[0-9]{4}$ &&
+           "$seen" != *$'\n'"$observed_pid"$'\n'* ]] || return 2
+        seen="$seen$observed_pid"$'\n'
+        [[ "$observed_pid" != "$BH_TRANSIENT_OWNER" ]] || owner_seen=1
+        if [[ "$observed_pid" == "$pid" ]]; then
+          found=1
+          proc_state="${state:0:1}" proc_parent="$ppid" proc_group="$pgid" proc_birth="$birth"
+        fi
+      done <<< "$snapshot"
+      [ "$owner_seen" -eq 1 ] || return 2
+      [ "$found" -eq 1 ] || return 1
+      ;;
+    *) return 2 ;;
+  esac
+}
+
+# A successful empty job listing is distinct from a failed or malformed listing.
+readiness_job_contains() {
+  local listing="$1" entry seen=$'\n' found=1
+  [ -n "$listing" ] || return 1
+  while IFS= read -r entry; do
+    readiness_pid "$entry" && [[ "$seen" != *$'\n'"$entry"$'\n'* ]] || return 2
+    seen="$seen$entry"$'\n'
+    [[ "$entry" != "$BH_TRANSIENT_PID" ]] || found=0
+  done <<< "$listing"
+  return "$found"
+}
+
+# 0=absent, 1=owned running, 2=owned stopped, 3=unknown, 4=snapshots disagree.
+readiness_observe() {
+  local pid="$BH_TRANSIENT_PID" running stopped running_status stopped_status process_status
+  local proc_state="" proc_parent="" proc_group="" proc_birth=""
+  running="$(builtin jobs -pr 2>&1)" || return 3
+  stopped="$(builtin jobs -ps 2>&1)" || return 3
+  readiness_job_contains "$running"; running_status=$?
+  readiness_job_contains "$stopped"; stopped_status=$?
+  [[ "$running_status" -lt 2 && "$stopped_status" -lt 2 ]] || return 3
+
+  readiness_process
+  process_status=$?
+  case "$process_status" in
+    1) [[ "$running_status:$stopped_status" == 1:1 ]] && return 0; return 4 ;;
+    2) return 3 ;;
+  esac
+  if [[ "$proc_parent" != "$BH_TRANSIENT_OWNER" || "$proc_group" != "$pid" ||
+        ( -n "$BH_TRANSIENT_BIRTH" && "$proc_birth" != "$BH_TRANSIENT_BIRTH" ) ]]; then
+    BH_TRANSIENT_FOREIGN=1
+  fi
+  [ "$BH_TRANSIENT_FOREIGN" -eq 0 ] || return 3
+  BH_TRANSIENT_BIRTH="$proc_birth"
+  case "$proc_state:$running_status:$stopped_status" in
+    [Tt]:1:0) return 2 ;;
+    [TtZX]:*) return 4 ;;
+    *:0:1) return 1 ;;
+    *) return 4 ;;
+  esac
+}
+
+readiness_retire() {
+  BH_TRANSIENT_PID="" BH_TRANSIENT_OWNER="" BH_TRANSIENT_KIND="" BH_TRANSIENT_BIRTH=""
+  BH_TRANSIENT_FOREIGN=0 BH_TRANSIENT_CLEANUP_FAILED=0
+}
+
+run_readiness_helper() {
+  local kind="$1" owner_pid old_pid pid launch_status state status service
+  shift
+  if [[ "$-" != *m* || "$BH_REGISTERING" != 0 || "$BH_TRANSIENT_REGISTERING" != 0 ||
+        -n "$BH_TRANSIENT_PID" ]]; then
+    readiness_abort registration "$kind" "${BH_TRANSIENT_PID:-unknown}" 'invalid registration state'
+  fi
+  owner_pid="$(exec /bin/sh -c 'printf "%s\n" "$PPID"')" && readiness_pid "$owner_pid" ||
+    readiness_abort registration "$kind" unknown 'executing shell PID unavailable'
+
+  BH_TRANSIENT_REGISTERING=1
+  if [ -n "$BH_EXIT_STATUS" ]; then
+    BH_TRANSIENT_REGISTERING=0
+    request_exit "$BH_EXIT_STATUS"
+  fi
+  old_pid="${!:-}"
+  "$@" </dev/null >/dev/null 2>&1 &
+  launch_status=$? pid="${!:-}"
+  if [[ "$pid" != "$old_pid" && "$pid" =~ ^[1-9][0-9]*$ && "$pid" != 1 ]]; then
+    for service in $BH_OWN_PIDS; do
+      [ "$service" != "$pid" ] || break
+    done
+    if [[ "${service:-}" != "$pid" ]]; then
+      BH_TRANSIENT_PID="$pid" BH_TRANSIENT_OWNER="$owner_pid" BH_TRANSIENT_KIND="$kind"
+    fi
+  fi
+  BH_TRANSIENT_REGISTERING=0
+  [ -z "$BH_EXIT_STATUS" ] || request_exit "$BH_EXIT_STATUS"
+  if [[ "$launch_status" != 0 || -z "$BH_TRANSIENT_PID" ]]; then
+    readiness_abort launch "$kind" "${pid:-unknown}" 'launch failed or fresh child PID unavailable'
+  fi
+
+  readiness_observe; state=$?
+  if [ "$state" -eq 4 ]; then readiness_observe; state=$?; fi
+  case "$state" in
+    0|1) ;;
+    2) readiness_abort pre-wait "$kind" "$pid" 'helper stopped' ;;
+    *) readiness_abort pre-wait "$kind" "$pid" 'helper identity unavailable' ;;
+  esac
+
+  builtin wait "$pid"
+  status=$?
+  [ -z "$BH_EXIT_STATUS" ] || request_exit "$BH_EXIT_STATUS"
+
+  readiness_observe; state=$?
+  if [ "$state" -eq 4 ]; then readiness_observe; state=$?; fi
+  [ "$status" -ne 127 ] || readiness_abort wait "$kind" "$pid" 'helper status unavailable (127)'
+  [ "$state" -eq 0 ] || readiness_abort post-wait "$kind" "$pid" 'helper retirement unproved'
+  readiness_retire
+  return "$status"
+}
+
+readiness_cleanup_signal() {
+  local deadline="$1" state
+  [ "$SECONDS" -lt "$deadline" ] || return 0
+  readiness_observe; state=$?
+  [ "$SECONDS" -lt "$deadline" ] || return 0
+  case "$state" in
+    0) readiness_retire; return 0 ;;
+    1|2) builtin kill -TERM -- "$BH_TRANSIENT_PID" 2>/dev/null || true ;;
+    *) return 0 ;;
+  esac
+  [ "$SECONDS" -lt "$deadline" ] || return 0
+  readiness_observe; state=$?
+  [ "$SECONDS" -lt "$deadline" ] || return 0
+  case "$state" in
+    0) readiness_retire ;;
+    2) builtin kill -CONT -- "$BH_TRANSIENT_PID" 2>/dev/null || true ;;
+  esac
+}
+
 cleanup() {
   # EXIT also runs after startup failure; never interrupt its owned snapshot.
   trap '' INT TERM HUP
   echo ""
   echo "🛑 正在关闭 BusinessHub Studio 前后端服务..."
   local pid BH_CLEANUP_PIDS="$BH_OWN_PIDS" interrupted="$BH_INTERRUPTED_SPAWN"
+  local remaining deadline service_retry helper_retry state
+  if [[ -n "$BH_TRANSIENT_PID" && "$BH_TRANSIENT_CLEANUP_FAILED" -eq 1 ]]; then
+    readiness_failure cleanup "$BH_TRANSIENT_KIND" "$BH_TRANSIENT_PID" 'previous cleanup could not prove retirement'
+    return 1
+  fi
   BH_OWN_PIDS=""
   BH_INTERRUPTED_SPAWN=""
-  if [ "$BH_READINESS_SUSPENDED_MONITOR" -eq 1 ]; then
-    [[ "$-" == *m* ]] || set -m
-    BH_READINESS_SUSPENDED_MONITOR=0
+  deadline=$((SECONDS + 5)) service_retry=$((SECONDS + 1)) helper_retry=$((SECONDS + 1))
+  if [ -n "$BH_TRANSIENT_PID" ]; then
+    BH_TRANSIENT_CLEANUP_FAILED=1
+    readiness_cleanup_signal "$deadline"
   fi
   for pid in $BH_CLEANUP_PIDS; do
     if own_job_active "$pid"; then
@@ -284,25 +477,40 @@ cleanup() {
   done
   # Signal every root first; one slow root must not postpone another root's TERM.
   # Never wait unboundedly on a service that ignores shutdown.
-  local deadline=$((SECONDS + 5)) remaining retry_at=$((SECONDS + 1))
   while :; do
     remaining=0
+    if [[ -n "$BH_TRANSIENT_PID" && "$SECONDS" -lt "$deadline" ]]; then
+      readiness_observe; state=$?
+      if [ "$SECONDS" -lt "$deadline" ]; then
+        if [ "$state" -eq 0 ]; then
+          readiness_retire
+        elif [ "$SECONDS" -ge "$helper_retry" ]; then
+          readiness_cleanup_signal "$deadline"
+          helper_retry=$((SECONDS + 1))
+        fi
+      fi
+    fi
     for pid in $BH_CLEANUP_PIDS; do
       if own_job_active "$pid" && builtin kill -0 "$pid" 2>/dev/null; then
         remaining=1
         # A just-spawned service can cross exec/handler setup after the first TERM.
         # Retry only that interrupted spawn, with fresh ownership for every signal.
-        if [ "$pid" = "$interrupted" ] && [ "$SECONDS" -ge "$retry_at" ] && [ "$SECONDS" -lt "$deadline" ]; then
+        if [ "$pid" = "$interrupted" ] && [ "$SECONDS" -ge "$service_retry" ] && [ "$SECONDS" -lt "$deadline" ]; then
           kill_own_tree "$pid"
-          retry_at=$((SECONDS + 1))
+          service_retry=$((SECONDS + 1))
         fi
       fi
     done
-    [ "$remaining" -ne 0 ] || return 0
+    [[ "$remaining" -ne 0 || -n "$BH_TRANSIENT_PID" ]] || return 0
     [ "$SECONDS" -lt "$deadline" ] || break
     sleep 0.05
   done
-  echo "❌ 自有服务未在关闭期限内退出。" >&2
+  if [ -n "$BH_TRANSIENT_PID" ]; then
+    readiness_failure cleanup "$BH_TRANSIENT_KIND" "$BH_TRANSIENT_PID" 'helper retirement unproved at shutdown deadline'
+  fi
+  if [ "$remaining" -ne 0 ]; then
+    echo "❌ 自有服务未在关闭期限内退出。" >&2
+  fi
   return 1
 }
 
@@ -310,33 +518,16 @@ wait_url() {
   local url="$1"
   local retries="${2:-40}"
   local pid="${3:-}"
-  local i=0 status result=1
-  # Keep the foreground probe and retry sleep in the launcher's terminal group.
-  if [[ "$-" == *m* ]]; then
-    BH_READINESS_SUSPENDED_MONITOR=1
-    set +m
-  fi
+  local i=0 result=1
   while [ "$i" -lt "$retries" ]; do
     own_job_running "$pid" || break
-    node -e "fetch('$url').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))" 2>/dev/null
-    status=$?
-    # The parent trap confirms interruption. A helper can also exit 130 normally.
-    [ -z "$BH_EXIT_STATUS" ] || request_exit "$BH_EXIT_STATUS"
-    if [ "$status" -eq 0 ]; then
+    if run_readiness_helper probe node -e "fetch('$url').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"; then
       own_job_running "$pid" && result=0
       break
     fi
-    sleep 0.5
-    status=$?
-    if [ "$status" -ne 0 ] && [ -n "$BH_EXIT_STATUS" ]; then
-      request_exit "$BH_EXIT_STATUS"
-    fi
+    run_readiness_helper delay sleep 0.5
     i=$((i + 1))
   done
-  if [ "$BH_READINESS_SUSPENDED_MONITOR" -eq 1 ]; then
-    set -m
-    BH_READINESS_SUSPENDED_MONITOR=0
-  fi
   return "$result"
 }
 

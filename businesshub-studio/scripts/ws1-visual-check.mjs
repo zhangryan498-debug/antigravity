@@ -356,14 +356,91 @@ function resolvePx(value, rule = null) {
 // bounded/partial value is never mistaken for an exact constant.
 function sized(b) {
   if (!b) return null;
-  const n = Number.isFinite(b.lo) ? Math.max(b.lo, b.tlo) : b.thi;
-  if (!Number.isFinite(n)) return null;
-  return { n, exact: b.lo === b.hi, lo: b.lo, hi: b.hi };
+  const e = isQ(b.lo) ? maxE(b.lo, b.tlo) : b.thi;
+  if (!isQ(e)) return null;
+  return { n: pxOf(e), exact: cmpE(b.lo, b.hi) === 0, lo: pxOf(b.lo), hi: pxOf(b.hi) };
 }
-const point = (n) => ({ lo: n, hi: n, tlo: n, thi: n });
+
+// Exact bound endpoints. A finite endpoint is a rational { n, d } (BigInt,
+// d > 0, lowest terms) read from the CSS decimal text itself, so constant
+// arithmetic loses no precision: calc(1.2px / 0.1) is exactly 12px while
+// calc(1.199px / 0.1) is exactly 11.99px. An infinite endpoint is the Number
+// +/-Infinity; NaN (inf - inf) only appears transiently inside a sum.
+const isQ = (x) => typeof x === 'object' && x !== null;
+const bgcd = (a, b) => {
+  a = a < 0n ? -a : a;
+  while (b) [a, b] = [b, a % b];
+  return a;
+};
+function rat(n, d = 1n) {
+  if (d < 0n) [n, d] = [-n, -d];
+  const g = bgcd(n, d) || 1n;
+  return { n: n / g, d: d / g };
+}
+const ZERO = rat(0n);
+// Leading CSS <number> of text (as parseFloat reads it), times scale, exactly.
+function decQ(text, scale = 1n) {
+  const m = String(text).trim().match(/^([+-]?)(\d*)(?:\.(\d*))?/);
+  const frac = m[3] ?? '';
+  const n = BigInt(`${m[2] || '0'}${frac}`) * scale;
+  return rat(m[1] === '-' ? -n : n, 10n ** BigInt(frac.length));
+}
+const sgn = (x) => (isQ(x) ? (x.n > 0n ? 1 : x.n < 0n ? -1 : 0) : Math.sign(x));
+function cmpE(a, b) {
+  if (isQ(a) && isQ(b)) {
+    const c = a.n * b.d - b.n * a.d;
+    return c > 0n ? 1 : c < 0n ? -1 : 0;
+  }
+  if (!isQ(a) && !isQ(b)) return a === b ? 0 : a < b ? -1 : 1;
+  return isQ(a) ? -Math.sign(b) : Math.sign(a);
+}
+const addE = (a, b) =>
+  isQ(a) && isQ(b) ? rat(a.n * b.d + b.n * a.d, a.d * b.d) : (isQ(a) ? 0 : a) + (isQ(b) ? 0 : b);
+const negE = (x) => (isQ(x) ? rat(-x.n, x.d) : -x);
+// Product; Infinity * 0 counts as 0.
+function mulE(a, b) {
+  if (sgn(a) === 0 || sgn(b) === 0) return ZERO;
+  if (isQ(a) && isQ(b)) return rat(a.n * b.n, a.d * b.d);
+  return sgn(a) * sgn(b) * Infinity;
+}
+// Quotient by a finite, non-zero rational q.
+const divE = (a, q) => (isQ(a) ? rat(a.n * q.d, a.d * q.n) : a * sgn(q));
+const minE = (...xs) => xs.reduce((m, x) => (cmpE(x, m) < 0 ? x : m));
+const maxE = (...xs) => xs.reduce((m, x) => (cmpE(x, m) > 0 ? x : m));
+// Nearest double of an endpoint (40 fraction digits, then Number()). When
+// that double is a whole number the exact value is not, it moves one ulp
+// toward the exact value, so strict comparisons against the integer floors
+// (px < 11, px >= 12, px2 >= need) decide on the exact value with no epsilon.
+function stepUlp(v, dir) {
+  if (v === 0) return dir * Number.MIN_VALUE;
+  const f = new Float64Array([v]);
+  const i = new BigInt64Array(f.buffer);
+  i[0] += v > 0 === dir > 0 ? 1n : -1n;
+  return f[0];
+}
+function pxOf(x) {
+  if (!isQ(x)) return x;
+  const neg = x.n < 0n;
+  const a = neg ? -x.n : x.n;
+  let r = a % x.d;
+  let frac = '';
+  for (let k = 0; k < 40 && r; k++) {
+    r *= 10n;
+    frac += (r / x.d).toString();
+    r %= x.d;
+  }
+  let v = Number(`${neg ? '-' : ''}${a / x.d}.${frac || '0'}`);
+  if (Number.isInteger(v)) {
+    const c = cmpE(x, rat(BigInt(v)));
+    if (c) v = stepUlp(v, c);
+  }
+  return v;
+}
+
+const point = (q) => ({ lo: q, hi: q, tlo: q, thi: q });
 const UNBOUNDED = { lo: -Infinity, hi: Infinity, tlo: -Infinity, thi: Infinity };
 const VIEWPORT = /^[sld]?v(?:w|h|i|b|min|max)$/;
-const viewportB = (k) => ({ lo: -Infinity, hi: Infinity, tlo: k < 0 ? -Infinity : 0, thi: k > 0 ? Infinity : 0 });
+const viewportB = (k) => ({ lo: -Infinity, hi: Infinity, tlo: sgn(k) < 0 ? -Infinity : ZERO, thi: sgn(k) > 0 ? Infinity : ZERO });
 const lowerOf = (x) => (Number.isNaN(x) ? -Infinity : x);
 const upperOf = (x) => (Number.isNaN(x) ? Infinity : x);
 
@@ -371,8 +448,8 @@ const upperOf = (x) => (Number.isNaN(x) ? Infinity : x);
 // clamp(MIN, VAL, MAX) is max(MIN, min(VAL, MAX))).
 const BKEYS = ['lo', 'hi', 'tlo', 'thi'];
 const foldB = (f) => (xs) => Object.fromEntries(BKEYS.map((k) => [k, f(...xs.map((x) => x[k]))]));
-const minB = foldB(Math.min);
-const maxB = foldB(Math.max);
+const minB = foldB(minE);
+const maxB = foldB(maxE);
 
 // Resolves a size expression to { n: px, exact, lo, hi }, or null (see sized()).
 function resolveSize(value, rule = null, seen = new Set()) {
@@ -388,11 +465,11 @@ function resolveSize(value, rule = null, seen = new Set()) {
 // `seen` is the cycle guard. calc() and math arguments go through calcBounds().
 function boundsOf(value, rule = null, seen = new Set()) {
   const v = value.trim();
-  if (/^[+-]?(?:0+(?:\.0*)?|\.0+)$/.test(v)) return point(0); // unitless zero is a valid <length>
+  if (/^[+-]?(?:0+(?:\.0*)?|\.0+)$/.test(v)) return point(ZERO); // unitless zero is a valid <length>
   const m = v.match(/^(-?[\d.]+)(px|rem)$/i);
-  if (m) return point(parseFloat(m[1]) * (m[2].toLowerCase() === 'rem' ? 16 : 1));
+  if (m) return point(decQ(m[1], m[2].toLowerCase() === 'rem' ? 16n : 1n));
   const vp = v.match(/^([+-]?(?:\d+\.?\d*|\.\d+))([a-z]+)$/i);
-  if (vp && VIEWPORT.test(vp[2].toLowerCase())) return viewportB(parseFloat(vp[1]));
+  if (vp && VIEWPORT.test(vp[2].toLowerCase())) return viewportB(decQ(vp[1]));
   const call = wholeCall(v);
   if (!call) return null;
   if (call.fn === 'var') {
@@ -417,8 +494,8 @@ function boundsOf(value, rule = null, seen = new Set()) {
 
 // Interval product on both intervals; Infinity * 0 counts as 0.
 function mul2(alo, ahi, blo, bhi) {
-  const ps = [alo * blo, alo * bhi, ahi * blo, ahi * bhi].map((x) => (Number.isNaN(x) ? 0 : x));
-  return [Math.min(...ps), Math.max(...ps)];
+  const ps = [mulE(alo, blo), mulE(alo, bhi), mulE(ahi, blo), mulE(ahi, bhi)];
+  return [minE(...ps), maxE(...ps)];
 }
 function mulB(a, b) {
   const [lo, hi] = mul2(a.lo, a.hi, b.lo, b.hi);
@@ -426,10 +503,10 @@ function mulB(a, b) {
   return { lo, hi, tlo, thi };
 }
 
-// Interval quotient by a constant, non-zero divisor d: each end is divided
-// directly (no rounded reciprocal, so 588px / 49 is exactly 12px) and the
-// ends swap for a negative d.
-const div2 = (lo, hi, d) => (d > 0 ? [lo / d, hi / d] : [hi / d, lo / d]);
+// Interval quotient by a constant, non-zero rational divisor d: each end is
+// divided exactly (588px / 49, 1.2px / 0.1 and 2.53px / 0.23 are exactly 12px,
+// 12px and 11px) and the ends swap for a negative d.
+const div2 = (lo, hi, d) => (sgn(d) > 0 ? [divE(lo, d), divE(hi, d)] : [divE(hi, d), divE(lo, d)]);
 function divB(a, d) {
   const [lo, hi] = div2(a.lo, a.hi, d);
   const [tlo, thi] = div2(a.tlo, a.thi, d);
@@ -455,9 +532,9 @@ function calcBounds(expr, rule = null, seen = new Set()) {
     let m = rest.match(signOk ? /^[+-]?(?:\d+\.?\d*|\.\d+)([a-z%]*)/i : /^(?:\d+\.?\d*|\.\d+)([a-z%]*)/i);
     if (m) {
       const unit = m[1].toLowerCase();
-      if (VIEWPORT.test(unit)) toks.push({ ...viewportB(parseFloat(m[0])), px: true });
+      if (VIEWPORT.test(unit)) toks.push({ ...viewportB(decQ(m[0])), px: true });
       else if (unit && unit !== 'px' && unit !== 'rem') return null;
-      else toks.push({ ...point(parseFloat(m[0]) * (unit === 'rem' ? 16 : 1)), px: Boolean(unit) });
+      else toks.push({ ...point(decQ(m[0], unit === 'rem' ? 16n : 1n)), px: Boolean(unit) });
       i += m[0].length;
       continue;
     }
@@ -496,12 +573,13 @@ function calcBounds(expr, rule = null, seen = new Set()) {
         a = { ...mulB(a, b), px: a.px || b.px };
       } else {
         // Only a provably constant, non-zero unitless divisor.
-        if (b.px || b.lo !== b.hi || b.lo === 0 || !Number.isFinite(b.lo)) return null;
+        if (b.px || !isQ(b.lo) || cmpE(b.lo, b.hi) !== 0 || sgn(b.lo) === 0) return null;
         a = { ...divB(a, b.lo), px: a.px };
       }
     }
     return a;
   };
+  const sub = (x, y) => addE(x, negE(y));
   const sum = () => {
     let a = product();
     while (a && (toks[p] === '+' || toks[p] === '-')) {
@@ -510,8 +588,8 @@ function calcBounds(expr, rule = null, seen = new Set()) {
       if (!b || a.px !== b.px) return null;
       a =
         op === '+'
-          ? { lo: lowerOf(a.lo + b.lo), hi: upperOf(a.hi + b.hi), tlo: lowerOf(a.tlo + b.tlo), thi: upperOf(a.thi + b.thi), px: a.px }
-          : { lo: lowerOf(a.lo - b.hi), hi: upperOf(a.hi - b.lo), tlo: lowerOf(a.tlo - b.thi), thi: upperOf(a.thi - b.tlo), px: a.px };
+          ? { lo: lowerOf(addE(a.lo, b.lo)), hi: upperOf(addE(a.hi, b.hi)), tlo: lowerOf(addE(a.tlo, b.tlo)), thi: upperOf(addE(a.thi, b.thi)), px: a.px }
+          : { lo: lowerOf(sub(a.lo, b.hi)), hi: upperOf(sub(a.hi, b.lo)), tlo: lowerOf(sub(a.tlo, b.thi)), thi: upperOf(sub(a.thi, b.tlo)), px: a.px };
     }
     return a;
   };

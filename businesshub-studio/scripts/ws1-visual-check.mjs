@@ -151,7 +151,8 @@ function declarations(rule) {
     if (colon > 0) {
       const prop = raw.slice(0, colon).trim();
       const value = raw.slice(colon + 1).trim();
-      if (prop) out.push({ prop: prop.toLowerCase(), value, line: lineAt(rule.bodyStart + start + raw.search(/\S|$/)) });
+      // Custom property names (--*) are case-sensitive; built-in names are not.
+      if (prop) out.push({ prop: prop.startsWith('--') ? prop : prop.toLowerCase(), value, line: lineAt(rule.bodyStart + start + raw.search(/\S|$/)) });
     }
   };
   for (let i = 0; i < body.length; i++) {
@@ -267,7 +268,7 @@ const isTestFile = (f) => /\.(test|spec)\.tsx$/.test(f);
 const tsxFiles = allTsx.filter((f) => !isTestFile(f));
 const skippedTests = allTsx.length - tsxFiles.length;
 // Custom properties set from TSX inline styles ('--x': ...) count as defined.
-for (const f of tsxFiles) for (const m of fs.readFileSync(f, 'utf8').matchAll(/['"`](--[\w-]+)['"`]\s*:/g)) definedProps.add(m[1].toLowerCase());
+for (const f of tsxFiles) for (const m of fs.readFileSync(f, 'utf8').matchAll(/['"`](--[\w-]+)['"`]\s*:/g)) definedProps.add(m[1]);
 
 const C1_FIX = 'replace the literal with a :root --* token (or --alpha-* for overlays); Storefront theme colours belong in --shop-* on .site-canvas/.swatch-*';
 for (const r of rules) {
@@ -282,7 +283,7 @@ for (const r of rules) {
       else for (const h of hits) fail(1, 'VS-COLOR-01', cssRel, d.line, where(r), `${snippet} [${h}]`, C1_FIX);
     }
     for (const v of varRefs(d.value)) {
-      const name = v.name.toLowerCase();
+      const name = v.name; // case-sensitive, like the definitions it must match
       if (!/^--[\w-]+$/.test(name) || !definedProps.has(name))
         fail(1, 'VS-COLOR-01', cssRel, d.line, where(r), snippet,
           `var(${v.name}) is not defined anywhere (a fallback does not excuse it); define the token in :root or reference an existing one`);
@@ -333,42 +334,58 @@ function localTokens(rule) {
 }
 
 // Resolves a size expression to px, or null when it is not a constant px/rem
-// length. var() looks up the declaring rule's own custom properties first,
-// then :root tokens (resolved in :root scope), then its fallback; `seen` is
-// the cycle guard. calc() and math arguments go through calcPx().
-function resolvePx(value, rule = null, seen = new Set()) {
+// length (see resolveSize(); callers only need the px figure).
+function resolvePx(value, rule = null) {
+  const r = resolveSize(value, rule);
+  return r ? r.n : null;
+}
+
+// Resolves a size expression to { n: px, exact }, or null. exact=false marks
+// a conservative floor (min()/clamp() with an unresolved operand, or anything
+// built on one through var()/calc()/min()/max()/clamp()), so an outer math
+// function never mistakes it for an exact input. var() looks up the declaring
+// rule's own custom properties first, then :root tokens (resolved in :root
+// scope), then its fallback; names are case-sensitive; `seen` is the cycle
+// guard. calc() and math arguments go through calcSize().
+function resolveSize(value, rule = null, seen = new Set()) {
   const v = value.trim();
-  if (/^[+-]?(?:0+(?:\.0*)?|\.0+)$/.test(v)) return 0; // unitless zero is a valid <length>
+  if (/^[+-]?(?:0+(?:\.0*)?|\.0+)$/.test(v)) return { n: 0, exact: true }; // unitless zero is a valid <length>
   const m = v.match(/^(-?[\d.]+)(px|rem)$/i);
-  if (m) return parseFloat(m[1]) * (m[2].toLowerCase() === 'rem' ? 16 : 1);
+  if (m) return { n: parseFloat(m[1]) * (m[2].toLowerCase() === 'rem' ? 16 : 1), exact: true };
   const call = wholeCall(v);
   if (!call) return null;
   if (call.fn === 'var') {
     const comma = call.args.indexOf(',');
-    const name = (comma < 0 ? call.args : call.args.slice(0, comma)).trim().toLowerCase();
+    const name = (comma < 0 ? call.args : call.args.slice(0, comma)).trim();
     const fallback = comma < 0 ? null : call.args.slice(comma + 1).trim();
     if (!/^--[\w-]+$/.test(name)) return null;
     const local = localTokens(rule);
     const isLocal = Boolean(local && local.has(name));
     if (!seen.has(name) && (isLocal || rootTokens.has(name)))
-      return resolvePx(isLocal ? local.get(name) : rootTokens.get(name), isLocal ? rule : null, new Set([...seen, name]));
-    return fallback ? resolvePx(fallback, rule, seen) : null;
+      return resolveSize(isLocal ? local.get(name) : rootTokens.get(name), isLocal ? rule : null, new Set([...seen, name]));
+    return fallback ? resolveSize(fallback, rule, seen) : null;
   }
-  if (call.fn === 'calc') return calcPx(call.args, rule, seen);
-  const args = splitTop(call.args).map((a) => resolvePx(a, rule, seen) ?? calcPx(a, rule, seen));
-  const nums = args.filter((x) => x !== null);
-  if (!nums.length) return null;
-  if (call.fn === 'max') return args.includes(null) ? null : Math.max(...nums);
-  // Fully resolved clamp(min, val, max) is max(min, min(val, max)) per CSS.
-  if (call.fn === 'clamp' && args.length === 3 && !args.includes(null)) return Math.max(args[0], Math.min(args[1], args[2]));
-  return Math.min(...nums); // clamp()/min(): the minimum is the floor
+  if (call.fn === 'calc') return calcSize(call.args, rule, seen);
+  const args = splitTop(call.args).map((a) => resolveSize(a, rule, seen) ?? calcSize(a, rule, seen));
+  const known = args.filter((x) => x !== null);
+  if (!known.length) return null;
+  const nums = known.map((x) => x.n);
+  const allExact = known.length === args.length && known.every((x) => x.exact);
+  if (call.fn === 'max') return args.includes(null) ? null : { n: Math.max(...nums), exact: allExact };
+  // Exact clamp(min, val, max) is max(min, min(val, max)) per CSS, applied
+  // only when all three operands are exact.
+  if (call.fn === 'clamp' && args.length === 3 && allExact) return { n: Math.max(nums[0], Math.min(nums[1], nums[2])), exact: true };
+  // clamp()/min() with partial input: the minimum of known operands is the floor.
+  return { n: Math.min(...nums), exact: allExact && call.fn === 'min' };
 }
 
 // Constant calc() arithmetic: px/rem lengths and unitless numbers with
 // + - * / and parentheses; var()/calc()/clamp()/min()/max() operands resolve
-// through resolvePx(). Any other unit (%, vw, em, ...) is not constant: null.
+// through resolveSize() and an approximate operand makes the result
+// approximate. Any other unit (%, vw, em, ...) is not constant: null.
 // A small recursive-descent parser; no eval.
-function calcPx(expr, rule = null, seen = new Set()) {
+function calcSize(expr, rule = null, seen = new Set()) {
+  let exact = true;
   const toks = [];
   for (let i = 0; i < expr.length; ) {
     const rest = expr.slice(i);
@@ -397,9 +414,10 @@ function calcPx(expr, rule = null, seen = new Set()) {
     const open = i + m[0].length - 1;
     const args = balancedArgs(expr, open);
     if (expr[open + args.length + 1] !== ')') return null; // unbalanced call
-    const px = resolvePx(`${m[1]}(${args})`, rule, seen);
-    if (px === null) return null;
-    toks.push({ n: px, px: true });
+    const inner = resolveSize(`${m[1]}(${args})`, rule, seen);
+    if (inner === null) return null;
+    if (!inner.exact) exact = false;
+    toks.push({ n: inner.n, px: true });
     i = open + args.length + 2;
   }
   let p = 0;
@@ -438,7 +456,7 @@ function calcPx(expr, rule = null, seen = new Set()) {
     return a;
   };
   const out = sum();
-  return out && out.px && p === toks.length ? out.n : null;
+  return out && out.px && p === toks.length ? { n: out.n, exact } : null;
 }
 
 function fontSizeOf(d) {

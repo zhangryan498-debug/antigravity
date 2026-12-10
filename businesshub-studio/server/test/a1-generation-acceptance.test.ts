@@ -477,7 +477,7 @@ describe("B3 authenticated acceptance and captured generation (offline)", () => 
       expect(await other.getAiModelPreference(f.scope)).toEqual(explicit ? { ...f.scope, ...second } : null);
     });
 
-  it.fails("W1-S6-F01 keeps the newer generation's remembered model when an older write resumes", async () => {
+  it("W1-S6-F01 keeps the newer generation's remembered model when an older write resumes", async () => {
     const f = await fixture("ordinary", "openai", "in-process");
     const path = paths[0];
     f.transport.mockImplementation(async (_url, init) => {

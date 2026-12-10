@@ -48,7 +48,60 @@ export type AiModelPreferenceScope = {
 };
 export type AiModelSelection = { modelId: string; displayName: string };
 export type AiModelPreference = AiModelPreferenceScope & AiModelSelection;
-export type AiModelAcceptance = AiModelPreferenceScope & { model?: AiModelSelection };
+export type AiModelAcceptance = AiModelPreferenceScope & { model?: AiModelSelection; generationOrder?: number };
+
+type PreferenceWrite = { committedOrder: number; tail: Promise<void> };
+type TenantGenerations = { nextOrder: number; active: number; writes: Map<string, PreferenceWrite> };
+const activeGenerations = new WeakMap<Repository, Map<string, TenantGenerations>>();
+
+export function beginAiModelGeneration(repo: Repository, tenantId: string) {
+  let tenants = activeGenerations.get(repo);
+  if (!tenants) {
+    tenants = new Map();
+    activeGenerations.set(repo, tenants);
+  }
+  let tenant = tenants.get(tenantId);
+  if (!tenant) {
+    tenant = { nextOrder: 0, active: 0, writes: new Map() };
+    tenants.set(tenantId, tenant);
+  }
+  const state = tenant;
+  const scopes = tenants;
+  state.active += 1;
+  return {
+    order: ++state.nextOrder,
+    finish: () => {
+      if (--state.active === 0) scopes.delete(tenantId);
+    },
+  };
+}
+
+async function orderAiModelPreference(
+  repo: Repository, input: AiModelAcceptance, commit: (writePreference: boolean) => Promise<void>,
+): Promise<void> {
+  const standalone = input.generationOrder === undefined ? beginAiModelGeneration(repo, input.tenantId) : undefined;
+  try {
+    const order = input.generationOrder ?? standalone!.order;
+    const { writes } = activeGenerations.get(repo)!.get(input.tenantId)!;
+    const key = JSON.stringify([input.userId, input.provider, input.region]);
+    let write = writes.get(key);
+    if (!write) {
+      write = { committedOrder: 0, tail: Promise.resolve() };
+      writes.set(key, write);
+    }
+    const scope = write;
+    // Hold the queue through commit so failed writes never advance the order.
+    const result = scope.tail.then(async () => {
+      const writePreference = order > scope.committedOrder;
+      await commit(writePreference);
+      if (writePreference) scope.committedOrder = order;
+    });
+    scope.tail = result.catch(() => undefined);
+    await result;
+  } finally {
+    standalone?.finish();
+  }
+}
 
 export class AiModelAcceptanceError extends Error {
   constructor(readonly code: "MEMBERSHIP_REQUIRED" | "AI_CIRCUIT_OPEN" | "BUDGET_EXCEEDED") { super(code); }
@@ -634,6 +687,10 @@ export class SqliteRepository implements Repository {
 
   async acceptAiModelPreference(input: AiModelAcceptance): Promise<void> {
     validateModelAcceptance(input);
+    await orderAiModelPreference(this, input, write => this.commitAiModelPreference(input, write));
+  }
+
+  private async commitAiModelPreference(input: AiModelAcceptance, writePreference: boolean): Promise<void> {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const tenant = this.db.prepare("SELECT t.* FROM tenants t JOIN memberships m ON m.tenant_id = t.id WHERE t.id = ? AND m.user_id = ? AND m.status = 'active' AND t.status = 'active'")
@@ -643,10 +700,10 @@ export class SqliteRepository implements Repository {
       const spend = this.db.prepare("SELECT COALESCE(SUM(estimated_usd_micros), 0) AS total FROM ai_attempts WHERE tenant_id = ? AND created_at >= ?")
         .get(input.tenantId, new Date().toISOString().slice(0, 10) + "T00:00:00.000Z");
       if (Number(spend?.total) >= Number(tenant.daily_budget_usd_micros)) throw new AiModelAcceptanceError("BUDGET_EXCEEDED");
-      if (input.model !== undefined) {
+      if (writePreference && input.model !== undefined) {
         this.db.prepare("INSERT INTO ai_model_preferences (tenant_id, user_id, provider, region, model_id, display_name) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (tenant_id, user_id, provider, region) DO UPDATE SET model_id = excluded.model_id, display_name = excluded.display_name")
           .run(input.tenantId, input.userId, input.provider, input.region, input.model.modelId, input.model.displayName);
-      } else {
+      } else if (writePreference) {
         this.db.prepare("DELETE FROM ai_model_preferences WHERE tenant_id = ? AND user_id = ? AND provider = ? AND region = ?")
           .run(input.tenantId, input.userId, input.provider, input.region);
       }
@@ -1666,6 +1723,10 @@ export class PostgresRepository implements Repository {
 
   async acceptAiModelPreference(input: AiModelAcceptance): Promise<void> {
     validateModelAcceptance(input);
+    await orderAiModelPreference(this, input, write => this.commitAiModelPreference(input, write));
+  }
+
+  private async commitAiModelPreference(input: AiModelAcceptance, writePreference: boolean): Promise<void> {
     const client = await this.pool.connect();
     try {
       await client.query("BEGIN");
@@ -1678,10 +1739,10 @@ export class PostgresRepository implements Repository {
       const spend = await client.query("SELECT COALESCE(SUM(estimated_usd_micros), 0) AS total FROM ai_attempts WHERE tenant_id = $1 AND created_at >= $2",
         [input.tenantId, new Date().toISOString().slice(0, 10) + "T00:00:00.000Z"]);
       if (Number(spend.rows[0].total) >= Number(tenant.daily_budget_usd_micros)) throw new AiModelAcceptanceError("BUDGET_EXCEEDED");
-      if (input.model !== undefined) {
+      if (writePreference && input.model !== undefined) {
         await client.query("INSERT INTO ai_model_preferences (tenant_id, user_id, provider, region, model_id, display_name) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (tenant_id, user_id, provider, region) DO UPDATE SET model_id = EXCLUDED.model_id, display_name = EXCLUDED.display_name",
           [input.tenantId, input.userId, input.provider, input.region, input.model.modelId, input.model.displayName]);
-      } else {
+      } else if (writePreference) {
         await client.query("DELETE FROM ai_model_preferences WHERE tenant_id = $1 AND user_id = $2 AND provider = $3 AND region = $4",
           [input.tenantId, input.userId, input.provider, input.region]);
       }

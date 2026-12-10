@@ -44,7 +44,7 @@ jobs:
 
           // Rust std uses WaitOnAddress and WakeByAddress in the Windows static library.
           edit('deps/crates/crates.gyp', [
-            ["              '-luserenv'", "              '-luserenv',\n              'Synchronization.lib'"],
+            ["              '-luserenv'", "              '-luserenv',\n              '-lSynchronization'"],
           ]);
 
           fs.writeFileSync('deps/uv/include/bh_gate1_probe.h', [

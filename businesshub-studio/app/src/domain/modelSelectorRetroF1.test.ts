@@ -56,7 +56,7 @@ function loaded(read: AiModelsResponse): SelectorState {
   return loadSucceeded(step.state, tokenOf(step), toServerState(read));
 }
 
-function reread(state: SelectorState, step: SelectorStep, read: AiModelsResponse = b2()): SelectorState {
+function reread(step: SelectorStep, read: AiModelsResponse = b2()): SelectorState {
   return loadSucceeded(step.state, tokenOf(step), toServerState(read));
 }
 
@@ -99,8 +99,7 @@ describe("W1-S8-F01 submission lifecycle (generationSubmitted / generationReject
     let s = generationSubmitted(loaded(b2()), keyA, 1);
     expect(view(s).blockedBy).toBe("confirming");
     expect(view(s).request).toBeNull();
-    const r = reloadCurrent(s, ctxA);
-    s = reread(s, r);
+    s = reread(reloadCurrent(s, ctxA));
     expect(view(s).blockedBy).toBe("confirming");
     expect(view(selectModel(s, "m-2")).request).toEqual({ model: "m-2" });
   });
@@ -119,13 +118,13 @@ describe("W1-S8-F01 submission lifecycle (generationSubmitted / generationReject
     expect(s.entries[keyA]?.unknown.map((u) => u.id)).toEqual([7]);
     expect(view(s).blockedBy).toBe("confirming");
 
-    s = reread(s, reloadCurrent(s, ctxA));
+    s = reread(reloadCurrent(s, ctxA));
     expect(view(s).blockedBy).toBe("confirming");
 
-    s = reread(s, reconcileCurrent(s, ctxA, [99]));
+    s = reread(reconcileCurrent(s, ctxA, [99]));
     expect(view(s).blockedBy).toBe("confirming");
 
-    s = reread(s, reconcileCurrent(s, ctxA, [7]));
+    s = reread(reconcileCurrent(s, ctxA, [7]));
     expect(s.entries[keyA]?.unknown).toEqual([]);
     expect(view(s).canSubmit).toBe(true);
   });
@@ -137,14 +136,26 @@ describe("W1-S8-F01 submission lifecycle (generationSubmitted / generationReject
   });
 
   it("W1-S8-F01 a late acknowledgement for an unknown outcome rereads covering only that submission", () => {
-    let s = generationSubmitted(loaded(b2()), keyA, 4);
+    const pinned = b2({ rememberedModel: { modelId: "m-2", displayName: "Label m-2", selectable: true } });
+    let s = generationSubmitted(generationSubmitted(loaded(b2()), keyA, 4), keyA, 5);
     s = generationRejected(s, keyA, "unknown", 4);
-    const uid = s.entries[keyA]?.unknown[0]?.uid;
+    s = generationRejected(s, keyA, "unknown", 5);
+    const uid4 = s.entries[keyA]?.unknown.find((u) => u.id === 4)?.uid;
+    const uid5 = s.entries[keyA]?.unknown.find((u) => u.id === 5)?.uid;
+    expect(uid4).toBeDefined();
+    expect(uid5).toBeDefined();
+    expect(uid4).not.toBe(uid5);
+
     const step = generationAccepted(s, keyA, { model: "m-2" }, undefined, 4);
-    expect(tokenOf(step).reconciles).toEqual([uid]);
+    expect(tokenOf(step).reconciles).toEqual([uid4]);
     expect(step.state.entries[keyA]?.confirming).toBe(true);
     expect(view(step.state).blockedBy).toBe("confirming");
-    s = reread(step.state, step, b2({ rememberedModel: { modelId: "m-2", displayName: "Label m-2", selectable: true } }));
+
+    s = reread(step, pinned);
+    expect(s.entries[keyA]?.unknown.map((u) => u.id)).toEqual([5]);
+    expect(view(s).blockedBy).toBe("confirming");
+
+    s = reread(reconcileCurrent(s, ctxA, [5]), pinned);
     expect(s.entries[keyA]?.unknown).toEqual([]);
     expect(view(s).request).toEqual({ model: "m-2" });
   });

@@ -11,7 +11,9 @@
  * - The client half of (c) is a runtime test of generateSuggestion/requestJson.
  *   generateSuggestion and requestJson (cloudClient.ts) now take an AbortSignal.
  * Each confirmed part was `it.fails` in PR #12; the fix (W1-S10-F04 fix PR)
- * turns them into ordinary passing tests. Controls are unchanged.
+ * turns them into ordinary passing tests. Each control now strips its fix from
+ * the raw source (failing loudly if the fix text is missing) and checks that the
+ * predicate goes false, then re-inserts it and checks that it goes true.
  */
 import { describe, expect, it } from "vitest";
 import { CloudApiError, generateSuggestion, type CloudSession } from "./cloudClient";
@@ -57,6 +59,12 @@ function closeEditorBody(src: string): string {
 }
 const insertAt = (src: string, index: number, text: string) =>
   `${src.slice(0, index)}${text}${src.slice(index)}`;
+/** Remove the first `text` at or after `from`; throws if the fix text is missing. */
+function stripFrom(src: string, text: string, from = 0): string {
+  const at = src.indexOf(text, from);
+  if (at < 0) throw new Error(`fix text not found: ${text}`);
+  return `${src.slice(0, at)}${src.slice(at + text.length)}`;
+}
 
 const passesUnsavedEdits = (call: string) =>
   /\b(curName|curCat|formEl|editFormRef|draft)\b/.test(call);
@@ -107,13 +115,11 @@ describe("W1-S10-F04 (a) unsaved edits", () => {
     expect(passesUnsavedEdits(generateCall(inlineHandler(await loadFeatures())))).toBe(true);
   });
 
-  it("W1-S10-F04 (a) control: the check detects unsaved values injected into the raw source", async () => {
+  it("W1-S10-F04 (a) control: the check goes false when the draft is stripped from the raw source", async () => {
     const src = await loadFeatures();
-    const target = 'target: { kind: "product", productId, field },';
-    expect(src).toContain(target);
-    const mutated = src.replace(target, `${target} draft: { name: curName, category: curCat },`);
-    expect(passesUnsavedEdits(generateCall(inlineHandler(mutated)))).toBe(true);
-    expect(passesUnsavedEdits(generateCall(inlineHandler(src)))).toBe(false);
+    const reverted = stripFrom(src, "draft: { name: curName, category: curCat },", handlerBodyStart(src));
+    expect(passesUnsavedEdits(generateCall(inlineHandler(src)))).toBe(true);
+    expect(passesUnsavedEdits(generateCall(inlineHandler(reverted)))).toBe(false);
   });
 });
 
@@ -126,11 +132,12 @@ describe("W1-S10-F04 (b) stale error", () => {
     expect(clearsStaleError(inlineHandler(await loadFeatures()))).toBe(true);
   });
 
-  it("W1-S10-F04 (b) control: the check detects a clear inserted at the handler entry in the raw source", async () => {
+  it("W1-S10-F04 (b) control: the check detects a clear at the handler entry and goes false when it is stripped", async () => {
     const src = await loadFeatures();
-    const mutated = insertAt(src, handlerBodyStart(src), '\nsetError("");');
+    const reverted = stripFrom(src, 'setError("");', handlerBodyStart(src));
+    expect(clearsStaleError(inlineHandler(reverted))).toBe(false);
+    const mutated = insertAt(reverted, handlerBodyStart(reverted), '\nsetError("");');
     expect(clearsStaleError(inlineHandler(mutated))).toBe(true);
-    expect(clearsStaleError(inlineHandler(src))).toBe(false);
   });
 });
 
@@ -164,16 +171,27 @@ describe("W1-S10-F04 (c) cancellation", () => {
 
   it("W1-S10-F04 (c) control: both checks detect cancel wiring inserted into the raw source", async () => {
     const src = await loadFeatures();
+    // Strip the handler's cancel wiring from the raw source, then re-insert one line.
+    let reverted = src;
+    for (const fix of [
+      "const controller = new AbortController();",
+      "controller.signal,",
+      " && !controller.signal.aborted",
+      "if (controller.signal.aborted) return;",
+    ]) {
+      reverted = stripFrom(reverted, fix, handlerBodyStart(reverted));
+    }
+    expect(wiresCancel(inlineHandler(reverted))).toBe(false);
     const withHandler = insertAt(
-      src,
-      handlerBodyStart(src),
+      reverted,
+      handlerBodyStart(reverted),
       "\nconst controller = new AbortController();",
     );
     expect(wiresCancel(inlineHandler(withHandler))).toBe(true);
-    expect(wiresCancel(inlineHandler(src))).toBe(false);
     const close = "const closeEditor = () => {";
-    const withClose = src.replace(close, `${close}\ninlineAbortRef.current?.abort();`);
+    const closeReverted = stripFrom(src, "inlineAbortRef.current?.abort();", src.indexOf(close));
+    expect(abortsOnClose(closeEditorBody(closeReverted))).toBe(false);
+    const withClose = closeReverted.replace(close, `${close}\ninlineAbortRef.current?.abort();`);
     expect(abortsOnClose(closeEditorBody(withClose))).toBe(true);
-    expect(abortsOnClose(closeEditorBody(src))).toBe(false);
   });
 });

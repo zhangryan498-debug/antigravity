@@ -1,0 +1,246 @@
+name: Mac r4 Gate 1 probe build
+
+on:
+  push:
+    branches: [m1/u17-mac-r4-gate1-node-probe]
+    paths: [.github/workflows/mac-r4-gate1-node-probe.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.event.repository.private
+    runs-on: windows-2022
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: nodejs/node
+          ref: e9c277643b0249c50f6e6de5413be8a88ea11b6a
+          path: node-source
+          persist-credentials: false
+      - name: Apply watchdog tracepoints
+        shell: bash
+        working-directory: node-source
+        run: |
+          test "$(git rev-parse HEAD)" = "e9c277643b0249c50f6e6de5413be8a88ea11b6a"
+          mkdir ../probe-output
+          node <<'NODE'
+          const fs = require('node:fs');
+          const assert = require('node:assert/strict');
+
+          function edit(path, replacements) {
+            const source = fs.readFileSync(path, 'utf8');
+            const eol = source.includes('\r\n') ? '\r\n' : '\n';
+            let changed = source.replaceAll('\r\n', '\n');
+            for (const [before, after] of replacements) {
+              const offset = changed.indexOf(before);
+              assert(offset >= 0 && offset === changed.lastIndexOf(before), path + ': ' + before);
+              changed = changed.replace(before, () => after);
+            }
+            fs.writeFileSync(path, changed.split('\n').join(eol));
+          }
+
+          fs.writeFileSync('deps/uv/include/bh_gate1_probe.h', [
+            '#ifndef BH_GATE1_PROBE_H',
+            '#define BH_GATE1_PROBE_H',
+            '#include <stdint.h>',
+            '#ifdef __cplusplus',
+            'extern "C" {',
+            '#endif',
+            'void bh_gate1_probe_init(void);',
+            'void bh_gate1_probe(unsigned short id, uintptr_t object, uint64_t a, uint64_t b);',
+            '#ifdef __cplusplus',
+            '}',
+            '#endif',
+            '#endif',
+            '',
+          ].join('\n'));
+
+          edit('deps/uv/src/win/process.c', [
+            ['#include <psapi.h>     /* GetModuleBaseNameW */', [
+              '#include <psapi.h>     /* GetModuleBaseNameW */',
+              '#include <evntprov.h>',
+              '#include "../../include/bh_gate1_probe.h"',
+              '',
+              '/* Passively observed only when explicitly enabled and an ETW session listens. */',
+              'static const GUID bh_gate1_provider = {0x408c964a, 0xd182, 0x49c8,',
+              '    {0x85, 0x79, 0xd2, 0x64, 0x7a, 0x43, 0xe5, 0xac}};',
+              'static INIT_ONCE bh_gate1_once = INIT_ONCE_STATIC_INIT;',
+              'static REGHANDLE bh_gate1_registration;',
+              'static volatile LONG bh_gate1_registered;',
+              'static volatile LONG64 bh_gate1_sequence;',
+              '',
+              'static BOOL CALLBACK bh_gate1_register(PINIT_ONCE once, PVOID parameter, PVOID* context) {',
+              '  WCHAR enabled[2];',
+              '  (void) once;',
+              '  (void) parameter;',
+              '  (void) context;',
+              "  if (GetEnvironmentVariableW(L\"BH_GATE1_PROBE\", enabled, 2) == 1 && enabled[0] == L'1' &&",
+              '      EventRegister(&bh_gate1_provider, NULL, NULL, &bh_gate1_registration) == ERROR_SUCCESS)',
+              '    InterlockedExchange(&bh_gate1_registered, 1);',
+              '  return TRUE;',
+              '}',
+              '',
+              'void bh_gate1_probe_init(void) {',
+              '  DWORD error = GetLastError();',
+              '  InitOnceExecuteOnce(&bh_gate1_once, bh_gate1_register, NULL, NULL);',
+              '  SetLastError(error);',
+              '}',
+              '',
+              'void bh_gate1_probe(unsigned short id, uintptr_t object, uint64_t a, uint64_t b) {',
+              '  DWORD error;',
+              '  EVENT_DESCRIPTOR event = {id, 1, 0, 4, 0, 0, 0};',
+              '  EVENT_DATA_DESCRIPTOR data[5];',
+              '  LARGE_INTEGER qpc;',
+              '  LONG64 sequence;',
+              '  if (!InterlockedCompareExchange(&bh_gate1_registered, 0, 0))',
+              '    return;',
+              '  error = GetLastError();',
+              '  if (EventProviderEnabled(bh_gate1_registration, event.Level, 0)) {',
+              '    sequence = InterlockedIncrement64(&bh_gate1_sequence);',
+              '    if (QueryPerformanceCounter(&qpc)) {',
+              '      EventDataDescCreate(&data[0], &sequence, sizeof(sequence));',
+              '      EventDataDescCreate(&data[1], &qpc.QuadPart, sizeof(qpc.QuadPart));',
+              '      EventDataDescCreate(&data[2], &object, sizeof(object));',
+              '      EventDataDescCreate(&data[3], &a, sizeof(a));',
+              '      EventDataDescCreate(&data[4], &b, sizeof(b));',
+              '      EventWrite(bh_gate1_registration, &event, 5, data);',
+              '    }',
+              '  }',
+              '  SetLastError(error);',
+              '}',
+            ].join('\n')],
+            ['  process->pid = info.dwProcessId;', [
+              '  process->pid = info.dwProcessId;',
+              '  bh_gate1_probe(5, (uintptr_t) process, (uintptr_t) info.hProcess, info.dwProcessId);',
+              '  if (InterlockedCompareExchange(&bh_gate1_registered, 0, 0)) {',
+              '    FILETIME birth, exit, kernel, user;',
+              '    DWORD error = GetLastError();',
+              '    if (GetProcessTimes(info.hProcess, &birth, &exit, &kernel, &user))',
+              '      bh_gate1_probe(6, (uintptr_t) info.hProcess,',
+              '                     ((uint64_t) birth.dwHighDateTime << 32) | birth.dwLowDateTime, 0);',
+              '    else',
+              '      bh_gate1_probe(6, (uintptr_t) info.hProcess, 0, GetLastError());',
+              '    SetLastError(error);',
+              '  }',
+            ].join('\n')],
+            ['  CloseHandle(info.hThread);\n\n  assert(!err);', [
+              '  bh_gate1_probe(7, (uintptr_t) process, (uintptr_t) process->wait_handle,',
+              '                 (uintptr_t) process->process_handle);',
+              '  CloseHandle(info.hThread);',
+              '',
+              '  assert(!err);',
+            ].join('\n')],
+            ['  process->exit_cb_pending = 1;', [
+              '  bh_gate1_probe(8, (uintptr_t) process, (uintptr_t) process->process_handle, process->pid);',
+              '  process->exit_cb_pending = 1;',
+            ].join('\n')],
+            ['  /* Fire the exit callback. */', [
+              '  bh_gate1_probe(9, (uintptr_t) handle, (uint64_t) exit_code, handle->exit_signal);',
+              '  /* Fire the exit callback. */',
+            ].join('\n')],
+            ['      if (TerminateProcess(process_handle, 1))\n        return 0;', [
+              '      bh_gate1_probe(10, (uintptr_t) process_handle, signum, 1);',
+              '      if (TerminateProcess(process_handle, 1)) {',
+              '        bh_gate1_probe(11, (uintptr_t) process_handle, 1, 0);',
+              '        return 0;',
+              '      }',
+            ].join('\n')],
+            ['      err = GetLastError();\n      if (err == ERROR_ACCESS_DENIED)', [
+              '      err = GetLastError();',
+              '      bh_gate1_probe(11, (uintptr_t) process_handle, 0, err);',
+              '      if (err == ERROR_ACCESS_DENIED)',
+            ].join('\n')],
+            ['  err = uv__kill(process->process_handle, signum);', [
+              '  err = uv__kill(process->process_handle, signum);',
+              '  bh_gate1_probe(12, (uintptr_t) process, signum, (uint64_t) err);',
+            ].join('\n')],
+          ]);
+
+          edit('deps/uv/src/timer.c', [
+            ['#include "heap-inl.h"', '#include "heap-inl.h"\n#include "../include/bh_gate1_probe.h"'],
+            ['  uv__handle_start(handle);', [
+              '  uv__handle_start(handle);',
+              '  bh_gate1_probe(2, (uintptr_t) handle, handle->loop->time, handle->timeout);',
+            ].join('\n')],
+            ['    uv_timer_again(handle);\n    handle->timer_cb(handle);', [
+              '    bh_gate1_probe(3, (uintptr_t) handle, loop->time, handle->timeout);',
+              '    uv_timer_again(handle);',
+              '    handle->timer_cb(handle);',
+            ].join('\n')],
+          ]);
+
+          edit('src/spawn_sync.cc', [
+            ['#include "spawn_sync.h"', '#include "spawn_sync.h"\n#include "../deps/uv/include/bh_gate1_probe.h"'],
+            ['  if (timeout_ > 0) {\n    r = uv_timer_init(uv_loop_, &uv_timer_);', [
+              '  if (timeout_ > 0) {',
+              '    bh_gate1_probe_init();',
+              '    bh_gate1_probe(1, reinterpret_cast<uintptr_t>(&uv_timer_),',
+              '                   reinterpret_cast<uintptr_t>(&uv_process_), timeout_);',
+              '    r = uv_timer_init(uv_loop_, &uv_timer_);',
+            ].join('\n')],
+            ['  r = uv_spawn(uv_loop_, &uv_process_, &uv_process_options_);', [
+              '  r = uv_spawn(uv_loop_, &uv_process_, &uv_process_options_);',
+              '  bh_gate1_probe(4, reinterpret_cast<uintptr_t>(&uv_process_),',
+              '                 reinterpret_cast<uintptr_t>(&uv_timer_), static_cast<uint64_t>(r));',
+            ].join('\n')],
+            ['void SyncProcessRunner::OnKillTimerTimeout() {\n  SetError(UV_ETIMEDOUT);', [
+              'void SyncProcessRunner::OnKillTimerTimeout() {',
+              '  bh_gate1_probe(13, reinterpret_cast<uintptr_t>(&uv_timer_),',
+              '                 reinterpret_cast<uintptr_t>(&uv_process_), 0);',
+              '  SetError(UV_ETIMEDOUT);',
+            ].join('\n')],
+          ]);
+          NODE
+          git add -N deps/uv/include/bh_gate1_probe.h
+          git diff --check
+          git diff --binary --output=../probe-output/source.patch
+          git apply --reverse --check ../probe-output/source.patch
+      - name: Build x64 Release probe
+        shell: pwsh
+        working-directory: node-source
+        run: |
+          if ($env:RUNNER_ARCH -ne 'X64' -or $env:ImageOS -ne 'win22') { throw 'Expected a Windows Server 2022 x64 runner' }
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+            choco install nasm --version=2.16.03 -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "NASM installation exited $LASTEXITCODE" }
+            $env:Path = "$env:ProgramFiles\NASM;$env:Path"
+          }
+          $python = Get-ChildItem -Path "$env:RUNNER_TOOL_CACHE\Python\3.14.*\x64\python.exe" -File |
+            Sort-Object { [version] $_.Directory.Parent.Name } -Descending | Select-Object -First 1
+          if (-not $python) { throw 'Runner Python 3.14 x64 is unavailable' }
+          $env:Path = "$($python.DirectoryName);$env:Path"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -version '[17.0,18.0)' -requires Microsoft.VisualStudio.Component.VC.Llvm.ClangToolset -property installationPath
+          if (-not $vs) { throw 'Visual Studio 2022 ClangCL toolset is unavailable' }
+          $clang = Join-Path $vs 'VC\Tools\Llvm\x64\bin\clang-cl.exe'
+          @(
+            "Image=$env:ImageOS/$env:ImageVersion arch=$env:RUNNER_ARCH"
+            "Source=$(git rev-parse HEAD)"
+            "Free bytes=$((Get-Item .).PSDrive.Free)"
+            (& $clang --version | Select-Object -First 1)
+            (& python --version)
+            (& nasm -v)
+            (& rustc --version)
+            (& cargo --version)
+            'Build command=vcbuild.bat release x64 vs2022 no-cctest'
+          ) | Tee-Object -FilePath ../probe-output/toolchain.txt
+          & .\vcbuild.bat release x64 vs2022 no-cctest
+          if ($LASTEXITCODE -ne 0) { throw "vcbuild.bat exited $LASTEXITCODE" }
+          $version = & .\Release\node.exe --version
+          if ($LASTEXITCODE -ne 0 -or $version -ne 'v26.13.1') { throw "Unexpected Node version: $version" }
+          Copy-Item -LiteralPath .\Release\node.exe, .\Release\node.pdb -Destination ../probe-output
+          Push-Location ../probe-output
+          Get-FileHash -LiteralPath node.exe, node.pdb, source.patch, toolchain.txt -Algorithm SHA256 |
+            ForEach-Object { "{0}  {1}" -f $_.Hash, [IO.Path]::GetFileName($_.Path) } |
+            Set-Content -LiteralPath SHA256SUMS -Encoding ascii
+          Pop-Location
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: node-v26.13.1-win-x64-gate1-probe
+          path: probe-output/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 1

@@ -1,4 +1,4 @@
-﻿import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { Server, Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -110,23 +110,26 @@ it('W1-S10-F06 (c) reproduced as a schema difference: PostgreSQL JSONB and SQLit
 });
 
 describe('W1-S10-F06 (d) reproduced: PostgreSQL startup reconnects replay trigger DDL', () => {
-  let bootstrapStatements: string[];
+  const statementsByConnect: string[][] = [];
   const drop = /DROP TRIGGER IF EXISTS clear_inactive_member_model_preferences ON memberships\s*;/i;
   const create = /CREATE TRIGGER clear_inactive_member_model_preferences AFTER UPDATE OF status ON memberships\b/i;
 
   beforeAll(async () => {
     for (let startup = 0; startup < 2; startup++) {
+      const start = query.mock.calls.length;
       const repo = await PostgresRepository.connect('synthetic-offline-no-connection', schemaPath);
       await repo.close();
+      statementsByConnect.push(query.mock.calls.slice(start).map(([sql]) => sql));
     }
-    bootstrapStatements = query.mock.calls.map(([sql]) => sql);
   });
 
   it('submits the bundled DROP and CREATE in order on the first connect', () => {
-    expect(bootstrapStatements[0]).toBe(postgresSchema);
-    expect(bootstrapStatements[0]).toMatch(drop);
-    expect(bootstrapStatements[0]).toMatch(create);
-    expect(bootstrapStatements[0].search(drop)).toBeLessThan(bootstrapStatements[0].search(create));
+    const [firstConnect] = statementsByConnect;
+    expect(firstConnect).toHaveLength(1);
+    expect(firstConnect[0]).toBe(postgresSchema);
+    expect(postgresSchema).toMatch(drop);
+    expect(postgresSchema).toMatch(create);
+    expect(postgresSchema.search(drop)).toBeLessThan(postgresSchema.search(create));
   });
 
   it('skips bootstrap when connect receives no schema path', async () => {
@@ -137,6 +140,7 @@ describe('W1-S10-F06 (d) reproduced: PostgreSQL startup reconnects replay trigge
   });
 
   it.fails('avoids resubmitting the trigger DROP and CREATE on a second startup connect', () => {
-    expect(bootstrapStatements.filter(sql => drop.test(sql) && create.test(sql))).toHaveLength(1);
+    const [, secondConnect] = statementsByConnect;
+    expect(secondConnect.filter(sql => drop.test(sql) || create.test(sql))).toHaveLength(0);
   });
 });

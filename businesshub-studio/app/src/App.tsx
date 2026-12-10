@@ -1,3 +1,4 @@
+import { createPortal } from "react-dom";
 import {
   Catalog,
   Builder,
@@ -6,6 +7,8 @@ import {
   InteractiveStorefrontCanvas,
 } from "./features";
 import { CloudWorkbench } from "./cloudFeatures";
+import { EmptyState } from "./EmptyState";
+import { Icon, type IconName } from "./Icon";
 import {
   clearCloudSession,
   loadSavedCloudSession,
@@ -21,6 +24,9 @@ import {
   useState,
   type ChangeEvent,
   type ReactNode,
+
+  useId,
+  useLayoutEffect,
 } from "react";
 import {
   addProduct,
@@ -98,39 +104,6 @@ import {
   type WorkflowConfig,
 } from "./domain/model";
 
-type IconName =
-  | "grid"
-  | "package"
-  | "sparkles"
-  | "layers"
-  | "repeat"
-  | "check-square"
-  | "settings"
-  | "help"
-  | "search"
-  | "bell"
-  | "chevron-down"
-  | "arrow-up-right"
-  | "arrow-right"
-  | "plus"
-  | "dots"
-  | "filter"
-  | "check"
-  | "clock"
-  | "alert"
-  | "globe"
-  | "external"
-  | "play"
-  | "pause"
-  | "pen"
-  | "image"
-  | "layout"
-  | "undo"
-  | "redo"
-  | "x"
-  | "upload"
-  | "more"
-  | "menu";
 
 type Activity = {
   title: string;
@@ -139,6 +112,16 @@ type Activity = {
   icon: IconName;
   tone: "blue" | "teal" | "amber" | "purple";
   onClick?: () => void;
+};
+
+// Accepted 15-copy accessible names for the Overview .insight-box > button.
+const INSIGHT_TARGET_ARIA_LABELS: Record<View, string> = {
+  overview: "前往运营总览",
+  products: "前往商品目录",
+  site: "前往站点生成页",
+  automations: "前往运营自动化",
+  tasks: "前往任务看板",
+  cloud: "前往云端页",
 };
 
 const navItems: Array<{
@@ -154,228 +137,6 @@ const navItems: Array<{
   { id: "tasks", label: "任务", icon: "check-square", count: 8 },
   { id: "cloud", label: "云端与 AI", icon: "sparkles" },
 ];
-
-
-function Icon({
-  name,
-  size = 18,
-  strokeWidth = 1.8,
-}: {
-  name: IconName;
-  size?: number;
-  strokeWidth?: number;
-}) {
-  const common = {
-    width: size,
-    height: size,
-    viewBox: "0 0 24 24",
-    fill: "none",
-    stroke: "currentColor",
-    strokeWidth,
-    strokeLinecap: "round" as const,
-    strokeLinejoin: "round" as const,
-    "aria-hidden": true,
-  };
-  const paths: Record<IconName, ReactNode> = {
-    grid: (
-      <>
-        <rect x="3" y="3" width="7" height="7" rx="1" />
-        <rect x="14" y="3" width="7" height="7" rx="1" />
-        <rect x="3" y="14" width="7" height="7" rx="1" />
-        <rect x="14" y="14" width="7" height="7" rx="1" />
-      </>
-    ),
-    package: (
-      <>
-        <path d="m21 8-9 5-9-5 9-5 9 5Z" />
-        <path d="M3 8v8l9 5 9-5V8" />
-        <path d="M12 13v8" />
-        <path d="m7.5 10.5 9-5" />
-      </>
-    ),
-    sparkles: (
-      <>
-        <path d="m12 3-1.2 3.6a3 3 0 0 1-1.9 1.9L5.3 9.7l3.6 1.2a3 3 0 0 1 1.9 1.9L12 16.4l1.2-3.6a3 3 0 0 1 1.9-1.9l3.6-1.2-3.6-1.2a3 3 0 0 1-1.9-1.9L12 3Z" />
-        <path d="m19 15-.6 1.8a2 2 0 0 1-1.3 1.3l-1.8.6 1.8.6a2 2 0 0 1 1.3 1.3L19 22l.6-1.8a2 2 0 0 1 1.3-1.3l1.8-.6-1.8-.6a2 2 0 0 1-1.3-1.3L19 15Z" />
-      </>
-    ),
-    layers: (
-      <>
-        <path d="m12 2 9 5-9 5-9-5 9-5Z" />
-        <path d="m3 12 9 5 9-5" />
-        <path d="m3 17 9 5 9-5" />
-      </>
-    ),
-    repeat: (
-      <>
-        <path d="m17 2 4 4-4 4" />
-        <path d="M3 11V9a3 3 0 0 1 3-3h15" />
-        <path d="m7 22-4-4 4-4" />
-        <path d="M21 13v2a3 3 0 0 1-3 3H3" />
-      </>
-    ),
-    "check-square": (
-      <>
-        <rect x="3" y="3" width="18" height="18" rx="3" />
-        <path d="m8 12 3 3 5-6" />
-      </>
-    ),
-    settings: (
-      <>
-        <path d="M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Z" />
-        <path d="m19.4 15 .1.1a2 2 0 1 1-2.8 2.8l-.1-.1a2 2 0 0 0-3.4 1.4v.3a2 2 0 1 1-4 0v-.3a2 2 0 0 0-3.4-1.4l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1A2 2 0 0 0 3.6 12a2 2 0 0 0-.3 0 2 2 0 1 1 0-4h.3a2 2 0 0 0 1.4-3.4l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1A2 2 0 0 0 11.2 3h.3a2 2 0 1 1 4 0v.3a2 2 0 0 0 3.4 1.4l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1A2 2 0 0 0 20.4 9v.3a2 2 0 1 1 0 4h-.3a2 2 0 0 0-1.4 1.7Z" />
-      </>
-    ),
-    help: (
-      <>
-        <circle cx="12" cy="12" r="9" />
-        <path d="M9.7 9a2.4 2.4 0 1 1 3.8 1.9c-.9.7-1.5 1.2-1.5 2.6" />
-        <path d="M12 17h.01" />
-      </>
-    ),
-    search: (
-      <>
-        <circle cx="10.8" cy="10.8" r="6.8" />
-        <path d="m16 16 5 5" />
-      </>
-    ),
-    bell: (
-      <>
-        <path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9" />
-        <path d="M10 21h4" />
-      </>
-    ),
-    "chevron-down": <path d="m6 9 6 6 6-6" />,
-    "arrow-up-right": (
-      <>
-        <path d="M7 17 17 7" />
-        <path d="M7 7h10v10" />
-      </>
-    ),
-    "arrow-right": (
-      <>
-        <path d="M5 12h14" />
-        <path d="m13 6 6 6-6 6" />
-      </>
-    ),
-    plus: (
-      <>
-        <path d="M12 5v14" />
-        <path d="M5 12h14" />
-      </>
-    ),
-    dots: (
-      <>
-        <circle cx="5" cy="12" r="1" fill="currentColor" stroke="none" />
-        <circle cx="12" cy="12" r="1" fill="currentColor" stroke="none" />
-        <circle cx="19" cy="12" r="1" fill="currentColor" stroke="none" />
-      </>
-    ),
-    filter: (
-      <>
-        <path d="M4 5h16" />
-        <path d="M7 12h10" />
-        <path d="M10 19h4" />
-      </>
-    ),
-    check: <path d="m5 12 4 4L19 6" />,
-    clock: (
-      <>
-        <circle cx="12" cy="12" r="9" />
-        <path d="M12 7v5l3 2" />
-      </>
-    ),
-    alert: (
-      <>
-        <path d="m12 3 9 17H3L12 3Z" />
-        <path d="M12 9v4" />
-        <path d="M12 17h.01" />
-      </>
-    ),
-    globe: (
-      <>
-        <circle cx="12" cy="12" r="9" />
-        <path d="M3 12h18" />
-        <path d="M12 3a14 14 0 0 1 0 18" />
-        <path d="M12 3a14 14 0 0 0 0 18" />
-      </>
-    ),
-    external: (
-      <>
-        <path d="M14 4h6v6" />
-        <path d="m20 4-9 9" />
-        <path d="M18 13v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h5" />
-      </>
-    ),
-    play: <path d="m8 5 11 7-11 7V5Z" fill="currentColor" stroke="none" />,
-    pause: (
-      <>
-        <path d="M8 5v14" />
-        <path d="M16 5v14" />
-      </>
-    ),
-    pen: (
-      <>
-        <path d="m4 20 4.2-1 9.7-9.7a2.1 2.1 0 0 0-3-3L5.2 16 4 20Z" />
-        <path d="m13.5 7.5 3 3" />
-      </>
-    ),
-    image: (
-      <>
-        <rect x="3" y="4" width="18" height="16" rx="2" />
-        <circle cx="8.5" cy="9" r="1.3" />
-        <path d="m21 15-5-5L5 20" />
-      </>
-    ),
-    layout: (
-      <>
-        <rect x="3" y="3" width="18" height="18" rx="2" />
-        <path d="M3 9h18" />
-        <path d="M9 21V9" />
-      </>
-    ),
-    undo: (
-      <>
-        <path d="M9 14 4 9l5-5" />
-        <path d="M4 9h10a6 6 0 0 1 6 6v1" />
-      </>
-    ),
-    redo: (
-      <>
-        <path d="m15 14 5-5-5-5" />
-        <path d="M20 9H10a6 6 0 0 0-6 6v1" />
-      </>
-    ),
-    x: (
-      <>
-        <path d="m6 6 12 12" />
-        <path d="M18 6 6 18" />
-      </>
-    ),
-    upload: (
-      <>
-        <path d="M12 16V4" />
-        <path d="m7 9 5-5 5 5" />
-        <path d="M4 20h16" />
-      </>
-    ),
-    more: (
-      <>
-        <circle cx="12" cy="5" r="1" fill="currentColor" stroke="none" />
-        <circle cx="12" cy="12" r="1" fill="currentColor" stroke="none" />
-        <circle cx="12" cy="19" r="1" fill="currentColor" stroke="none" />
-      </>
-    ),
-    menu: (
-      <>
-        <path d="M4 6h16" />
-        <path d="M4 12h16" />
-        <path d="M4 18h16" />
-      </>
-    ),
-  };
-  return <svg {...common}>{paths[name]}</svg>;
-}
 
 function App() {
   const [view, setView] = useState<View>("overview");
@@ -694,22 +455,57 @@ function App() {
   // Cmd/Ctrl+Z 撤销最近一次可逆操作（商品操作优先，其次任务，AC-O4-8/AC-O7-8）；
   // 输入框内保留浏览器原生撤销。
   useEffect(() => {
+    let forwardingEscape = false;
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
+        // WS1 P1-10: close only the topmost layer. An Escape already handled
+        // (preventDefault) by an open dialog never closes a layer below it.
+        if (forwardingEscape || event.defaultPrevented) return;
         if (activePopover) {
+          event.preventDefault();
           setActivePopover(null);
           return;
         }
-        if (helpOpen) {
-          setHelpOpen(false);
-          return;
+        // Focus on <body> (e.g. after clicking a dialog heading) never reaches the
+        // topmost modal's own onKeyDown: hand this Escape to that modal once.
+        const modals = document.querySelectorAll<HTMLElement>('[role="dialog"][aria-modal="true"]');
+        const topModal = modals[modals.length - 1];
+        if (topModal && !(event.target instanceof Node && topModal.contains(event.target))) {
+          const forwarded = new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true });
+          forwardingEscape = true;
+          try {
+            topModal.dispatchEvent(forwarded);
+          } finally {
+            forwardingEscape = false;
+          }
+          if (forwarded.defaultPrevented) {
+            event.preventDefault();
+            return;
+          }
         }
         if (searchOpen) {
+          event.preventDefault();
           setSearchOpen(false);
           return;
         }
         if (previewModalOpen) {
+          event.preventDefault();
           setPreviewModalOpen(false);
+          return;
+        }
+        if (helpOpen) {
+          event.preventDefault();
+          setHelpOpen(false);
+          return;
+        }
+        if (pendingImport) {
+          event.preventDefault();
+          setPendingImport(null);
+          return;
+        }
+        if (resetOpen) {
+          event.preventDefault();
+          setResetOpen(false);
           return;
         }
       }
@@ -765,11 +561,209 @@ function App() {
       }
       setActivePopover(null);
     };
-    document.addEventListener("pointerdown", onPointerDown);
-    return () => document.removeEventListener("pointerdown", onPointerDown);
+    document.addEventListener("pointerdown", onPointerDown);    return () => document.removeEventListener("pointerdown", onPointerDown);
   }, [activePopover]);
-
-  const createTask = (input: TaskInput) => {
+  // WS1 P1-10（VS-A11Y-05）：popover 打开后焦点进入面板首个可操作项。
+  useEffect(() => {
+    if (!activePopover) return;
+    const frame = window.requestAnimationFrame(() => {
+      document
+        .querySelector<HTMLElement>(
+          ".shell-popover button:not([disabled]), .shell-popover a[href]",
+        )
+        ?.focus();
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [activePopover]);
+  // WS1 P1-10：记录弹层外最后获得焦点的控件；壳层弹层（popover / 模态）全部关闭后把焦点还给打开它的控件。
+  // 由 popover 菜单项打开的模态（菜单项已随 popover 卸载）回落到该 popover 的触发按钮。
+  const lastOutsideFocusRef = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    // 模态与壳层 popover 内的控件不算打开者；隐藏的文件输入框也不算（回到可见的触发按钮）。
+    const remember = (target: HTMLElement | null) => {
+      if (!target || target === document.body) return;
+      // While a modal or shell popover is open, Tab or clicks never replace its opener.
+      if (document.querySelector('[role="dialog"][aria-modal="true"], [role="alertdialog"], .shell-popover')) return;
+      if (target.closest('[role="dialog"][aria-modal="true"], [role="alertdialog"], .shell-popover')) return;
+      if (target instanceof HTMLInputElement && target.type === "file") return;
+      lastOutsideFocusRef.current = target;
+    };
+    const onFocusIn = (event: FocusEvent) => remember(event.target as HTMLElement | null);
+    // 捕获阶段的点击也记录打开者：点击后同步打开并 autoFocus 的对话框可能抢在 focusin 之前。
+    const onClickCapture = (event: MouseEvent) =>
+      remember(
+        (event.target as Element | null)?.closest?.(
+          'button, a[href], input, select, textarea, [tabindex]:not([tabindex="-1"])',
+        ) as HTMLElement | null,
+      );
+    document.addEventListener("focusin", onFocusIn);
+    document.addEventListener("click", onClickCapture, true);
+    return () => {
+      document.removeEventListener("focusin", onFocusIn);
+      document.removeEventListener("click", onClickCapture, true);
+    };
+  }, []);
+  const shellOverlayOpen = Boolean(
+    activePopover ||
+      helpOpen ||
+      searchOpen ||
+      previewModalOpen ||
+      resetOpen ||
+      pendingImport,
+  );
+  useLayoutEffect(() => {
+    if (!shellOverlayOpen) return;
+    const opener = lastOutsideFocusRef.current;
+    return () => {
+      if (!opener) return;
+      window.requestAnimationFrame(() => {
+        // A modal or shell popover still open (e.g. a features.tsx dialog under Ctrl+K)
+        // keeps focus; the modal effect returns it into that layer.
+        if (document.querySelector('[role="dialog"][aria-modal="true"], [role="alertdialog"], .shell-popover')) return;
+        const active = document.activeElement;
+        // 关闭时焦点在已卸载的弹层内会落回 body；用户已点击别处时不抢焦点。
+        if (active && active !== document.body) return;
+        if (opener.isConnected) opener.focus();
+      });
+    };
+  }, [shellOverlayOpen]);
+  // WS1 P1-10（VS-A11Y-05）：所有模态对话框（含 features.tsx 的弹层）统一的焦点管理。
+  // 打开时若焦点不在最上层对话框内，移到其已有的关闭按钮或第一个可聚焦控件；
+  // 关闭后若焦点落到 body，回到仍打开的上一层对话框，或回到打开它的控件。
+  useEffect(() => {
+    const MODAL = '[role="dialog"][aria-modal="true"], [role="alertdialog"]';
+    const FOCUSABLE =
+      'button:not([disabled]), [href], input:not([type="hidden"]):not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+    let open = new Set<Element>(document.querySelectorAll(MODAL));
+    let frame = 0;
+    // Focus trail: each modal remembers the newest focused control outside it when
+    // it opens, so closing an upper layer returns focus into the layer below.
+    const trail: HTMLElement[] = [];
+    const returnTo = new WeakMap<Element, HTMLElement | null>();
+    const onTrail = (event: FocusEvent) => {
+      if (!(event.target instanceof HTMLElement)) return;
+      trail.push(event.target);
+      if (trail.length > 8) trail.shift();
+    };
+    // Tab / Shift+Tab stay inside the topmost modal (a dialog with its own trap
+    // calls preventDefault first and is left alone).
+    // Modals seen opening / closing since the last sync, tracked on every DOM
+    // mutation (not only in the deferred sync) so a layer that opens and closes
+    // before sync runs still hands focus back to the layer below.
+    let fresh: HTMLElement[] = [];
+    let removedSince: Element[] = [];
+    const track = () => {
+      const current = [...document.querySelectorAll<HTMLElement>(MODAL)];
+      for (const d of current)
+        if (!open.has(d)) {
+          fresh.push(d);
+          returnTo.set(d, [...trail].reverse().find((el) => el.isConnected && !d.contains(el)) ?? null);
+        }
+      for (const d of open) if (!d.isConnected) removedSince.push(d);
+      open = new Set(current);
+    };
+    const onTab = (event: KeyboardEvent) => {
+      if (event.key !== "Tab" || event.defaultPrevented) return;
+      const layers = document.querySelectorAll<HTMLElement>(MODAL);
+      const top = layers[layers.length - 1];
+      if (!top) return;
+      const items = [...top.querySelectorAll<HTMLElement>(FOCUSABLE)].filter(
+        (el) => el.getClientRects().length > 0,
+      );
+      const active = document.activeElement as HTMLElement | null;
+      const inside = !!active && active !== top && top.contains(active);
+      if (items.length === 0) {
+        event.preventDefault();
+        top.focus();
+        return;
+      }
+      const first = items[0];
+      const last = items[items.length - 1];
+      if (event.shiftKey && (active === first || !inside)) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && (active === last || !inside)) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    const sync = () => {
+      frame = 0;
+      const now = [...document.querySelectorAll<HTMLElement>(MODAL)];
+      track();
+      const added = fresh.some((d) => d.isConnected);
+      const gone = removedSince;
+      const removed = gone.length > 0;
+      fresh = [];
+      removedSince = [];
+      const active = document.activeElement as HTMLElement | null;
+      const top = now[now.length - 1];
+      // The control recorded when the closed upper layer opened, if it sits in the
+      // layer that is now on top.
+      const back =
+        removed && top
+          ? gone
+              .map((d) => returnTo.get(d))
+              .find((el): el is HTMLElement => !!el && el.isConnected && top.contains(el))
+          : undefined;
+      // Retry for a few frames: the lower layer can be briefly unfocusable while
+      // the upper one tears down; stop as soon as focus lands somewhere else.
+      const refocus = (target: HTMLElement, attempt: number) => {
+        if (!target.isConnected) return;
+        target.focus();
+        const current = document.activeElement;
+        if (current !== target && (!current || current === document.body) && attempt < 40)
+          window.setTimeout(() => refocus(target, attempt + 1), 16);
+      };
+      // Checked first: a lower layer that opened and an upper layer that closed within
+      // one tick (Ctrl+K, then Escape, before this sync ran) must not fall back to the
+      // lower layer's first control.
+      if (back && top && (!active || active === document.body || !top.contains(active))) {
+        refocus(back, 0);
+      } else if (added && top && !top.contains(active)) {
+        (top.querySelector<HTMLElement>(".form-modal-close") ?? top.querySelector<HTMLElement>(FOCUSABLE) ?? top).focus();
+      } else if (removed && (!active || active === document.body)) {
+        if (top) {
+          refocus(top.querySelector<HTMLElement>(FOCUSABLE) ?? top, 0);
+        }
+        else {
+          // 打开者若已因重渲染卸载，按其已有 aria-label 找回同一控件；
+          // 打开者在关闭后的若干帧内才可聚焦（重新布局/悬停区域）时逐帧重试，焦点被用户移走则停止。
+          const restore = (attempt: number) => {
+            const opener = lastOutsideFocusRef.current;
+            const label = opener?.getAttribute("aria-label");
+            const target = opener?.isConnected
+              ? opener
+              : label
+                ? document.querySelector<HTMLElement>(`button[aria-label="${CSS.escape(label)}"]`)
+                : null;
+            if (!target) return;
+            target.focus();
+            const current = document.activeElement;
+            if (current !== target && (!current || current === document.body) && attempt < 40) {
+              window.setTimeout(() => restore(attempt + 1), 16);
+            }
+          };
+          restore(0);
+        }
+      }
+    };
+    // 用定时任务而非 requestAnimationFrame：后台/无头页面会暂停动画帧，焦点归还不能依赖它。
+    const observer = new MutationObserver(() => {
+      track();
+      if (!frame) frame = window.setTimeout(sync, 0);
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+    document.addEventListener("focusin", onTrail);
+    document.addEventListener("keydown", onTab);
+    return () => {
+      observer.disconnect();
+      document.removeEventListener("focusin", onTrail);
+      document.removeEventListener("keydown", onTab);
+      window.clearTimeout(frame);
+    };
+  }, []);
+const createTask = (input: TaskInput) => {
     try {
       commitTasks(
         addTask(studio, input),
@@ -902,6 +896,16 @@ function App() {
     tasks: "任务",
     cloud: "云端与 AI",
   };
+  const defaultWorkspaceBrand = "Atelier Noma";
+  const workspaceLabel = cloudSession
+    ? cloudSession.tenant.name
+    : studio.site.brand || defaultWorkspaceBrand;
+  // Accessible name falls back when a restored cloud session has a blank or
+  // missing tenant name; the visible label stays unchanged.
+  const workspaceAriaLabel =
+    cloudSession?.tenant?.name?.trim() ||
+    studio.site.brand?.trim() ||
+    defaultWorkspaceBrand;
   const editProduct = (id: string, input: ProductInput) => {
     const updated = runEventDrivenWorkflows(updateProduct(studio, id, input));
     if (commit(updated)) showToast("商品草稿已保存，等待审核");
@@ -1107,9 +1111,9 @@ function App() {
           className="card"
           role="alertdialog"
           aria-modal="true"
-          aria-label="数据读取异常"
+          aria-labelledby="storage-blocked-title"
         >
-          <h2>数据读取异常</h2>
+          <h2 id="storage-blocked-title">数据读取异常</h2>
           <p>
             {recoveryMessage}
             为避免覆盖你的真实数据，尚未载入演示数据。请先导出原始数据妥善保存，再确认重置。
@@ -1341,17 +1345,14 @@ function App() {
               <button
                 type="button"
                 className="breadcrumb-ws-btn"
+                aria-label={workspaceAriaLabel}
                 onClick={() =>
                   setActivePopover((cur) =>
                     cur === "workspace" ? null : "workspace",
                   )
                 }
               >
-                <span>
-                  {cloudSession
-                    ? cloudSession.tenant.name
-                    : studio.site.brand || "Atelier Noma"}
-                </span>
+                <span>{workspaceLabel}</span>
                 <Icon name="chevron-down" size={13} />
               </button>
               <i /> <strong>{currentTitle[view]}</strong>
@@ -1454,7 +1455,7 @@ function App() {
             <div
               className="card"
               role="alert"
-              style={{ marginBottom: 16, borderColor: "#c0392b" }}
+              style={{ marginBottom: 16, borderColor: "var(--red)" }}
             >
               <p style={{ margin: 0 }}>
                 导入失败（{importError.fileName}）：{importError.reason}
@@ -1479,6 +1480,7 @@ function App() {
           {view === "overview" && (
             <Overview
               studio={studio}
+              cloudSession={cloudSession}
               initialCollapsed={wasSeenBeforeMount}
               onNavigate={setView}
               onOpenPreview={() => setPreviewModalOpen(true)}
@@ -1603,6 +1605,7 @@ function App() {
               runError={runError}
               onDismissRunError={() => setRunError(null)}
               onOpenTasks={openRunTasks}
+              onImportBackup={() => fileRef.current?.click()}
             />
           )}
           {view === "tasks" && (
@@ -1788,12 +1791,11 @@ function App() {
           {activePopover === "notifications" && (
             <div
               className="shell-popover notification-popover"
-              role="dialog"
-              aria-label="通知与待办行动中心"
+              role="dialog"              aria-labelledby="notification-popover-heading"
               data-testid="notification-popover"
             >
               <div className="shell-popover-head">
-                <strong>通知与待办行动中心</strong>
+                <strong id="notification-popover-heading">通知与待办行动中心</strong>
                 <span className="scope-pill">实时巡检摘要</span>
               </div>
               {(() => {
@@ -1824,7 +1826,8 @@ function App() {
                           });
                         }}
                       >
-                        ⚠ {lowStockList.length} 件商品低于阈值 {threshold}（首项：
+                        <Icon name="alert" size={16} />
+                        {lowStockList.length} 件商品低于阈值 {threshold}（首项：
                         {lowStockList[0].name}）· 去补货 →
                       </button>
                     )}
@@ -1972,7 +1975,7 @@ function App() {
       )}
 
       {/* 全局命令与即时搜索面板（Cmd/Ctrl+K） */}
-      {searchOpen && (
+      {searchOpen && createPortal(
         <div className="form-modal" onClick={() => setSearchOpen(false)}>
           <div
             className="card command-palette-card"
@@ -1984,6 +1987,7 @@ function App() {
             onKeyDown={(e) => {
               if (e.key === "Escape") {
                 e.preventDefault();
+                e.stopPropagation();
                 setSearchOpen(false);
               }
             }}
@@ -2105,7 +2109,8 @@ function App() {
               );
             })()}
           </div>
-        </div>
+        </div>,
+        document.body,
       )}
 
       {/* 侧栏「帮助中心」交互式架构说明与静态部署指南抽屉弹窗 */}
@@ -2121,13 +2126,14 @@ function App() {
             onKeyDown={(e) => {
               if (e.key === "Escape") {
                 e.preventDefault();
+                e.stopPropagation();
                 setHelpOpen(false);
               }
             }}
           >
             <div className="form-modal-head">
               <div>
-                <div className="eyebrow">BUSINESSHUB STUDIO GUIDE</div>
+                <div className="eyebrow">工作台指南</div>
                 <h2>全链路运营操作与静态门面部署指南</h2>
               </div>
               <button
@@ -2136,7 +2142,7 @@ function App() {
                 aria-label="关闭帮助指南"
                 onClick={() => setHelpOpen(false)}
               >
-                ✕
+                <Icon name="x" size={16} />
               </button>
             </div>
             <div className="cloud-auth-tabs" role="tablist" aria-label="帮助分类">
@@ -2245,13 +2251,14 @@ function App() {
             onKeyDown={(e) => {
               if (e.key === "Escape") {
                 e.preventDefault();
+                e.stopPropagation();
                 setPreviewModalOpen(false);
               }
             }}
           >
             <div className="form-modal-head">
               <div>
-                <div className="eyebrow">LIVE INTERACTIVE STOREFRONT PREVIEW</div>
+                <div className="eyebrow">本地交互预览</div>
                 <h2>
                   {studio.site.brand} ·{" "}
                   {studio.site.generated ? "已保存草稿门面预览" : "实时选品门面预览"}
@@ -2288,7 +2295,7 @@ function App() {
                   aria-label="关闭门面预览"
                   onClick={() => setPreviewModalOpen(false)}
                 >
-                  ✕
+                  <Icon name="x" size={16} />
                 </button>
               </div>
             </div>
@@ -2328,18 +2335,26 @@ function ConfirmDialog({
   onCancel: () => void;
   children: ReactNode;
 }) {
+  // 标签与标题同字时以标题命名（aria-labelledby）；不同字时保留既有 aria-label，不改动可访问名称。
+  const headingId = useId();
+  const namedByHeading = label === title;
   return (
     <div className="form-modal">
       <div
         className="card"
         role="dialog"
         aria-modal="true"
-        aria-label={label}
+        aria-label={namedByHeading ? undefined : label}
+        aria-labelledby={namedByHeading ? headingId : undefined}
         onKeyDown={(event) => {
-          if (event.key === "Escape") onCancel();
+          if (event.key === "Escape") {
+            event.preventDefault();
+            event.stopPropagation();
+            onCancel();
+          }
         }}
       >
-        <h2>{title}</h2>
+        <h2 id={headingId}>{title}</h2>
         {children}
         <div className="modal-actions">
           <button className="button button-secondary" onClick={onCancel}>
@@ -2694,6 +2709,7 @@ export function buildOverview(state: StudioState, now = Date.now()): OverviewDat
 
 function Overview({
   studio,
+  cloudSession = null,
   initialCollapsed = false,
   onNavigate,
   onOpenPreview,
@@ -2703,6 +2719,7 @@ function Overview({
   onExpandSeen,
 }: {
   studio: StudioState;
+  cloudSession?: CloudSession | null;
   initialCollapsed?: boolean;
   onNavigate: (view: View) => void;
   onOpenPreview: () => void;
@@ -2712,6 +2729,18 @@ function Overview({
   onExpandSeen: () => void;
 }) {
   const data = buildOverview(studio);
+  // Restored sessions are only checked for token / tenant.id / user.id
+  // (cloudClient.ts loadSavedCloudSession), so name fields may be missing.
+  const cleanText = (value: unknown) =>
+    typeof value === "string" ? value.trim() : "";
+  const workspaceName = cleanText(studio.site.brand) || "Atelier Noma";
+  const overviewTitle = `${
+    cloudSession
+      ? cleanText(cloudSession.user?.displayName) ||
+        cleanText(cloudSession.tenant?.name) ||
+        workspaceName
+      : workspaceName
+  } · 运营总览`;
   const isDismissed = Boolean(studio.onboarding?.dismissedAt);
   const allStepsDone =
     data.progress.total > 0 && data.progress.done === data.progress.total;
@@ -2729,8 +2758,8 @@ function Overview({
   return (
     <>
       <PageHeader
-        eyebrow="LOCAL WORKSPACE / ATELIER NOMA"
-        title="早上好，Miko"
+        eyebrow="本地工作区"
+        title={overviewTitle}
         description="这里是 Atelier Noma 的本地状态：所有数字都来自当前浏览器的数据，未连接线上服务。"
       >
         <button
@@ -2770,7 +2799,7 @@ function Overview({
         <div className="card health-card">
           <div className="card-heading">
             <div>
-              <div className="eyebrow">LOCAL HEALTH</div>
+              <div className="eyebrow">本地健康评估</div>
               <h2>站点健康度（本地计算）</h2>
             </div>
             <button className="ghost-button" onClick={() => onNavigate("site")}>
@@ -2823,18 +2852,20 @@ function Overview({
               <p className="health-formula">{data.health.formula}</p>
             </>
           ) : (
-            <div className="health-empty" role="status">
-              <strong>还没有商品数据</strong>
-              <p>
-                健康度由商品内容完整度、审核完成率、库存和站点草稿计算，先添加商品才能得到分数。
-              </p>
-              <button
-                className="button button-secondary"
-                onClick={() => onNavigate("products")}
-              >
-                去添加商品
-              </button>
-            </div>
+            <EmptyState
+              compact
+              className="health-empty"
+              title="还没有商品数据"
+              description="健康度由商品内容完整度、审核完成率、库存和站点草稿计算，先添加商品才能得到分数。"
+              action={
+                <button
+                  className="button button-secondary"
+                  onClick={() => onNavigate("products")}
+                >
+                  去添加商品
+                </button>
+              }
+            />
           )}
           {data.suggestion && (
             <div className="insight-box">
@@ -2845,7 +2876,10 @@ function Overview({
                 <strong>根据当前数据</strong>
                 <p>{data.suggestion.text}</p>
               </div>
-              <button onClick={() => onNavigate(data.suggestion!.target)}>
+              <button
+                aria-label={INSIGHT_TARGET_ARIA_LABELS[data.suggestion.target]}
+                onClick={() => onNavigate(data.suggestion!.target)}
+              >
                 <Icon name="arrow-right" size={16} />
               </button>
             </div>
@@ -2884,7 +2918,7 @@ function Overview({
           >
             <div className="card-heading">
               <div>
-                <div className="eyebrow">QUICK START</div>
+                <div className="eyebrow">快速上手</div>
                 <h2 id="quick-card-heading" ref={headingRef} tabIndex={-1}>
                   本地准备已完成
                 </h2>
@@ -2943,7 +2977,7 @@ function Overview({
           >
             <div className="card-heading">
               <div>
-                <div className="eyebrow">QUICK START</div>
+                <div className="eyebrow">快速上手</div>
                 <h2 id="quick-card-heading" ref={headingRef} tabIndex={-1}>
                   上手进度 {data.progress.done} / {data.progress.total}
                 </h2>
@@ -2995,7 +3029,7 @@ function Overview({
           >
             <div className="card-heading">
               <div>
-                <div className="eyebrow">QUICK START</div>
+                <div className="eyebrow">快速上手</div>
                 <h2 id="quick-card-heading" ref={headingRef} tabIndex={-1}>
                   {initialCollapsed ? "继续你的工作" : "开始使用"}
                 </h2>
@@ -3063,7 +3097,7 @@ function Overview({
         <div className="card activity-card">
           <div className="card-heading">
             <div>
-              <div className="eyebrow">RECENT ACTIVITY</div>
+              <div className="eyebrow">操作记录</div>
               <h2>最近动态</h2>
             </div>
             <button
@@ -3091,15 +3125,18 @@ function Overview({
               ))}
             </div>
           ) : (
-            <div className="activity-empty" role="status">
-              还没有本地操作记录。生成站点草稿或试运行一条自动化后，这里会显示最近动作。
-            </div>
+            <EmptyState
+              compact
+              className="activity-empty"
+              title="还没有本地操作记录"
+              description="生成站点草稿或试运行一条自动化后，这里会显示最近动作。"
+            />
           )}
         </div>
         <div className="card tasks-card">
           <div className="card-heading">
             <div>
-              <div className="eyebrow">YOUR TASKS</div>
+              <div className="eyebrow">待办概览</div>
               <h2>我的任务</h2>
             </div>
             <span className="task-count">

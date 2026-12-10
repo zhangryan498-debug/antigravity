@@ -312,7 +312,7 @@ test("空态：暂无记录文案与运行行动入口", async ({ page }) => {
   await page.goto("/");
   await gotoAutomations(page);
   await expect(page.locator(".run-empty")).toContainText(
-    "暂无记录，运行一个流程开始",
+    "暂无运行记录运行一个已启用流程开始巡检",
   );
   await page
     .getByRole("button", { name: "运行「低库存检查」" })

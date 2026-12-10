@@ -519,7 +519,13 @@ export function renderSiteCss(template: string, site?: SiteDraft): string {
   const paletteRules = Object.entries(PALETTE)
     .map(
       ([name, pal]) =>
-        `.palette-${name} { color: ${pal.color}; background: ${pal.gradient}; }`,
+        `.palette-${name} { color: var(--sf-palette-${name}-color); background: var(--sf-palette-${name}-gradient); }`,
+    )
+    .join("\n");
+  const paletteTokens = Object.entries(PALETTE)
+    .map(
+      ([name, pal]) =>
+        `  --sf-palette-${name}-color: ${pal.color};\n  --sf-palette-${name}-gradient: ${pal.gradient};`,
     )
     .join("\n");
 
@@ -534,6 +540,12 @@ export function renderSiteCss(template: string, site?: SiteDraft): string {
   --sf-border: ${tokens.border};
   --sf-radius: ${radius};
   --sf-hero-pad: ${heroPad};
+  --sf-on-ink: #ffffff;
+  --sf-arch-shadow: rgba(28, 25, 23, 0.18);
+  --sf-arch-glyph: rgba(255, 255, 255, 0.85);
+  --sf-hero-art: ${tokens.heroArtGradient};
+  --sf-arch: ${tokens.archGradient};
+${paletteTokens}
 }
 * { box-sizing: border-box; }
 html { -webkit-text-size-adjust: 100%; scroll-behavior: smooth; }
@@ -582,20 +594,20 @@ main { max-width: 980px; margin: 0 auto; padding: 0 28px 56px; }
 .hero-cta:hover { color: var(--sf-accent); border-color: var(--sf-accent); }
 .hero-external-cta {
   display: inline-flex; align-items: center; gap: 6px; padding: 10px 18px;
-  background: var(--sf-ink); color: #ffffff; border-radius: var(--sf-radius);
+  background: var(--sf-ink); color: var(--sf-on-ink); border-radius: var(--sf-radius);
   font-size: 13px; font-weight: 600; text-decoration: none;
 }
 .hero-external-cta:hover { background: var(--sf-accent); }
 .hero-art {
   display: flex; align-items: center; justify-content: center; min-height: 290px;
-  border-radius: var(--sf-radius); background: ${tokens.heroArtGradient};
+  border-radius: var(--sf-radius); background: var(--sf-hero-art);
 }
 .hero-arch {
   display: grid; place-items: center; width: 168px; height: 236px;
-  border-radius: 90px 90px 8px 8px; background: ${tokens.archGradient};
-  box-shadow: 14px 12px 26px rgba(28, 25, 23, 0.18);
+  border-radius: 90px 90px 8px 8px; background: var(--sf-arch);
+  box-shadow: 14px 12px 26px var(--sf-arch-shadow);
 }
-.hero-arch span { color: rgba(255, 255, 255, 0.85); font-family: Georgia, serif; font-size: 56px; }
+.hero-arch span { color: var(--sf-arch-glyph); font-family: Georgia, serif; font-size: 56px; }
 .trust-strip {
   display: flex; flex-wrap: wrap; gap: 10px; margin-top: 20px; padding: 14px 18px;
   background: var(--sf-surface); border: 1px solid var(--sf-border); border-radius: var(--sf-radius);

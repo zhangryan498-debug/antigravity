@@ -3,6 +3,7 @@ import { createSeed } from "./seed";
 import type { Product, Release, StudioState } from "./model";
 import {
   ExportBlockError,
+  STOREFRONT_THEME_TOKENS,
   buildStaticSite,
   crc32,
   escapeHtml,
@@ -13,6 +14,7 @@ import {
   renderIndexHtml,
   renderProductHtml,
   renderRobots,
+  renderSiteCss,
   renderSitemap,
   resolveExportProducts,
   resolveVersion,
@@ -337,4 +339,130 @@ describe("N2 静态导出图片兼容（AC-N2-13, §8.2, D-N2-5）", () => {
       expect(f.content).not.toContain("图片待补充");
     }
   });
+});
+
+describe("WS1 slice 17 — exported storefront CSS uses --sf-* tokens only", () => {
+  const RAW = /#[0-9a-fA-F]{3,8}\b|\b(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\(|\b(?:white|black)\b/;
+  const themes = ["atelier", "soft", "objects", "monochrome", "botanica"];
+
+  /** Value of one `:root` custom property (text between `name:` and `;`). */
+  function tokenValue(rootBody: string, name: string): string {
+    const m = rootBody.match(new RegExp(`(?:^|[\\s;{])${name}:\\s*([^;]+);`));
+    if (!m) throw new Error(`missing ${name}`);
+    return m[1].trim();
+  }
+
+  /** Lower-case 6-digit hex → [r, g, b]; asserts the exact hex shape first. */
+  function hexChannels(value: string): number[] {
+    expect(value).toMatch(/^#[0-9a-f]{6}$/);
+    return [1, 3, 5].map((i) => parseInt(value.slice(i, i + 2), 16));
+  }
+
+  /** `name(a, b, c, d)` → { fn, channels }; re-formatting must round-trip exactly. */
+  function colourFn(value: string): { fn: string; channels: number[] } {
+    const m = value.match(/^([a-z]+)\(([^()]*)\)$/);
+    if (!m) throw new Error(`not a colour function: ${value}`);
+    const parsed = { fn: m[1], channels: m[2].split(",").map((c) => Number(c.trim())) };
+    expect(`${parsed.fn}(${parsed.channels.join(", ")})`).toBe(value);
+    return parsed;
+  }
+
+  type VarRef = { name: string; fallback: string | null; index: number };
+
+  /** Balanced-parenthesis var(...) extractor: every var( — nested ones included. */
+  function extractVarRefs(css: string): VarRef[] {
+    const refs: VarRef[] = [];
+    for (const m of css.matchAll(/\bvar\(/gi)) {
+      const open = (m.index ?? 0) + m[0].length;
+      let depth = 1;
+      let comma = -1;
+      let i = open;
+      for (; i < css.length && depth > 0; i++) {
+        const c = css[i];
+        if (c === "(") depth++;
+        else if (c === ")") depth--;
+        else if (c === "," && depth === 1 && comma < 0) comma = i;
+      }
+      if (depth !== 0) throw new Error(`unbalanced var( at ${m.index}`);
+      const close = i - 1;
+      refs.push({
+        name: css.slice(open, comma < 0 ? close : comma).trim(),
+        fallback: comma < 0 ? null : css.slice(comma + 1, close).trim(),
+        index: m.index ?? 0,
+      });
+    }
+    return refs;
+  }
+
+  /** Undefined custom properties (fallback or not) and raw colour fallbacks. */
+  function varProblems(css: string, defined: Set<string>): string[] {
+    const problems: string[] = [];
+    for (const r of extractVarRefs(css)) {
+      if (!/^--[\w-]+$/.test(r.name)) problems.push(`malformed var(${r.name})`);
+      else if (!defined.has(r.name)) problems.push(`undefined ${r.name}`);
+      if (r.fallback !== null && RAW.test(r.fallback)) problems.push(`raw fallback in var(${r.name})`);
+    }
+    return problems;
+  }
+
+  it("balanced-paren var() checker rejects undefined refs and nested raw fallbacks", () => {
+    const fn = ["rg", "ba"].join("");
+    const defined = new Set(["--a", "--b"]);
+    expect(varProblems(".ok { color: var(--a, var(--b)); }", defined)).toEqual([]);
+    expect(varProblems(".u { color: var(--missing, var(--a)); }", defined)).toEqual(["undefined --missing"]);
+    const nested = `.n { color: var(--a, var(--b, ${fn}(0, 0, 0, 0.5))); }`;
+    expect(extractVarRefs(nested).map((r) => r.name)).toEqual(["--a", "--b"]);
+    expect(varProblems(nested, defined)).toEqual(["raw fallback in var(--a)", "raw fallback in var(--b)"]);
+    expect(() => extractVarRefs(".x { color: var(--a, var(--b); }")).toThrow(/unbalanced/);
+  });
+
+  function split(css: string) {
+    const noComments = css.replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, " "));
+    const rootMatch = noComments.match(/:root\s*\{([^}]*)\}/);
+    if (!rootMatch) throw new Error("no :root");
+    const rootBody = rootMatch[1];
+    const rules = noComments.replace(rootMatch[0], "");
+    const defined = new Set(Array.from(noComments.matchAll(/(--[\w-]+)\s*:/g), (m) => m[1]));
+    return { rootBody, rules, defined };
+  }
+
+  it("covers exactly the 5 supported themes", () => {
+    expect(Object.keys(STOREFRONT_THEME_TOKENS).sort()).toEqual([...themes].sort());
+  });
+
+  for (const theme of themes) {
+    it(`${theme}: :root defines the slice-17 tokens with the exact prior values`, () => {
+      const { rootBody } = split(renderSiteCss(theme));
+      const t = STOREFRONT_THEME_TOKENS[theme];
+      expect(hexChannels(tokenValue(rootBody, "--sf-on-ink"))).toEqual([255, 255, 255]);
+      expect(colourFn(tokenValue(rootBody, "--sf-arch-shadow"))).toEqual({ fn: "rgba", channels: [28, 25, 23, 0.18] });
+      expect(colourFn(tokenValue(rootBody, "--sf-arch-glyph"))).toEqual({ fn: "rgba", channels: [255, 255, 255, 0.85] });
+      expect(rootBody).toContain(`--sf-hero-art: ${t.heroArtGradient};`);
+      expect(rootBody).toContain(`--sf-arch: ${t.archGradient};`);
+      expect(rootBody).toContain(`--sf-ink: ${t.ink};`);
+      for (const p of ["sand", "sage", "clay", "stone"]) {
+        expect(rootBody).toMatch(new RegExp(`--sf-palette-${p}-color: #[0-9a-f]{6};`));
+        expect(rootBody).toMatch(new RegExp(`--sf-palette-${p}-gradient: linear-gradient\\(`));
+      }
+    });
+
+    it(`${theme}: 0 raw colour declarations outside :root custom properties`, () => {
+      const { rules } = split(renderSiteCss(theme));
+      const offenders = rules
+        .split(/[;{}]/)
+        .map((d) => d.trim())
+        .filter((d) => d.includes(":") && !d.startsWith("--") && RAW.test(d.slice(d.indexOf(":") + 1)));
+      expect(offenders).toEqual([]);
+    });
+
+    it(`${theme}: every var(--*) is defined and has no raw fallback`, () => {
+      const { rules, defined } = split(renderSiteCss(theme));
+      expect(extractVarRefs(rules).length).toBeGreaterThan(40);
+      expect(varProblems(rules, defined)).toEqual([]);
+      expect(rules).toContain("color: var(--sf-on-ink)");
+      expect(rules).toContain("box-shadow: 14px 12px 26px var(--sf-arch-shadow)");
+      expect(rules).toContain(".hero-arch span { color: var(--sf-arch-glyph)");
+      expect(rules).toContain(".palette-sand { color: var(--sf-palette-sand-color); background: var(--sf-palette-sand-gradient); }");
+    });
+  }
 });

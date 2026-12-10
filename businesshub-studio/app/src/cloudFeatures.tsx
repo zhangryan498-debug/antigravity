@@ -345,12 +345,12 @@ export function CloudWorkbench({
   }, []);
 
   useEffect(() => {
-    // U-13: a lock taken for the previous session is stale; free its buttons.
+    // U-13: on a session change, only a lock its handler renewed for the new
+    // session survives; a stale lock or the lock-free logout state is cleared.
     const held = busyRef.current;
-    if (held && !cloudRequestGuard.isCurrent(held.guard)) {
-      busyRef.current = null;
-      setBusy("");
-    }
+    if (held && cloudRequestGuard.isCurrent(held.guard)) return;
+    busyRef.current = null;
+    setBusy("");
   }, [session?.token, session?.tenant.id]);
 
   useEffect(() => {
@@ -461,8 +461,10 @@ export function CloudWorkbench({
 
   const handleLogout = async () => {
     if (!session) return;
-    const busyLock = claimBusy("logout");
-    if (!busyLock) return;
+    // Exempt from the WS1 busy lock (U-13 (b)/(d)): logout is safe to repeat and
+    // stays clickable while any request, including another logout, is in flight.
+    // busy is set only for aria-busy; locks held by other handlers are untouched.
+    setBusy("logout");
     // Responses still in flight belong to the session being closed.
     cloudRequestGuard.noteSession(null);
     // Taken after noteSession(null): a session set while logout is in flight
@@ -472,9 +474,10 @@ export function CloudWorkbench({
       await logoutSession(session.token);
     } catch {
       // ignore
-    } finally {
-      releaseBusy(busyLock);
     }
+    // Clear only the lock-free logout state; a held lock clears via its handler
+    // or, once stale, via the session-change effect.
+    setBusy((current) => (current === "logout" && !busyRef.current ? "" : current));
     // A newer session exists: this late logout must not touch it.
     if (!cloudRequestGuard.isCurrent(ticket.guard)) return;
     onSessionChange(null);
@@ -1408,7 +1411,6 @@ export function CloudWorkbench({
               <button
                 type="button"
                 className="button button-secondary"
-                disabled={Boolean(busy)}
                 aria-busy={busy === "logout" ? "true" : undefined}
                 onClick={handleLogout}
               >

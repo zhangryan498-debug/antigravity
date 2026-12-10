@@ -45,7 +45,18 @@ import {
   type SuggestionRecord,
   type SuggestionTarget,
 } from "./domain/cloudClient";
+import {
+  buildMemberUpsertInput,
+  memberPasswordErrorFromApi,
+} from "./domain/memberForm";
 import { dateLabel, money, type StudioState } from "./domain/model";
+import { WorkspaceRejectedError } from "./domain/serverWorkspace";
+import {
+  cloudRequestGuard,
+  StaleCloudResponseError,
+  type CloudRequestTicket,
+} from "./domain/cloudRequestGuard";
+import { hasUnsyncedLocalChanges } from "./domain/cloudApproval";
 import { downloadShopifyCsvFile, exportShopifyCsv } from "./domain/shopifyCsv";
 
 const ROLE_LABELS: Record<Role, string> = {
@@ -103,10 +114,15 @@ export function CloudWorkbench({
   onSessionChange,
   onApplyServerState,
   onToast,
+  serverSnapshot,
+  onServerSnapshot,
 }: {
   localState: StudioState;
   session: CloudSession | null;
   onSessionChange: (next: CloudSession | null) => void;
+  /** U-01 round 2: last server workspace (syncComparableJson), owned by App. */
+  serverSnapshot: string;
+  onServerSnapshot: (serverState: StudioState | null) => void;
   onApplyServerState: (
     nextState: StudioState,
     revision: number,
@@ -143,7 +159,6 @@ export function CloudWorkbench({
     sug: SuggestionRecord;
     message: string;
   } | null>(null);
-  const [serverSnapshotJson, setServerSnapshotJson] = useState<string>("");
 
   // Auth form states
   const [authMode, setAuthMode] = useState<"login" | "register">("login");
@@ -204,7 +219,10 @@ export function CloudWorkbench({
   // Member management form
   const [memberEmail, setMemberEmail] = useState("");
   const [memberRole, setMemberRole] = useState<Role>("editor");
-  const [memberPassword, setMemberPassword] = useState("MemberPass!2026");
+  // U-02: never pre-fill a credential; empty means "do not send a password".
+  const [memberPassword, setMemberPassword] = useState("");
+  const [memberPasswordError, setMemberPasswordError] = useState("");
+  const memberPasswordRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (
@@ -239,7 +257,33 @@ export function CloudWorkbench({
     return run;
   };
 
+  // U-13: every request takes a ticket when it starts. Logout, a token or
+  // tenant change (App notes them in cloudRequestGuard synchronously) and
+  // unmount make older tickets stale. Both the success and the failure path
+  // check the ticket before touching any state; stale responses are dropped.
+  const mountRef = useRef<object | null>(null);
+  useEffect(() => {
+    const mount = {};
+    mountRef.current = mount;
+    return () => {
+      if (mountRef.current === mount) mountRef.current = null;
+    };
+  }, []);
+  type Ticket = { guard: CloudRequestTicket; mount: object | null };
+  const beginRequest = (): Ticket => ({
+    guard: cloudRequestGuard.begin(),
+    mount: mountRef.current,
+  });
+  const isLive = (t: Ticket) =>
+    t.mount !== null &&
+    t.mount === mountRef.current &&
+    cloudRequestGuard.isCurrent(t.guard);
+  const ensureLive = (t: Ticket) => {
+    if (!isLive(t)) throw new StaleCloudResponseError();
+  };
+
   const refreshTenantResources = async (activeSession: CloudSession) => {
+    const ticket = beginRequest();
     try {
       const [ws, b, sugs, logs, shp, sched] = await Promise.all([
         fetchWorkspace(activeSession),
@@ -249,7 +293,9 @@ export function CloudWorkbench({
         fetchShopifyState(activeSession),
         fetchSchedulerConfigApi(activeSession),
       ]);
-      setServerSnapshotJson(JSON.stringify(ws.state));
+      // Session moved on (logout / token / tenant / unmount): drop it.
+      if (!isLive(ticket)) return;
+      onServerSnapshot(ws.state);
       setBudget(b);
       setSuggestions(sugs.suggestions);
       setAuditLogs(logs.logs);
@@ -271,15 +317,20 @@ export function CloudWorkbench({
         });
       }
     } catch (err) {
+      // An old 401 must not log out a newer session.
+      if (!isLive(ticket)) return;
       if (err instanceof CloudApiError && err.statusCode === 401) {
         onSessionChange(null);
         setErrorBanner("服务端会话已过期，请重新连接租户会话。");
+      } else if (err instanceof WorkspaceRejectedError) {
+        setErrorBanner(err.message);
       }
     }
   };
 
   useEffect(() => {
     void refreshHealth();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -293,7 +344,7 @@ export function CloudWorkbench({
       setShopifyMappings([]);
       setShopifyWebhooks([]);
       setConflictState(null);
-      setServerSnapshotJson("");
+      onServerSnapshot(null);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [session?.token, session?.tenant.id]);
@@ -301,9 +352,12 @@ export function CloudWorkbench({
   const handleConnectDemo = async () => {
     if (!claimBusy("demo")) return;
     setErrorBanner("");
+    let ticket = beginRequest();
     try {
       const s = await startDemoSession();
+      ensureLive(ticket);
       const ws = await fetchWorkspace(s);
+      ensureLive(ticket);
       // Validate every render-required field before publishing the session;
       // a malformed reply lands in the catch below (B6) and keeps local mode.
       if (
@@ -331,10 +385,13 @@ export function CloudWorkbench({
         revision: ws.revision,
       };
       onSessionChange(enriched);
+      ticket = beginRequest(); // the new session is now current
       await refreshHealth();
       await refreshTenantResources(enriched);
+      ensureLive(ticket);
       onToast(`已连接演示租户「${ws.tenant.name}」（版本 r${ws.revision}）`);
     } catch (err) {
+      if (!isLive(ticket)) return;
       setErrorBanner(formatDemoConnectError(err));
     } finally {
       releaseBusy();
@@ -345,12 +402,15 @@ export function CloudWorkbench({
     e.preventDefault();
     if (!claimBusy("auth")) return;
     setErrorBanner("");
+    let ticket = beginRequest();
     try {
       const s =
         authMode === "register"
           ? await registerTenant({ email, password, displayName, tenantName })
           : await loginTenant({ email, password });
+      ensureLive(ticket);
       const ws = await fetchWorkspace(s);
+      ensureLive(ticket);
       const enriched: CloudSession = {
         ...s,
         tenant: ws.tenant,
@@ -359,13 +419,16 @@ export function CloudWorkbench({
         revision: ws.revision,
       };
       onSessionChange(enriched);
+      ticket = beginRequest(); // the new session is now current
       await refreshTenantResources(enriched);
+      ensureLive(ticket);
       onToast(
         authMode === "register"
           ? `已创建并连接租户「${ws.tenant.name}」`
           : `已登录租户「${ws.tenant.name}」`,
       );
     } catch (err) {
+      if (!isLive(ticket)) return;
       setErrorBanner(err instanceof Error ? err.message : "认证失败");
     } finally {
       releaseBusy();
@@ -375,15 +438,22 @@ export function CloudWorkbench({
   const handleLogout = async () => {
     if (!session) return;
     if (!claimBusy("logout")) return;
+    // Responses still in flight belong to the session being closed.
+    cloudRequestGuard.noteSession(null);
+    // Taken after noteSession(null): a session set while logout is in flight
+    // (e.g. another logout plus a new login) makes this ticket stale.
+    const ticket = beginRequest();
     try {
       await logoutSession(session.token);
     } catch {
       // ignore
     } finally {
-      onSessionChange(null);
       releaseBusy();
-      onToast("已断开服务端会话，当前浏览器本地数据保持完整");
     }
+    // A newer session exists: this late logout must not touch it.
+    if (!cloudRequestGuard.isCurrent(ticket.guard)) return;
+    onSessionChange(null);
+    onToast("已断开服务端会话，当前浏览器本地数据保持完整");
   };
 
   const handleMigratePush = async () => {
@@ -391,11 +461,13 @@ export function CloudWorkbench({
     if (!claimBusy("migrate")) return;
     setErrorBanner("");
     setConflictState(null);
+    const ticket = beginRequest();
     try {
       const res = await migrateLocalBackupToServer(session, localState);
+      ensureLive(ticket);
       const nextSession = { ...session, revision: res.revision };
       onSessionChange(nextSession);
-      setServerSnapshotJson(JSON.stringify(res.state));
+      onServerSnapshot(res.state);
       onApplyServerState(
         res.state,
         res.revision,
@@ -403,6 +475,7 @@ export function CloudWorkbench({
       );
       await refreshTenantResources(nextSession);
     } catch (err) {
+      if (!isLive(ticket)) return;
       setErrorBanner(err instanceof Error ? err.message : "本地数据迁入失败");
     } finally {
       releaseBusy();
@@ -414,11 +487,13 @@ export function CloudWorkbench({
     if (!claimBusy("pull")) return;
     setErrorBanner("");
     setConflictState(null);
+    const ticket = beginRequest();
     try {
       const ws = await fetchWorkspace(session);
+      ensureLive(ticket);
       const nextSession = { ...session, revision: ws.revision };
       onSessionChange(nextSession);
-      setServerSnapshotJson(JSON.stringify(ws.state));
+      onServerSnapshot(ws.state);
       onApplyServerState(
         ws.state,
         ws.revision,
@@ -426,6 +501,7 @@ export function CloudWorkbench({
       );
       await refreshTenantResources(nextSession);
     } catch (err) {
+      if (!isLive(ticket)) return;
       setErrorBanner(
         err instanceof Error ? err.message : "拉取服务端工作区失败",
       );
@@ -440,6 +516,7 @@ export function CloudWorkbench({
     if (!claimBusy("sync")) return;
     setErrorBanner("");
     setConflictState(null);
+    const ticket = beginRequest();
     try {
       const res = await pushWorkspace(
         session,
@@ -447,12 +524,15 @@ export function CloudWorkbench({
         expectedRev,
         "workspace.v1.synced_from_ui",
       );
+      ensureLive(ticket);
       const nextSession = { ...session, revision: res.revision };
       onSessionChange(nextSession);
-      setServerSnapshotJson(JSON.stringify(res.state));
+      onServerSnapshot(res.state);
       await refreshTenantResources(nextSession);
+      ensureLive(ticket);
       onToast(`已同步到服务端版本 r${res.revision}`);
     } catch (err) {
+      if (!isLive(ticket)) return;
       if (err instanceof CloudApiError && err.code === "VERSION_CONFLICT") {
         setConflictState({
           expectedRevision: expectedRev,
@@ -488,6 +568,7 @@ export function CloudWorkbench({
     if (!session) return;
     if (!claimBusy("generate")) return;
     setErrorBanner("");
+    const ticket = beginRequest();
     try {
       const target: SuggestionTarget =
         targetScope === "product"
@@ -506,11 +587,14 @@ export function CloudWorkbench({
         tone,
         language: "zh-CN",
       });
+      ensureLive(ticket);
       await refreshTenantResources(session);
+      ensureLive(ticket);
       onToast(
         `已生成待审核建议（模型：${res.suggestion.generatedBy}），采纳前不会改动商品或站点事实`,
       );
     } catch (err) {
+      if (!isLive(ticket)) return;
       setErrorBanner(err instanceof Error ? err.message : "文案建议生成失败");
     } finally {
       releaseBusy();
@@ -521,6 +605,7 @@ export function CloudWorkbench({
     if (!session) return;
     if (!claimBusy("batch-ai")) return;
     setErrorBanner("");
+    const ticket = beginRequest();
     try {
       const res = await batchGenerateSuggestions(session, {
         provider,
@@ -528,13 +613,16 @@ export function CloudWorkbench({
         tone,
         language: "zh-CN",
       });
+      ensureLive(ticket);
       await refreshTenantResources(session);
+      ensureLive(ticket);
       onToast(
         res.createdCount > 0
           ? `已批量生成 ${res.createdCount} 条候选文案建议，请在下方队列逐条审核采纳`
           : "当前云端工作区所有活跃商品均已具备描述与 SEO 标题",
       );
     } catch (err) {
+      if (!isLive(ticket)) return;
       setErrorBanner(
         err instanceof Error ? err.message : "批量生成候选文案失败",
       );
@@ -551,8 +639,10 @@ export function CloudWorkbench({
     if (!session) return;
     if (!claimBusy(`${action}-${sug.id}`)) return;
     setErrorBanner("");
+    const ticket = beginRequest();
     try {
       const res = await actOnSuggestion(session, sug.id, action, { force });
+      ensureLive(ticket);
       let activeSession = session;
       if (res.workspace) {
         // P0-A 强读回校验：独立向服务端 GET /workspace 二次读回核对逐字节一致性，通过后才展示成功提示！
@@ -560,6 +650,7 @@ export function CloudWorkbench({
           ...session,
           revision: res.workspace.revision,
         });
+        ensureLive(ticket);
         const actualVal = readTargetValueFromState(
           verifiedWs.state,
           sug.target,
@@ -573,7 +664,7 @@ export function CloudWorkbench({
         }
         activeSession = { ...session, revision: verifiedWs.revision };
         onSessionChange(activeSession);
-        setServerSnapshotJson(JSON.stringify(verifiedWs.state));
+        onServerSnapshot(verifiedWs.state);
         setRevokeConflictPrompt(null);
         onApplyServerState(
           verifiedWs.state,
@@ -587,6 +678,7 @@ export function CloudWorkbench({
       }
       await refreshTenantResources(activeSession);
     } catch (err) {
+      if (!isLive(ticket)) return;
       if (err instanceof CloudApiError && err.code === "REVOKE_CONFLICT") {
         setRevokeConflictPrompt({
           sug,
@@ -606,17 +698,21 @@ export function CloudWorkbench({
     if (!session || !budget) return;
     if (!claimBusy("budget")) return;
     setErrorBanner("");
+    const ticket = beginRequest();
     try {
       await updateAiBudget(session, {
         aiCircuitOpen: !budget.aiCircuitOpen,
       });
+      ensureLive(ticket);
       await refreshTenantResources(session);
+      ensureLive(ticket);
       onToast(
         !budget.aiCircuitOpen
           ? "已开启租户 AI 成本熔断开关"
           : "已关闭熔断开关，恢复 AI 建议生成",
       );
     } catch (err) {
+      if (!isLive(ticket)) return;
       setErrorBanner(err instanceof Error ? err.message : "更新熔断开关失败");
     } finally {
       releaseBusy();
@@ -628,6 +724,7 @@ export function CloudWorkbench({
     if (!session) return;
     if (!claimBusy("shopify-save")) return;
     setErrorBanner("");
+    const ticket = beginRequest();
     try {
       const res = await saveShopifyConnectionApi(session, {
         shopDomain,
@@ -635,16 +732,19 @@ export function CloudWorkbench({
         webhookSecret: shopWebhookSecret.trim() || undefined,
         sandboxMode: shopSandbox,
       });
+      ensureLive(ticket);
       setShopifyConn(res.connection);
       setShopToken("");
       setShopWebhookSecret("");
       await refreshTenantResources(session);
+      ensureLive(ticket);
       onToast(
         res.connection.sandboxMode
           ? `已保存 Shopify 沙箱模拟店铺连接（${res.connection.shopDomain}）`
           : `已加密保存 Shopify 店铺凭据（${res.connection.shopDomain}）`,
       );
     } catch (err) {
+      if (!isLive(ticket)) return;
       setErrorBanner(
         err instanceof Error ? err.message : "保存 Shopify 连接失败",
       );
@@ -657,11 +757,14 @@ export function CloudWorkbench({
     if (!session) return;
     if (!claimBusy("shopify-oauth")) return;
     setErrorBanner("");
+    const ticket = beginRequest();
     try {
       const res = await startShopifyOAuthApi(session, shopDomain);
+      ensureLive(ticket);
       setOauthAuthorizeUrl(res.authorizeUrl);
       onToast("已生成 Shopify OAuth 2.0 授权跳转链接");
     } catch (err) {
+      if (!isLive(ticket)) return;
       setErrorBanner(
         err instanceof Error ? err.message : "生成 OAuth 链接失败",
       );
@@ -674,11 +777,13 @@ export function CloudWorkbench({
     if (!session) return;
     if (!claimBusy("shopify-pull")) return;
     setErrorBanner("");
+    const ticket = beginRequest();
     try {
       const res = await pullShopifyCatalogApi(session);
+      ensureLive(ticket);
       const nextSession = { ...session, revision: res.workspace.revision };
       onSessionChange(nextSession);
-      setServerSnapshotJson(JSON.stringify(res.workspace.state));
+      onServerSnapshot(res.workspace.state);
       setShopifyMappings(res.mappings);
       onApplyServerState(
         res.workspace.state,
@@ -687,6 +792,7 @@ export function CloudWorkbench({
       );
       await refreshTenantResources(nextSession);
     } catch (err) {
+      if (!isLive(ticket)) return;
       setErrorBanner(
         err instanceof Error ? err.message : "从 Shopify 拉取商品失败",
       );
@@ -699,14 +805,18 @@ export function CloudWorkbench({
     if (!session) return;
     if (!claimBusy("shopify-push")) return;
     setErrorBanner("");
+    const ticket = beginRequest();
     try {
       const res = await pushShopifyCatalogApi(session);
+      ensureLive(ticket);
       setShopifyMappings(res.mappings);
       await refreshTenantResources(session);
+      ensureLive(ticket);
       onToast(
         `已推送 ${res.pushedCount} 件已审核商品至 Shopify（跳过未审核商品 ${res.skippedNotReadyCount} 件）`,
       );
     } catch (err) {
+      if (!isLive(ticket)) return;
       setErrorBanner(
         err instanceof Error ? err.message : "推送商品至 Shopify 失败",
       );
@@ -719,6 +829,7 @@ export function CloudWorkbench({
     if (!session) return;
     if (!claimBusy("shopify-sim")) return;
     setErrorBanner("");
+    const ticket = beginRequest();
     try {
       const targetProd =
         localState.products.find((p) => p.sku === "AST-TOTE-001") ??
@@ -729,10 +840,12 @@ export function CloudWorkbench({
         priceCents: targetProd.priceCents + 1500,
         stock: Math.max(1, targetProd.stock - 3),
       });
+      ensureLive(ticket);
       onToast(
         `已在沙箱远端修改 ${targetProd.sku} 价格与库存；点击「从 Shopify 拉取」即可触发字段级冲突对比`,
       );
     } catch (err) {
+      if (!isLive(ticket)) return;
       setErrorBanner(err instanceof Error ? err.message : "模拟远端变更失败");
     } finally {
       releaseBusy();
@@ -746,15 +859,17 @@ export function CloudWorkbench({
     if (!session) return;
     if (!claimBusy(`conflict-${strategy}-${localProductId}`)) return;
     setErrorBanner("");
+    const ticket = beginRequest();
     try {
       const res = await resolveShopifyConflictApi(
         session,
         localProductId,
         strategy,
       );
+      ensureLive(ticket);
       const nextSession = { ...session, revision: res.workspace.revision };
       onSessionChange(nextSession);
-      setServerSnapshotJson(JSON.stringify(res.workspace.state));
+      onServerSnapshot(res.workspace.state);
       setShopifyMappings(res.mappings);
       onApplyServerState(
         res.workspace.state,
@@ -765,6 +880,7 @@ export function CloudWorkbench({
       );
       await refreshTenantResources(nextSession);
     } catch (err) {
+      if (!isLive(ticket)) return;
       setErrorBanner(err instanceof Error ? err.message : "裁决同步冲突失败");
     } finally {
       releaseBusy();
@@ -775,11 +891,13 @@ export function CloudWorkbench({
     if (!session) return;
     if (!claimBusy(`wh-${jobId}`)) return;
     setErrorBanner("");
+    const ticket = beginRequest();
     try {
       const res = await retryShopifyWebhookJobApi(session, jobId);
+      ensureLive(ticket);
       const nextSession = { ...session, revision: res.workspace.revision };
       onSessionChange(nextSession);
-      setServerSnapshotJson(JSON.stringify(res.workspace.state));
+      onServerSnapshot(res.workspace.state);
       onApplyServerState(
         res.workspace.state,
         res.workspace.revision,
@@ -787,6 +905,7 @@ export function CloudWorkbench({
       );
       await refreshTenantResources(nextSession);
     } catch (err) {
+      if (!isLive(ticket)) return;
       setErrorBanner(err instanceof Error ? err.message : "Webhook 重试失败");
     } finally {
       releaseBusy();
@@ -798,6 +917,7 @@ export function CloudWorkbench({
     if (!session) return;
     if (!claimBusy("sched-save")) return;
     setErrorBanner("");
+    const ticket = beginRequest();
     try {
       const res = await saveSchedulerConfigApi(session, {
         enabled: scheduler.enabled,
@@ -806,6 +926,7 @@ export function CloudWorkbench({
         timezone: scheduler.timezone,
         notifyWebhookUrl: scheduler.notifyWebhookUrl?.trim() || undefined,
       });
+      ensureLive(ticket);
       setScheduler(res.config);
       onToast(
         res.config.enabled
@@ -813,6 +934,7 @@ export function CloudWorkbench({
           : "已保存服务端巡检配置（当前定时开关关闭）",
       );
     } catch (err) {
+      if (!isLive(ticket)) return;
       setErrorBanner(err instanceof Error ? err.message : "保存调度配置失败");
     } finally {
       releaseBusy();
@@ -823,11 +945,13 @@ export function CloudWorkbench({
     if (!session) return;
     if (!claimBusy("sched-run")) return;
     setErrorBanner("");
+    const ticket = beginRequest();
     try {
       const res = await triggerServerAutomationNowApi(session);
+      ensureLive(ticket);
       const nextSession = { ...session, revision: res.workspace.revision };
       onSessionChange(nextSession);
-      setServerSnapshotJson(JSON.stringify(res.workspace.state));
+      onServerSnapshot(res.workspace.state);
       setScheduler(res.config);
       onApplyServerState(
         res.workspace.state,
@@ -836,6 +960,7 @@ export function CloudWorkbench({
       );
       await refreshTenantResources(nextSession);
     } catch (err) {
+      if (!isLive(ticket)) return;
       setErrorBanner(err instanceof Error ? err.message : "执行云端巡检失败");
     } finally {
       releaseBusy();
@@ -844,22 +969,39 @@ export function CloudWorkbench({
 
   const handleAddMember = async (e: FormEvent) => {
     e.preventDefault();
-    if (!session || !memberEmail.trim()) return;
+    if (!session) return;
+    const built = buildMemberUpsertInput({
+      email: memberEmail,
+      role: memberRole,
+      password: memberPassword,
+    });
+    if (!built.ok) {
+      if (built.field === "password") setMemberPasswordError(built.error);
+      return;
+    }
+    setMemberPasswordError("");
     if (!claimBusy("member")) return;
     setErrorBanner("");
+    const ticket = beginRequest();
     try {
-      const res = await upsertMember(session, {
-        email: memberEmail.trim(),
-        role: memberRole,
-        password: memberPassword,
-      });
+      const res = await upsertMember(session, built.input);
+      ensureLive(ticket);
       setMemberEmail("");
+      setMemberPassword("");
       await refreshTenantResources(session);
+      ensureLive(ticket);
       onToast(
         `已将成员 ${res.member.email} 设为 ${ROLE_LABELS[res.member.role]}`,
       );
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : "成员权限设置失败");
+      if (!isLive(ticket)) return;
+      const passwordError = memberPasswordErrorFromApi(err);
+      if (passwordError) {
+        setMemberPasswordError(passwordError);
+        memberPasswordRef.current?.focus();
+      } else {
+        setErrorBanner(err instanceof Error ? err.message : "成员权限设置失败");
+      }
     } finally {
       releaseBusy();
     }
@@ -887,10 +1029,11 @@ export function CloudWorkbench({
   const canRunAutomation = Boolean(
     session?.permissions.includes("automation:run"),
   );
+  // U-01 round 2: same comparison the catalog approve uses.
   const hasUnsyncedLocalDiff = Boolean(
     session &&
-      serverSnapshotJson &&
-      serverSnapshotJson !== JSON.stringify(localState),
+      serverSnapshot &&
+      hasUnsyncedLocalChanges(localState, serverSnapshot),
   );
   const conflictMappings = shopifyMappings.filter(
     (m) => m.syncStatus === "conflict" && m.conflict,
@@ -2023,11 +2166,37 @@ export function CloudWorkbench({
                   <label>
                     <span>初始密码（新成员适用）</span>
                     <input
+                      ref={memberPasswordRef}
                       type="password"
-                      minLength={8}
+                      autoComplete="new-password"
                       value={memberPassword}
-                      onChange={(e) => setMemberPassword(e.target.value)}
+                      aria-invalid={memberPasswordError ? true : undefined}
+                      aria-describedby={
+                        memberPasswordError
+                          ? "member-password-hint member-password-error"
+                          : "member-password-hint"
+                      }
+                      onChange={(e) => {
+                        setMemberPassword(e.target.value);
+                        if (memberPasswordError) setMemberPasswordError("");
+                      }}
                     />
+                    <small
+                      id="member-password-hint"
+                      className="field-hint"
+                      data-testid="member-password-hint"
+                    >
+                      仅在创建新账号时使用；已有成员保留原密码，可留空。
+                    </small>
+                    {memberPasswordError && (
+                      <small
+                        id="member-password-error"
+                        className="field-error"
+                        role="alert"
+                      >
+                        {memberPasswordError}
+                      </small>
+                    )}
                   </label>
                   <div className="cloud-form-actions">
                     <button

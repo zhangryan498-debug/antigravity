@@ -1,16 +1,22 @@
 import { randomBytes } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { z } from "zod";
+import { outboundClient, OutboundRequestError, type OutboundClient } from "./modules/outbound.js";
+import { authorizeWorkspaceChange, WorkspaceChangeError } from "./modules/workspace/permissions.js";
+import { ShopifyCredentialError, validateCredentialKeys, type CredentialKeys } from "./modules/shopify/credentials.js";
 import {
   backupEnvelopeSchema,
   batchGenerateInputSchema,
   generateSuggestionInputSchema,
   hasPermission,
+  memberPasswordSchema,
   ROLE_PERMISSIONS,
   roleSchema,
   schedulerConfigSchema,
   shopifyConnectInputSchema,
+  shopifyHostSchema,
   stateSchema,
+  workspaceResponseSchema,
   type Permission,
   type ProductStatus,
   type Role,
@@ -18,9 +24,11 @@ import {
   type ShopifyConnectionView,
   type StudioState,
   type Suggestion,
+  type WorkspaceResponse,
 } from "./contracts.js";
 import {
   VersionConflictError,
+  MemberPasswordRequiredError,
   type Repository,
   type SessionContext,
   type StoredShopifyConnection,
@@ -29,6 +37,7 @@ import {
   ADAPTER_REGISTRY,
   DEFAULT_CLIENT_USER_AGENT,
   LlmSuggestionError,
+  AiRequestBudget,
   PROMPT_VERSION,
   runValidatedSuggestionGeneration,
   type ProviderEnvConfig,
@@ -51,11 +60,14 @@ export type ServerOptions = {
   appEnv?: AppEnv;
   providerConfig?: ProviderEnvConfig;
   fetchImpl?: typeof fetch;
+  outboundClient?: OutboundClient;
   corsOrigin?: string;
   corsOrigins?: string[];
   rateLimitPerMinute?: number;
   authRateLimitPerMinute?: number;
   tokenEncryptionSecret?: string;
+  tokenEncryptionKeys?: CredentialKeys;
+  realShopifyEnabled?: boolean;
 };
 
 class HttpError extends Error {
@@ -74,6 +86,34 @@ class HttpError extends Error {
     this.code = code;
     this.details = details;
   }
+}
+
+function workspaceResponse(snapshot: WorkspaceResponse): WorkspaceResponse {
+  const { tenantId, revision, updatedAt, state } = snapshot;
+  return { tenantId, revision, updatedAt, state };
+}
+
+const legacyWorkspaceResponseSchema = workspaceResponseSchema.extend({
+  tenantId: workspaceResponseSchema.shape.tenantId.optional(),
+}).strict();
+
+function replayResponse(
+  cached: NonNullable<Awaited<ReturnType<Repository["getIdempotencyRecord"]>>>,
+  tenantId: string,
+  method: string,
+  path: string,
+  containsWorkspace = false,
+): unknown {
+  if (cached.method !== method || cached.path !== path) {
+    throw new HttpError(409, "IDEMPOTENCY_KEY_CONFLICT", "幂等键已用于不同的请求");
+  }
+  if (!containsWorkspace || cached.statusCode < 200 || cached.statusCode >= 300) return cached.response;
+  const parsed = legacyWorkspaceResponseSchema.safeParse(cached.response);
+  if (!parsed.success || (parsed.data.tenantId !== undefined && parsed.data.tenantId !== tenantId)) {
+    throw new HttpError(409, "IDEMPOTENCY_RESPONSE_INVALID", "缓存工作区身份无效，请使用新的幂等键");
+  }
+  // Legacy responses inherit identity from the authorized, tenant-scoped cache row, never the request body.
+  return { ...(cached.response as Record<string, unknown>), tenantId };
 }
 
 async function readRawBody(
@@ -153,6 +193,7 @@ export async function executeServerAutomationRun(opts: {
   actorId: string;
   triggerSource: "manual" | "scheduler";
   fetchImpl?: typeof fetch;
+  outboundClient?: OutboundClient;
 }): Promise<{
   createdTasks: number;
   autoResolvedTasks: number;
@@ -161,6 +202,8 @@ export async function executeServerAutomationRun(opts: {
   config: SchedulerConfig;
   state: StudioState;
   revision: number;
+  tenantId: string;
+  updatedAt: string;
 }> {
   const { repo, tenantId, actorId, triggerSource } = opts;
   const schedCfg = await repo.getSchedulerConfig(tenantId);
@@ -331,14 +374,11 @@ export async function executeServerAutomationRun(opts: {
 
   if (
     schedCfg.notifyWebhookUrl &&
-    /^https?:\/\//i.test(schedCfg.notifyWebhookUrl) &&
     (totalCreated > 0 || autoResolvedTasks > 0)
   ) {
-    const fetcher = opts.fetchImpl ?? fetch;
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 5000);
     try {
-      await fetcher(schedCfg.notifyWebhookUrl, {
+      await (opts.outboundClient ?? outboundClient).request(schedCfg.notifyWebhookUrl, {
+        kind: "notification", tenantId,
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -353,12 +393,9 @@ export async function executeServerAutomationRun(opts: {
           summary,
           timestamp: now,
         }),
-        signal: ctrl.signal,
       });
     } catch {
       // 通知 Webhook 异常不阻断主巡检落库
-    } finally {
-      clearTimeout(timer);
     }
   }
 
@@ -370,10 +407,13 @@ export async function executeServerAutomationRun(opts: {
     config: updatedConfig,
     state: savedWs.state,
     revision: savedWs.revision,
+    tenantId: savedWs.tenantId,
+    updatedAt: savedWs.updatedAt,
   };
 }
 
 export function createBusinessHubServer(options: ServerOptions) {
+  const aiRequestBudget = new AiRequestBudget();
   const { repo } = options;
   const appEnv: AppEnv =
     options.appEnv ??
@@ -382,6 +422,20 @@ export function createBusinessHubServer(options: ServerOptions) {
       ? "production"
       : "development");
   const isProd = appEnv === "production";
+  const realShopifyEnabled = options.realShopifyEnabled ?? false;
+  if (options.tokenEncryptionKeys !== undefined && options.tokenEncryptionSecret !== undefined) {
+    throw new ShopifyCredentialError("SHOPIFY_CREDENTIAL_KEY_INVALID", "Choose one explicit key configuration format");
+  }
+  const keyInput = options.tokenEncryptionKeys ?? options.tokenEncryptionSecret;
+  const credentialKeys = keyInput === undefined ? undefined : validateCredentialKeys(keyInput);
+  if (isProd && realShopifyEnabled) validateCredentialKeys(credentialKeys);
+
+  function requireShopifyMode(sandboxMode: boolean) {
+    if (!sandboxMode && !realShopifyEnabled) {
+      throw new HttpError(403, "REAL_SHOPIFY_DISABLED", "真实 Shopify 尚未显式启用");
+    }
+    if (!sandboxMode) validateCredentialKeys(credentialKeys);
+  }
 
   // P1-C：解析允许的 CORS 来源列表；生产档位严格禁止通配符 *
   const rawCorsList =
@@ -597,6 +651,7 @@ export function createBusinessHubServer(options: ServerOptions) {
         403,
         "PERMISSION_DENIED",
         `权限不足：当前角色「${membership.role}」缺少动作权限「${requiredPerm}」`,
+        { details: { deniedAreas: [requiredPerm] } },
       );
     }
     return { session, role: membership.role };
@@ -764,9 +819,10 @@ export function createBusinessHubServer(options: ServerOptions) {
             "该租户尚未配置 Shopify Webhook 签名密钥",
           );
         }
+        requireShopifyMode(conn.sandboxMode);
         const secret = decryptCredential(
           conn.encryptedWebhookSecret,
-          options.tokenEncryptionSecret,
+          credentialKeys,
         );
         const sigHeader =
           typeof req.headers["x-shopify-hmac-sha256"] === "string"
@@ -1029,7 +1085,7 @@ export function createBusinessHubServer(options: ServerOptions) {
             .object({
               email: z.string().email(),
               displayName: z.string().max(60).optional(),
-              password: z.string().min(8).optional(),
+              password: memberPasswordSchema.optional(),
               role: roleSchema,
             })
             .parse(await readJsonBody(req));
@@ -1054,19 +1110,17 @@ export function createBusinessHubServer(options: ServerOptions) {
 
         // 3.2 Workspace Read & Optimistic-Locked Write (G5 409 VERSION_CONFLICT)
         if (method === "GET" && subPath === "/workspace") {
-          const { session, role } = await requireTenantAccess(
+          const { role } = await requireTenantAccess(
             req,
             tenantId,
             "workspace:read",
           );
           const ws = await repo.getWorkspace(tenantId);
           sendJson(req, res, 200, {
-            tenant: session.tenant,
+            tenant: await repo.getTenant(tenantId),
             role,
             permissions: ROLE_PERMISSIONS[role],
-            revision: ws.revision,
-            updatedAt: ws.updatedAt,
-            state: ws.state,
+            ...workspaceResponse(ws),
           }, traceId);
           return;
         }
@@ -1080,7 +1134,7 @@ export function createBusinessHubServer(options: ServerOptions) {
           if (idemKey) {
             const cached = await repo.getIdempotencyRecord(tenantId, idemKey);
             if (cached) {
-              sendJson(req, res, cached.statusCode, cached.response, traceId);
+              sendJson(req, res, cached.statusCode, replayResponse(cached, tenantId, method, path, true), traceId);
               return;
             }
           }
@@ -1106,26 +1160,7 @@ export function createBusinessHubServer(options: ServerOptions) {
 
           const currentWs = await repo.getWorkspace(tenantId);
           const nextState = stateSchema.parse(rawBody.state);
-          if (
-            nextState.products.length < currentWs.state.products.length &&
-            !hasPermission(role, "catalog:delete")
-          ) {
-            throw new HttpError(
-              403,
-              "PERMISSION_DENIED",
-              "权限不足：删除商品需要 catalog:delete 权限",
-            );
-          }
-          if (
-            nextState.releases.length > currentWs.state.releases.length &&
-            !hasPermission(role, "release:publish")
-          ) {
-            throw new HttpError(
-              403,
-              "PERMISSION_DENIED",
-              "权限不足：创建或恢复版本快照需要 release:publish 权限",
-            );
-          }
+          authorizeWorkspaceChange(role, currentWs.state, nextState);
 
           const saved = await repo.saveWorkspace({
             tenantId,
@@ -1152,11 +1187,7 @@ export function createBusinessHubServer(options: ServerOptions) {
               releaseCount: saved.state.releases.length,
             },
           });
-          const payload = {
-            revision: saved.revision,
-            updatedAt: saved.updatedAt,
-            state: saved.state,
-          };
+          const payload = workspaceResponse(saved);
           if (idemKey) {
             await repo.saveIdempotencyRecord({
               tenantId,
@@ -1171,6 +1202,34 @@ export function createBusinessHubServer(options: ServerOptions) {
           return;
         }
 
+        const approvalMatch = subPath.match(/^\/catalog\/products\/([^/]+)\/approve$/);
+        if (method === "POST" && approvalMatch) {
+          const { session, role } = await requireTenantAccess(req, tenantId, "catalog:approve");
+          const { expectedRevision } = z.object({ expectedRevision: z.number().int().positive() })
+            .strict().parse(await readJsonBody(req));
+          const current = await repo.getWorkspace(tenantId);
+          if (expectedRevision !== current.revision) throw new VersionConflictError(current.revision);
+          const productId = decodeURIComponent(approvalMatch[1]);
+          const product = current.state.products.find(item => item.id === productId);
+          if (!product) throw new HttpError(404, "PRODUCT_NOT_FOUND", "商品不存在");
+          if (product.status === "archived" || !product.description.trim() || !product.seoTitle.trim()) {
+            throw new HttpError(422, "PRODUCT_NOT_APPROVABLE", "商品已归档或缺少描述、SEO 标题，不能审核");
+          }
+          if (product.status === "ready") {
+            sendJson(req, res, 200, workspaceResponse(current), traceId);
+            return;
+          }
+          product.status = "ready";
+          product.updatedAt = new Date().toISOString();
+          const saved = await repo.saveWorkspace({ tenantId, expectedRevision, state: current.state,
+            actorId: session.user.id, eventType: "catalog.product.approved", traceId });
+          await repo.appendAudit({ tenantId, actorId: session.user.id, actorEmail: session.user.email,
+            actorRole: role, action: "catalog.product.approved", resourceType: "product", resourceId: productId,
+            traceId, metadata: { fromRevision: expectedRevision, toRevision: saved.revision } });
+          sendJson(req, res, 200, workspaceResponse(saved), traceId);
+          return;
+        }
+
         // 3.3 O2 Dual-Track Migration Bridge
         if (method === "POST" && subPath === "/migrate/import-backup") {
           const { session, role } = await requireTenantAccess(
@@ -1181,7 +1240,7 @@ export function createBusinessHubServer(options: ServerOptions) {
           if (idemKey) {
             const cached = await repo.getIdempotencyRecord(tenantId, idemKey);
             if (cached) {
-              sendJson(req, res, cached.statusCode, cached.response, traceId);
+              sendJson(req, res, cached.statusCode, replayResponse(cached, tenantId, method, path, true), traceId);
               return;
             }
           }
@@ -1201,8 +1260,11 @@ export function createBusinessHubServer(options: ServerOptions) {
             }
             importedState = direct.data.state;
           }
+          const currentWs = await repo.getWorkspace(tenantId);
+          authorizeWorkspaceChange(role, currentWs.state, importedState);
           const saved = await repo.saveWorkspace({
             tenantId,
+            expectedRevision: currentWs.revision,
             state: importedState,
             actorId: session.user.id,
             eventType: "workspace.v1.migrated_from_local",
@@ -1223,11 +1285,7 @@ export function createBusinessHubServer(options: ServerOptions) {
               importedReleases: saved.state.releases.length,
             },
           });
-          const payload = {
-            revision: saved.revision,
-            updatedAt: saved.updatedAt,
-            state: saved.state,
-          };
+          const payload = workspaceResponse(saved);
           if (idemKey) {
             await repo.saveIdempotencyRecord({
               tenantId,
@@ -1320,7 +1378,7 @@ export function createBusinessHubServer(options: ServerOptions) {
           if (idemKey) {
             const cached = await repo.getIdempotencyRecord(tenantId, idemKey);
             if (cached) {
-              sendJson(req, res, cached.statusCode, cached.response, traceId);
+              sendJson(req, res, cached.statusCode, replayResponse(cached, tenantId, method, path), traceId);
               return;
             }
           }
@@ -1355,6 +1413,8 @@ export function createBusinessHubServer(options: ServerOptions) {
                 tone: input.tone,
                 language: input.language,
                 fetchImpl: options.fetchImpl,
+                tenantId,
+                requestBudget: aiRequestBudget,
               },
             );
             await repo.recordAiAttempt({
@@ -1486,6 +1546,8 @@ export function createBusinessHubServer(options: ServerOptions) {
                     tone: input.tone,
                     language: input.language,
                     fetchImpl: options.fetchImpl,
+                    tenantId,
+                    requestBudget: aiRequestBudget,
                   },
                 );
                 await repo.recordAiAttempt({
@@ -1685,10 +1747,7 @@ export function createBusinessHubServer(options: ServerOptions) {
             });
             sendJson(req, res, 200, {
               suggestion: updatedSug,
-              workspace: {
-                revision: savedWs.revision,
-                state: savedWs.state,
-              },
+              workspace: workspaceResponse(savedWs),
             }, traceId);
             return;
           }
@@ -1783,10 +1842,7 @@ export function createBusinessHubServer(options: ServerOptions) {
             });
             sendJson(req, res, 200, {
               suggestion: updatedSug,
-              workspace: {
-                revision: savedWs.revision,
-                state: savedWs.state,
-              },
+              workspace: workspaceResponse(savedWs),
             }, traceId);
             return;
           }
@@ -1827,13 +1883,14 @@ export function createBusinessHubServer(options: ServerOptions) {
               "真实店铺连接必须提供 Shopify Admin API Access Token（shpat_...），或显式勾选沙箱模拟模式",
             );
           }
+          requireShopifyMode(input.sandboxMode);
           const encryptedToken = input.accessToken
-            ? encryptCredential(input.accessToken, options.tokenEncryptionSecret)
+            ? encryptCredential(input.accessToken, credentialKeys)
             : undefined;
           const encryptedWebhookSecret = input.webhookSecret
             ? encryptCredential(
                 input.webhookSecret,
-                options.tokenEncryptionSecret,
+                credentialKeys,
               )
             : undefined;
           const savedConn = await repo.saveShopifyConnection({
@@ -1869,10 +1926,7 @@ export function createBusinessHubServer(options: ServerOptions) {
           await requireTenantAccess(req, tenantId, "channel:sync");
           const body = z
             .object({
-              shopDomain: z
-                .string()
-                .trim()
-                .regex(/^[a-zA-Z0-9][a-zA-Z0-9.-]*\.[a-zA-Z]{2,}$/),
+              shopDomain: shopifyHostSchema,
               redirectUri: z.string().url().optional(),
             })
             .parse(await readJsonBody(req));
@@ -1908,10 +1962,11 @@ export function createBusinessHubServer(options: ServerOptions) {
               "尚未配置 Shopify 店铺连接，请先保存店铺域名与凭据",
             );
           }
+          requireShopifyMode(conn.sandboxMode);
           const accessToken = conn.encryptedToken
             ? decryptCredential(
                 conn.encryptedToken,
-                options.tokenEncryptionSecret,
+                credentialKeys,
               )
             : undefined;
           const remoteCatalog = await fetchShopifyRemoteCatalog({
@@ -1921,7 +1976,7 @@ export function createBusinessHubServer(options: ServerOptions) {
             sandboxRemoteStore: conn.sandboxMode
               ? getSandboxStore(tenantId)
               : undefined,
-            fetchImpl: options.fetchImpl,
+            outboundClient: options.outboundClient, tenantId,
           });
           const ws = await repo.getWorkspace(tenantId);
           const existingMappings = await repo.listShopifyMappings(tenantId);
@@ -1966,10 +2021,7 @@ export function createBusinessHubServer(options: ServerOptions) {
             updatedCount: reconciled.updatedCount,
             conflictCount: reconciled.conflictCount,
             mappings: savedMappings,
-            workspace: {
-              revision: savedWs.revision,
-              state: savedWs.state,
-            },
+            workspace: workspaceResponse(savedWs),
           }, traceId);
           return;
         }
@@ -1993,10 +2045,11 @@ export function createBusinessHubServer(options: ServerOptions) {
               "尚未配置 Shopify 店铺连接，请先保存店铺域名与凭据",
             );
           }
+          requireShopifyMode(conn.sandboxMode);
           const accessToken = conn.encryptedToken
             ? decryptCredential(
                 conn.encryptedToken,
-                options.tokenEncryptionSecret,
+                credentialKeys,
               )
             : undefined;
           const ws = await repo.getWorkspace(tenantId);
@@ -2041,7 +2094,7 @@ export function createBusinessHubServer(options: ServerOptions) {
               sandboxRemoteStore: conn.sandboxMode
                 ? getSandboxStore(tenantId)
                 : undefined,
-              fetchImpl: options.fetchImpl,
+              outboundClient: options.outboundClient, tenantId,
             });
             upserts.push({
               tenantId,
@@ -2217,10 +2270,7 @@ export function createBusinessHubServer(options: ServerOptions) {
           });
           sendJson(req, res, 200, {
             mappings: updatedMappings,
-            workspace: {
-              revision: savedWs.revision,
-              state: savedWs.state,
-            },
+            workspace: workspaceResponse(savedWs),
           }, traceId);
           return;
         }
@@ -2282,7 +2332,7 @@ export function createBusinessHubServer(options: ServerOptions) {
           const ws = await repo.getWorkspace(tenantId);
           sendJson(req, res, 200, {
             job: updatedJob,
-            workspace: { revision: ws.revision, state: ws.state },
+            workspace: workspaceResponse(ws),
           }, traceId);
           return;
         }
@@ -2335,6 +2385,7 @@ export function createBusinessHubServer(options: ServerOptions) {
             actorId: session.user.id,
             triggerSource: "manual",
             fetchImpl: options.fetchImpl,
+            outboundClient: options.outboundClient,
           });
           await repo.appendAudit({
             tenantId,
@@ -2355,10 +2406,7 @@ export function createBusinessHubServer(options: ServerOptions) {
             summary: result.summary,
             createdTasks: result.createdTasks,
             autoResolvedTasks: result.autoResolvedTasks,
-            workspace: {
-              revision: result.revision,
-              state: result.state,
-            },
+            workspace: workspaceResponse(result),
           }, traceId);
           return;
         }
@@ -2374,6 +2422,19 @@ export function createBusinessHubServer(options: ServerOptions) {
 
       throw new HttpError(404, "NOT_FOUND", `未找到接口路径：${method} ${path}`);
     } catch (err) {
+      if (err instanceof WorkspaceChangeError) {
+        sendJson(req, res, err.statusCode, { error: { code: err.code, message: err.message,
+          ...(err.deniedAreas ? { details: { deniedAreas: err.deniedAreas } } : {}) } }, traceId);
+        return;
+      }
+      if (err instanceof MemberPasswordRequiredError) {
+        sendJson(req, res, 422, { error: { code: "MEMBER_PASSWORD_REQUIRED", message: err.message } }, traceId);
+        return;
+      }
+      if (err instanceof ShopifyCredentialError) {
+        sendJson(req, res, 503, { error: { code: err.code, message: err.message } }, traceId);
+        return;
+      }
       if (err instanceof VersionConflictError) {
         sendJson(req, res, 409, {
           error: {
@@ -2382,6 +2443,10 @@ export function createBusinessHubServer(options: ServerOptions) {
             currentRevision: err.currentRevision,
           },
         }, traceId);
+        return;
+      }
+      if (err instanceof OutboundRequestError) {
+        sendJson(req, res, err.statusCode, { error: { code: err.code, message: err.message } }, traceId);
         return;
       }
       if (err instanceof HttpError) {

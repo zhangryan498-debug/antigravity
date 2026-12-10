@@ -173,6 +173,8 @@ test("AC-N1-4: error report table headers have scope and row links are keyboard 
   await openImport(page);
   await upload(page, FIXTURE);
   await page.getByRole("button", { name: "开始校验" }).click();
+  // evaluateAll does not auto-wait: wait for the rendered error table first.
+  await expect(page.locator(".import-error-table th")).toHaveCount(4);
   const scopes = await page
     .locator(".import-error-table th")
     .evaluateAll((ths) => ths.map((th) => th.getAttribute("scope")));

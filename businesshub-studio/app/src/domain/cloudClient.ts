@@ -1,4 +1,9 @@
 import type { StudioState } from "./model";
+import {
+  parseServerWorkspace,
+  parseServerWorkspaceWrite,
+  type ServerWorkspaceWrite,
+} from "./serverWorkspace";
 
 export type ProviderId = "openai" | "anthropic" | "gemini" | "mock";
 export type ProviderChoice = ProviderId | "auto";
@@ -208,6 +213,8 @@ export class CloudApiError extends Error {
   readonly retryable?: boolean;
   readonly currentRevision?: number;
   readonly traceId?: string;
+  /** U-01: server `error.details` (e.g. `deniedAreas` on PERMISSION_DENIED). */
+  readonly details?: Record<string, unknown>;
 
   constructor(params: {
     statusCode: number;
@@ -216,6 +223,7 @@ export class CloudApiError extends Error {
     retryable?: boolean;
     currentRevision?: number;
     traceId?: string;
+    details?: Record<string, unknown>;
   }) {
     super(params.message);
     this.statusCode = params.statusCode;
@@ -223,6 +231,7 @@ export class CloudApiError extends Error {
     this.retryable = params.retryable;
     this.currentRevision = params.currentRevision;
     this.traceId = params.traceId;
+    this.details = params.details;
   }
 }
 
@@ -295,9 +304,22 @@ async function requestJson<T>(
               message?: string;
               retryable?: boolean;
               currentRevision?: number;
+              details?: unknown;
             };
           }).error
         : undefined;
+    // `error.details` is the contract; some server errors spread details flat
+    // (`error.deniedAreas`), which is accepted for message text only.
+    const flatDenied = (errObj as { deniedAreas?: unknown } | undefined)
+      ?.deniedAreas;
+    const details =
+      errObj?.details &&
+      typeof errObj.details === "object" &&
+      !Array.isArray(errObj.details)
+        ? (errObj.details as Record<string, unknown>)
+        : Array.isArray(flatDenied)
+          ? { deniedAreas: flatDenied }
+          : undefined;
     throw new CloudApiError({
       statusCode: res.status,
       code: errObj?.code ?? `HTTP_${res.status}`,
@@ -305,6 +327,7 @@ async function requestJson<T>(
       retryable: errObj?.retryable,
       currentRevision: errObj?.currentRevision,
       traceId,
+      details,
     });
   }
 
@@ -385,7 +408,7 @@ export async function fetchWorkspace(
   updatedAt: string;
   state: StudioState;
 }> {
-  return requestJson(
+  const raw = await requestJson<unknown>(
     `/api/v1/tenants/${encodeURIComponent(session.tenant.id)}/workspace`,
     {
       token: session.token,
@@ -393,6 +416,23 @@ export async function fetchWorkspace(
       fetchImpl,
     },
   );
+  // U-13: schema + tenant check before any caller can apply it.
+  return parseServerWorkspace(raw, session.tenant.id);
+}
+
+/** U-13: validate the `workspace` attached to an action result. */
+function withValidatedWorkspace<T extends { workspace?: unknown }>(
+  raw: T,
+  tenantId: string,
+  required: boolean,
+): T {
+  if (raw.workspace === undefined || raw.workspace === null) {
+    if (!required) return raw;
+  }
+  return {
+    ...raw,
+    workspace: parseServerWorkspaceWrite(raw.workspace, tenantId),
+  };
 }
 
 export async function pushWorkspace(
@@ -402,8 +442,8 @@ export async function pushWorkspace(
   action = "workspace.v1.synced_from_ui",
   baseUrl = "",
   fetchImpl?: typeof fetch,
-): Promise<{ revision: number; updatedAt: string; state: StudioState }> {
-  return requestJson(
+): Promise<ServerWorkspaceWrite> {
+  const raw = await requestJson<unknown>(
     `/api/v1/tenants/${encodeURIComponent(session.tenant.id)}/workspace`,
     {
       method: "PUT",
@@ -414,6 +454,32 @@ export async function pushWorkspace(
       fetchImpl,
     },
   );
+  return parseServerWorkspaceWrite(raw, session.tenant.id);
+}
+
+/**
+ * U-01: server-side product approval. The body is strictly `{expectedRevision}`;
+ * the `{revision, updatedAt, state}` response is validated (U-13) before any
+ * caller may apply it. Errors surface as CloudApiError / WorkspaceRejectedError.
+ */
+export async function approveProductOnServer(
+  session: CloudSession,
+  productId: string,
+  expectedRevision: number,
+  baseUrl = "",
+  fetchImpl?: typeof fetch,
+): Promise<ServerWorkspaceWrite> {
+  const raw = await requestJson<unknown>(
+    `/api/v1/tenants/${encodeURIComponent(session.tenant.id)}/catalog/products/${encodeURIComponent(productId)}/approve`,
+    {
+      method: "POST",
+      token: session.token,
+      body: { expectedRevision },
+      baseUrl,
+      fetchImpl,
+    },
+  );
+  return parseServerWorkspaceWrite(raw, session.tenant.id);
 }
 
 export async function migrateLocalBackupToServer(
@@ -421,8 +487,8 @@ export async function migrateLocalBackupToServer(
   state: StudioState,
   baseUrl = "",
   fetchImpl?: typeof fetch,
-): Promise<{ revision: number; updatedAt: string; state: StudioState }> {
-  return requestJson(
+): Promise<ServerWorkspaceWrite> {
+  const raw = await requestJson<unknown>(
     `/api/v1/tenants/${encodeURIComponent(session.tenant.id)}/migrate/import-backup`,
     {
       method: "POST",
@@ -437,6 +503,7 @@ export async function migrateLocalBackupToServer(
       fetchImpl,
     },
   );
+  return parseServerWorkspaceWrite(raw, session.tenant.id);
 }
 
 export async function fetchAiBudget(
@@ -546,9 +613,12 @@ export async function actOnSuggestion(
   options: { force?: boolean; baseUrl?: string; fetchImpl?: typeof fetch } = {},
 ): Promise<{
   suggestion: SuggestionRecord;
-  workspace?: { revision: number; state: StudioState };
+  workspace?: ServerWorkspaceWrite;
 }> {
-  return requestJson(
+  const raw = await requestJson<{
+    suggestion: SuggestionRecord;
+    workspace?: unknown;
+  }>(
     `/api/v1/tenants/${encodeURIComponent(session.tenant.id)}/suggestions/${encodeURIComponent(suggestionId)}/${action}`,
     {
       method: "POST",
@@ -558,6 +628,10 @@ export async function actOnSuggestion(
       fetchImpl: options.fetchImpl,
     },
   );
+  return withValidatedWorkspace(raw, session.tenant.id, false) as {
+    suggestion: SuggestionRecord;
+    workspace?: ServerWorkspaceWrite;
+  };
 }
 
 export async function listAuditLogs(
@@ -661,17 +735,30 @@ export async function startShopifyOAuthApi(
 export async function pullShopifyCatalogApi(
   session: CloudSession,
   baseUrl = "",
+  fetchImpl?: typeof fetch,
 ): Promise<{
   importedCount: number;
   updatedCount: number;
   conflictCount: number;
   mappings: ShopifyProductMapping[];
-  workspace: { revision: number; state: StudioState };
+  workspace: ServerWorkspaceWrite;
 }> {
-  return requestJson(
-    `/api/v1/tenants/${encodeURIComponent(session.tenant.id)}/shopify/pull`,
-    { method: "POST", token: session.token, baseUrl },
-  );
+  const raw = await requestJson<{
+    importedCount: number;
+    updatedCount: number;
+    conflictCount: number;
+    mappings: ShopifyProductMapping[];
+    workspace: unknown;
+  }>(`/api/v1/tenants/${encodeURIComponent(session.tenant.id)}/shopify/pull`, {
+    method: "POST",
+    token: session.token,
+    baseUrl,
+    fetchImpl,
+  });
+  return {
+    ...raw,
+    workspace: parseServerWorkspaceWrite(raw.workspace, session.tenant.id),
+  };
 }
 
 export async function pushShopifyCatalogApi(
@@ -710,28 +797,47 @@ export async function resolveShopifyConflictApi(
   localProductId: string,
   strategy: "keep_local" | "accept_remote",
   baseUrl = "",
+  fetchImpl?: typeof fetch,
 ): Promise<{
   mappings: ShopifyProductMapping[];
-  workspace: { revision: number; state: StudioState };
+  workspace: ServerWorkspaceWrite;
 }> {
-  return requestJson(
+  const raw = await requestJson<{
+    mappings: ShopifyProductMapping[];
+    workspace: unknown;
+  }>(
     `/api/v1/tenants/${encodeURIComponent(session.tenant.id)}/shopify/conflicts/${encodeURIComponent(localProductId)}/resolve`,
-    { method: "POST", token: session.token, body: { strategy }, baseUrl },
+    {
+      method: "POST",
+      token: session.token,
+      body: { strategy },
+      baseUrl,
+      fetchImpl,
+    },
   );
+  return {
+    ...raw,
+    workspace: parseServerWorkspaceWrite(raw.workspace, session.tenant.id),
+  };
 }
 
 export async function retryShopifyWebhookJobApi(
   session: CloudSession,
   jobId: string,
   baseUrl = "",
+  fetchImpl?: typeof fetch,
 ): Promise<{
   job: ShopifyWebhookJob;
-  workspace: { revision: number; state: StudioState };
+  workspace: ServerWorkspaceWrite;
 }> {
-  return requestJson(
+  const raw = await requestJson<{ job: ShopifyWebhookJob; workspace: unknown }>(
     `/api/v1/tenants/${encodeURIComponent(session.tenant.id)}/shopify/webhooks/${encodeURIComponent(jobId)}/retry`,
-    { method: "POST", token: session.token, baseUrl },
+    { method: "POST", token: session.token, baseUrl, fetchImpl },
   );
+  return {
+    ...raw,
+    workspace: parseServerWorkspaceWrite(raw.workspace, session.tenant.id),
+  };
 }
 
 // ===== P1-B 服务端后台调度客户端 =====
@@ -760,17 +866,28 @@ export async function saveSchedulerConfigApi(
 export async function triggerServerAutomationNowApi(
   session: CloudSession,
   baseUrl = "",
+  fetchImpl?: typeof fetch,
 ): Promise<{
   config: SchedulerConfig;
   summary: string;
   createdTasks: number;
   autoResolvedTasks: number;
-  workspace: { revision: number; state: StudioState };
+  workspace: ServerWorkspaceWrite;
 }> {
-  return requestJson(
+  const raw = await requestJson<{
+    config: SchedulerConfig;
+    summary: string;
+    createdTasks: number;
+    autoResolvedTasks: number;
+    workspace: unknown;
+  }>(
     `/api/v1/tenants/${encodeURIComponent(session.tenant.id)}/scheduler/run-now`,
-    { method: "POST", token: session.token, baseUrl },
+    { method: "POST", token: session.token, baseUrl, fetchImpl },
   );
+  return {
+    ...raw,
+    workspace: parseServerWorkspaceWrite(raw.workspace, session.tenant.id),
+  };
 }
 
 export function formatUsdFromMicros(micros: number): string {

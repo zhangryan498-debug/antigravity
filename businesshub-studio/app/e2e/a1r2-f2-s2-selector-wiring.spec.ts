@@ -94,7 +94,7 @@ test.describe("A1r2 F2-S2: D4 model selector wiring", () => {
     await expect.poll(() => stubs.bodies.length).toBe(1);
     expect(stubs.bodies[0].body.provider).toBe("openai");
     expect(stubs.bodies[0].body).not.toHaveProperty("model");
-    await expect(page.getByTestId("cloud-error-banner")).toContainText("本月 AI 预算已用尽");
+    await expect(page.getByTestId("cloud-error-banner")).toContainText("当前租户今日 AI 生成预算已达上限；请明日再试，或由管理员调整每日预算后重试。");
 
     await option(page, "Model B").click();
     await expect(option(page, "Model B")).toHaveAttribute("aria-selected", "true");
@@ -525,7 +525,7 @@ test.describe("A1r2 F2-S2: remembered choice, reopen and reload", () => {
     await expect(page.getByTestId("cloud-error-banner")).toContainText("模型 Model B 当前不可用");
     stubs.submitReply = () => BUDGET;
     await batch(page).click();
-    await expect(page.getByTestId("cloud-error-banner")).toContainText("本月 AI 预算已用尽");
+    await expect(page.getByTestId("cloud-error-banner")).toContainText("当前租户今日 AI 生成预算已达上限；请明日再试，或由管理员调整每日预算后重试。");
     await selected(page, "Model B");
     expect(stubs.bodies).toHaveLength(3);
     expect(stubs.external).toEqual([]);

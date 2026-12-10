@@ -131,13 +131,18 @@ describe("W1-S10-F01 useGenerationModelSelector token refresh and unmount", () =
     expect(loads.pending).toHaveLength(1);
     const callsAtUnmount = setIdentity.mock.calls.length;
     const notifiedAtUnmount = harness.state.hookNotified;
+    // The hook was subscribed and saw the mount-time probing emit.
+    expect(notifiedAtUnmount).toBeGreaterThan(0);
+    expect(controller.getSnapshot().mode).toBe("probing");
+    witness.mockClear();
 
     unmount();
     loads.pending[0].reject(new Error("read settles after unmount"));
     await settle();
 
-    // The read did settle and the shared controller emitted (witness proves it) ...
-    expect(witness).toHaveBeenCalled();
+    // The read did settle after unmount and the shared controller emitted once ...
+    expect(witness).toHaveBeenCalledTimes(1);
+    expect(controller.getSnapshot().mode).toBe("failed");
     // ... but the unmounted hook is no longer subscribed, so it is not notified,
     expect(harness.state.hookNotified).toBe(notifiedAtUnmount);
     // and nothing in the hook touched the controller after unmount.

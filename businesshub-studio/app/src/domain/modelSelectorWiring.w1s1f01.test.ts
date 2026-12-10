@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { CloudApiError, type AiModelsResponse } from "./cloudClient";
 import { GenerationModelController } from "./modelSelectorWiring";
 
@@ -8,7 +8,7 @@ import { GenerationModelController } from "./modelSelectorWiring";
 
 const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
-const read = (): AiModelsResponse => ({
+const read = (over: Partial<AiModelsResponse> = {}): AiModelsResponse => ({
   provider: "openai",
   region: "us",
   eligibleModels: [
@@ -19,7 +19,12 @@ const read = (): AiModelsResponse => ({
   defaultUnavailable: false,
   rememberedModel: { modelId: "m-b", displayName: "Model B", selectable: true },
   rememberedUnavailable: false,
+  ...over,
 });
+
+const committedA = () => read({ rememberedModel: { modelId: "m-a", displayName: "Model A", selectable: true } });
+
+const confirming = { mode: "a1", view: { status: "ready", blockedBy: "confirming", canSubmit: false } };
 
 function deferredLoader() {
   const calls: { resolve: (value: AiModelsResponse) => void; reject: (error: unknown) => void }[] = [];
@@ -36,8 +41,17 @@ async function readyController() {
   c.setIdentity({ userId: "u1", tenantId: "t1" }, loader);
   calls[0].resolve(read());
   await flush();
-  expect(c.getSnapshot()).toMatchObject({ mode: "a1", view: { canSubmit: true } });
+  expect(c.getSnapshot()).toMatchObject({ mode: "a1", view: { status: "ready", selectedValue: "m-b", canSubmit: true } });
   return { c, calls };
+}
+
+/** A submit the controller must block: zero sends, no new GET. */
+async function expectBlocked(c: GenerationModelController, calls: unknown[]) {
+  const before = calls.length;
+  const send = vi.fn(async () => 1);
+  await expect(c.submit(send)).resolves.toEqual({ status: "blocked" });
+  expect(send).not.toHaveBeenCalled();
+  expect(calls).toHaveLength(before);
 }
 
 describe("W1-S1-F01: an unknown generation outcome is reconciled by the controller", () => {
@@ -51,31 +65,40 @@ describe("W1-S1-F01: an unknown generation outcome is reconciled by the controll
     });
     expect(result.status).toBe("error");
 
-    // The reconciliation GET was issued at once, and the outcome blocks submission until it lands.
+    // The reconciliation GET was issued at once; the entry stays ready but is blocked
+    // as "confirming" (not an ordinary loading reload) until that read lands.
     expect(calls).toHaveLength(2);
-    expect(c.getSnapshot().view.canSubmit).toBe(false);
+    expect(c.getSnapshot()).toMatchObject(confirming);
+    await expectBlocked(c, calls);
 
-    calls[1].resolve(read());
+    // The server committed a different choice before failing: the read must apply it.
+    calls[1].resolve(committedA());
     await flush();
 
-    // The read cleared the unknown outcome: the form is submittable again, no further GET.
-    expect(c.getSnapshot()).toMatchObject({ mode: "a1", view: { selectedValue: "m-b", canSubmit: true } });
+    expect(c.getSnapshot()).toMatchObject({
+      mode: "a1",
+      view: { status: "ready", selectedValue: "m-a", blockedBy: null, canSubmit: true },
+    });
     expect(calls).toHaveLength(2);
   });
 
   it("W1-S1-F01 (scope): an unsettled unknown outcome (network drop) is deliberately not reconciled (CF-6)", async () => {
     const { c, calls } = await readyController();
 
-    await c.submit(async () => {
+    const result = await c.submit(async () => {
       throw new CloudApiError({ statusCode: 0, code: "NETWORK_UNREACHABLE", message: "NETWORK_UNREACHABLE" });
     });
+    expect(result.status).toBe("error");
     expect(calls).toHaveLength(1);
+    expect(c.getSnapshot()).toMatchObject(confirming);
 
-    // A reload rereads, but a read cannot prove an unsettled request finished: the outcome stays open.
+    // A reload rereads and succeeds, but a read cannot prove an unsettled request finished:
+    // the outcome stays open (ready, confirming), not a failed or stuck reload.
     c.reload();
     expect(calls).toHaveLength(2);
     calls[1].resolve(read());
     await flush();
-    expect(c.getSnapshot()).toMatchObject({ mode: "a1", view: { canSubmit: false } });
+    expect(c.getSnapshot()).toMatchObject(confirming);
+    await expectBlocked(c, calls);
   });
 });

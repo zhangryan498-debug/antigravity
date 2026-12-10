@@ -155,7 +155,8 @@ export function CloudWorkbench({
   const releaseBusy = (lock: BusyLock) => {
     if (busyRef.current !== lock) return;
     busyRef.current = null;
-    setBusy("");
+    // Never clear a different busy key (e.g. the lock-free "logout").
+    setBusy((current) => (current === lock.key ? "" : current));
   };
   // Health loading is independent of busy: handleConnectDemo awaits
   // refreshHealth() while busy === "demo". Starts true (mount effect loads it).
@@ -467,6 +468,11 @@ export function CloudWorkbench({
     setBusy("logout");
     // Responses still in flight belong to the session being closed.
     cloudRequestGuard.noteSession(null);
+    // A lock held for the closed session is now stale: drop it so its late
+    // releaseBusy cannot clear "logout" and re-enable buttons mid-logout.
+    if (busyRef.current && !cloudRequestGuard.isCurrent(busyRef.current.guard)) {
+      busyRef.current = null;
+    }
     // Taken after noteSession(null): a session set while logout is in flight
     // (e.g. another logout plus a new login) makes this ticket stale.
     const ticket = beginRequest();
@@ -475,11 +481,10 @@ export function CloudWorkbench({
     } catch {
       // ignore
     }
-    // Clear only the lock-free logout state; a held lock clears via its handler
-    // or, once stale, via the session-change effect.
-    setBusy((current) => (current === "logout" && !busyRef.current ? "" : current));
-    // A newer session exists: this late logout must not touch it.
+    // A newer session exists: this late logout must not touch it, busy included
+    // (the session-change effect already cleared this logout's busy state).
     if (!cloudRequestGuard.isCurrent(ticket.guard)) return;
+    setBusy((current) => (current === "logout" && !busyRef.current ? "" : current));
     onSessionChange(null);
     onToast("已断开服务端会话，当前浏览器本地数据保持完整");
   };

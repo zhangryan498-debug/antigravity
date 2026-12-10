@@ -13,6 +13,7 @@ import {
   saveCloudSession,
   type CloudSession,
 } from "./domain/cloudClient";
+import { cloudRequestGuard } from "./domain/cloudRequestGuard";
 import { downloadShopifyCsvFile, exportShopifyCsv } from "./domain/shopifyCsv";
 import {
   useEffect,
@@ -28,7 +29,7 @@ import {
   autoResolveTasks,
   bulkImport,
   clearState,
-  createRelease,
+  createReleaseWithOutcome,
   dismissOnboarding,
   generateSite,
   getLowStockThreshold,
@@ -46,9 +47,18 @@ import {
 } from "./domain/store";
 import {
   findStaleDraftProducts,
+  releaseSaveOutcome,
   restoreRelease,
   revertRestoreBackup,
 } from "./domain/releaseHistory";
+import {
+  APPROVED_BUT_LOCAL_SAVE_FAILED_MESSAGE,
+  APPROVED_BUT_LOCAL_EDITS_KEPT_MESSAGE,
+  approveProductInCloud,
+  cloudSessionIdentity,
+  isSameCloudSession,
+  syncComparableJson,
+} from "./domain/cloudApproval";
 import {
   archiveProducts,
   bulkApprove,
@@ -66,7 +76,13 @@ import {
   serializeBackup,
   type StorageInspection,
 } from "./domain/backup";
-import { defaultImageStorage } from "./domain/imageStorage";
+import { attemptSave } from "./domain/saveOutcome";
+import {
+  defaultImageStorage,
+  IMAGES_STAY_LOCAL_LABEL,
+  IMAGES_STAY_LOCAL_SENTENCE,
+  runStartupOrphanCleanup,
+} from "./domain/imageStorage";
 import { formatBytesMB } from "./domain/productImages";
 import { createSeed } from "./domain/seed";
 import {
@@ -363,13 +379,46 @@ function Icon({
 
 function App() {
   const [view, setView] = useState<View>("overview");
-  const [cloudSession, setCloudSession] = useState<CloudSession | null>(() =>
-    loadSavedCloudSession(),
-  );
+  const [cloudSession, setCloudSession] = useState<CloudSession | null>(() => {
+    const saved = loadSavedCloudSession();
+    cloudRequestGuard.noteSession(saved);
+    return saved;
+  });
+  // U-01 round 2: the session in effect NOW (not a render closure). Updated
+  // synchronously on every change so a late response can compare against it.
+  const cloudSessionRef = useRef<CloudSession | null>(cloudSession);
   const handleCloudSessionChange = (next: CloudSession | null) => {
+    // U-13: invalidate requests of the old session before anything re-renders.
+    cloudRequestGuard.noteSession(next);
+    cloudSessionRef.current = next;
     setCloudSession(next);
     if (next) saveCloudSession(next);
     else clearCloudSession();
+  };
+  // U-01 round 2: last server workspace seen for a session, as
+  // syncComparableJson. Shared by the cloud page (unsynced badge) and the
+  // catalog approve (which must not run on unsynced local edits).
+  const [serverSnapshot, setServerSnapshot] = useState<{
+    key: string;
+    json: string;
+  } | null>(null);
+  const serverSnapshotRef = useRef(serverSnapshot);
+  const storeServerSnapshot = (
+    session: CloudSession | null,
+    serverState: StudioState | null,
+  ) => {
+    const next =
+      session && serverState
+        ? { key: cloudSessionIdentity(session), json: syncComparableJson(serverState) }
+        : null;
+    serverSnapshotRef.current = next;
+    setServerSnapshot(next);
+  };
+  const serverSnapshotFor = (session: CloudSession | null) => {
+    const snap = serverSnapshotRef.current;
+    return session && snap && snap.key === cloudSessionIdentity(session)
+      ? snap.json
+      : "";
   };
   const [mobileNav, setMobileNav] = useState(false);
   const [toast, setToast] = useState("");
@@ -388,6 +437,10 @@ function App() {
   const [studio, setStudio] = useState<StudioState>(() =>
     boot.kind === "ok" ? boot.state : createSeed(),
   );
+  // U-01 round 3: latest local workspace, read after an await instead of a
+  // render closure. Any change (an edit saved meanwhile) gives a new object.
+  const studioRef = useRef(studio);
+  studioRef.current = studio;
   const [recovered, setRecovered] = useState(false);
   const [recoveryStep, setRecoveryStep] = useState<"warn" | "confirm">("warn");
   const [rawExported, setRawExported] = useState(false);
@@ -418,7 +471,7 @@ function App() {
     title: string;
     taskIds: string[];
   } | null>(null);
-  // N2 本地图片（#41）：本地图片总占用（D-N2-6）与刷新信号；启动时执行一次 24h 孤儿清理（§5.6）。
+  // N2 本地图片（#41）：本地图片总占用（D-N2-6）与刷新信号；启动时执行一次 90 天孤儿清理（§5.6 / D2d，损坏/旧版启动跳过）。
   const [mediaBytes, setMediaBytes] = useState(0);
   const [mediaVersion, setMediaVersion] = useState(0);
   const [catalogPreset, setCatalogPreset] = useState<{
@@ -437,6 +490,9 @@ function App() {
     }
   });
   const toastTimer = useRef<number | undefined>(undefined);
+  // U-11：当前 toast 文本等于该值时按错误样式渲染（任何新成功提示文本都不相等）。
+  const [toastErrorText, setToastErrorText] = useState("");
+  const toastIsError = toast !== "" && toast === toastErrorText;
 
   const stampOnboardingMeta = (candidate: StudioState): StudioState => {
     const now = new Date().toISOString();
@@ -469,8 +525,13 @@ function App() {
   };
   useEffect(() => {
     refreshMediaBytes();
-    void defaultImageStorage
-      .cleanupOrphans(collectReferencedMediaIds(studio))
+    // U-12：损坏/旧版启动或待恢复时绝不清理孤儿图片（引用集合来自兜底状态）。
+    const bootNeedsRecovery = boot.kind === "corrupt" || boot.kind === "legacy";
+    void runStartupOrphanCleanup(defaultImageStorage, {
+      bootKind: boot.kind,
+      recoveryPending: bootNeedsRecovery && !recovered,
+      referencedIds: collectReferencedMediaIds(studio),
+    })
       .then((removed) => {
         if (removed.length > 0) refreshMediaBytes();
       })
@@ -502,14 +563,39 @@ function App() {
     setToast(message);
     toastTimer.current = window.setTimeout(() => setToast(""), 3200);
   };
-  const commit = (rawNext: StudioState) => {
+  // U-11：保存失败用错误提示（role=alert），且不得被随后的成功提示覆盖。
+  const showErrorToast = (message: string) => {
+    showToast(message);
+    setToastErrorText(message);
+    // 错误提示停留更久（8s），仍可手动关闭。
+    window.clearTimeout(toastTimer.current);
+    toastTimer.current = window.setTimeout(() => setToast(""), 8000);
+  };
+  /** 返回是否已写入本地；false 时已显示错误，调用方不得再报成功或继续后续动作。 */
+  const commit = (rawNext: StudioState): boolean => {
     const next = stampOnboardingMeta(rawNext);
     setStudio(next);
-    try {
-      saveState(next);
-    } catch {
-      showToast("浏览器存储不可用，当前修改仅保留在内存");
+    const outcome = attemptSave(() => saveState(next));
+    if (!outcome.ok) {
+      showErrorToast(outcome.error);
+      return false;
     }
+    return true;
+  };
+  /**
+   * U-11 site save: persist first, then update studio (the "saved version").
+   * On failure studio is untouched, so the Builder draft stays unsaved and
+   * export/restore keep prompting. Other callers still use commit().
+   */
+  const commitPersistFirst = (rawNext: StudioState): boolean => {
+    const next = stampOnboardingMeta(rawNext);
+    const outcome = attemptSave(() => saveState(next));
+    if (!outcome.ok) {
+      showErrorToast(outcome.error);
+      return false;
+    }
+    setStudio(next);
+    return true;
   };
   // O4 任务写入：先持久化成功再更新界面（AC-O4-14：存储失败时任务数不变、不静默丢失）。
   const commitTasks = (next: StudioState, message: string) => {
@@ -762,9 +848,13 @@ function App() {
   };
   const confirmImport = () => {
     if (!pendingImport) return;
-    commit(pendingImport.state);
+    const saved = commit(pendingImport.state);
     notifyMediaChanged();
-    showToast(`备份已导入，还原 ${pendingImport.state.products.length} 件商品`);
+    if (saved) {
+      showToast(
+        `备份已导入，还原 ${pendingImport.state.products.length} 件商品`,
+      );
+    }
     setPendingImport(null);
   };
   const exportRaw = () => {
@@ -773,9 +863,9 @@ function App() {
     setRawExported(true);
   };
   const confirmRecoveryReset = () => {
-    commit(clearState());
+    const saved = commit(clearState());
     setRecovered(true);
-    showToast("已重置为演示数据");
+    if (saved) showToast("已重置为演示数据");
   };
   const importBatch = (
     inputs: ProductInput[],
@@ -814,29 +904,31 @@ function App() {
   };
   const editProduct = (id: string, input: ProductInput) => {
     const updated = runEventDrivenWorkflows(updateProduct(studio, id, input));
-    commit(updated);
-    showToast("商品草稿已保存，等待审核");
+    if (commit(updated)) showToast("商品草稿已保存，等待审核");
   };
   const addNewProduct = (input: ProductInput) => {
     const added = runEventDrivenWorkflows(addProduct(studio, input));
-    commit(added);
-    showToast("新商品草稿已创建");
+    if (commit(added)) showToast("新商品草稿已创建");
   };
-  const onGenerateSite = (draft: SiteDraft) => {
+  /** 返回是否已生成并写入本地；false 时调用方不得继续导出/恢复等后续动作。 */
+  const onGenerateSite = (draft: SiteDraft): boolean => {
+    let generated: StudioState;
     try {
-      const generated = runEventDrivenWorkflows(generateSite(studio, draft));
-      commit(generated);
-      showToast("站点草稿已生成，已创建审核任务");
+      generated = runEventDrivenWorkflows(generateSite(studio, draft));
     } catch {
       showToast("请填写品牌名、主标题和按钮文案，并检查字段长度");
+      return false;
     }
+    if (!commitPersistFirst(generated)) return false;
+    showToast("站点草稿已生成，已创建审核任务");
+    return true;
   };
   const handleUpdateWorkflowConfig = (
     id: "stock" | "content" | "readiness",
     patch: Partial<WorkflowConfig>,
   ) => {
     const next = updateWorkflowConfig(studio, id, patch);
-    commit(next);
+    if (!commit(next)) return;
     if (patch.lowStockThreshold !== undefined) {
       showToast(`低库存检查阈值已更新为 < ${patch.lowStockThreshold} 件`);
     } else if (patch.autoRunOnChange !== undefined) {
@@ -853,14 +945,22 @@ function App() {
       showToast("当前没有已满足修复条件的自动化待办需要核销");
       return;
     }
-    commit(res.state);
+    if (!commit(res.state)) return;
     showToast(`已自动核销 ${res.resolvedCount} 项已修复的自动化任务`);
   };
   const onRelease = () => {
     try {
-      const next = createRelease(studio);
+      // U-01: cloud history is never trimmed; over budget is a save failure.
+      const { state: next, outcome } = createReleaseWithOutcome(
+        studio,
+        cloudSession ? "cloud" : "local",
+      );
+      if (!outcome.ok) {
+        showToast(outcome.error);
+        return;
+      }
       const createdVersion = next.releases[0]?.version ?? 1;
-      commit(next);
+      if (!commit(next)) return;
       showToast(`已创建本地版本 #${createdVersion}，未发布到公网`);
     } catch (error) {
       showToast(error instanceof Error ? error.message : "快照保存失败");
@@ -873,12 +973,20 @@ function App() {
     | { ok: false; error: string } => {
     let enforced;
     try {
-      enforced = restoreRelease(studio, releaseId);
+      enforced = restoreRelease(
+        studio,
+        releaseId,
+        cloudSession ? "cloud" : "local",
+      );
     } catch (error) {
       return {
         ok: false,
         error: error instanceof Error ? error.message : "恢复失败",
       };
+    }
+    const historyOutcome = releaseSaveOutcome(enforced);
+    if (!historyOutcome.ok) {
+      return { ok: false, error: historyOutcome.error };
     }
     const stamped = stampOnboardingMeta(enforced.state);
     try {
@@ -908,8 +1016,7 @@ function App() {
   const onRevertRestore = () => {
     const next = revertRestoreBackup(studio);
     if (next === studio) return;
-    commit(next);
-    showToast("已回退到恢复前自动保存的站点草稿");
+    if (commit(next)) showToast("已回退到恢复前自动保存的站点草稿");
   };
   const openProductsWithPreset = (preset: {
     status?: string;
@@ -920,13 +1027,11 @@ function App() {
   };
   const onSkipOnboarding = () => {
     const next = dismissOnboarding(studio);
-    commit(next);
-    showToast("已跳过引导，可从总览底部重新打开");
+    if (commit(next)) showToast("已跳过引导，可从总览底部重新打开");
   };
   const onRestartOnboarding = () => {
     const next = restartOnboarding(studio);
-    commit(next);
-    showToast("已重新打开使用引导");
+    if (commit(next)) showToast("已重新打开使用引导");
   };
   const onMarkOnboardingSeen = () => {
     if (studio.onboarding?.seenAt) return;
@@ -1319,9 +1424,20 @@ function App() {
                 </>
               )}
             </p>
-            <span className="media-usage-pill" data-testid="media-usage-pill">
-              本地图片占用约 {formatBytesMB(mediaBytes)} MB
-            </span>
+            <div className="media-local-note" data-testid="media-local-note">
+              <span className="media-usage-pill" data-testid="media-usage-pill">
+                本地图片占用约 {formatBytesMB(mediaBytes)} MB ·{" "}
+                <span data-testid="images-local-label">
+                  {IMAGES_STAY_LOCAL_LABEL}
+                </span>
+              </span>
+              <small
+                className="media-local-sentence"
+                data-testid="images-local-sentence"
+              >
+                {IMAGES_STAY_LOCAL_SENTENCE}
+              </small>
+            </div>
             <button onClick={onExportBackup}>导出备份</button>
             <button onClick={() => fileRef.current?.click()}>导入备份</button>
             <button onClick={() => setResetOpen(true)}>重置演示数据</button>
@@ -1384,10 +1500,79 @@ function App() {
               onImportBatch={importBatch}
               onApply={applyCatalogAction}
               onToast={showToast}
+              onApproveCloud={
+                cloudSession
+                  ? async (id) => {
+                      const started = cloudSessionRef.current;
+                      if (!started) return { kind: "discarded" };
+                      const startedState = studioRef.current;
+                      const res = await approveProductInCloud(
+                        started,
+                        startedState,
+                        id,
+                        { serverSnapshot: serverSnapshotFor(started) || undefined },
+                      );
+                      // Defect 1: the session may have logged out or switched
+                      // tenant while the request was in flight. Compare with
+                      // the CURRENT session; on mismatch drop everything.
+                      const current = cloudSessionRef.current;
+                      if (!current || !isSameCloudSession(started, current)) {
+                        return { kind: "discarded" };
+                      }
+                      // Round 3/4: the local workspace changed while the
+                      // request was in flight. Keep it and leave the session
+                      // revision and server snapshot as they were, so the
+                      // next push gets 409 instead of reverting the approval.
+                      if (
+                        res.kind === "applied" &&
+                        studioRef.current !== startedState
+                      ) {
+                        return {
+                          kind: "error",
+                          message: APPROVED_BUT_LOCAL_EDITS_KEPT_MESSAGE,
+                        };
+                      }
+                      if (res.kind !== "applied") {
+                        if (res.serverState) {
+                          storeServerSnapshot(current, res.serverState);
+                        }
+                        return res;
+                      }
+                      // Defect 3: persist first; a failed local save is never
+                      // reported as success and leaves the page unchanged.
+                      const next = stampOnboardingMeta(res.state);
+                      const saved = attemptSave(() => saveState(next));
+                      if (!saved.ok) {
+                        // Round 5: the local state is still pre-approve, so
+                        // the sync base (revision + snapshot) stays too; the
+                        // next push gets 409 instead of reverting the approval.
+                        return {
+                          kind: "error",
+                          message: APPROVED_BUT_LOCAL_SAVE_FAILED_MESSAGE,
+                        };
+                      }
+                      if (res.serverState) {
+                        storeServerSnapshot(current, res.serverState);
+                      }
+                      handleCloudSessionChange({
+                        ...current,
+                        revision: res.revision,
+                      });
+                      setStudio(next);
+                      showToast(
+                        `商品已在云端审核通过（服务端版本 r${res.revision}）`,
+                      );
+                      return res;
+                    }
+                  : undefined
+              }
               onApprove={(id) => {
                 try {
-                  commit(runEventDrivenWorkflows(approveProduct(studio, id)));
-                  showToast("商品已审核，可纳入站点草稿");
+                  if (
+                    commit(runEventDrivenWorkflows(approveProduct(studio, id)))
+                  ) {
+                    showToast("商品已审核，可纳入站点草稿");
+                  }
                 } catch (error) {
                   showToast(
                     error instanceof Error ? error.message : "审核失败",
@@ -1442,9 +1627,18 @@ function App() {
               localState={studio}
               session={cloudSession}
               onSessionChange={handleCloudSessionChange}
+              serverSnapshot={
+                cloudSession &&
+                serverSnapshot &&
+                serverSnapshot.key === cloudSessionIdentity(cloudSession)
+                  ? serverSnapshot.json
+                  : ""
+              }
+              onServerSnapshot={(state) =>
+                storeServerSnapshot(cloudSessionRef.current, state)
+              }
               onApplyServerState={(nextState, _rev, msg) => {
-                commit(nextState);
-                showToast(msg);
+                if (commit(nextState)) showToast(msg);
               }}
               onToast={showToast}
             />
@@ -1452,9 +1646,12 @@ function App() {
         </div>
       </main>
       {toast && (
-        <div className="toast" role="status">
+        <div
+          className={toastIsError ? "toast toast-error" : "toast"}
+          role={toastIsError ? "alert" : "status"}
+        >
           <span className="toast-icon">
-            <Icon name="check" size={15} />
+            <Icon name={toastIsError ? "alert" : "check"} size={15} />
           </span>
           {toast}
           {(taskUndo || catalogUndo) && (
@@ -1488,9 +1685,9 @@ function App() {
           confirmLabel="确认重置"
           onCancel={() => setResetOpen(false)}
           onConfirm={() => {
-            commit(clearState());
+            const saved = commit(clearState());
             setResetOpen(false);
-            showToast("演示数据已重置");
+            if (saved) showToast("演示数据已重置");
           }}
         >
           <p>
@@ -1748,11 +1945,19 @@ function App() {
                     style={{ color: "var(--red)" }}
                     onClick={async () => {
                       setActivePopover(null);
+                      // U-13: responses still in flight belong to the old session.
+                      cloudRequestGuard.noteSession(null);
+                      const ticket = cloudRequestGuard.begin();
+                      // U-01 round 2: requests in flight belong to the session
+                      // being closed; mark it gone before awaiting logout.
+                      cloudSessionRef.current = null;
                       try {
                         await logoutSession(cloudSession.token);
                       } catch {
                         // ignore
                       }
+                      // A newer session exists: this late logout must not touch it.
+                      if (!cloudRequestGuard.isCurrent(ticket)) return;
                       handleCloudSessionChange(null);
                       showToast("已安全退出云端租户会话");
                     }}

@@ -3,6 +3,7 @@ import type { AddressInfo } from "node:net";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createBusinessHubServer } from "../src/app.js";
 import { SqliteRepository } from "../src/db/repository.js";
+import { outboundFixture } from "./helpers/outbound-fixture.js";
 
 describe("Stage C & Audit Release Gates: N6/N3 + P0-A + P1-A/B/C", () => {
   let repo: SqliteRepository;
@@ -77,6 +78,7 @@ describe("Stage C & Audit Release Gates: N6/N3 + P0-A + P1-A/B/C", () => {
     const srv = createBusinessHubServer({
       repo,
       appEnv: "development",
+      tokenEncryptionSecret: "synthetic-existing-suite-encryption-key-only",
       providerConfig: {
         openaiApiKey: "sk-test-openai-secret-key-999999",
         anthropicApiKey: "sk-ant-test-secret-key-888888",
@@ -84,6 +86,7 @@ describe("Stage C & Audit Release Gates: N6/N3 + P0-A + P1-A/B/C", () => {
         allowMockFallback: true,
       },
       fetchImpl: fakeFetch,
+      outboundClient: outboundFixture().client,
     });
     await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", resolve));
     const port = (srv.address() as AddressInfo).port;
@@ -633,7 +636,7 @@ describe("Stage C & Audit Release Gates: N6/N3 + P0-A + P1-A/B/C", () => {
     const rawRow = repo.db
       .prepare("SELECT encrypted_token FROM shopify_connections WHERE tenant_id = ?")
       .get(tid) as { encrypted_token: string };
-    expect(rawRow.encrypted_token).toMatch(/^v1:/);
+    expect(rawRow.encrypted_token).toMatch(/^v2:1:/);
     expect(rawRow.encrypted_token).not.toContain("shpat_super_secret_token");
 
     // 2. 尝试显式推送未审核（draft）商品 p-shirt -> 422 PRODUCT_NOT_APPROVED

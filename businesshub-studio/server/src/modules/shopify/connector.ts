@@ -1,59 +1,18 @@
 import {
-  createCipheriv,
-  createDecipheriv,
-  createHash,
   createHmac,
-  randomBytes,
   timingSafeEqual,
 } from "node:crypto";
 import {
   DEFAULT_CLIENT_USER_AGENT,
 } from "../ai/providers.js";
+import { isShopifyHost, outboundClient, OutboundRequestError, type OutboundClient } from "../outbound.js";
 import type {
   Product,
   ShopifyProductMapping,
   StudioState,
 } from "../../contracts.js";
 
-function deriveEncryptionKey(rawSecret?: string): Buffer {
-  const seed =
-    rawSecret?.trim() ||
-    process.env.SHOPIFY_TOKEN_SECRET?.trim() ||
-    "businesshub-dev-local-secret-do-not-use-in-prod";
-  return createHash("sha256").update(seed).digest();
-}
-
-export function encryptCredential(plaintext: string, rawSecret?: string): string {
-  const key = deriveEncryptionKey(rawSecret);
-  const iv = randomBytes(12);
-  const cipher = createCipheriv("aes-256-gcm", key, iv);
-  const encrypted = Buffer.concat([
-    cipher.update(plaintext, "utf8"),
-    cipher.final(),
-  ]);
-  const authTag = cipher.getAuthTag();
-  return `v1:${iv.toString("hex")}:${authTag.toString("hex")}:${encrypted.toString("hex")}`;
-}
-
-export function decryptCredential(ciphertext: string, rawSecret?: string): string {
-  const parts = ciphertext.split(":");
-  if (parts.length !== 4 || parts[0] !== "v1") {
-    throw new Error("凭据密文格式非法");
-  }
-  const [, ivHex, tagHex, dataHex] = parts;
-  const key = deriveEncryptionKey(rawSecret);
-  const decipher = createDecipheriv(
-    "aes-256-gcm",
-    key,
-    Buffer.from(ivHex, "hex"),
-  );
-  decipher.setAuthTag(Buffer.from(tagHex, "hex"));
-  const decrypted = Buffer.concat([
-    decipher.update(Buffer.from(dataHex, "hex")),
-    decipher.final(),
-  ]);
-  return decrypted.toString("utf8");
-}
+export { encryptCredential, decryptCredential } from "./credentials.js";
 
 export function maskToken(raw?: string): string {
   if (!raw) return "（沙箱模拟凭据）";
@@ -106,7 +65,8 @@ export async function fetchShopifyRemoteCatalog(opts: {
   accessToken?: string;
   sandboxMode: boolean;
   sandboxRemoteStore?: Map<string, RemoteShopifyProduct>;
-  fetchImpl?: typeof fetch;
+  outboundClient?: OutboundClient;
+  tenantId: string;
 }): Promise<RemoteShopifyProduct[]> {
   if (opts.sandboxMode) {
     if (opts.sandboxRemoteStore && opts.sandboxRemoteStore.size > 0) {
@@ -147,9 +107,10 @@ export async function fetchShopifyRemoteCatalog(opts: {
   if (!opts.accessToken) {
     throw new Error("缺少 Shopify Admin Access Token，无法连接真实店铺");
   }
-  const fetcher = opts.fetchImpl ?? fetch;
+  if (!isShopifyHost(opts.shopDomain)) throw new OutboundRequestError("OUTBOUND_DESTINATION_DENIED", 422, "Unsupported Shopify store hostname");
   const url = `https://${opts.shopDomain}/admin/api/2024-10/products.json?limit=50`;
-  const resp = await fetcher(url, {
+  const resp = await (opts.outboundClient ?? outboundClient).request(url, {
+    kind: "shopify", tenantId: opts.tenantId,
     headers: {
       "X-Shopify-Access-Token": opts.accessToken,
       Accept: "application/json",
@@ -213,7 +174,8 @@ export async function pushProductToShopifyRemote(opts: {
   product: Product;
   existingMapping?: ShopifyProductMapping | null;
   sandboxRemoteStore?: Map<string, RemoteShopifyProduct>;
-  fetchImpl?: typeof fetch;
+  outboundClient?: OutboundClient;
+  tenantId: string;
 }): Promise<RemoteShopifyProduct> {
   const { product, existingMapping } = opts;
   if (product.status !== "ready") {
@@ -254,13 +216,14 @@ export async function pushProductToShopifyRemote(opts: {
   if (!opts.accessToken) {
     throw new Error("缺少 Shopify Admin Access Token，无法推送至真实店铺");
   }
-  const fetcher = opts.fetchImpl ?? fetch;
+  if (!isShopifyHost(opts.shopDomain)) throw new OutboundRequestError("OUTBOUND_DESTINATION_DENIED", 422, "Unsupported Shopify store hostname");
   const endpoint = existingMapping?.shopifyProductId
     ? `https://${opts.shopDomain}/admin/api/2024-10/products/${encodeURIComponent(existingMapping.shopifyProductId)}.json`
     : `https://${opts.shopDomain}/admin/api/2024-10/products.json`;
   const method = existingMapping?.shopifyProductId ? "PUT" : "POST";
 
-  const resp = await fetcher(endpoint, {
+  const resp = await (opts.outboundClient ?? outboundClient).request(endpoint, {
+    kind: "shopify", tenantId: opts.tenantId,
     method,
     headers: {
       "Content-Type": "application/json",

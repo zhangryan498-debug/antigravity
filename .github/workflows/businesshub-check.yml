@@ -1,0 +1,31 @@
+name: BusinessHub SQLite check
+
+on:
+  pull_request:
+    paths:
+      - 'businesshub-studio/**'
+      - '.github/workflows/businesshub-check.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: businesshub-studio
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: |
+            businesshub-studio/app/package-lock.json
+            businesshub-studio/server/package-lock.json
+      - run: npm --prefix app ci
+      - run: npm --prefix server ci
+      - run: npm --prefix app exec -- playwright install --with-deps chromium
+      - run: npm --prefix app run check

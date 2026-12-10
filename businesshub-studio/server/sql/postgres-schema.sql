@@ -1,4 +1,4 @@
--- BusinessHub Studio PostgreSQL Production Schema (N6 + N3 + P0-A + P1-A Shopify + P1-B Scheduler)
+-- BusinessHub Studio PostgreSQL Experimental Schema (N6 + N3 + P0-A + P1-A Shopify + P1-B Scheduler)
 
 CREATE TABLE IF NOT EXISTS users (
   id TEXT PRIMARY KEY,

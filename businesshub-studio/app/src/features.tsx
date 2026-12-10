@@ -75,6 +75,7 @@ import {
   generateSuggestion,
   type CloudSession,
 } from "./domain/cloudClient";
+import type { CloudApprovalResult } from "./domain/cloudApproval";
 import {
   CONTRACT_FIELDS,
   CSV_TEMPLATE,
@@ -714,6 +715,7 @@ export function Catalog({
   onAdd,
   onEdit,
   onApprove,
+  onApproveCloud,
   onImportBatch,
   onApply,
   onToast,
@@ -726,6 +728,8 @@ export function Catalog({
   onAdd: (p: ProductInput) => void;
   onEdit: (id: string, p: ProductInput) => void;
   onApprove: (id: string) => void;
+  /** U-01: set only in cloud mode; replaces the local confirm + approve. */
+  onApproveCloud?: (id: string) => Promise<CloudApprovalResult>;
   onImportBatch: (
     inputs: ProductInput[],
   ) => { error: string | null; written: number };
@@ -755,6 +759,20 @@ export function Catalog({
   const [actionNotice, setActionNotice] = useState("");
   const [retryIds, setRetryIds] = useState<string[]>([]);
   const [retryKind, setRetryKind] = useState<CatalogActionKind | null>(null);
+  // U-01 cloud approval: in-flight product and the last failure message.
+  const [approvingId, setApprovingId] = useState<string | null>(null);
+  const [cloudApproveError, setCloudApproveError] = useState("");
+  const runCloudApprove = async (id: string) => {
+    if (!onApproveCloud || approvingId) return;
+    setApprovingId(id);
+    setCloudApproveError("");
+    try {
+      const res = await onApproveCloud(id);
+      if (res.kind === "error") setCloudApproveError(res.message);
+    } finally {
+      setApprovingId(null);
+    }
+  };
 
   // N2 商品图片表单草稿状态（打开弹层时初始化，取消/关闭时丢弃）
   const [mediaDraft, setMediaDraft] = useState<MediaRef[]>([]);
@@ -1170,6 +1188,23 @@ export function Catalog({
             )}
           </div>
         )}
+        {cloudApproveError && (
+          <div
+            className="catalog-error-bar"
+            role="alert"
+            data-testid="cloud-approve-error"
+          >
+            <span>{cloudApproveError}</span>
+            <button
+              type="button"
+              className="button button-secondary"
+              aria-label="关闭审核错误提示"
+              onClick={() => setCloudApproveError("")}
+            >
+              知道了
+            </button>
+          </div>
+        )}
         {actionNotice && !actionError && (
           <div
             className="catalog-notice"
@@ -1340,20 +1375,32 @@ export function Catalog({
                         </button>
                         {p.status !== "ready" &&
                           (precheck.ok ? (
-                            <button
-                              className="text-button"
-                              aria-label={`审核通过 ${p.name}`}
-                              onClick={() => {
-                                if (
-                                  window.confirm(
-                                    `确认已核实 ${p.name} 的商品事实、描述与 SEO 信息？这不会发布到公网。`,
+                            onApproveCloud ? (
+                              <button
+                                className="text-button"
+                                aria-label={`审核通过 ${p.name}`}
+                                aria-busy={approvingId === p.id}
+                                disabled={approvingId !== null}
+                                onClick={() => void runCloudApprove(p.id)}
+                              >
+                                {approvingId === p.id ? "审核中…" : "审核通过"}
+                              </button>
+                            ) : (
+                              <button
+                                className="text-button"
+                                aria-label={`审核通过 ${p.name}`}
+                                onClick={() => {
+                                  if (
+                                    window.confirm(
+                                      `确认已核实 ${p.name} 的商品事实、描述与 SEO 信息？这不会发布到公网。`,
+                                    )
                                   )
-                                )
-                                  onApprove(p.id);
-                              }}
-                            >
-                              审核通过
-                            </button>
+                                    onApprove(p.id);
+                                }}
+                              >
+                                审核通过
+                              </button>
+                            )
                           ) : (
                             <span className="approve-blocked">
                               <button
@@ -2589,7 +2636,8 @@ export function Builder({
 }: {
   state: StudioState;
   mediaVersion?: number;
-  onSave: (s: SiteDraft) => void;
+  /** Returns true only when the draft was generated and written locally (U-11). */
+  onSave: (s: SiteDraft) => boolean;
   onRelease: () => void;
   onRestoreRelease?: (
     releaseId: string,
@@ -2625,6 +2673,7 @@ export function Builder({
   const [exportBusy, setExportBusy] = useState(false);
   const [exportSuccess, setExportSuccess] = useState<string | null>(null);
   const [unsavedPrompt, setUnsavedPrompt] = useState(false);
+  const [unsavedSaveError, setUnsavedSaveError] = useState<string | null>(null);
   const exportTriggerRef = useRef<HTMLButtonElement>(null);
   const exportModalRef = useRef<HTMLDivElement>(null);
   const lastSiteJsonRef = useRef(JSON.stringify(state.site));
@@ -2778,7 +2827,14 @@ export function Builder({
   };
   const saveAndExport = () => {
     const savedSite = { ...pendingSite, generated: true };
-    onSave(savedSite);
+    // U-11：保存失败时保留提示框并显示错误，不继续导出。
+    if (!onSave(savedSite)) {
+      setUnsavedSaveError(
+        "保存失败：草稿未写入本地，已停止导出。请导出备份或清理浏览器空间后重试。",
+      );
+      return;
+    }
+    setUnsavedSaveError(null);
     setDraft(savedSite);
     setUnsavedPrompt(false);
     void openExportSummary({ ...state, site: savedSite });
@@ -2804,6 +2860,7 @@ export function Builder({
   const closeExport = () => {
     setExportOpen(false);
     setUnsavedPrompt(false);
+    setUnsavedSaveError(null);
     exportTriggerRef.current?.focus();
   };
   useEffect(() => {
@@ -2848,7 +2905,8 @@ export function Builder({
   const submit = () => {
     if (!selection.length) return;
     const savedSite = { ...draft, generated: true, productIds: selection };
-    onSave(savedSite);
+    // U-11：保存失败（错误已由 App 提示）时不更新草稿，保持未保存状态。
+    if (!onSave(savedSite)) return;
     setDraft(savedSite);
   };
   return (
@@ -3663,7 +3721,8 @@ export function Builder({
               ...pendingSite,
               generated: true,
             };
-            onSave(savedSite);
+            // U-11：保存失败（错误已由 App 提示）时不继续恢复流程。
+            if (!onSave(savedSite)) return;
             setDraft(savedSite);
             initiateRestore(target, { ...state, site: savedSite });
           }}
@@ -3750,6 +3809,15 @@ export function Builder({
           >
             <h2>先保存草稿</h2>
             <p>当前草稿有未保存改动。静态导出以已保存草稿为准，请先保存后再导出。</p>
+            {unsavedSaveError && (
+              <p
+                className="import-error"
+                role="alert"
+                data-testid="export-unsaved-error"
+              >
+                {unsavedSaveError}
+              </p>
+            )}
             <div className="modal-actions">
               <button
                 className="button button-secondary"

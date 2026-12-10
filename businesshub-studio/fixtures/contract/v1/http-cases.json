@@ -1,0 +1,32 @@
+{
+  "approval": [
+    { "id": "ap-owner-ok", "role": "owner", "auth": "owner", "productId": "p-review", "body": { "expectedRevision": "@rev" }, "expect": { "status": 200, "success": true } },
+    { "id": "ap-admin-ok", "role": "admin", "auth": "owner", "productId": "p-review", "body": { "expectedRevision": "@rev" }, "expect": { "status": 200, "success": true } },
+    { "id": "ap-merchandiser-ok", "role": "merchandiser", "auth": "owner", "productId": "p-review", "body": { "expectedRevision": "@rev" }, "expect": { "status": 200, "success": true } },
+    { "id": "ap-reviewer-ok", "role": "reviewer", "auth": "owner", "productId": "p-review", "body": { "expectedRevision": "@rev" }, "expect": { "status": 200, "success": true } },
+    { "id": "ap-editor-denied", "role": "editor", "auth": "owner", "productId": "p-review", "body": { "expectedRevision": "@rev" }, "expect": { "status": 403, "code": "PERMISSION_DENIED" } },
+    { "id": "ap-operator-denied", "role": "operator", "auth": "owner", "productId": "p-review", "body": { "expectedRevision": "@rev" }, "expect": { "status": 403, "code": "PERMISSION_DENIED" } },
+    { "id": "ap-viewer-denied", "role": "viewer", "auth": "owner", "productId": "p-review", "body": { "expectedRevision": "@rev" }, "expect": { "status": 403, "code": "PERMISSION_DENIED" } },
+    { "id": "ap-no-auth", "role": "owner", "auth": "none", "productId": "p-review", "body": { "expectedRevision": "@rev" }, "expect": { "status": 401, "code": "UNAUTHENTICATED" } },
+    { "id": "ap-cross-tenant", "role": "owner", "auth": "cross", "productId": "p-review", "body": { "expectedRevision": "@rev" }, "expect": { "status": 403, "code": "TENANT_ACCESS_DENIED" } },
+    { "id": "ap-stale-revision", "role": "reviewer", "auth": "owner", "productId": "p-review", "body": { "expectedRevision": "@revMinus1" }, "expect": { "status": 409, "code": "VERSION_CONFLICT" } },
+    { "id": "ap-extra-field", "role": "reviewer", "auth": "owner", "productId": "p-review", "body": { "expectedRevision": "@rev", "status": "ready" }, "expect": { "status": 422, "code": "VALIDATION_FAILED" } },
+    { "id": "ap-extra-state", "role": "reviewer", "auth": "owner", "productId": "p-review", "body": { "expectedRevision": "@rev", "state": "@base" }, "expect": { "status": 422, "code": "VALIDATION_FAILED" } },
+    { "id": "ap-missing-revision", "role": "reviewer", "auth": "owner", "productId": "p-review", "body": {}, "expect": { "status": 422, "code": "VALIDATION_FAILED" } },
+    { "id": "ap-zero-revision", "role": "reviewer", "auth": "owner", "productId": "p-review", "body": { "expectedRevision": 0 }, "expect": { "status": 422, "code": "VALIDATION_FAILED" } },
+    { "id": "ap-float-revision", "role": "reviewer", "auth": "owner", "productId": "p-review", "body": { "expectedRevision": 1.5 }, "expect": { "status": 422, "code": "VALIDATION_FAILED" } },
+    { "id": "ap-product-not-found", "role": "reviewer", "auth": "owner", "productId": "missing", "body": { "expectedRevision": "@rev" }, "expect": { "status": 404, "code": "PRODUCT_NOT_FOUND" } },
+    { "id": "ap-draft-unapprovable", "role": "reviewer", "auth": "owner", "productId": "p-draft", "body": { "expectedRevision": "@rev" }, "expect": { "status": 422, "code": "PRODUCT_NOT_APPROVABLE" } },
+    { "id": "ap-archived-unapprovable", "role": "reviewer", "auth": "owner", "productId": "p-arch", "body": { "expectedRevision": "@rev" }, "expect": { "status": 422, "code": "PRODUCT_NOT_APPROVABLE" } },
+    { "id": "ap-ready-noop", "role": "reviewer", "auth": "owner", "productId": "p-ready", "body": { "expectedRevision": "@rev" }, "expect": { "status": 200, "success": true, "noop": true } }
+  ],
+  "members": [
+    { "id": "mb-new-missing-password", "mode": "new", "email": "new-missing@example.test", "role": "editor", "expect": { "status": 422, "code": "MEMBER_PASSWORD_REQUIRED" } },
+    { "id": "mb-new-empty-password", "mode": "new", "email": "new-empty@example.test", "password": "", "role": "editor", "expect": { "status": 422, "code": "VALIDATION_FAILED" } },
+    { "id": "mb-new-short-password", "mode": "new", "email": "new-short@example.test", "password": "Ab1!", "role": "editor", "expect": { "status": 422, "code": "VALIDATION_FAILED" } },
+    { "id": "mb-new-whitespace-password", "mode": "new", "email": "new-ws@example.test", "password": "        ", "role": "editor", "expect": { "status": 422, "code": "VALIDATION_FAILED" } },
+    { "id": "mb-new-valid-password", "mode": "new", "email": "new-valid@example.test", "password": "SyntheticPass123!", "role": "editor", "expect": { "status": 200, "success": true } },
+    { "id": "mb-existing-omitted-password", "mode": "existing", "email": "existing@example.test", "role": "editor", "expect": { "status": 200, "success": true }, "login": { "original": "OriginalPass123!", "originalOk": true } },
+    { "id": "mb-existing-alternate-password", "mode": "existing", "email": "existing@example.test", "password": "AlternatePass123!", "role": "editor", "expect": { "status": 200, "success": true }, "login": { "original": "OriginalPass123!", "originalOk": true, "alternate": "AlternatePass123!", "alternateOk": false } }
+  ]
+}

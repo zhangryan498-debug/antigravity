@@ -8,7 +8,7 @@ import { testEnvironment } from '../../scripts/test.mjs';
 const home = mkdtempSync(join(tmpdir(), 'v2-suite-'));
 const server = fileURLToPath(new URL('../', import.meta.url));
 const guard = new URL('./v2-offline-guard.mjs', import.meta.url).href;
-const env = testEnvironment(process.env, home);
+const env = { ...testEnvironment(process.env, home), V2_OFFLINE_GUARD: '1' };
 try {
   for (const args of [
     ['node_modules/typescript/bin/tsc', '-p', 'tsconfig.json'],

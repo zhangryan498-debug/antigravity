@@ -167,6 +167,26 @@ export function describeRouteOrCredentialError(error: CloudApiError): string | n
   return null;
 }
 
+/**
+ * W1-S1-F07: submit-surface rows for server codes outside Copy-1 / Copy-1A.
+ * Never echo the server message or credential details. Pending copy sign-off.
+ */
+export const SUBMIT_ERROR_COPY = {
+  AI_CIRCUIT_OPEN: "AI 生成服务暂时不可用，请稍后重试。",
+  BUDGET_EXCEEDED: "当前租户的 AI 生成预算已用尽；请联系管理员调整预算后重试。",
+  LLM_CREDENTIAL_KEY_INVALID: "当前租户已配置的 API 凭据无效；请由管理员检查并重新保存当前服务商与区域的 API 凭据后重试。",
+  LLM_CREDENTIAL_KEY_UNAVAILABLE: "当前租户已配置的 API 凭据暂时无法读取；请稍后重试，若持续失败请联系管理员。",
+  PROVIDER_NOT_CONFIGURED: "当前租户尚未配置 AI 服务商；请由管理员完成服务商与区域配置后重试。",
+  PROVIDER_HTTP_ERROR: "服务商 {provider} 暂时无法处理模型 {model} 的请求，请稍后重试。",
+  PROVIDER_IDENTITY_INVALID: "服务商 {provider} 返回的响应未通过校验，本次生成未完成；请稍后重试。",
+  PROVIDER_TIMEOUT: "服务商 {provider} 响应超时，本次生成未完成；请稍后重试。",
+  PROVIDER_BODY_TOO_LARGE: "本次生成内容超出服务商 {provider} 的处理上限；请缩短输入内容后重试。",
+  PROVIDER_RATE_LIMITED: "服务商 {provider} 当前请求过于频繁，请稍后重试。",
+} as const;
+
+const isSubmitErrorCopyCode = (code: string): code is keyof typeof SUBMIT_ERROR_COPY =>
+  Object.prototype.hasOwnProperty.call(SUBMIT_ERROR_COPY, code);
+
 /** Copy-1 / Copy-1A text for a failed submission, or null to keep the existing message. */
 export function describeSubmitError(
   error: unknown,
@@ -179,6 +199,9 @@ export function describeSubmitError(
   const routeOrCredential = describeRouteOrCredentialError(error);
   if (routeOrCredential !== null) return routeOrCredential;
   if (isUpstreamDenial(error)) return fillModel(D4["D4-11"], facts.modelLabel, providerDisplay(facts.provider));
+  if (isSubmitErrorCopyCode(error.code)) {
+    return fillModel(SUBMIT_ERROR_COPY[error.code], facts.modelLabel, providerDisplay(facts.provider));
+  }
   return null;
 }
 

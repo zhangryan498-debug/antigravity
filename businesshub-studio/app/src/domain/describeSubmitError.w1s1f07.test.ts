@@ -80,30 +80,30 @@ describe("describeSubmitError — mapped server error codes", () => {
 describe("describeSubmitError — formerly unmapped server error codes (F07 fix)", () => {
   it("maps AI_CIRCUIT_OPEN to a localized message", () => {
     const result = describeSubmitError(apiError(429, "AI_CIRCUIT_OPEN"), facts);
-    expect(result).toBe("AI 生成服务暂时不可用，请稍后重试。");
+    expect(result).toBe("当前租户已开启 AI 成本熔断开关，已暂停 AI 生成；请由管理员关闭熔断开关后重试。");
     expect(result).toBe(SUBMIT_ERROR_COPY.AI_CIRCUIT_OPEN);
   });
 
   it("maps BUDGET_EXCEEDED to a localized message", () => {
     const result = describeSubmitError(apiError(429, "BUDGET_EXCEEDED"), facts);
-    expect(result).toBe("当前租户的 AI 生成预算已用尽；请联系管理员调整预算后重试。");
+    expect(result).toBe("当前租户今日 AI 生成预算已达上限；请明日再试，或由管理员调整每日预算后重试。");
   });
 
   it("maps LLM_CREDENTIAL_KEY_INVALID to a localized message", () => {
     const result = describeSubmitError(apiError(503, "LLM_CREDENTIAL_KEY_INVALID"), facts);
     expect(result).toBe(
-      "当前租户已配置的 API 凭据无效；请由管理员检查并重新保存当前服务商与区域的 API 凭据后重试。",
+      "服务端 API 凭据加密配置无效，无法执行本次生成；请由管理员检查服务端加密配置后重试。",
     );
   });
 
   it("maps LLM_CREDENTIAL_KEY_UNAVAILABLE to a localized message", () => {
     const result = describeSubmitError(apiError(503, "LLM_CREDENTIAL_KEY_UNAVAILABLE"), facts);
-    expect(result).toBe("当前租户已配置的 API 凭据暂时无法读取；请稍后重试，若持续失败请联系管理员。");
+    expect(result).toBe("服务端 API 凭据加密配置当前不可用，无法执行本次生成；请稍后重试，若持续失败请联系管理员。");
   });
 
   it("maps PROVIDER_NOT_CONFIGURED to a localized message", () => {
     const result = describeSubmitError(apiError(400, "PROVIDER_NOT_CONFIGURED"), facts);
-    expect(result).toBe("当前租户尚未配置 AI 服务商；请由管理员完成服务商与区域配置后重试。");
+    expect(result).toBe("当前 AI 服务商尚未完成可用配置，无法执行本次生成；请由管理员检查服务商、区域与 API 凭据配置后重试。");
   });
 
   it("maps PROVIDER_HTTP_ERROR with upstream 500 to a localized message", () => {
@@ -127,11 +127,11 @@ describe("describeSubmitError — formerly unmapped server error codes (F07 fix)
 
   it("maps PROVIDER_BODY_TOO_LARGE to a localized message", () => {
     const result = describeSubmitError(apiError(413, "PROVIDER_BODY_TOO_LARGE"), facts);
-    expect(result).toBe("本次生成内容超出服务商 OpenAI 的处理上限；请缩短输入内容后重试。");
+    expect(result).toBe("本次生成请求或返回内容超出服务端大小上限；请精简输入内容后重试，若持续失败请联系管理员。");
   });
 
   it("maps PROVIDER_RATE_LIMITED to a localized message", () => {
     const result = describeSubmitError(apiError(429, "PROVIDER_RATE_LIMITED"), facts);
-    expect(result).toBe("服务商 OpenAI 当前请求过于频繁，请稍后重试。");
+    expect(result).toBe("当前租户的 AI 生成请求已触发服务端频率限制；请稍后重试。");
   });
 });

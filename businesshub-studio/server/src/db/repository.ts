@@ -50,9 +50,16 @@ export type AiModelSelection = { modelId: string; displayName: string };
 export type AiModelPreference = AiModelPreferenceScope & AiModelSelection;
 export type AiModelAcceptance = AiModelPreferenceScope & { model?: AiModelSelection; generationOrder?: number };
 
-type PreferenceWrite = { committedOrder: number; tail: Promise<void> };
-type TenantGenerations = { nextOrder: number; active: number; writes: Map<string, PreferenceWrite> };
+type PreferenceWrite = { committedOrder: number; pending: number; tail: Promise<void> };
+type TenantGenerations = { nextOrder: number; activeOrders: Set<number>; writes: Map<string, PreferenceWrite> };
 const activeGenerations = new WeakMap<Repository, Map<string, TenantGenerations>>();
+
+function evictPreferenceWrite(state: TenantGenerations, key: string, write: PreferenceWrite) {
+  // Orders enter the set in increasing order. Keep the watermark while a
+  // generation that can still use it is active, including a retry of that order.
+  const oldest = state.activeOrders.values().next().value ?? Infinity;
+  if (write.pending === 0 && write.committedOrder < oldest) state.writes.delete(key);
+}
 
 export function beginAiModelGeneration(repo: Repository, tenantId: string) {
   let tenants = activeGenerations.get(repo);
@@ -62,16 +69,22 @@ export function beginAiModelGeneration(repo: Repository, tenantId: string) {
   }
   let tenant = tenants.get(tenantId);
   if (!tenant) {
-    tenant = { nextOrder: 0, active: 0, writes: new Map() };
+    tenant = { nextOrder: 0, activeOrders: new Set(), writes: new Map() };
     tenants.set(tenantId, tenant);
   }
   const state = tenant;
   const scopes = tenants;
-  state.active += 1;
+  const order = ++state.nextOrder;
+  state.activeOrders.add(order);
   return {
-    order: ++state.nextOrder,
+    order,
     finish: () => {
-      if (--state.active === 0) scopes.delete(tenantId);
+      const oldest = state.activeOrders.values().next().value;
+      state.activeOrders.delete(order);
+      if (state.activeOrders.size === 0) scopes.delete(tenantId);
+      else if (order === oldest) {
+        for (const [key, write] of state.writes) evictPreferenceWrite(state, key, write);
+      }
     },
   };
 }
@@ -82,19 +95,23 @@ async function orderAiModelPreference(
   const standalone = input.generationOrder === undefined ? beginAiModelGeneration(repo, input.tenantId) : undefined;
   try {
     const order = input.generationOrder ?? standalone!.order;
-    const { writes } = activeGenerations.get(repo)!.get(input.tenantId)!;
+    const state = activeGenerations.get(repo)!.get(input.tenantId)!;
     const key = JSON.stringify([input.userId, input.provider, input.region]);
-    let write = writes.get(key);
+    let write = state.writes.get(key);
     if (!write) {
-      write = { committedOrder: 0, tail: Promise.resolve() };
-      writes.set(key, write);
+      write = { committedOrder: 0, pending: 0, tail: Promise.resolve() };
+      state.writes.set(key, write);
     }
     const scope = write;
+    scope.pending += 1;
     // Hold the queue through commit so failed writes never advance the order.
     const result = scope.tail.then(async () => {
       const writePreference = order > scope.committedOrder;
       await commit(writePreference);
       if (writePreference) scope.committedOrder = order;
+    }).finally(() => {
+      scope.pending -= 1;
+      evictPreferenceWrite(state, key, scope);
     });
     scope.tail = result.catch(() => undefined);
     await result;

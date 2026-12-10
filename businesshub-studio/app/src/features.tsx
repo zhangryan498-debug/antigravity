@@ -949,6 +949,7 @@ export function Catalog({
   const closeEditor = () => {
     inlineAbortRef.current?.abort();
     inlineAbortRef.current = null;
+    setInlineAiBusy("");
     cancelUploadRef.current = true;
     setEditing(null);
     setFocusUploadOnOpen(false);
@@ -1956,8 +1957,8 @@ export function Catalog({
                       } finally {
                         if (inlineAbortRef.current === controller) {
                           inlineAbortRef.current = null;
+                          setInlineAiBusy("");
                         }
-                        setInlineAiBusy("");
                       }
                     }}
                   >

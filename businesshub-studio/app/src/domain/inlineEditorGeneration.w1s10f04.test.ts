@@ -38,12 +38,15 @@ function handlerBodyStart(src: string): number {
   if (anchor < 0 || entry < 0) throw new Error("inline handler not found");
   return entry + HANDLER_ENTRY.length;
 }
-/** The whole inline generation handler, entry through the finally block. */
-function inlineHandler(src: string): string {
-  const start = handlerBodyStart(src) - HANDLER_ENTRY.length;
+/** Index just after the handler's `setInlineAiBusy("")` in its finally block. */
+function handlerEnd(src: string): number {
   const end = src.indexOf(HANDLER_EXIT, src.indexOf(HANDLER_ANCHOR));
   if (end < 0) throw new Error("inline handler exit not found");
-  return src.slice(start, end + HANDLER_EXIT.length);
+  return end + HANDLER_EXIT.length;
+}
+/** The whole inline generation handler, entry through the finally block. */
+function inlineHandler(src: string): string {
+  return src.slice(handlerBodyStart(src) - HANDLER_ENTRY.length, handlerEnd(src));
 }
 /** The cloud generateSuggestion(...) call inside the handler. */
 function generateCall(handler: string): string {
@@ -52,19 +55,32 @@ function generateCall(handler: string): string {
   if (start < 0 || end < 0) throw new Error("generateSuggestion call not found");
   return handler.slice(start, end);
 }
-function closeEditorBody(src: string): string {
-  const start = src.indexOf("const closeEditor = () => {");
+const CLOSE_ENTRY = "const closeEditor = () => {";
+/** [start, end) of closeEditor, from its declaration to its closing `};`. */
+function closeEditorBounds(src: string): [number, number] {
+  const start = src.indexOf(CLOSE_ENTRY);
   if (start < 0) throw new Error("closeEditor not found");
-  return src.slice(start, src.indexOf("};", start));
+  const end = src.indexOf("};", start);
+  if (end < 0) throw new Error("closeEditor end not found");
+  return [start, end];
+}
+function closeEditorBody(src: string): string {
+  return src.slice(...closeEditorBounds(src));
 }
 const insertAt = (src: string, index: number, text: string) =>
   `${src.slice(0, index)}${text}${src.slice(index)}`;
-/** Remove the first `text` at or after `from`; throws if the fix text is missing. */
-function stripFrom(src: string, text: string, from = 0): string {
+/**
+ * Remove the first `text` that lies wholly inside [from, to); throws if the fix
+ * text is missing there, so a control never silently strips a line elsewhere.
+ */
+function stripFrom(src: string, text: string, from: number, to: number): string {
   const at = src.indexOf(text, from);
-  if (at < 0) throw new Error(`fix text not found: ${text}`);
+  if (at < 0 || at + text.length > to) throw new Error(`fix text not found in range: ${text}`);
   return `${src.slice(0, at)}${src.slice(at + text.length)}`;
 }
+/** Strip `text` from inside the inline generation handler only. */
+const stripFromHandler = (src: string, text: string) =>
+  stripFrom(src, text, handlerBodyStart(src), handlerEnd(src));
 
 const passesUnsavedEdits = (call: string) =>
   /\b(curName|curCat|formEl|editFormRef|draft)\b/.test(call);
@@ -102,6 +118,37 @@ async function generateWithAbortedFetch(makeError: () => unknown = abortError): 
   }
   throw new Error("generateSuggestion resolved");
 }
+/**
+ * Pass a caller AbortController's signal into generateSuggestion; the fake fetch
+ * checks that the same signal reaches it, then aborts and rejects as fetch would.
+ */
+async function generateAbortedWithSignal(): Promise<{ err: unknown; seen: AbortSignal | undefined }> {
+  const controller = new AbortController();
+  let seen: AbortSignal | undefined;
+  const fetchImpl = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    seen = init?.signal ?? undefined;
+    expect(init?.signal).toBe(controller.signal);
+    controller.abort();
+    throw abortError();
+  }) as typeof fetch;
+  try {
+    await generateSuggestion(
+      session,
+      {
+        target: { kind: "product", productId: "p1", field: "description" },
+        provider: "auto",
+        language: "zh-CN",
+      },
+      "",
+      fetchImpl,
+      controller.signal,
+    );
+  } catch (err) {
+    expect(seen).toBe(controller.signal);
+    return { err, seen };
+  }
+  throw new Error("generateSuggestion resolved");
+}
 
 describe("W1-S10-F04 (a) unsaved edits", () => {
   it("W1-S10-F04 (a) setup: handler reads unsaved form values and calls generateSuggestion", async () => {
@@ -117,9 +164,16 @@ describe("W1-S10-F04 (a) unsaved edits", () => {
 
   it("W1-S10-F04 (a) control: the check goes false when the draft is stripped from the raw source", async () => {
     const src = await loadFeatures();
-    const reverted = stripFrom(src, "draft: { name: curName, category: curCat },", handlerBodyStart(src));
+    const draft = "draft: { name: curName, category: curCat },";
+    const reverted = stripFromHandler(src, draft);
     expect(passesUnsavedEdits(generateCall(inlineHandler(src)))).toBe(true);
     expect(passesUnsavedEdits(generateCall(inlineHandler(reverted)))).toBe(false);
+    const target = 'target: { kind: "product", productId, field },';
+    const at = reverted.indexOf(target, handlerBodyStart(reverted));
+    expect(at).toBeGreaterThan(-1);
+    expect(at).toBeLessThan(handlerEnd(reverted));
+    const restored = insertAt(reverted, at + target.length, `\n${draft}`);
+    expect(passesUnsavedEdits(generateCall(inlineHandler(restored)))).toBe(true);
   });
 });
 
@@ -134,7 +188,7 @@ describe("W1-S10-F04 (b) stale error", () => {
 
   it("W1-S10-F04 (b) control: the check detects a clear at the handler entry and goes false when it is stripped", async () => {
     const src = await loadFeatures();
-    const reverted = stripFrom(src, 'setError("");', handlerBodyStart(src));
+    const reverted = stripFromHandler(src, 'setError("");');
     expect(clearsStaleError(inlineHandler(reverted))).toBe(false);
     const mutated = insertAt(reverted, handlerBodyStart(reverted), '\nsetError("");');
     expect(clearsStaleError(inlineHandler(mutated))).toBe(true);
@@ -148,8 +202,10 @@ describe("W1-S10-F04 (c) cancellation", () => {
     expect((err as CloudApiError).code).toBe("NETWORK_UNREACHABLE");
   });
 
-  it("W1-S10-F04 (c) confirmed: an aborted generation surfaces as an AbortError", async () => {
-    expect(isAbortError(await generateWithAbortedFetch())).toBe(true);
+  it("W1-S10-F04 (c) confirmed: the caller's signal reaches fetch and an abort surfaces as an AbortError", async () => {
+    const { err, seen } = await generateAbortedWithSignal();
+    expect(seen).toBeDefined();
+    expect(isAbortError(err)).toBe(true);
   });
 
   it("W1-S10-F04 (c) control: the predicate tells an AbortError from a CloudApiError", () => {
@@ -179,7 +235,7 @@ describe("W1-S10-F04 (c) cancellation", () => {
       " && !controller.signal.aborted",
       "if (controller.signal.aborted) return;",
     ]) {
-      reverted = stripFrom(reverted, fix, handlerBodyStart(reverted));
+      reverted = stripFromHandler(reverted, fix);
     }
     expect(wiresCancel(inlineHandler(reverted))).toBe(false);
     const withHandler = insertAt(
@@ -188,10 +244,9 @@ describe("W1-S10-F04 (c) cancellation", () => {
       "\nconst controller = new AbortController();",
     );
     expect(wiresCancel(inlineHandler(withHandler))).toBe(true);
-    const close = "const closeEditor = () => {";
-    const closeReverted = stripFrom(src, "inlineAbortRef.current?.abort();", src.indexOf(close));
+    const closeReverted = stripFrom(src, "inlineAbortRef.current?.abort();", ...closeEditorBounds(src));
     expect(abortsOnClose(closeEditorBody(closeReverted))).toBe(false);
-    const withClose = closeReverted.replace(close, `${close}\ninlineAbortRef.current?.abort();`);
+    const withClose = closeReverted.replace(CLOSE_ENTRY, `${CLOSE_ENTRY}\ninlineAbortRef.current?.abort();`);
     expect(abortsOnClose(closeEditorBody(withClose))).toBe(true);
   });
 });

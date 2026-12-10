@@ -14,6 +14,7 @@ const entryUrl = new URL("../src/index.ts", import.meta.url);
 const entryPath = fileURLToPath(entryUrl);
 const source = readFileSync(entryPath, "utf8");
 const serverDirectory = fileURLToPath(new URL("../", import.meta.url));
+const launchDirectory = resolve(serverDirectory, "..");
 const bundledSchema = resolve(serverDirectory, "sql/postgres-schema.sql");
 const model = { modelId: "synthetic-b4", displayName: "Synthetic B4" };
 const catalog = [{ provider: "openai", region: "global", models: syntheticPricedModels("openai", [model]) }];
@@ -52,7 +53,7 @@ async function start(entry: string, env: NodeJS.ProcessEnv = {}) {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
     fileName: entryPath,
   });
-  const process = { env, cwd: () => resolve(serverDirectory, ".."), on: handlers.set.bind(handlers), exit };
+  const process = { env, cwd: () => launchDirectory, on: handlers.set.bind(handlers), exit };
   await runInNewContext(outputText, {
     exports: {}, __dirname: dirname(entryPath), catalog, process,
     require(id: string) {
@@ -70,8 +71,10 @@ async function start(entry: string, env: NodeJS.ProcessEnv = {}) {
 
 const cases = [
   {
-    name: "waits for HTTP shutdown before closing the repository and exiting",
-    fixed: () => source.replace("    server.close();", "    await new Promise(resolve => server.close(resolve));"),
+    name: "SIGTERM shutdown ordering",
+    baselineName: "closes the repository and exits before HTTP shutdown finishes",
+    baseline: { beforeClose: [1, 1], afterClose: [1, 1] },
+    control: () => source.replace("    server.close();", "    await new Promise(resolve => server.close(resolve));"),
     expected: { beforeClose: [0, 0], afterClose: [1, 1] },
     async observe(entry: string) {
       const f = await start(entry, { SQLITE_PATH: ":memory:" });
@@ -86,8 +89,13 @@ const cases = [
     },
   },
   {
-    name: "uses the bundled PostgreSQL schema and default SQLite path from a different launch directory",
-    fixed: () => source
+    name: "database paths from a different launch directory",
+    baselineName: "resolves both paths relative to the launch directory",
+    baseline: {
+      schema: resolve(launchDirectory, "sql/postgres-schema.sql"),
+      sqlite: resolve(launchDirectory, "data/businesshub.sqlite"),
+    },
+    control: () => source
       .replace('resolve(process.cwd(), "sql/postgres-schema.sql")', 'resolve(__dirname, "../sql/postgres-schema.sql")')
       .replace("resolve(process.cwd(), rawSqlitePath)", 'resolve(__dirname, "..", rawSqlitePath)'),
     expected: { schema: bundledSchema, sqlite: resolve(serverDirectory, "data/businesshub.sqlite") },
@@ -99,8 +107,10 @@ const cases = [
     },
   },
   {
-    name: "starts with eligible models for a configured OpenAI tenant",
-    fixed: () => source.replace("readAiStartupConfig(process.env)", "readAiStartupConfig(process.env, catalog)"),
+    name: "OpenAI startup catalog",
+    baselineName: "returns an empty eligible catalog by default",
+    baseline: [],
+    control: () => source.replace("readAiStartupConfig(process.env)", "readAiStartupConfig(process.env, catalog)"),
     expected: [model.modelId],
     async observe(entry: string) {
       const f = await start(entry, {
@@ -132,18 +142,12 @@ afterEach(() => {
   }
 });
 
-describe.each(cases)("W1-S10-F03 $name", ({ expected, fixed, observe }) => {
-  let observed: unknown;
-  beforeEach(async ({ task }) => {
-    const entry = task.fails ? source : fixed();
-    observed = await observe(entry);
+describe.each(cases)("W1-S10-F03 $name", ({ baselineName, baseline, control, expected, observe }) => {
+  it(baselineName, async () => {
+    expect(await observe(source)).toEqual(baseline);
   });
 
-  it.fails("W1-S10-F03 baseline", () => {
-    expect(observed).toEqual(expected);
-  });
-
-  it("W1-S10-F03 assertion passes with the in-memory control", () => {
-    expect(observed).toEqual(expected);
+  it("matches the expected result with the in-memory control", async () => {
+    expect(await observe(control())).toEqual(expected);
   });
 });

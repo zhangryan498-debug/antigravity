@@ -446,6 +446,27 @@ describe("B3 authenticated acceptance and captured generation (offline)", () => 
       expect(await other.getAiModelPreference(f.scope)).toEqual(explicit ? { ...f.scope, ...second } : null);
     });
 
+  it.fails("W1-S6-F01 keeps the newer generation's remembered model when an older write resumes", async () => {
+    const f = await fixture();
+    const path = paths[0];
+    f.transport.mockImplementation(async (_url, init) => {
+      const { model } = JSON.parse(String(init?.body));
+      return Response.json(usageEnvelope("openai", model, 13, 29));
+    });
+    const accept = f.repo.acceptAiModelPreference.bind(f.repo);
+    let newerStatus: number | undefined;
+    vi.spyOn(f.repo, "acceptAiModelPreference").mockImplementationOnce(async input => {
+      // Let the newer request commit while the older acceptance is paused.
+      newerStatus = (await f.request(path, f.input(path, second.modelId))).status;
+      await accept(input);
+    });
+
+    await f.request(path, f.input(path, first.modelId));
+
+    expect(newerStatus).toBe(201);
+    expect(await f.repo.getAiModelPreference(f.scope)).toEqual({ ...f.scope, ...second });
+  });
+
   it("preserves no-op batch acceptance without a request reservation", async () => {
     const f = await fixture();
     const ws = await f.repo.getWorkspace(f.tenant.id);

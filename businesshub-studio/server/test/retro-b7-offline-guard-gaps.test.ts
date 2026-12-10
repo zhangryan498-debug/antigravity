@@ -68,16 +68,17 @@ it.fails("W1-S10-F05: V2 must replace UDP send", () => {
   expect(v2.udpUnchanged).toBe(false);
 });
 
-it("W1-S10-F05: runner invokes Vitest with CLI import and no NODE_OPTIONS preload", () => {
-  const result = inspect<{ args: string[]; nodeOptions: string }>(`
+it("W1-S10-F05: runner enables the worker guard and preloads the parent guard", () => {
+  const result = inspect<{ args: string[]; nodeOptions: string; workerGuard?: string }>(`
     import child from 'node:child_process'; import { syncBuiltinESMExports } from 'node:module';
     const calls = []; child.spawnSync = (exe, args, options) => { calls.push({ args, env: options.env }); return { status: 0 }; };
     syncBuiltinESMExports(); await import('./v2-offline-run.mjs');
     const call = calls.find(x => x.args.includes('node_modules/vitest/vitest.mjs'));
-    console.log('RESULT ' + JSON.stringify({ args: call.args, nodeOptions: call.env.NODE_OPTIONS || '' }));
+    console.log('RESULT ' + JSON.stringify({ args: call.args, nodeOptions: call.env.NODE_OPTIONS || '', workerGuard: call.env.V2_OFFLINE_GUARD }));
   `);
   expect(result.args[0]).toBe("--import");
   expect(result.args[1]).toContain("v2-offline-guard.mjs");
   expect(result.args[2]).toBe("node_modules/vitest/vitest.mjs");
   expect(result.nodeOptions).not.toContain("v2-offline-guard");
+  expect(result.workerGuard).toBe("1");
 });

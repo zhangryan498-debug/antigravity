@@ -28,6 +28,7 @@ beforeAll(async () => {
 
   // The next case reuses the same fixture without configuring a response.
   reusedStatus = await postStatus(reusedStub, route, request);
+  expect([200, 429]).toContain(reusedStatus);
   freshStub = await startWireStub();
   freshStatus = await postStatus(freshStub, route, request);
 });

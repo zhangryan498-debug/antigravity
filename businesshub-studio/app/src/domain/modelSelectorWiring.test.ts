@@ -12,6 +12,7 @@ import {
   sessionModelController,
   D4,
   describeSubmitError,
+  SUBMIT_ERROR_COPY,
   submitValue,
   fillModel,
   GenerationModelController,
@@ -104,7 +105,7 @@ describe("adapter and classifiers", () => {
     expect(describeSubmitError(apiError(502, "PROVIDER_HTTP_ERROR", "Provider returned HTTP 403"), facts)).toBe(
       fillModel(D4["D4-11"], "Model B", "OpenAI"),
     );
-    expect(describeSubmitError(apiError(429, "BUDGET_EXCEEDED"), facts)).toBeNull();
+    expect(describeSubmitError(apiError(429, "BUDGET_EXCEEDED"), facts)).toBe(SUBMIT_ERROR_COPY.BUDGET_EXCEEDED);
     expect(describeSubmitError(apiError(409, "LLM_MODEL_UNAVAILABLE"), { modelLabel: undefined, provider: "x" })).toContain(UNKNOWN_MODEL_LABEL);
     // Copy-1A: one actionable message per implemented route/credential code (D4-A-18..20).
     expect(describeSubmitError(apiError(409, "LLM_ROUTE_UNSUPPORTED"), facts)).toBe(

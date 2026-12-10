@@ -668,7 +668,8 @@ test.describe("WS1 P1-4 async feedback", () => {
     await demo.click();
     await expect.poll(() => workspaceHits).toBeGreaterThanOrEqual(1);
     await expect(errorBanner).toHaveText(
-      "操作提示： 演示租户连接状态未确认，本地商品数据未被替换。请查看当前租户，再决定是否重新连接。",
+      // Since main U-13, fetchWorkspace rejects a tenant-less reply (WorkspaceRejectedError) before B6, so WS1 shows B4c.
+      "操作提示： 连接演示租户未完成，服务端工作区未通过校验，仍为本地模式且本地数据未变。请登录其他账号，或继续本地模式。",
     );
     await expect(errorBanner).toHaveAttribute("role", "alert");
     expect(await page.locator("#root > *").count()).toBeGreaterThanOrEqual(1);

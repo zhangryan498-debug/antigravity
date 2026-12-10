@@ -134,16 +134,27 @@ export function CloudWorkbench({
   const [healthError, setHealthError] = useState<string>("");
   const [busy, setBusy] = useState<string>("");
   // WS1 P1-4: synchronous lock next to the busy state, so back-to-back clicks
-  // before React re-renders fire at most one request.
-  const busyRef = useRef<string>("");
-  const claimBusy = (key: string) => {
-    if (busyRef.current) return false;
-    busyRef.current = key;
+  // before React re-renders fire at most one request. U-13: the lock belongs to
+  // the cloud session generation it was taken in. After a logout, token or
+  // tenant change it is stale: it no longer blocks the new session's buttons,
+  // and the old request's finally cannot release a newer lock.
+  type BusyLock = { key: string; guard: CloudRequestTicket };
+  const busyRef = useRef<BusyLock | null>(null);
+  const claimBusy = (key: string): BusyLock | null => {
+    const held = busyRef.current;
+    if (held && cloudRequestGuard.isCurrent(held.guard)) return null;
+    const lock: BusyLock = { key, guard: cloudRequestGuard.begin() };
+    busyRef.current = lock;
     setBusy(key);
-    return true;
+    return lock;
   };
-  const releaseBusy = () => {
-    busyRef.current = "";
+  // The handler itself installed the new session: keep holding its lock.
+  const renewBusy = (lock: BusyLock) => {
+    if (busyRef.current === lock) lock.guard = cloudRequestGuard.begin();
+  };
+  const releaseBusy = (lock: BusyLock) => {
+    if (busyRef.current !== lock) return;
+    busyRef.current = null;
     setBusy("");
   };
   // Health loading is independent of busy: handleConnectDemo awaits
@@ -334,6 +345,15 @@ export function CloudWorkbench({
   }, []);
 
   useEffect(() => {
+    // U-13: a lock taken for the previous session is stale; free its buttons.
+    const held = busyRef.current;
+    if (held && !cloudRequestGuard.isCurrent(held.guard)) {
+      busyRef.current = null;
+      setBusy("");
+    }
+  }, [session?.token, session?.tenant.id]);
+
+  useEffect(() => {
     if (session) {
       void refreshTenantResources(session);
     } else {
@@ -350,7 +370,8 @@ export function CloudWorkbench({
   }, [session?.token, session?.tenant.id]);
 
   const handleConnectDemo = async () => {
-    if (!claimBusy("demo")) return;
+    const busyLock = claimBusy("demo");
+    if (!busyLock) return;
     setErrorBanner("");
     let ticket = beginRequest();
     try {
@@ -385,6 +406,7 @@ export function CloudWorkbench({
         revision: ws.revision,
       };
       onSessionChange(enriched);
+      renewBusy(busyLock);
       ticket = beginRequest(); // the new session is now current
       await refreshHealth();
       await refreshTenantResources(enriched);
@@ -394,13 +416,14 @@ export function CloudWorkbench({
       if (!isLive(ticket)) return;
       setErrorBanner(formatDemoConnectError(err));
     } finally {
-      releaseBusy();
+      releaseBusy(busyLock);
     }
   };
 
   const handleAuthSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!claimBusy("auth")) return;
+    const busyLock = claimBusy("auth");
+    if (!busyLock) return;
     setErrorBanner("");
     let ticket = beginRequest();
     try {
@@ -419,6 +442,7 @@ export function CloudWorkbench({
         revision: ws.revision,
       };
       onSessionChange(enriched);
+      renewBusy(busyLock);
       ticket = beginRequest(); // the new session is now current
       await refreshTenantResources(enriched);
       ensureLive(ticket);
@@ -431,13 +455,14 @@ export function CloudWorkbench({
       if (!isLive(ticket)) return;
       setErrorBanner(err instanceof Error ? err.message : "认证失败");
     } finally {
-      releaseBusy();
+      releaseBusy(busyLock);
     }
   };
 
   const handleLogout = async () => {
     if (!session) return;
-    if (!claimBusy("logout")) return;
+    const busyLock = claimBusy("logout");
+    if (!busyLock) return;
     // Responses still in flight belong to the session being closed.
     cloudRequestGuard.noteSession(null);
     // Taken after noteSession(null): a session set while logout is in flight
@@ -448,7 +473,7 @@ export function CloudWorkbench({
     } catch {
       // ignore
     } finally {
-      releaseBusy();
+      releaseBusy(busyLock);
     }
     // A newer session exists: this late logout must not touch it.
     if (!cloudRequestGuard.isCurrent(ticket.guard)) return;
@@ -458,7 +483,8 @@ export function CloudWorkbench({
 
   const handleMigratePush = async () => {
     if (!session) return;
-    if (!claimBusy("migrate")) return;
+    const busyLock = claimBusy("migrate");
+    if (!busyLock) return;
     setErrorBanner("");
     setConflictState(null);
     const ticket = beginRequest();
@@ -478,13 +504,14 @@ export function CloudWorkbench({
       if (!isLive(ticket)) return;
       setErrorBanner(err instanceof Error ? err.message : "本地数据迁入失败");
     } finally {
-      releaseBusy();
+      releaseBusy(busyLock);
     }
   };
 
   const handlePullFromServer = async () => {
     if (!session) return;
-    if (!claimBusy("pull")) return;
+    const busyLock = claimBusy("pull");
+    if (!busyLock) return;
     setErrorBanner("");
     setConflictState(null);
     const ticket = beginRequest();
@@ -506,14 +533,15 @@ export function CloudWorkbench({
         err instanceof Error ? err.message : "拉取服务端工作区失败",
       );
     } finally {
-      releaseBusy();
+      releaseBusy(busyLock);
     }
   };
 
   const handleSyncToServer = async () => {
     if (!session) return;
     const expectedRev = session.revision ?? 1;
-    if (!claimBusy("sync")) return;
+    const busyLock = claimBusy("sync");
+    if (!busyLock) return;
     setErrorBanner("");
     setConflictState(null);
     const ticket = beginRequest();
@@ -542,7 +570,7 @@ export function CloudWorkbench({
         setErrorBanner(err instanceof Error ? err.message : "同步服务端失败");
       }
     } finally {
-      releaseBusy();
+      releaseBusy(busyLock);
     }
   };
 
@@ -566,7 +594,8 @@ export function CloudWorkbench({
   const handleGenerateSuggestion = async (e: FormEvent) => {
     e.preventDefault();
     if (!session) return;
-    if (!claimBusy("generate")) return;
+    const busyLock = claimBusy("generate");
+    if (!busyLock) return;
     setErrorBanner("");
     const ticket = beginRequest();
     try {
@@ -597,13 +626,14 @@ export function CloudWorkbench({
       if (!isLive(ticket)) return;
       setErrorBanner(err instanceof Error ? err.message : "文案建议生成失败");
     } finally {
-      releaseBusy();
+      releaseBusy(busyLock);
     }
   };
 
   const handleBatchGenerateMissing = async () => {
     if (!session) return;
-    if (!claimBusy("batch-ai")) return;
+    const busyLock = claimBusy("batch-ai");
+    if (!busyLock) return;
     setErrorBanner("");
     const ticket = beginRequest();
     try {
@@ -627,7 +657,7 @@ export function CloudWorkbench({
         err instanceof Error ? err.message : "批量生成候选文案失败",
       );
     } finally {
-      releaseBusy();
+      releaseBusy(busyLock);
     }
   };
 
@@ -637,7 +667,8 @@ export function CloudWorkbench({
     force = false,
   ) => {
     if (!session) return;
-    if (!claimBusy(`${action}-${sug.id}`)) return;
+    const busyLock = claimBusy(`${action}-${sug.id}`);
+    if (!busyLock) return;
     setErrorBanner("");
     const ticket = beginRequest();
     try {
@@ -690,13 +721,14 @@ export function CloudWorkbench({
         );
       }
     } finally {
-      releaseBusy();
+      releaseBusy(busyLock);
     }
   };
 
   const handleToggleCircuit = async () => {
     if (!session || !budget) return;
-    if (!claimBusy("budget")) return;
+    const busyLock = claimBusy("budget");
+    if (!busyLock) return;
     setErrorBanner("");
     const ticket = beginRequest();
     try {
@@ -715,14 +747,15 @@ export function CloudWorkbench({
       if (!isLive(ticket)) return;
       setErrorBanner(err instanceof Error ? err.message : "更新熔断开关失败");
     } finally {
-      releaseBusy();
+      releaseBusy(busyLock);
     }
   };
 
   const handleSaveShopifyConn = async (e: FormEvent) => {
     e.preventDefault();
     if (!session) return;
-    if (!claimBusy("shopify-save")) return;
+    const busyLock = claimBusy("shopify-save");
+    if (!busyLock) return;
     setErrorBanner("");
     const ticket = beginRequest();
     try {
@@ -749,13 +782,14 @@ export function CloudWorkbench({
         err instanceof Error ? err.message : "保存 Shopify 连接失败",
       );
     } finally {
-      releaseBusy();
+      releaseBusy(busyLock);
     }
   };
 
   const handleGenerateOAuthUrl = async () => {
     if (!session) return;
-    if (!claimBusy("shopify-oauth")) return;
+    const busyLock = claimBusy("shopify-oauth");
+    if (!busyLock) return;
     setErrorBanner("");
     const ticket = beginRequest();
     try {
@@ -769,13 +803,14 @@ export function CloudWorkbench({
         err instanceof Error ? err.message : "生成 OAuth 链接失败",
       );
     } finally {
-      releaseBusy();
+      releaseBusy(busyLock);
     }
   };
 
   const handleShopifyPull = async () => {
     if (!session) return;
-    if (!claimBusy("shopify-pull")) return;
+    const busyLock = claimBusy("shopify-pull");
+    if (!busyLock) return;
     setErrorBanner("");
     const ticket = beginRequest();
     try {
@@ -797,13 +832,14 @@ export function CloudWorkbench({
         err instanceof Error ? err.message : "从 Shopify 拉取商品失败",
       );
     } finally {
-      releaseBusy();
+      releaseBusy(busyLock);
     }
   };
 
   const handleShopifyPush = async () => {
     if (!session) return;
-    if (!claimBusy("shopify-push")) return;
+    const busyLock = claimBusy("shopify-push");
+    if (!busyLock) return;
     setErrorBanner("");
     const ticket = beginRequest();
     try {
@@ -821,13 +857,14 @@ export function CloudWorkbench({
         err instanceof Error ? err.message : "推送商品至 Shopify 失败",
       );
     } finally {
-      releaseBusy();
+      releaseBusy(busyLock);
     }
   };
 
   const handleSimulateRemoteConflict = async () => {
     if (!session) return;
-    if (!claimBusy("shopify-sim")) return;
+    const busyLock = claimBusy("shopify-sim");
+    if (!busyLock) return;
     setErrorBanner("");
     const ticket = beginRequest();
     try {
@@ -848,7 +885,7 @@ export function CloudWorkbench({
       if (!isLive(ticket)) return;
       setErrorBanner(err instanceof Error ? err.message : "模拟远端变更失败");
     } finally {
-      releaseBusy();
+      releaseBusy(busyLock);
     }
   };
 
@@ -857,7 +894,8 @@ export function CloudWorkbench({
     strategy: "keep_local" | "accept_remote",
   ) => {
     if (!session) return;
-    if (!claimBusy(`conflict-${strategy}-${localProductId}`)) return;
+    const busyLock = claimBusy(`conflict-${strategy}-${localProductId}`);
+    if (!busyLock) return;
     setErrorBanner("");
     const ticket = beginRequest();
     try {
@@ -883,13 +921,14 @@ export function CloudWorkbench({
       if (!isLive(ticket)) return;
       setErrorBanner(err instanceof Error ? err.message : "裁决同步冲突失败");
     } finally {
-      releaseBusy();
+      releaseBusy(busyLock);
     }
   };
 
   const handleRetryWebhook = async (jobId: string) => {
     if (!session) return;
-    if (!claimBusy(`wh-${jobId}`)) return;
+    const busyLock = claimBusy(`wh-${jobId}`);
+    if (!busyLock) return;
     setErrorBanner("");
     const ticket = beginRequest();
     try {
@@ -908,14 +947,15 @@ export function CloudWorkbench({
       if (!isLive(ticket)) return;
       setErrorBanner(err instanceof Error ? err.message : "Webhook 重试失败");
     } finally {
-      releaseBusy();
+      releaseBusy(busyLock);
     }
   };
 
   const handleSaveScheduler = async (e: FormEvent) => {
     e.preventDefault();
     if (!session) return;
-    if (!claimBusy("sched-save")) return;
+    const busyLock = claimBusy("sched-save");
+    if (!busyLock) return;
     setErrorBanner("");
     const ticket = beginRequest();
     try {
@@ -937,13 +977,14 @@ export function CloudWorkbench({
       if (!isLive(ticket)) return;
       setErrorBanner(err instanceof Error ? err.message : "保存调度配置失败");
     } finally {
-      releaseBusy();
+      releaseBusy(busyLock);
     }
   };
 
   const handleRunServerSchedulerNow = async () => {
     if (!session) return;
-    if (!claimBusy("sched-run")) return;
+    const busyLock = claimBusy("sched-run");
+    if (!busyLock) return;
     setErrorBanner("");
     const ticket = beginRequest();
     try {
@@ -963,7 +1004,7 @@ export function CloudWorkbench({
       if (!isLive(ticket)) return;
       setErrorBanner(err instanceof Error ? err.message : "执行云端巡检失败");
     } finally {
-      releaseBusy();
+      releaseBusy(busyLock);
     }
   };
 
@@ -980,7 +1021,8 @@ export function CloudWorkbench({
       return;
     }
     setMemberPasswordError("");
-    if (!claimBusy("member")) return;
+    const busyLock = claimBusy("member");
+    if (!busyLock) return;
     setErrorBanner("");
     const ticket = beginRequest();
     try {
@@ -1003,7 +1045,7 @@ export function CloudWorkbench({
         setErrorBanner(err instanceof Error ? err.message : "成员权限设置失败");
       }
     } finally {
-      releaseBusy();
+      releaseBusy(busyLock);
     }
   };
 

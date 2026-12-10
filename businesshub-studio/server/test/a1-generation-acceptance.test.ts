@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AiRequestBudget } from "../src/modules/ai/providers.js";
 import { randomBytes } from "node:crypto";
-import type { AddressInfo } from "node:net";
+import { IncomingMessage, ServerResponse, type RequestListener } from "node:http";
+import { Socket, type AddressInfo } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createBusinessHubServer } from "../src/app.js";
 import { SqliteRepository } from "../src/db/repository.js";
@@ -139,7 +140,28 @@ describe("B3-S3 round 3 startup route parity (offline)", () => {
   });
 });
 
-async function fixture(shape = "ordinary", provider: typeof providers[number] = "openai") {
+async function requestInProcess(
+  server: ReturnType<typeof createBusinessHubServer>,
+  path: string,
+  method: string,
+  token: string,
+  body: unknown,
+) {
+  const req = new IncomingMessage(new Socket());
+  req.url = path;
+  req.method = method;
+  req.headers = { authorization: `Bearer ${token}`, "content-type": "application/json" };
+  if (body !== undefined) req.push(Buffer.from(JSON.stringify(body)));
+  req.push(null);
+
+  const res = new ServerResponse(req);
+  const end = vi.spyOn(res, "end").mockReturnValue(res);
+  const handler = server.listeners("request")[0] as RequestListener;
+  await handler.call(server, req, res);
+  return { status: res.statusCode, body: JSON.parse(String(end.mock.calls[0]?.[0])) };
+}
+
+async function fixture(shape = "ordinary", provider: typeof providers[number] = "openai", mode: "http" | "in-process" = "http") {
   const dir = await mkdtemp(join(tmpdir(), "b3-acceptance-"));
   cleanup.push(() => rm(dir, { recursive: true, force: true }));
   const dbPath = join(dir, "acceptance.sqlite");
@@ -175,18 +197,27 @@ async function fixture(shape = "ordinary", provider: typeof providers[number] = 
       choices: [{ message: { content: JSON.stringify({ content: "Fixture result", rationale: "Fixture" }) } }],
       usage: { prompt_tokens: 10, completion_tokens: 5 } });
   });
-  const nativeFetch = globalThis.fetch;
-  const external = vi.fn();
-  vi.spyOn(globalThis, "fetch").mockImplementation((url, init) => {
-    if (new URL(String(url)).hostname !== "127.0.0.1") { external(); throw new Error("External egress blocked"); }
-    return nativeFetch(url, init);
-  });
   const server = createBusinessHubServer({ repo, ...startup, providerConfig: { allowMockFallback: false }, fetchImpl: transport });
-  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
-  cleanup.push(async () => { await new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections(); }); expect(external).not.toHaveBeenCalled(); });
+  if (mode === "http") {
+    const nativeFetch = globalThis.fetch;
+    const external = vi.fn();
+    vi.spyOn(globalThis, "fetch").mockImplementation((url, init) => {
+      if (new URL(String(url)).hostname !== "127.0.0.1") { external(); throw new Error("External egress blocked"); }
+      return nativeFetch(url, init);
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    cleanup.push(async () => { await new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections(); }); expect(external).not.toHaveBeenCalled(); });
+  }
   const request = async (path: string, body?: unknown, auth = token) => {
-    const response = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/api/v1/tenants/${tenant.id}${path}`, {
-      method: path === "/ai/models" ? "GET" : path === "/ai/settings" ? "PATCH" : "POST",
+    const url = `/api/v1/tenants/${tenant.id}${path}`;
+    const method = path === "/ai/models" ? "GET" : path === "/ai/settings" ? "PATCH" : "POST";
+    if (mode === "in-process") {
+      const result = await requestInProcess(server, url, method, auth, body);
+      expect(JSON.stringify(result.body).includes(key)).toBe(false);
+      return result;
+    }
+    const response = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}${url}`, {
+      method,
       headers: { Authorization: `Bearer ${auth}`, "Content-Type": "application/json" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
     const payload = await response.json();
@@ -447,7 +478,7 @@ describe("B3 authenticated acceptance and captured generation (offline)", () => 
     });
 
   it.fails("W1-S6-F01 keeps the newer generation's remembered model when an older write resumes", async () => {
-    const f = await fixture();
+    const f = await fixture("ordinary", "openai", "in-process");
     const path = paths[0];
     f.transport.mockImplementation(async (_url, init) => {
       const { model } = JSON.parse(String(init?.body));
@@ -461,9 +492,10 @@ describe("B3 authenticated acceptance and captured generation (offline)", () => 
       await accept(input);
     });
 
-    await f.request(path, f.input(path, first.modelId));
-
+    const older = await f.request(path, f.input(path, first.modelId));
     expect(newerStatus).toBe(201);
+    expect(older.status).toBe(201);
+    expect(f.transport).toHaveBeenCalledTimes(2);
     expect(await f.repo.getAiModelPreference(f.scope)).toEqual({ ...f.scope, ...second });
   });
 

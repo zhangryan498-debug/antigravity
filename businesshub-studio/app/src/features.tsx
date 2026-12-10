@@ -944,7 +944,11 @@ export function Catalog({
     setEditing(targetId);
   };
 
+  const inlineAbortRef = useRef<AbortController | null>(null);
+
   const closeEditor = () => {
+    inlineAbortRef.current?.abort();
+    inlineAbortRef.current = null;
     cancelUploadRef.current = true;
     setEditing(null);
     setFocusUploadOnOpen(false);
@@ -1894,6 +1898,10 @@ export function Catalog({
                         )?.value.trim() ||
                         product?.category ||
                         "日常选品";
+                      setError("");
+                      inlineAbortRef.current?.abort();
+                      const controller = new AbortController();
+                      inlineAbortRef.current = controller;
                       setInlineAiBusy(field);
                       try {
                         if (cloudSession && editing && editing !== "new") {
@@ -1902,16 +1910,23 @@ export function Catalog({
                           const res = submitValue(
                             await inlineModels.controller.submit(
                               (model, routeProvider) =>
-                                generateSuggestion(session, {
-                                  target: { kind: "product", productId, field },
-                                  provider: routeProvider ?? "auto",
-                                  ...model,
-                                  language: "zh-CN",
-                                }),
+                                generateSuggestion(
+                                  session,
+                                  {
+                                    target: { kind: "product", productId, field },
+                                    draft: { name: curName, category: curCat },
+                                    provider: routeProvider ?? "auto",
+                                    ...model,
+                                    language: "zh-CN",
+                                  },
+                                  "",
+                                  undefined,
+                                  controller.signal,
+                                ),
                               "inline",
                             ),
                           );
-                          if (res) setInlineAiPreview({
+                          if (res && !controller.signal.aborted) setInlineAiPreview({
                             field,
                             content: res.suggestion.content,
                             sourceLabel: `云端模型建议 (${res.suggestion.generatedBy})`,
@@ -1931,12 +1946,17 @@ export function Catalog({
                           });
                         }
                       } catch (err) {
+                        // A cancelled generation (editor closed) is not an error.
+                        if (controller.signal.aborted) return;
                         setError(
                           err instanceof Error
                             ? err.message
                             : "生成候选文案失败",
                         );
                       } finally {
+                        if (inlineAbortRef.current === controller) {
+                          inlineAbortRef.current = null;
+                        }
                         setInlineAiBusy("");
                       }
                     }}

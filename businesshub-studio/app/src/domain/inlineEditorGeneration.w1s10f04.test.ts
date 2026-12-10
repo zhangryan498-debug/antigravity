@@ -9,9 +9,9 @@
  *   `setInlineAiBusy("")`) and every control mutates the RAW source before
  *   running the same extractor and predicate.
  * - The client half of (c) is a runtime test of generateSuggestion/requestJson.
- *   Note: generateSuggestion and requestJson (cloudClient.ts) currently take
- *   no AbortSignal parameter at all.
- * Each confirmed part is `it.fails` and asserts only the fixed condition.
+ *   generateSuggestion and requestJson (cloudClient.ts) now take an AbortSignal.
+ * Each confirmed part was `it.fails` in PR #12; the fix (W1-S10-F04 fix PR)
+ * turns them into ordinary passing tests. Controls are unchanged.
  */
 import { describe, expect, it } from "vitest";
 import { CloudApiError, generateSuggestion, type CloudSession } from "./cloudClient";
@@ -74,9 +74,9 @@ const session = {
   tenant: { id: "tenant-1", name: "Demo" },
 } as unknown as CloudSession;
 const abortError = () => new DOMException("Aborted", "AbortError");
-async function generateWithAbortedFetch(): Promise<unknown> {
+async function generateWithAbortedFetch(makeError: () => unknown = abortError): Promise<unknown> {
   const fetchImpl = (async () => {
-    throw abortError();
+    throw makeError();
   }) as typeof fetch;
   try {
     await generateSuggestion(
@@ -103,7 +103,7 @@ describe("W1-S10-F04 (a) unsaved edits", () => {
     expect(handler).toContain("generateSuggestion(");
   });
 
-  it.fails("W1-S10-F04 (a) confirmed: the cloud generateSuggestion call passes unsaved form values", async () => {
+  it("W1-S10-F04 (a) confirmed: the cloud generateSuggestion call passes unsaved form values", async () => {
     expect(passesUnsavedEdits(generateCall(inlineHandler(await loadFeatures())))).toBe(true);
   });
 
@@ -122,7 +122,7 @@ describe("W1-S10-F04 (b) stale error", () => {
     expect(inlineHandler(await loadFeatures())).toContain("setError(");
   });
 
-  it.fails("W1-S10-F04 (b) confirmed: the generation handler clears the earlier error", async () => {
+  it("W1-S10-F04 (b) confirmed: the generation handler clears the earlier error", async () => {
     expect(clearsStaleError(inlineHandler(await loadFeatures()))).toBe(true);
   });
 
@@ -135,13 +135,13 @@ describe("W1-S10-F04 (b) stale error", () => {
 });
 
 describe("W1-S10-F04 (c) cancellation", () => {
-  it("W1-S10-F04 (c) setup: requestJson turns an AbortError into NETWORK_UNREACHABLE", async () => {
-    const err = await generateWithAbortedFetch();
+  it("W1-S10-F04 (c) setup: requestJson still turns a plain network failure into NETWORK_UNREACHABLE", async () => {
+    const err = await generateWithAbortedFetch(() => new TypeError("Failed to fetch"));
     expect(err).toBeInstanceOf(CloudApiError);
     expect((err as CloudApiError).code).toBe("NETWORK_UNREACHABLE");
   });
 
-  it.fails("W1-S10-F04 (c) confirmed: an aborted generation surfaces as an AbortError", async () => {
+  it("W1-S10-F04 (c) confirmed: an aborted generation surfaces as an AbortError", async () => {
     expect(isAbortError(await generateWithAbortedFetch())).toBe(true);
   });
 
@@ -154,11 +154,11 @@ describe("W1-S10-F04 (c) cancellation", () => {
     ).toBe(false);
   });
 
-  it.fails("W1-S10-F04 (c) confirmed: the inline handler wires an AbortController or signal", async () => {
+  it("W1-S10-F04 (c) confirmed: the inline handler wires an AbortController or signal", async () => {
     expect(wiresCancel(inlineHandler(await loadFeatures()))).toBe(true);
   });
 
-  it.fails("W1-S10-F04 (c) confirmed: closeEditor aborts an in-flight generation", async () => {
+  it("W1-S10-F04 (c) confirmed: closeEditor aborts an in-flight generation", async () => {
     expect(abortsOnClose(closeEditorBody(await loadFeatures()))).toBe(true);
   });
 

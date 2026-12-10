@@ -1,4 +1,6 @@
+import { existsSync } from "node:fs";
 import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { createBusinessHubServer, executeServerAutomationRun, type AppEnv } from "./app.js";
 import { PostgresRepository, SqliteRepository, type Repository } from "./db/repository.js";
 import { readShopifyConfig, validateCredentialKeys } from "./modules/shopify/credentials.js";
@@ -6,6 +8,7 @@ import { readAiStartupConfig, readRateLimitConfig } from "./startup-config.js";
 
 const PORT = Number(process.env.PORT || 4180);
 const HOST = process.env.HOST || "127.0.0.1";
+const serverDirectory = fileURLToPath(new URL("../", import.meta.url));
 const APP_ENV: AppEnv =
   process.env.APP_ENV === "production" || process.env.NODE_ENV === "production"
     ? "production"
@@ -19,15 +22,27 @@ async function main() {
   let repo: Repository;
   const databaseUrl = process.env.DATABASE_URL?.trim();
   if (databaseUrl && /^postgres(ql)?:\/\//i.test(databaseUrl)) {
-    const ddlPath = resolve(process.cwd(), "sql/postgres-schema.sql");
+    const ddlPath = resolve(serverDirectory, "sql/postgres-schema.sql");
     repo = await PostgresRepository.connect(databaseUrl, ddlPath);
     console.log(`[BusinessHub Server] Connected to PostgreSQL repository (${APP_ENV}).`);
   } else {
-    const rawSqlitePath = process.env.SQLITE_PATH?.trim() || "data/businesshub.sqlite";
-    const sqlitePath =
-      rawSqlitePath === ":memory:"
+    const configuredSqlitePath = process.env.SQLITE_PATH?.trim();
+    let sqlitePath = resolve(serverDirectory, "data/businesshub.sqlite");
+    if (configuredSqlitePath) {
+      sqlitePath = configuredSqlitePath === ":memory:"
         ? ":memory:"
-        : resolve(process.cwd(), rawSqlitePath);
+        : resolve(process.cwd(), configuredSqlitePath);
+    } else {
+      const legacySqlitePath = resolve(process.cwd(), "data/businesshub.sqlite");
+      if (legacySqlitePath !== sqlitePath && existsSync(legacySqlitePath)) {
+        if (existsSync(sqlitePath)) {
+          console.warn(`[BusinessHub Server] Using package SQLite database at ${sqlitePath}. Legacy database also exists at ${legacySqlitePath}.`);
+        } else {
+          console.warn(`[BusinessHub Server] Using legacy SQLite database at ${legacySqlitePath}. No package database exists at ${sqlitePath}.`);
+          sqlitePath = legacySqlitePath;
+        }
+      }
+    }
     repo = new SqliteRepository(sqlitePath);
     console.log(`[BusinessHub Server] Using SQLite repository at ${sqlitePath} (${APP_ENV})`);
   }
@@ -66,9 +81,12 @@ async function main() {
   }, 60_000);
   schedulerTimer.unref();
 
+  let shuttingDown = false;
   const shutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     clearInterval(schedulerTimer);
-    server.close();
+    await new Promise<void>(resolve => server.close(() => resolve()));
     await repo.close();
     process.exit(0);
   };

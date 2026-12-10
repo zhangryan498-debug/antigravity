@@ -1008,7 +1008,7 @@ textarea {
 /* U-12 / D5: local-image label + supporting sentence beside the usage pill */
 .demo-banner > .media-local-note { display: flex; flex: 0 1 300px; flex-direction: column; align-items: flex-start; gap: 3px; min-width: 0; }
 .media-local-note .media-usage-pill { max-width: 100%; white-space: normal; }
-.media-local-sentence { color: #5e659d; font-size: 10px; line-height: 1.45; white-space: normal; overflow-wrap: anywhere; }
+.media-local-sentence { color: var(--indigo-deep); font-size: var(--text-sm); line-height: 1.45; white-space: normal; overflow-wrap: anywhere; }
 .button { min-height: 38px; font-size: 13px; }
 .metric-card { min-height: 174px; }
 .metric-label { font-size: 13px; }
@@ -2587,9 +2587,9 @@ textarea {
 }
 
 /* U-11: error toast (save failures) */
-.toast.toast-error { border-color: #e3b7b1; }
-.toast.toast-error .toast-icon { color: #8c3a32; background: #fdf1f0; }
+.toast.toast-error { border-color: var(--red-border); }
+.toast.toast-error .toast-icon { color: var(--red-ink); background: var(--red-soft); }
 /* U-02: inline field hint / error inside cloud forms */
-.field-hint { margin: 0; font-size: 12px; font-weight: 400; color: var(--ink-600, #57534a); }
-.field-error { margin: 0; font-size: 12px; font-weight: 500; color: #8c3a32; }
-.cloud-form-grid input[aria-invalid="true"] { border-color: #b0453b; outline-color: #b0453b; }
+.field-hint { margin: 0; font-size: 12px; font-weight: 400; color: var(--ink-600); }
+.field-error { margin: 0; font-size: 12px; font-weight: 500; color: var(--red-ink); }
+.cloud-form-grid input[aria-invalid="true"] { border-color: var(--red); outline-color: var(--red); }

@@ -1,5 +1,17 @@
 # Shared WS3 r8 gates for Windows PowerShell 5.1.
 
+$ws3GateProfile = 'ws3-r8-10ws-4class-k1k7-s1s5-jsoncred-utf8-2000ms'
+$ws3MaxApprovalBytes = 1048576
+$ws3HardMaxMarkdownBytes = 4194304
+$ws3HardMaxTeamMemoryBytes = 8388608
+$ws3HardMaxTotalBytes = 134217728
+$ws3HardMaxFiles = 4096
+$ws3HardMaxManifestBytes = 4194304
+$ws3MaxAllowedDirs = 31
+$ws3MaxInventorySeenEntries = 8192
+$ws3MaxInventoryWalkEntries = 16384
+$ws3MaxVersionRootEntries = 16
+
 $ids = @(
     '1c521d70-a826-4de9-b19e-3bbefa47df0c' # He (Chief of Staff)
     '1d6f635d-6f51-4eb7-902f-e4ceb69b2bc8' # Art Director

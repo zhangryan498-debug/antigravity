@@ -13,6 +13,25 @@ function Assert-Check([bool]$Passed, [string]$Case) {
 
 Assert-Check ($parseErrors.Count -eq 0) 'PowerShell parser'
 . $scriptPath
+
+Assert-Check ($ws3GateProfile -ceq 'ws3-r8-10ws-4class-k1k7-s1s5-jsoncred-utf8-2000ms') 'ws3GateProfile'
+Assert-Check ($ws3MaxApprovalBytes -eq 1048576) 'ws3MaxApprovalBytes'
+Assert-Check ($ws3HardMaxMarkdownBytes -eq 4194304) 'ws3HardMaxMarkdownBytes'
+Assert-Check ($ws3HardMaxTeamMemoryBytes -eq 8388608) 'ws3HardMaxTeamMemoryBytes'
+Assert-Check ($ws3HardMaxTotalBytes -eq 134217728) 'ws3HardMaxTotalBytes'
+Assert-Check ($ws3HardMaxFiles -eq 4096) 'ws3HardMaxFiles'
+Assert-Check ($ws3HardMaxManifestBytes -eq 4194304) 'ws3HardMaxManifestBytes'
+Assert-Check ($ws3MaxAllowedDirs -eq 31) 'ws3MaxAllowedDirs'
+Assert-Check ($ws3MaxInventorySeenEntries -eq 8192) 'ws3MaxInventorySeenEntries'
+Assert-Check ($ws3MaxInventoryWalkEntries -eq 16384) 'ws3MaxInventoryWalkEntries'
+Assert-Check ($ws3MaxVersionRootEntries -eq 16) 'ws3MaxVersionRootEntries'
+Write-Output 'WS3 r8 gate profile and hard bounds: 11/11 exact values'
+
+$denyFiles = $scriptPath, (Join-Path $PSScriptRoot '..\Backup-BotMemory.ps1'), (Join-Path $PSScriptRoot '..\Restore-Drill.ps1')
+$denyAssignments = @(Select-String -LiteralPath $denyFiles -SimpleMatch '$deny =')
+Assert-Check ($denyAssignments.Count -eq 1 -and [IO.Path]::GetFileName($denyAssignments[0].Path) -ceq 'WS3-Gates.ps1') 'F36 sole deny assignment'
+Write-Output 'F36: exactly one deny assignment in WS3-Gates.ps1'
+
 $w = "workspaces/$($ids[0])"
 $unlisted = 'workspaces/00000000-0000-0000-0000-000000000000'
 

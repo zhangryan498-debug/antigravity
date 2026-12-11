@@ -6,13 +6,14 @@
 //   section 4 rows C2-C4, exemption list X (L110), section 7 orders 1-3.
 //
 // Usage (from the businesshub-studio directory):
-//   node scripts/rule-checks/check-rule-docs.mjs <c2|c3|c4|c8|c5> [--root <dir>]
+//   node scripts/rule-checks/check-rule-docs.mjs <c2|c3|c4|c8|c5|c6> [--root <dir>]
 //
 // Exit codes: 0 = all checks agree, 1 = mismatch (file:line reported),
 //             2 = usage error or the canonical source could not be parsed.
 //
 // The scan never follows symbolic links (files or directories).
 
+import { execFileSync } from 'node:child_process';
 import { lstatSync, readFileSync, readdirSync } from 'node:fs';
 import { dirname, join, posix, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -472,7 +473,21 @@ function runC5(root) {
   return found ? 1 : 0;
 }
 
-const CHECKS = { c2: runC2, c3: runC3, c4: runC4, c8: runC8, c5: runC5 };
+function runC6(root) {
+  let tracked;
+  try {
+    tracked = execFileSync('git', ['ls-files', '-z', '--full-name', '--', ':/'], { cwd: root, encoding: 'utf8' });
+  } catch {
+    console.error('C6 ERROR: cannot list tracked files');
+    return 2;
+  }
+  const media = tracked.split('\0').filter(path => /\.(?:png|jpe?g|gif|webp|svg|avif|bmp|ico|mp4|mov|webm|mkv|avi|m4v)$/i.test(path));
+  for (const path of media) console.error(JSON.stringify(path));
+  console.log('C6 ' + (media.length ? 'FAIL' : 'OK') + ': ' + media.length + ' tracked media files');
+  return media.length ? 1 : 0;
+}
+
+const CHECKS = { c2: runC2, c3: runC3, c4: runC4, c8: runC8, c5: runC5, c6: runC6 };
 
 function main(argv) {
   const [name, ...rest] = argv;

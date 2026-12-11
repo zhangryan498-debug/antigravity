@@ -1,6 +1,11 @@
 name: BusinessHub SQLite check
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - 'businesshub-studio/**'
+      - '.github/workflows/businesshub-check.yml'
   pull_request:
     paths:
       - 'businesshub-studio/**'

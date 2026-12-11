@@ -309,7 +309,7 @@ function runC4(root) {
   for (let i = header + 2; i < lines.length && lines[i].trim(); i++) {
     if (lines[i] === TA3) continue;
     const cells = admissionCells(lines[i]);
-    const [date, source] = cells;
+    const [date, source, maturity, impact] = cells;
     const parsed = new Date(date + 'T00:00:00Z');
     let error;
     if (cells.length !== 7) error = 'expected seven columns';
@@ -317,6 +317,8 @@ function runC4(root) {
              parsed.toISOString().slice(0, 10) !== date) error = 'invalid ISO date';
     else if (!cells[4]) error = 'empty Decision';
     else if (!HASH_PIN.test(source) && !VERSION_PIN.test(source)) error = 'missing source pin';
+    else if (!maturity) error = 'empty maturity evidence';
+    else if (!impact) error = 'empty project-impact evidence';
     if (error) {
       console.error(`${ADMISSIONS}:${i + 1}: ${error}`);
       return 1;

@@ -184,14 +184,14 @@ test.describe("A1r2 F2-S2: D4 model selector wiring", () => {
 
     stubs.submitReply = () => fail(403, "PERMISSION_DENIED", "forbidden");
     await single(page).click();
-    await expect(page.getByTestId("cloud-error-banner")).toContainText("缺少 ai:generate 权限");
+    await expect(page.getByTestId("cloud-error-banner")).toContainText("缺少 AI 生成权限");
     expect(stubs.bodies.every((b) => b.body.model === "m-b" && b.body.provider === "openai")).toBe(true);
     expect(stubs.external).toEqual([]);
   });
 
   test("403 on the read shows D4-07A with no selector and no submit", async ({ page }) => {
     const stubs = await setup(page, () => fail(403, "PERMISSION_DENIED", "forbidden"));
-    await expect(page.getByText("缺少 ai:generate 权限，当前用户无法执行 AI 生成。")).toBeVisible();
+    await expect(page.getByText("缺少 AI 生成权限，当前用户无法执行 AI 生成；请联系租户管理员授权。")).toBeVisible();
     await expect(listbox(page)).toHaveCount(0);
     await expect(single(page)).toBeDisabled();
     expect(stubs.bodies).toHaveLength(0);
@@ -623,7 +623,7 @@ test("CLI mode shows D4-10, renders no selector and sends no model", async ({ pa
   await page.goto("/e2e/fixtures/generation-model-field.html");
   await expect(page.getByTestId("mode")).toHaveText("cli");
   await expect(page.locator('p[role="status"]')).toHaveText(
-    "CLI 模式不提供模型选择器；模型由 CLI 所有者设置，任何传入的 model 字段均会被拒绝。",
+    "命令行模式不提供模型选择器；模型由命令行环境所有者设置，任何指定模型的请求均会被拒绝。",
   );
   await expect(page.getByRole("listbox")).toHaveCount(0);
   await page.getByRole("button", { name: "Submit" }).click();
@@ -726,7 +726,7 @@ test.describe("A1r2 F2-S2 Round 4: restoring permission keeps an unconfirmed sub
     // Back on cloud the current read is refused (D4-07A).
     stubs.readReply = () => fail(403, "PERMISSION_DENIED", "denied");
     await toCloud(page);
-    await expect(page.getByText("缺少 ai:generate 权限，当前用户无法执行 AI 生成。")).toBeVisible();
+    await expect(page.getByText("缺少 AI 生成权限，当前用户无法执行 AI 生成；请联系租户管理员授权。")).toBeVisible();
     await expect(single(page)).toBeDisabled();
 
     // Same user and tenant regain permission; the read still returns the pre-commit default.
@@ -753,7 +753,7 @@ test.describe("A1r2 F2-S2 Round 5: a re-probe after permission returns shows the
     // Cloud generation is accepted; the reread after acceptance is refused (D4-07A).
     stubs.readReply = () => fail(403, "PERMISSION_DENIED", "denied");
     await submitAndSettle(page, stubs, single(page));
-    await expect(page.getByText("缺少 ai:generate 权限，当前用户无法执行 AI 生成。")).toBeVisible();
+    await expect(page.getByText("缺少 AI 生成权限，当前用户无法执行 AI 生成；请联系租户管理员授权。")).toBeVisible();
     await expect(single(page)).toBeDisabled();
 
     // Permission returns; the next successful read is held in flight.

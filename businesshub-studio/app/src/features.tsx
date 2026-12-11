@@ -59,8 +59,6 @@ import {
 } from "./domain/catalogActions";
 import {
   checkRestorePreconditions,
-  CRITICAL_CATALOG_UTF16_PRODUCTS,
-  CRITICAL_CATALOG_UTF8_PRODUCTS,
   diffReleases,
   diffStateMeta,
   findStaleDraftProducts,
@@ -3555,9 +3553,7 @@ export function Builder({
             <div className="eyebrow">本地快照记录</div>
             <h2 id="release-history-heading">本地版本历史与差异恢复</h2>
             <p className="release-limit-note">
-              最多保留 {RELEASES_STORAGE_LIMIT} 份本地快照（超出自动淘汰最旧版本，恢复保护副本不占配额；大目录≥
-              {CRITICAL_CATALOG_UTF16_PRODUCTS} 件满载商品/UTF-8 口径≥
-              {CRITICAL_CATALOG_UTF8_PRODUCTS} 件时启用字节预算裁剪守卫）。仅恢复浏览器内站点草稿，不涉及线上发布。
+              最多保留 {RELEASES_STORAGE_LIMIT} 份本地快照（超出自动淘汰最旧版本，恢复保护副本不占配额）。商品目录较大时会自动精简快照占用空间。仅恢复浏览器内站点草稿，不涉及线上发布。
             </p>
           </div>
           <span className="step-label">共 {state.releases.length} 个版本</span>

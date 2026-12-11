@@ -458,7 +458,7 @@ test.describe("A1r2 F1-S2: tenant Default model setting", () => {
     await login(page, emailB);
     await openSettings(page);
     await expect(box(page)).toHaveAttribute("data-state", "read-only");
-    await expect(box(page).getByText("缺少 tenant:manage 权限，当前用户无法修改租户默认模型；目前为只读视图。")).toBeVisible();
+    await expect(box(page).getByText("缺少管理租户权限，当前用户无法修改租户默认模型，目前为只读视图；请联系租户管理员授权。")).toBeVisible();
     await expectContext(page, "openai", "cn-test", [A, B], "m-b");
     await expectNoEditable(box(page));
     await page.getByLabel("目标商品").selectOption("p-shirt");

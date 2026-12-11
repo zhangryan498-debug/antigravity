@@ -10,7 +10,7 @@ aliases:
 
 ## Drift notice
 
-The existing vault page [[project-operating-rules]] reflects the 2026-12-10 text and has drifted behind the authoritative local copy at `D:\work\antigravity\businesshub-studio\docs\operations\project-operating-rules.md`. Under the non-destructive gap-fill constraint, existing vault text is left untouched; read this addendum alongside [[project-operating-rules]] until the daily tidy or a Git-versioning decision reconciles both copies (see [[kb-gap-audit-2026-12-11]]).
+The existing vault page [project-operating-rules](../../docs/operations/project-operating-rules.md) reflects the 2026-12-10 text and has drifted behind the authoritative local copy at [docs/operations/project-operating-rules.md](../../docs/operations/project-operating-rules.md). Under the non-destructive gap-fill constraint, existing vault text is left untouched; read this addendum alongside [project-operating-rules](../../docs/operations/project-operating-rules.md) until the daily tidy or a Git-versioning decision reconciles both copies (see [[kb-gap-audit-2026-12-11]]).
 
 ## Consolidated standing operational guardrails
 
@@ -23,7 +23,7 @@ New bots must observe these verified project-wide guardrails alongside Rules G1 
 ## Related pages
 
 - [[Home]]
-- [[project-operating-rules]]
+- [project-operating-rules](../../docs/operations/project-operating-rules.md)
 - [[gemini-dispatch]]
 - [[tool-admissions]]
 - [[team-roster-and-review-chain]]

@@ -78,10 +78,10 @@ Under the no-edit rule on existing text, these stale existing pages were NOT edi
 |---|---|---|---|---|
 | `00-Index\project-overview.md` | `Copy Assistant` (R1 thread `8df2ae6f`) | Art Director `APPROVED` | `3,025` | `79F368194AA87DA0C3A7E907166A45C2C6D62DFA39E2545AF28978B1543154FC` |
 | `00-Index\glossary.md` | `Copy Assistant` (R2 thread `4ef6744c`, U-17 & WS3 precision update) | Art Director `APPROVED` | `4,550` | `0BE9DDC4EAB21E6589CE471B6B61EDF1E3CA0FFA44F5910597085BF2F0E2674D` |
-| `06-Operations\team-roster-and-review-chain.md` | `Copy Assistant` (R1 thread `8df2ae6f`) | Art Director `APPROVED` | `4,723` | `9BA72AAA32A42E1215B75E9B5D1007E11C3F994DE85FDF890C455ACA2243B855` |
+| `06-Operations\team-roster-and-review-chain.md` | `Copy Assistant` (R1 `8df2ae6f`; R2 `965a976a`, Track A confirmation & tiered round caps) | Art Director `APPROVED` (R2) | `4,880` | `159C89B5E92F50F46983D015690946B1880F3975E41AEA2E94A312C376E3E58B` |
 | `02-Architecture\repo-and-branch-map.md` | `Art Director` | Authored & mechanically verified | `4,598` | `0146350648ECF409C769F75F9A9FB8FA35D9D6A0C8FA0080D056FA6BCACB8A3D` |
-| `06-Operations\operating-rules-addendum-2026-12-11.md` | `Art Director` | Authored & mechanically verified | `4,739` | `F062096CF46D0FC449D68783D97E0ED5441F6EF104B5BDB845CB0A100298C15A` |
-| `07-Reviews-and-PRs\pr-register-addendum-2026-12-11.md` | `Art Director` | Authored & mechanically verified | `4,992` | `99E31E7CF8C50F5F71879418FD4797B256233B8F7387D5D0CE783B79CD197C10` |
+| `06-Operations\operating-rules-addendum-2026-12-11.md` | `Art Director` (R2 tiered Option A round caps) | Authored & mechanically verified | `4,932` | `B1D239618AF65F638FC475B3667247F90698814107C1C7D6C82E9D007F3E5621` |
+| `07-Reviews-and-PRs\pr-register-addendum-2026-12-11.md` | `Art Director` (R2 PR #17 & #20 status + CI run `48613193745`) | Authored & mechanically verified | `5,193` | `22403B04C31FA40C32274AE7BC06C7547590265D701002D2420E803151690A93` |
 | `06-Operations\kb-gap-audit-2026-12-11.md` | `Art Director` | This report (hash reported in delivery receipt) | — | Reported in delivery & Role 2 submission |
 
 All six gap-fill pages passed UTF-8 (no BOM), LF-only newlines, Obsidian YAML frontmatter (`title`, `description`, `aliases`), valid Obsidian wikilinks, and zero-match scans for tokens, secrets, `.env` content, bot UUIDs, and endpoint URLs.

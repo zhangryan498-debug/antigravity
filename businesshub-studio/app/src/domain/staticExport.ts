@@ -1,7 +1,13 @@
 // N4 静态站点导出 + P2「品牌视觉与站点门面工坊」（ui-ux-pro-max 视觉令牌同源引擎）。
 // 唯一数据源口径：已保存草稿 state.site.productIds ∩ 导出时仍为 ready 的商品；
 // 所有用户文本经 HTML 转义，包内链接 100% 相对可达，恰一个 h1，无外部 CDN。
-import { money, type Product, type SiteDraft, type StudioState } from "./model";
+import {
+  isValidSiteSlug,
+  money,
+  type Product,
+  type SiteDraft,
+  type StudioState,
+} from "./model";
 import { getCoverMedia, mimeToExtension, normalizeMediaOrder } from "./productImages";
 
 export class ExportBlockError extends Error {
@@ -994,13 +1000,17 @@ export function exportFilename(
 /**
  * M2-S6a: `<site.slug>-v<version>.zip` / `<site.slug>-draft.zip`, so exports of
  * different sites never collide. Existing callers keep exportFilename.
+ * An invalid slug is rejected instead of being sanitized into a name that
+ * could collide with another site's export.
  */
 export function siteExportFilename(
   siteSlug: string,
   result: Pick<StaticSiteResult, "isDraft" | "version">,
 ): string {
+  if (!isValidSiteSlug(siteSlug))
+    throw new Error(`站点 slug 无效，无法生成导出文件名：${siteSlug}`);
   const versionPart = result.isDraft ? "draft" : `v${result.version}`;
-  return `${filenameSafe(siteSlug)}-${versionPart}.zip`;
+  return `${siteSlug}-${versionPart}.zip`;
 }
 
 export function downloadZip(filename: string, bytes: Uint8Array): void {

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import {
   BACKUP_MEDIA_NOTICE,
@@ -25,6 +25,7 @@ import {
   LOCAL_STORAGE_BUDGET_UNITS,
   releasesForSite,
   restoreSiteRelease,
+  revertRestoreBackup,
 } from "./releaseHistory";
 import { createSeed } from "./seed";
 import { siteExportFilename } from "./staticExport";
@@ -33,10 +34,15 @@ import {
   createRelease,
   enqueuePendingSave,
   loadOfflineDraft,
+  loadState,
+  LOCAL_STORAGE_UNAVAILABLE_ERROR,
+  PENDING_QUEUE_UNREADABLE_ERROR,
+  pendingSavesStorageKey,
   readActiveSiteId,
   readPendingSaves,
   runWorkflow,
   saveOfflineDraft,
+  saveState,
   saveStateWithOutcome,
   toggleWorkflow,
   updateSiteDraft,
@@ -619,7 +625,7 @@ describe("M2-S6a Round 1 remediation (Role 2)", () => {
     expect(emitted[0]?.dedupeKey).toBe("readiness:site:site-default");
     expect(emitted[0]?.linkedSiteId).toBe(DEFAULT_SITE_ID);
 
-    // Allowlist-bound v1 bridge: a pure v1 state (no `sites`) keeps the legacy key.
+    // §3.6: a pure v1 state (no `sites`) also emits the canonical key.
     const v1 = toggleWorkflow(singleSite(), "readiness");
     v1.site = { ...v1.site, generated: false };
     v1.tasks = v1.tasks.filter((t) => !t.dedupeKey?.startsWith("readiness"));
@@ -628,7 +634,308 @@ describe("M2-S6a Round 1 remediation (Role 2)", () => {
       t.dedupeKey?.startsWith("readiness"),
     );
     expect(v1Emitted.map((t) => [t.dedupeKey, t.linkedSiteId])).toEqual([
-      ["readiness", DEFAULT_SITE_ID],
+      ["readiness:site:site-default", DEFAULT_SITE_ID],
+    ]);
+  });
+});
+
+describe("M2-S6a Round 2 remediation (Role 1)", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const SAVED_AT = "2026-12-11T00:00:00.000Z";
+
+  function countingStorage(seed: Record<string, string> = {}) {
+    const base = memoryStorage();
+    Object.entries(seed).forEach(([k, v]) => base.map.set(k, v));
+    let writes = 0;
+    const storage: KeyValueStorage & {
+      map: Map<string, string>;
+      writes: () => number;
+    } = {
+      map: base.map,
+      writes: () => writes,
+      getItem: base.getItem,
+      setItem: (key: string, value: string) => {
+        writes += 1;
+        base.setItem(key, value);
+      },
+      removeItem: base.removeItem,
+    };
+    return storage;
+  }
+
+  function backupOf(state: StudioState, brand: string) {
+    return {
+      savedAt: SAVED_AT,
+      targetVersion: 1,
+      site: { ...state.site, brand },
+    };
+  }
+
+  const accepts = (state: StudioState) =>
+    parseBackup(JSON.stringify(state)).ok;
+
+  it("R2-1: rejects a sibling-tagged top-level restoreBackup and conflicting restoreBackupsBySite keys or owners", () => {
+    const state = multiSite();
+    const backup = backupOf(state, "Sibling B");
+    const topSibling = { ...state, restoreBackup: { ...backup, siteId: SIBLING } };
+    expect(stateSchema.safeParse(topSibling).success).toBe(false);
+    expect(accepts(topSibling)).toBe(false);
+    const conflicting: StudioState["restoreBackupsBySite"][] = [
+      { [DEFAULT_SITE_ID]: backup },
+      { "": backup },
+      { [SIBLING]: { ...backup, siteId: "site-c" } },
+      { [SIBLING]: { ...backup, siteId: DEFAULT_SITE_ID } },
+    ];
+    conflicting.forEach((restoreBackupsBySite) => {
+      expect(accepts({ ...state, restoreBackupsBySite })).toBe(false);
+    });
+    expect(
+      accepts({
+        ...state,
+        restoreBackup: { ...backup, siteId: DEFAULT_SITE_ID },
+        restoreBackupsBySite: { [SIBLING]: { ...backup, siteId: SIBLING } },
+      }),
+    ).toBe(true);
+    expect(
+      accepts({
+        ...state,
+        restoreBackup: backup,
+        restoreBackupsBySite: { [SIBLING]: backup },
+      }),
+    ).toBe(true);
+  });
+
+  it("R2-1/R2-2: loadState rejects cross-site backup and slug tampering and falls back to the seed", () => {
+    const state = multiSite();
+    const tampered: StudioState[] = [
+      { ...state, restoreBackup: { ...backupOf(state, "B"), siteId: SIBLING } },
+      {
+        ...state,
+        sites: [{ ...must(state.sites?.[0]), slug: DEFAULT_SITE_SLUG }],
+      },
+    ];
+    tampered.forEach((bad) => {
+      const storage = countingStorage({ [WORKSPACE_KEY]: JSON.stringify(bad) });
+      vi.stubGlobal("window", { localStorage: storage });
+      const loaded = loadState();
+      expect(loaded.sites).toBeUndefined();
+      expect(loaded.restoreBackup).toBeUndefined();
+    });
+  });
+
+  it("R2-1: revertRestoreBackup refuses a sibling-tagged backup without touching state.site; legacy and site-default backups still revert", () => {
+    const state = multiSite();
+    const tampered: StudioState = {
+      ...structuredClone(state),
+      restoreBackup: { ...backupOf(state, "Sibling B"), siteId: SIBLING },
+    };
+    const before = structuredClone(tampered.site);
+    expect(() => revertRestoreBackup(tampered)).toThrow();
+    expect(tampered.site).toEqual(before);
+    expect(tampered.restoreBackup?.siteId).toBe(SIBLING);
+
+    [undefined, DEFAULT_SITE_ID].forEach((siteId) => {
+      const backup = backupOf(state, "Restored A");
+      const legacy: StudioState = {
+        ...structuredClone(state),
+        restoreBackup: siteId === undefined ? backup : { ...backup, siteId },
+      };
+      const reverted = revertRestoreBackup(legacy);
+      expect(reverted.site.brand).toBe("Restored A");
+      expect(reverted.restoreBackup).toBeUndefined();
+      expect(reverted.sites).toEqual(legacy.sites);
+    });
+  });
+
+  it("R2-2: enforces the slug pattern, 2–64 length, reserved names and uniqueness", () => {
+    const withSlugs = (...slugs: string[]): StudioState => {
+      const state = multiSite();
+      const template = must(state.sites?.[0]);
+      state.sites = slugs.map((slug, i) => ({
+        ...structuredClone(template),
+        id: `sibling-${i}`,
+        slug,
+      }));
+      return state;
+    };
+    expect(accepts(withSlugs("ab", "s".repeat(64), SIBLING, "a1-b2-c3"))).toBe(
+      true,
+    );
+    const rejected: string[][] = [
+      [SIBLING, SIBLING],
+      [DEFAULT_SITE_SLUG],
+      [DEFAULT_SITE_ID],
+      ["Site-B"],
+      ["site_b"],
+      ["-site"],
+      ["site--b"],
+      ["site b"],
+      ["site-"],
+      ["a"],
+      ["s".repeat(65)],
+    ];
+    rejected.forEach((slugs) => {
+      const state = withSlugs(...slugs);
+      expect(stateSchema.safeParse(state).success).toBe(false);
+      expect(accepts(state)).toBe(false);
+    });
+  });
+
+  it("R2-2: valid slugs give distinct draft and same-version ZIP names; invalid slugs are rejected", () => {
+    const draft = { isDraft: true, version: 2 };
+    const release = { isDraft: false, version: 2 };
+    const slugs = [DEFAULT_SITE_SLUG, SIBLING, "ab", "s".repeat(64)];
+    const names = slugs.flatMap((slug) => [
+      siteExportFilename(slug, draft),
+      siteExportFilename(slug, release),
+    ]);
+    expect(new Set(names).size).toBe(names.length);
+    expect(siteExportFilename("ab", release)).toBe("ab-v2.zip");
+    [
+      "",
+      "a",
+      "s".repeat(65),
+      "Default-Site",
+      "default_site",
+      "-default-site",
+      "default--site",
+      "default site",
+    ].forEach((bad) => {
+      expect(() => siteExportFilename(bad, draft)).toThrow();
+    });
+  });
+
+  it("R2-3: a throwing read or corrupt queue aborts enqueue with zero writes and the prior queue intact", () => {
+    const scope = { accountId: "a1", tenantId: "t1", siteId: SIBLING };
+    const draft = must(multiSite().sites?.[0]).draft;
+    const entry = { id: "q2", queuedAt: SAVED_AT, expectedRevision: 4, draft };
+    const key = pendingSavesStorageKey(scope);
+    const priorText = JSON.stringify([{ ...entry, id: "q1" }]);
+
+    const throwing = countingStorage({ [key]: priorText });
+    throwing.getItem = () => {
+      throw new Error("read failed");
+    };
+    expect(enqueuePendingSave(scope, entry, throwing)).toEqual({
+      ok: false,
+      error: PENDING_QUEUE_UNREADABLE_ERROR,
+    });
+    expect(throwing.writes()).toBe(0);
+    expect(throwing.map.get(key)).toBe(priorText);
+
+    ["{not json", '[{"id":1}]', ""].forEach((corrupt) => {
+      const storage = countingStorage({ [key]: corrupt });
+      expect(enqueuePendingSave(scope, entry, storage)).toEqual({
+        ok: false,
+        error: PENDING_QUEUE_UNREADABLE_ERROR,
+      });
+      expect(storage.writes()).toBe(0);
+      expect(storage.map.get(key)).toBe(corrupt);
+    });
+
+    const absent = countingStorage();
+    expect(enqueuePendingSave(scope, entry, absent)).toEqual({ ok: true });
+    expect(absent.writes()).toBe(1);
+  });
+
+  it("R2-3: every local write reports an explicit failure when storage is unavailable", () => {
+    const scope = { accountId: "a1", tenantId: "t1", siteId: SIBLING };
+    const state = multiSite();
+    const draft = must(state.sites?.[0]).draft;
+    const failed = { ok: false, error: LOCAL_STORAGE_UNAVAILABLE_ERROR };
+    expect(saveOfflineDraft(scope, draft, null)).toEqual(failed);
+    expect(writeActiveSiteId(scope, SIBLING, null)).toEqual(failed);
+    expect(
+      enqueuePendingSave(
+        scope,
+        { id: "q1", queuedAt: SAVED_AT, expectedRevision: 1, draft },
+        null,
+      ),
+    ).toEqual(failed);
+    expect(saveStateWithOutcome(state, null)).toEqual(failed);
+  });
+
+  /** A state whose serialized JSON is exactly `units` UTF-16 code units. */
+  function sizedState(units: number): StudioState {
+    const state = multiSite();
+    state.site = { ...state.site, headline: "Unsaved local edit" };
+    state.runs = [
+      {
+        id: "run-pad",
+        workflowId: "stock",
+        title: "pad",
+        createdAt: SAVED_AT,
+        createdTasks: 0,
+        failedReason: "",
+      },
+    ];
+    const base = JSON.stringify(state).length;
+    must(state.runs[0]).failedReason = "x".repeat(units - base);
+    expect(JSON.stringify(state).length).toBe(units);
+    return state;
+  }
+
+  it("R2-4: saveState and saveStateWithOutcome refuse one unit over budget with zero writes and accept an at-budget save", () => {
+    const over = sizedState(LOCAL_STORAGE_BUDGET_UNITS + 1);
+    const atBudget = sizedState(LOCAL_STORAGE_BUDGET_UNITS);
+    const priorText = JSON.stringify(multiSite());
+
+    const active = countingStorage({ [WORKSPACE_KEY]: priorText });
+    vi.stubGlobal("window", { localStorage: active });
+    expect(() => saveState(over)).toThrow(LOCAL_BUDGET_REFUSED_ERROR);
+    expect(active.writes()).toBe(0);
+    expect(active.map.get(WORKSPACE_KEY)).toBe(priorText);
+    expect(over.site.headline).toBe("Unsaved local edit");
+    saveState(atBudget);
+    expect(active.writes()).toBe(1);
+    expect(active.map.get(WORKSPACE_KEY)).toBe(JSON.stringify(atBudget));
+
+    const checked = countingStorage({ [WORKSPACE_KEY]: priorText });
+    expect(saveStateWithOutcome(over, checked)).toEqual({
+      ok: false,
+      error: LOCAL_BUDGET_REFUSED_ERROR,
+    });
+    expect(checked.writes()).toBe(0);
+    expect(checked.map.get(WORKSPACE_KEY)).toBe(priorText);
+    expect(over.site.headline).toBe("Unsaved local edit");
+    expect(saveStateWithOutcome(atBudget, checked)).toEqual({ ok: true });
+    expect(checked.writes()).toBe(1);
+  });
+
+  it("R2-5: a pure v1 workspace emits readiness:site:site-default with linkedSiteId on run 1 and dedupes on run 2", () => {
+    const v1 = toggleWorkflow(singleSite(), "readiness");
+    v1.site = { ...v1.site, generated: false };
+    v1.tasks = v1.tasks.filter((t) => !t.dedupeKey?.startsWith("readiness"));
+    expect(v1.sites).toBeUndefined();
+    const readiness = (s: StudioState) =>
+      s.tasks.filter((t) => t.dedupeKey?.startsWith("readiness"));
+
+    const first = runWorkflow(v1, "readiness");
+    expect(first.runs[0]?.createdTasks).toBe(1);
+    expect(
+      readiness(first).map((t) => [t.dedupeKey, t.linkedSiteId, t.title]),
+    ).toEqual([
+      ["readiness:site:site-default", DEFAULT_SITE_ID, "生成站点草稿并关联已审核商品"],
+    ]);
+
+    const second = runWorkflow(first, "readiness");
+    expect(second.runs[0]?.createdTasks).toBe(0);
+    expect(second.runs[0]?.dedupedCount).toBe(1);
+    expect(readiness(second)).toHaveLength(1);
+
+    const fixed = structuredClone(second);
+    fixed.site = { ...fixed.site, generated: true };
+    expect(
+      readiness(autoResolveTasks(fixed).state).filter((t) => t.state !== "done"),
+    ).toHaveLength(0);
+
+    // sites: [] is not a pure v1 state, but it emits the same canonical key.
+    const empty = runWorkflow({ ...v1, sites: [] }, "readiness");
+    expect(readiness(empty).map((t) => [t.dedupeKey, t.linkedSiteId])).toEqual([
+      ["readiness:site:site-default", DEFAULT_SITE_ID],
     ]);
   });
 });

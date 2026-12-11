@@ -153,10 +153,32 @@ export type SiteDraft = z.infer<typeof siteSchema>;
 export const DEFAULT_SITE_ID = "site-default";
 export const DEFAULT_SITE_SLUG = "default-site";
 
+/** M2-S6a §3.2: lowercase alphanumeric words joined by single hyphens, 2–64 chars. */
+export const SITE_SLUG_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+export const SITE_SLUG_MIN = 2;
+export const SITE_SLUG_MAX = 64;
+/** §3.4 / §3.3: the default site's id and implicit slug; no sibling may claim either. */
+export const RESERVED_SITE_SLUGS: readonly string[] = [
+  DEFAULT_SITE_ID,
+  DEFAULT_SITE_SLUG,
+];
+
+export function isValidSiteSlug(slug: string): boolean {
+  return (
+    slug.length >= SITE_SLUG_MIN &&
+    slug.length <= SITE_SLUG_MAX &&
+    SITE_SLUG_PATTERN.test(slug)
+  );
+}
+
 /** M2-S6a: a sibling site in local/backup JSON (never the default site). */
 export const siteEntrySchema = z.object({
   id: z.string().min(1).max(80),
-  slug: z.string().trim().min(1).max(64),
+  slug: z
+    .string()
+    .min(SITE_SLUG_MIN)
+    .max(SITE_SLUG_MAX)
+    .regex(SITE_SLUG_PATTERN, "站点 slug 只能包含小写字母、数字和单个连字符"),
   name: z.string().max(80).optional(),
   archived: z.boolean().optional(),
   draft: siteSchema,
@@ -288,6 +310,57 @@ export const stateSchema = z.object({
   onboarding: onboardingSchema.optional(),
   sites: z.array(siteEntrySchema).optional(),
   restoreBackupsBySite: z.record(z.string(), restoreBackupSchema).optional(),
+}).superRefine((state, ctx) => {
+  // M2-S6a: the top-level restoreBackup belongs to site-default only.
+  const top = state.restoreBackup;
+  if (top?.siteId !== undefined && top.siteId !== DEFAULT_SITE_ID) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["restoreBackup", "siteId"],
+      message: "默认站点的保护副本不能标记为其他站点",
+    });
+  }
+  // Sibling backups are keyed by their owner and never by site-default.
+  Object.entries(state.restoreBackupsBySite ?? {}).forEach(([key, backup]) => {
+    if (key === "" || key === DEFAULT_SITE_ID) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["restoreBackupsBySite", key],
+        message: "站点保护副本的键不能为空或为默认站点",
+      });
+    } else if (backup.siteId !== undefined && backup.siteId !== key) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["restoreBackupsBySite", key, "siteId"],
+        message: "站点保护副本的归属与键不一致",
+      });
+    }
+  });
+  // Slugs: reserved names are never claimable; sibling slugs are unique
+  // among the entries normalizeLocalState keeps and the implicit default-site.
+  const seenIds = new Set<string>([DEFAULT_SITE_ID]);
+  const seenSlugs = new Set<string>([DEFAULT_SITE_SLUG]);
+  (state.sites ?? []).forEach((entry, index) => {
+    if (RESERVED_SITE_SLUGS.includes(entry.slug)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["sites", index, "slug"],
+        message: `站点 slug "${entry.slug}" 为保留名称`,
+      });
+      return;
+    }
+    if (seenIds.has(entry.id)) return;
+    seenIds.add(entry.id);
+    if (seenSlugs.has(entry.slug)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["sites", index, "slug"],
+        message: `站点 slug "${entry.slug}" 重复`,
+      });
+      return;
+    }
+    seenSlugs.add(entry.slug);
+  });
 });
 export type StudioState = z.infer<typeof stateSchema>;
 

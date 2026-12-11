@@ -53,9 +53,17 @@ export function loadState(): StudioState {
   }
 }
 
+/**
+ * M2-S6a: checks the serialized size against LOCAL_STORAGE_BUDGET_UNITS before
+ * writing. Over budget it throws LOCAL_BUDGET_REFUSED_ERROR without writing, so
+ * attemptSave callers keep the stored copy and the in-memory edit.
+ */
 export function saveState(state: StudioState): void {
   if (typeof window === "undefined") return;
-  window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  const serialized = JSON.stringify(state);
+  if (serialized.length > LOCAL_STORAGE_BUDGET_UNITS)
+    throw new Error(LOCAL_BUDGET_REFUSED_ERROR);
+  window.localStorage.setItem(STORAGE_KEY, serialized);
 }
 
 export function clearState(): StudioState {
@@ -420,10 +428,10 @@ export function runWorkflow(
         });
     }
     if (id === "readiness") {
-      // M2-S6a: one inspection per active site. A pure v1 single-site state
-      // (no `sites` field) keeps emitting the legacy "readiness" key (an alias
-      // of "readiness:site:site-default"); any multi-site state, even one whose
-      // siblings are all archived, emits "readiness:site:<siteId>".
+      // M2-S6a §3.6: one inspection per active site. Every new task, including
+      // on a pure v1 workspace, uses the canonical "readiness:site:<siteId>"
+      // key; legacy "readiness" / "readiness:site" tasks still dedupe and
+      // auto-resolve as aliases of site-default.
       const multiSite = next.sites !== undefined;
       readinessSites
         .filter((site) => !isSiteReady(site.draft))
@@ -440,16 +448,16 @@ export function runWorkflow(
             dedupedCount += 1;
             return;
           }
-          const legacy = !multiSite && site.id === DEFAULT_SITE_ID;
+          const singleSiteTitle = !multiSite && site.id === DEFAULT_SITE_ID;
           pushTask({
             id: crypto.randomUUID(),
-            title: legacy
+            title: singleSiteTitle
               ? "生成站点草稿并关联已审核商品"
               : `生成站点草稿并关联已审核商品（${site.slug}）`,
             source: flow.name,
             state: "todo",
             priority: "high",
-            dedupeKey: legacy ? "readiness" : readinessSiteKey(site.id),
+            dedupeKey: readinessSiteKey(site.id),
             linkedSiteId: site.id,
             linkedView: "site",
           });
@@ -726,13 +734,27 @@ export function pendingSavesStorageKey(scope: SiteScope): string {
   return `${STORAGE_KEY}:pending-saves:${siteScopeSuffix(scope)}`;
 }
 
-function readItem(storage: KeyValueStorage | null, key: string): string | null {
-  if (!storage) return null;
+export const LOCAL_STORAGE_UNAVAILABLE_ERROR =
+  "保存失败：浏览器本地存储不可用，本次修改仍保留在当前页面";
+export const PENDING_QUEUE_UNREADABLE_ERROR =
+  "待同步队列无法读取，已保留原数据，本次修改未入队";
+
+/** Absent key → { ok: true, value: null }; unavailable storage or a throwing read → { ok: false }. */
+function readItemResult(
+  storage: KeyValueStorage | null,
+  key: string,
+): { ok: true; value: string | null } | { ok: false } {
+  if (!storage) return { ok: false };
   try {
-    return storage.getItem(key);
+    return { ok: true, value: storage.getItem(key) };
   } catch {
-    return null;
+    return { ok: false };
   }
+}
+
+function readItem(storage: KeyValueStorage | null, key: string): string | null {
+  const read = readItemResult(storage, key);
+  return read.ok ? read.value : null;
 }
 
 function writeItem(
@@ -742,7 +764,7 @@ function writeItem(
 ): SaveOutcome {
   if (value.length > LOCAL_STORAGE_BUDGET_UNITS)
     return { ok: false, error: LOCAL_BUDGET_REFUSED_ERROR };
-  if (!storage) return { ok: true };
+  if (!storage) return { ok: false, error: LOCAL_STORAGE_UNAVAILABLE_ERROR };
   try {
     storage.setItem(key, value);
     return { ok: true };
@@ -795,7 +817,7 @@ export function loadOfflineDraft(
 
 /** null = a stored queue exists but is unreadable (never overwritten). */
 function parsePendingSaves(raw: string | null): PendingSiteSave[] | null {
-  if (!raw) return [];
+  if (raw === null) return [];
   try {
     const parsed = pendingSiteSaveSchema.array().safeParse(JSON.parse(raw));
     return parsed.success ? parsed.data : null;
@@ -816,10 +838,13 @@ export function enqueuePendingSave(
   entry: PendingSiteSave,
   storage = browserStorage(),
 ): SaveOutcome {
+  if (!storage) return { ok: false, error: LOCAL_STORAGE_UNAVAILABLE_ERROR };
   const key = pendingSavesStorageKey(scope);
-  const queue = parsePendingSaves(readItem(storage, key));
-  if (queue === null)
-    return { ok: false, error: "待同步队列无法读取，已保留原数据，本次修改未入队" };
+  // A failed read or unparseable stored text aborts with zero writes.
+  const read = readItemResult(storage, key);
+  if (!read.ok) return { ok: false, error: PENDING_QUEUE_UNREADABLE_ERROR };
+  const queue = parsePendingSaves(read.value);
+  if (queue === null) return { ok: false, error: PENDING_QUEUE_UNREADABLE_ERROR };
   return writeItem(
     storage,
     key,

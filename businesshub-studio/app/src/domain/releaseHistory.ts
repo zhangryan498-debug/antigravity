@@ -520,6 +520,9 @@ export function restoreRelease(
 /** 回退到最近一次恢复前自动保存的草稿保护副本（U3=A）。 */
 export function revertRestoreBackup(state: StudioState): StudioState {
   if (!state.restoreBackup) return state;
+  // M2-S6a: state.site is site-default; never apply a sibling's backup to it.
+  if (resolveSiteId(state.restoreBackup.siteId) !== DEFAULT_SITE_ID)
+    throw new Error("该保护副本属于其他站点，不能回退默认站点草稿");
   const next = clone(state);
   next.site = clone(state.restoreBackup.site);
   delete next.restoreBackup;

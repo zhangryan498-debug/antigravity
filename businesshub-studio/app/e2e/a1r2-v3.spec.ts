@@ -247,6 +247,8 @@ const single = (page: Page) => page.getByRole("button", { name: "生成文案建
 const batch = (page: Page) => page.getByRole("button", { name: /一键批量补齐缺内容商品建议/ });
 const bench = (page: Page) => page.getByTestId("ai-suggestion-workbench");
 const cloudNav = (page: Page) => page.getByRole("navigation", { name: "主导航" }).getByRole("button", { name: "云端与 AI" });
+/** The account whose session the page's UI currently holds (set by uiLogin / uiTenantSession). */
+const uiAccount = new WeakMap<Page, Account>();
 
 async function uiLogin(page: Page, acct: Account) {
   await ensureGuard(page);
@@ -258,6 +260,7 @@ async function uiLogin(page: Page, acct: Account) {
   await page.getByLabel("登录密码（至少 8 位）").fill(acct.password);
   await page.getByRole("button", { name: "登录服务端" }).click();
   await expect(page.getByTestId("cloud-revision-badge")).toBeVisible();
+  uiAccount.set(page, acct);
 }
 /**
  * The UI login form sends no tenantId (memberships[0] wins), so a tenant-pinned
@@ -281,15 +284,32 @@ async function uiTenantSession(page: Page, acct: Account) {
   await expect(page.getByText(acct.tenantName, { exact: false }).first()).toBeVisible();
   expect(await page.evaluate((key) => (JSON.parse(sessionStorage.getItem(key) ?? "null") as { tenant?: { id?: string } } | null)?.tenant?.id, SESSION_KEY))
     .toBe(acct.tenantId);
+  uiAccount.set(page, acct);
 }
 async function relogin(page: Page, acct: Account) {
   await page.getByRole("button", { name: "断开云端会话" }).click();
   await expect(page.getByTestId("cloud-revision-badge")).toHaveCount(0);
   await uiTenantSession(page, acct);
 }
+/**
+ * F6 (W1 retro): a session restored from the login response has no revision, so
+ * the badge renders the `r{session.revision ?? 1}` fallback (cloudFeatures.tsx:1310)
+ * until refreshTenantResources hydrates it (cloudFeatures.tsx:282-289). Reading
+ * the badge once right after login could see that transient "r1" and try to
+ * migrate a tenant that already has data: the editor has no migrate button
+ * (click timeout) and a manager's badge never reaches r2. Wait for the badge to
+ * show the server's real workspace revision before deciding.
+ */
 async function openGeneration(page: Page) {
+  const acct = uiAccount.get(page);
+  if (!acct) throw new Error("openGeneration: no UI session account recorded for this page");
+  const ws = await api(acct.token, "GET", `/api/v1/tenants/${acct.tenantId}/workspace`);
+  expect(ws.status, "workspace GET").toBe(200);
+  const serverRevision = (ws.body as { revision: number }).revision;
+  expect(Number.isInteger(serverRevision) && serverRevision >= 1, `server revision ${serverRevision}`).toBe(true);
   const badge = page.getByTestId("cloud-revision-badge");
-  if ((await badge.textContent())?.trim() === "r1") {
+  await expect(badge).toHaveText(`r${serverRevision}`);
+  if (serverRevision === 1) {
     await page.getByRole("button", { name: "将当前本地数据迁入服务端" }).click();
     await expect(badge).toHaveText("r2");
   }

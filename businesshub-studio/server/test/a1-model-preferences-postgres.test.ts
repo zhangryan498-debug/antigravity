@@ -1,4 +1,5 @@
-﻿import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+﻿import { readFileSync } from 'node:fs';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const mock = vi.hoisted(() => ({ query: vi.fn(), clientQuery: vi.fn(), release: vi.fn(), end: vi.fn() }));
 vi.mock('pg', () => ({ default: { Pool: class {
   query = mock.query;
@@ -101,6 +102,20 @@ describe('A1 B1 Role 1 r1 PostgreSQL remediation (mocked client only)', () => {
     expect(Date.parse(calls[2][1][0])).toBeLessThanOrEqual(Date.now());
     expect(mock.query.mock.calls.map(call => String(call[0])).some(sql => sql.startsWith('DELETE FROM sessions'))).toBe(false);
     expect(mock.release).toHaveBeenCalledOnce();
+  });
+
+  it('W1-S9-F02 removes the member’s model preferences via the PostgreSQL cascade', async () => {
+    await repo.removeMembership(scope.tenantId, scope.userId);
+    expect(mock.clientQuery).toHaveBeenCalledWith(
+      'DELETE FROM memberships WHERE tenant_id = $1 AND user_id = $2',
+      [scope.tenantId, scope.userId],
+    );
+
+    const schema = readFileSync(new URL('../sql/postgres-schema.sql', import.meta.url), 'utf8');
+    const preferencesTable = schema.match(/CREATE TABLE IF NOT EXISTS ai_model_preferences \(([\s\S]*?)\r?\n\);/);
+    expect(preferencesTable?.[1].split(/\r?\n/).map(line => line.trim())).toContain(
+      'FOREIGN KEY (tenant_id, user_id) REFERENCES memberships(tenant_id, user_id) ON DELETE CASCADE',
+    );
   });
 
   it.each(['expiry', 'commit'])('rolls membership/session transaction back on %s failure and releases its client', async step => {

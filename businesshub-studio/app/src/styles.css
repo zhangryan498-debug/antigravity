@@ -1655,6 +1655,12 @@ textarea {
   gap: 20px;
 }
 
+/* S1-D3 VS-SPACE-02: Cloud cards get the same inner padding as other page cards */
+.cloud-workbench > .card { padding: var(--space-5); }
+@media (max-width: 560px) {
+  .cloud-workbench > .card { padding: var(--space-4); }
+}
+
 .provider-badge-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
@@ -2494,7 +2500,7 @@ textarea {
   -webkit-overflow-scrolling: touch;
 }
 .cloud-workbench code {
-  word-break: break-all;
+  overflow-wrap: break-word;
 }
 @media (max-width: 600px) {
   .cloud-form-grid,

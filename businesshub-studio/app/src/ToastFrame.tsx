@@ -7,7 +7,7 @@ export function ToastFrame({ isError, children }: { isError: boolean; children: 
   return (
     <div className={isError ? "toast toast-error" : "toast"} role={isError ? "alert" : "status"}>
       <span className="toast-icon">
-        <Icon name={isError ? "alert" : "check"} size={15} />
+        <Icon name={isError ? "alert" : "check"} size={16} />
       </span>
       {children}
     </div>

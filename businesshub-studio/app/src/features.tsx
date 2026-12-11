@@ -3315,7 +3315,7 @@ export function Builder({
             ))}
 
             <div className="inspector-group-head">
-              <strong>视觉微调拨盘（UI/UX Pro Max）</strong>
+              <strong>视觉微调拨盘</strong>
             </div>
 
             <div className="field-label">

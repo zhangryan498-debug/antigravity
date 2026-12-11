@@ -454,12 +454,22 @@ function Assert-ContentAllowed([string]$Sha256) {
 function Merge-Ws3ChildFault($Receipt) {
     if ($Receipt.parentMerged) { return }
     $Receipt.parentMerged = $true
-    foreach ($counter in 'approvalInputInvalid', 'admissionFailures', 'capExceeded') {
+    if ([int]$Receipt.approvalInputInvalid -gt 0) { $result.approvalInputInvalid = 1 }
+    foreach ($counter in 'admissionFailures', 'capExceeded') {
         $result[$counter] += [int]$Receipt.$counter
     }
     foreach ($counter in 'reparse', 'altStreams') {
         if ($Receipt.$counter) { $result[$counter] += [int]$Receipt.$counter }
     }
+}
+
+function Test-Ws3ChildFault($Receipt) {
+    foreach ($flag in 'approvalInputInvalid', 'capExceeded', 'admissionFailures', 'versionHeld',
+            'reparse', 'altStreams', 'unlisted', 'excludedPaths', 'offAllowlist',
+            'contentHits', 'contentErrors', 'missingOrMismatch') {
+        if ([int]$Receipt.$flag -gt 0) { return $true }
+    }
+    return $false
 }
 
 
@@ -707,8 +717,13 @@ try {
                 $age = $now - $created
                 if (-not ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
                     -not (Test-Path -LiteralPath (Join-Path $entry.FullName 'manifest.json'))) { continue }
-                if ($age.TotalDays -gt 30) { $result.overdue++ }
                 $verified = Invoke-Ws3Drill $entry.FullName -ValidateOnly -ReadHistory
+                if ([int]$verified.versionHeld -gt 0) {
+                    $result.heldVersions++
+                    if ($age.TotalDays -gt 30) { $result.heldOverdue++ }
+                    continue
+                }
+                if ($age.TotalDays -gt 30) { $result.overdue++ }
                 [pscustomobject]@{ stamp = $entry.Name; path = $entry.FullName; age = $age; validation = $verified }
             })
             $history = @(foreach ($version in $versions) {
@@ -754,15 +769,39 @@ try {
 
             if ($changed -or $result.refresh) {
                 $result.step = 'W7'
+                if (($captured.Count + $skips.Count) -gt $policy.limits.maxFiles) { Stop-BackupCapacity }
+                foreach ($dir in $inventory.dirs) {
+                    if (-not (Test-Ws3PathInFixedScope -Path $dir -Directory)) {
+                        $result.admissionFailures++
+                        Stop-Backup 2
+                    }
+                }
+                if (-not (Test-DirSet -Walked $inventory.dirs -Expected $inventory.dirs)) {
+                    $result.admissionFailures++
+                    Stop-Backup 2
+                }
                 $perWorkspace = [ordered]@{}
                 foreach ($id in $ids) { $perWorkspace[$id] = [ordered]@{ standing = 0; notes = 0; logs = 0 } }
+                [long]$manifestTotalBytes = 0
                 $manifestFiles = @(foreach ($file in $captured) {
+                    $slash = $file.path.LastIndexOf('/')
+                    if (-not (Test-Ws3PathInFixedScope $file.path) -or
+                        ($slash -ge 0 -and $file.path.Substring(0, $slash) -cnotin $inventory.dirs)) {
+                        $result.admissionFailures++
+                        Stop-Backup 2
+                    }
                     Assert-ContentAllowed $file.sha256
+                    $classLimit = Get-Ws3ClassMaxBytes $policy $file.class
+                    if ([long]$file.bytes -lt 0 -or [long]$file.bytes -gt $classLimit) { Stop-BackupCapacity }
+                    $manifestTotalBytes += [long]$file.bytes
+                    if ($manifestTotalBytes -gt $policy.limits.maxTotalBytes) { Stop-BackupCapacity }
                     if ($file.workspace) { $perWorkspace[$file.workspace][$file.class]++ }
                     [ordered]@{ path = $file.path; bytes = $file.bytes; sha256 = $file.sha256; lastWriteUtc = $file.lastWriteUtc }
                 })
-                foreach ($path in @($manifestFiles.path) + @($skips | ForEach-Object path)) {
-                    if (-not (Test-Ws3PathInFixedScope $path)) {
+                foreach ($skipRecord in $skips) {
+                    $slash = $skipRecord.path.LastIndexOf('/')
+                    if (-not (Test-Ws3PathInFixedScope $skipRecord.path) -or
+                        ($slash -ge 0 -and $skipRecord.path.Substring(0, $slash) -cnotin $inventory.dirs)) {
                         $result.admissionFailures++
                         Stop-Backup 2
                     }
@@ -773,7 +812,7 @@ try {
                     $manifestGate[$key] = $result[$key]
                 }
                 $manifest = [ordered]@{
-                    schema = 3; createdUtc = $result.stamp; runId = $result.runId; trigger = $trigger
+                    schema = 4; createdUtc = $result.stamp; runId = $result.runId; trigger = $trigger
                     approvalSha256 = $snapshot.Sha256
                     refresh = $result.refresh; fileCount = $captured.Count; classCounts = $result.classCounts
                     perWorkspace = $perWorkspace; gate = $manifestGate; dirs = $inventory.dirs
@@ -783,37 +822,72 @@ try {
                 }
                 $manifestText = (ConvertTo-Json -InputObject $manifest -Depth 12 -Compress) + "`n"
                 $manifestBytes = $utf8.GetBytes($manifestText)
+                if ($manifestBytes.LongLength -gt $policy.limits.maxManifestBytes) { Stop-BackupCapacity }
                 $parsedManifest = Read-Json $manifestText
-                $result.manifestGate = Test-ContentGate -Text $manifestText
+                $result.manifestGate = Test-ContentGate -Text ''
+                Add-GateCounts $result.manifestGate (Test-ContentGate -Text $manifestText)
                 Add-GateCounts $result.manifestGate (Test-ContentGate -Json $parsedManifest)
-                if ($result.manifestGate.errors) { Stop-Backup 8 }
-                if ($result.manifestGate.total) { Stop-Backup 2 }
                 $manifestHash = Get-Digest $manifestBytes
                 $manifestPath = Join-Path $stagePath 'manifest.json'
                 $stream = [IO.File]::Open($manifestPath, 'CreateNew', 'Write', 'None')
                 try { $stream.Write($manifestBytes, 0, $manifestBytes.Length) } finally { $stream.Dispose() }
                 Assert-RegularFile $manifestPath
-                if ((Get-Digest ([IO.File]::ReadAllBytes($manifestPath))) -cne $manifestHash) { Stop-Backup 8 }
+                $manifestStream = [IO.File]::Open($manifestPath, 'Open', 'Read', [IO.FileShare]::ReadWrite)
+                try { $writtenManifest = Read-Ws3BoundedStream $manifestStream $policy.limits.maxManifestBytes }
+                finally { $manifestStream.Dispose() }
+                if ($writtenManifest.status -ceq 'capExceeded') { Stop-BackupCapacity }
+                if (-not $writtenManifest.ok -or (Get-Digest $writtenManifest.bytes) -cne $manifestHash) { Stop-Backup 8 }
 
                 $result.step = 'W8'
-                foreach ($entry in Get-Ws3TreeEntries ([IO.DirectoryInfo]::new($payload)) -Payload) {
-                    if ($entry -is [IO.DirectoryInfo]) { continue }
-                    Assert-RegularFile $entry.FullName
-                    $path = $entry.FullName.Substring($payload.Length + 1).Replace('\', '/')
-                    $bytes = [IO.File]::ReadAllBytes($entry.FullName)
-                    $text = Get-Text $bytes
-                    Add-GateCounts $result.gate (Test-ContentGate -Text $text)
-                    if ($path -ceq 'team-memory.json') { Add-GateCounts $result.gate (Test-ContentGate -Json (Read-Json $text -TeamMemory)) }
-                    Assert-ContentAllowed (Get-Digest $bytes)
+                [long]$w8Remaining = $policy.limits.maxTotalBytes
+                try {
+                    Get-Ws3TreeEntries ([IO.DirectoryInfo]::new($payload)) -Payload -MaxFiles $policy.limits.maxFiles | ForEach-Object {
+                        $entry = $_
+                        if ($entry -is [IO.DirectoryInfo]) { return }
+                        Assert-RegularFile $entry.FullName
+                        $path = $entry.FullName.Substring($payload.Length + 1).Replace('\', '/')
+                        $w8Class = switch ($path.Split('/').Length) {
+                            1 { 'team' }
+                            3 { 'standing' }
+                            4 { 'notes' }
+                            5 { 'logs' }
+                            default { throw 'Invalid staged payload class.' }
+                        }
+                        $w8ClassMax = Get-Ws3ClassMaxBytes $policy $w8Class
+                        $w8MaxBytes = [long][Math]::Min($w8Remaining, [long]$w8ClassMax)
+                        $stagedStream = [IO.File]::Open($entry.FullName, 'Open', 'Read', [IO.FileShare]::ReadWrite)
+                        try { $stagedRead = Read-Ws3BoundedStream $stagedStream $w8MaxBytes }
+                        finally { $stagedStream.Dispose() }
+                        if ($stagedRead.status -ceq 'capExceeded') { Stop-BackupCapacity }
+                        if (-not $stagedRead.ok) { Stop-Backup 9 }
+                        $bytes = $stagedRead.bytes
+                        $w8Remaining -= $bytes.LongLength
+                        $text = Get-Text $bytes
+                        Add-GateCounts $result.gate (Test-ContentGate -Text $text)
+                        if ($path -ceq 'team-memory.json') { Add-GateCounts $result.gate (Test-ContentGate -Json (Read-Json $text -TeamMemory)) }
+                        Assert-ContentAllowed (Get-Digest $bytes)
+                    }
+                } catch {
+                    if ($result.exit) { throw }
+                    if ($_.Exception.Data['Ws3Counter'] -ceq 'capExceeded' -or
+                        ($null -ne $_.Exception.InnerException -and $_.Exception.InnerException.Data['Ws3Counter'] -ceq 'capExceeded')) {
+                        Stop-BackupCapacity
+                    }
+                    throw
                 }
-                if (-not (Test-PublishSet -Source @{files=$captured; dirs=$inventory.dirs} -Skipped $skips `
-                            -Manifest $parsedManifest -Staged $stagePath)) { Stop-Backup 9 }
+                $reconcile = Test-PublishSet -Source @{ files = $captured; dirs = $inventory.dirs } -Skipped $skips `
+                    -Manifest $parsedManifest -Staged $stagePath -Policy $policy
+                if (-not $reconcile.ok) {
+                    if ($reconcile.reason -ceq 'capExceeded') { Stop-BackupCapacity }
+                    Stop-Backup 9
+                }
 
                 $result.step = 'W9'
                 $fallbacks = @($history | ForEach-Object { $_.path })
                 if ($missing.Count) {
                     $validation = Invoke-Ws3Drill $stagePath $fallbacks -ValidateOnly
-                    if ($validation.exit -ne 9 -or $validation.phase -cne 'V' -or
+                    if ((Test-Ws3ChildFault $validation) -or
+                        $validation.exit -ne 9 -or $validation.phase -cne 'V' -or
                         $validation.missingRequired -ne $missing.Count -or
                         ($validation.missingRequiredPaths -join "`n") -cne ($missing -join "`n")) {
                         Merge-Ws3ChildFault $validation
@@ -821,7 +895,8 @@ try {
                     }
                 }
                 $receipt = Invoke-Ws3Drill $stagePath $fallbacks -VerifyCapturedSubset:($missing.Count -gt 0)
-                if ($receipt.exit -ne 0 -or $receipt.phase -cne 'W' -or
+                if ((Test-Ws3ChildFault $receipt) -or
+                    $receipt.exit -ne 0 -or $receipt.phase -cne 'W' -or
                     $receipt.missingRequired -ne $missing.Count -or
                     $receipt.verifiedHashes -ne ($captured.Count + $receipt.fallbackSupplied)) {
                     Merge-Ws3ChildFault $receipt
@@ -829,11 +904,22 @@ try {
                 }
                 $result.drillVerifiedHashes = $receipt.verifiedHashes
                 $result.fallbackSupplied = $receipt.fallbackSupplied
+                $preCommitManifest = $null
                 try {
                     Assert-RegularFile $manifestPath
                     Assert-RegularFile $claimsPath
                     Assert-Directory $versionsPath
-                    if ((Get-Digest ([IO.File]::ReadAllBytes($manifestPath))) -cne $manifestHash -or
+                    $manifestStream = [IO.File]::Open($manifestPath, 'Open', 'Read', [IO.FileShare]::ReadWrite)
+                    try { $preCommitManifest = Read-Ws3BoundedStream $manifestStream $policy.limits.maxManifestBytes }
+                    finally { $manifestStream.Dispose() }
+                } catch {
+                    $result.exit = 0
+                    Stop-Backup 9
+                }
+                if ($preCommitManifest.status -ceq 'capExceeded') { Stop-BackupCapacity }
+                try {
+                    if (-not $preCommitManifest.ok -or
+                        (Get-Digest $preCommitManifest.bytes) -cne $manifestHash -or
                         -not $runLease.IsCurrent($lockPath) -or
                         -not (Test-Owned $stagePath $backup ([IO.File]::ReadAllLines($claimsPath, $utf8)))) {
                         Stop-Backup 9

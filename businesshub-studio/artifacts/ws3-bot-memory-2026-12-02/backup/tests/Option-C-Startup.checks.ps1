@@ -211,11 +211,6 @@ try {
                 $code = Set-FixtureLiteral $code '$now = [datetime]::UtcNow' '$now = [datetime]::new(2026,12,1,0,0,0,[DateTimeKind]::Utc).AddDays([int]($Case -ceq ''scheduled''))'
             }
         }
-        if ($AuthorityOnly -and $file -ceq 'Backup-BotMemory.ps1') {
-            # Bridge W8 only for synthetic child receipts until slice 08.
-            $code = Set-FixtureLiteral $code '-Manifest $parsedManifest -Staged $stagePath))' `
-                '-Manifest $parsedManifest -Staged $stagePath -Policy $policy).ok)'
-        }
         $instrumented = Add-PathTrace $code
         if ($AuthorityOnly -and $file -ceq 'Restore-Drill.ps1') {
             $instrumented = @'

@@ -14,7 +14,7 @@ async function addProbeProduct(page: import("@playwright/test").Page) {
     .getByRole("navigation", { name: "主导航" })
     .getByRole("button", { name: /商品/ })
     .click();
-  await page.getByRole("button", { name: "＋ 新增商品" }).click();
+  await page.getByRole("button", { name: "新增商品", exact: true }).click();
   await page.getByLabel("商品名称", { exact: true }).fill("Backup Probe");
   await page.getByLabel("SKU", { exact: true }).fill("BKP-001");
   await page.getByLabel("分类", { exact: true }).fill("Home");
@@ -110,7 +110,7 @@ test("corrupt localStorage triggers explicit protection, never silent seed", asy
   await expect(dialog).toContainText("不可撤销");
   await dialog.getByRole("button", { name: "确认重置" }).click();
   await expect(
-    page.getByRole("heading", { name: "早上好，Miko" }),
+    page.getByRole("heading", { level: 1, name: "NOMA · 运营总览", exact: true }),
   ).toBeVisible();
   const stored = await page.evaluate(
     (key) => JSON.parse(localStorage.getItem(key) ?? "null"),
@@ -139,7 +139,7 @@ test("legacy schemaVersion triggers explicit protection with version info", asyn
   await dialog.getByRole("button", { name: "确认重置" }).click();
   await dialog.getByRole("button", { name: "确认重置" }).click();
   await expect(
-    page.getByRole("heading", { name: "早上好，Miko" }),
+    page.getByRole("heading", { level: 1, name: "NOMA · 运营总览", exact: true }),
   ).toBeVisible();
 });
 

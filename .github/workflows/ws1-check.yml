@@ -1,0 +1,54 @@
+# WS1 / PR #3 interim CI (Path B + P2-10 WS1 visual drift gate).
+# Retires when M1 lands businesshub-check.yml on main and O-3 wires
+# scripts/ws1-visual-check.mjs into scripts/check.mjs (see
+# artifacts/ws1-visual-study-2026-12-02/impl/pr3-ci-o3-report.md).
+name: WS1 visual check
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'businesshub-studio/**'
+      - '.github/workflows/ws1-check.yml'
+  pull_request:
+    paths:
+      - 'businesshub-studio/**'
+      - '.github/workflows/ws1-check.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ws1-check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  ws1-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: businesshub-studio
+    env:
+      CI: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: |
+            businesshub-studio/app/package-lock.json
+            businesshub-studio/server/package-lock.json
+      - run: npm --prefix app ci
+      - run: npm --prefix server ci
+      # P2-10 drift gate first: zero-network, needs only app/node_modules/typescript.
+      - name: WS1 visual drift gate (VS-GOV-01)
+        run: node scripts/ws1-visual-check.mjs
+      - run: npm --prefix app exec -- playwright install --with-deps chromium
+      - run: npm --prefix app run build
+      - run: npm --prefix app run typecheck
+      - run: npm --prefix app test
+      - run: npm --prefix app run test:e2e

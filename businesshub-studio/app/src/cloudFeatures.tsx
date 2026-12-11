@@ -1,4 +1,7 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
+import { BusyLabel, SkeletonRegion } from "./AsyncFeedback";
+import { EmptyState } from "./EmptyState";
+import { formatDemoConnectError } from "./p14ErrorCopy";
 import {
   actOnSuggestion,
   batchGenerateSuggestions,
@@ -133,6 +136,35 @@ export function CloudWorkbench({
   const [health, setHealth] = useState<HealthInfo | null>(null);
   const [healthError, setHealthError] = useState<string>("");
   const [busy, setBusy] = useState<string>("");
+  // WS1 P1-4: synchronous lock next to the busy state, so back-to-back clicks
+  // before React re-renders fire at most one request. U-13: the lock belongs to
+  // the cloud session generation it was taken in. After a logout, token or
+  // tenant change it is stale: it no longer blocks the new session's buttons,
+  // and the old request's finally cannot release a newer lock.
+  type BusyLock = { key: string; guard: CloudRequestTicket };
+  const busyRef = useRef<BusyLock | null>(null);
+  const claimBusy = (key: string): BusyLock | null => {
+    const held = busyRef.current;
+    if (held && cloudRequestGuard.isCurrent(held.guard)) return null;
+    const lock: BusyLock = { key, guard: cloudRequestGuard.begin() };
+    busyRef.current = lock;
+    setBusy(key);
+    return lock;
+  };
+  // The handler itself installed the new session: keep holding its lock.
+  const renewBusy = (lock: BusyLock) => {
+    if (busyRef.current === lock) lock.guard = cloudRequestGuard.begin();
+  };
+  const releaseBusy = (lock: BusyLock) => {
+    if (busyRef.current !== lock) return;
+    busyRef.current = null;
+    // Never clear a different busy key (e.g. the lock-free "logout").
+    setBusy((current) => (current === lock.key ? "" : current));
+  };
+  // Health loading is independent of busy: handleConnectDemo awaits
+  // refreshHealth() while busy === "demo". Starts true (mount effect loads it).
+  const [healthLoading, setHealthLoading] = useState(true);
+  const healthInFlightRef = useRef<Promise<void> | null>(null);
   const [errorBanner, setErrorBanner] = useState<string>("");
   const [conflictState, setConflictState] = useState<{
     expectedRevision: number;
@@ -216,7 +248,7 @@ export function CloudWorkbench({
     }
   }, [activeProducts, selectedProductId]);
 
-  const refreshHealth = async () => {
+  const loadHealth = async () => {
     try {
       const h = await fetchHealth();
       setHealth(h);
@@ -227,6 +259,17 @@ export function CloudWorkbench({
         err instanceof Error ? err.message : "暂未检测到双轨服务端连接",
       );
     }
+  };
+
+  const refreshHealth = (): Promise<void> => {
+    if (healthInFlightRef.current) return healthInFlightRef.current;
+    setHealthLoading(true);
+    const run = loadHealth().finally(() => {
+      healthInFlightRef.current = null;
+      setHealthLoading(false);
+    });
+    healthInFlightRef.current = run;
+    return run;
   };
 
   // U-13: every request takes a ticket when it starts. Logout, a token or
@@ -302,7 +345,17 @@ export function CloudWorkbench({
 
   useEffect(() => {
     void refreshHealth();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    // U-13: on a session change, only a lock its handler renewed for the new
+    // session survives; a stale lock or the lock-free logout state is cleared.
+    const held = busyRef.current;
+    if (held && cloudRequestGuard.isCurrent(held.guard)) return;
+    busyRef.current = null;
+    setBusy("");
+  }, [session?.token, session?.tenant.id]);
 
   useEffect(() => {
     if (session) {
@@ -321,7 +374,8 @@ export function CloudWorkbench({
   }, [session?.token, session?.tenant.id]);
 
   const handleConnectDemo = async () => {
-    setBusy("demo");
+    const busyLock = claimBusy("demo");
+    if (!busyLock) return;
     setErrorBanner("");
     let ticket = beginRequest();
     try {
@@ -329,6 +383,25 @@ export function CloudWorkbench({
       ensureLive(ticket);
       const ws = await fetchWorkspace(s);
       ensureLive(ticket);
+      // Validate every render-required field before publishing the session;
+      // a malformed reply lands in the catch below (B6) and keeps local mode.
+      if (
+        typeof s?.token !== "string" ||
+        !s.token ||
+        typeof s?.user?.displayName !== "string" ||
+        typeof s?.user?.email !== "string" ||
+        !ws?.tenant ||
+        typeof ws.tenant.id !== "string" ||
+        !ws.tenant.id ||
+        typeof ws.tenant.name !== "string" ||
+        !ws.tenant.name ||
+        typeof ws.tenant.slug !== "string" ||
+        typeof ws.role !== "string" ||
+        !Object.prototype.hasOwnProperty.call(ROLE_LABELS, ws.role) ||
+        !Array.isArray(ws.permissions)
+      ) {
+        throw new TypeError();
+      }
       const enriched: CloudSession = {
         ...s,
         tenant: ws.tenant,
@@ -337,6 +410,7 @@ export function CloudWorkbench({
         revision: ws.revision,
       };
       onSessionChange(enriched);
+      renewBusy(busyLock);
       ticket = beginRequest(); // the new session is now current
       await refreshHealth();
       await refreshTenantResources(enriched);
@@ -344,15 +418,16 @@ export function CloudWorkbench({
       onToast(`已连接演示租户「${ws.tenant.name}」（版本 r${ws.revision}）`);
     } catch (err) {
       if (!isLive(ticket)) return;
-      setErrorBanner(err instanceof Error ? err.message : "连接演示租户失败");
+      setErrorBanner(formatDemoConnectError(err));
     } finally {
-      setBusy("");
+      releaseBusy(busyLock);
     }
   };
 
   const handleAuthSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    setBusy("auth");
+    const busyLock = claimBusy("auth");
+    if (!busyLock) return;
     setErrorBanner("");
     let ticket = beginRequest();
     try {
@@ -371,6 +446,7 @@ export function CloudWorkbench({
         revision: ws.revision,
       };
       onSessionChange(enriched);
+      renewBusy(busyLock);
       ticket = beginRequest(); // the new session is now current
       await refreshTenantResources(enriched);
       ensureLive(ticket);
@@ -383,15 +459,24 @@ export function CloudWorkbench({
       if (!isLive(ticket)) return;
       setErrorBanner(err instanceof Error ? err.message : "认证失败");
     } finally {
-      setBusy("");
+      releaseBusy(busyLock);
     }
   };
 
   const handleLogout = async () => {
     if (!session) return;
+    // Exempt from the WS1 busy lock (U-13 (b)/(d)): logout is safe to repeat and
+    // stays clickable while any request, including another logout, is in flight.
+    // busy is set only for aria-busy. Another handler's lock is kept unless it
+    // belongs to the session being closed; that stale lock is dropped below.
     setBusy("logout");
     // Responses still in flight belong to the session being closed.
     cloudRequestGuard.noteSession(null);
+    // A lock held for the closed session is now stale: drop it so its late
+    // releaseBusy cannot clear "logout" and re-enable buttons mid-logout.
+    if (busyRef.current && !cloudRequestGuard.isCurrent(busyRef.current.guard)) {
+      busyRef.current = null;
+    }
     // Taken after noteSession(null): a session set while logout is in flight
     // (e.g. another logout plus a new login) makes this ticket stale.
     const ticket = beginRequest();
@@ -400,16 +485,18 @@ export function CloudWorkbench({
     } catch {
       // ignore
     }
-    // A newer session exists: this late logout must not touch it.
+    // A newer session exists: this late logout must not touch it, busy included
+    // (the session-change effect already cleared this logout's busy state).
     if (!cloudRequestGuard.isCurrent(ticket.guard)) return;
+    setBusy((current) => (current === "logout" && !busyRef.current ? "" : current));
     onSessionChange(null);
-    if (isLive(ticket)) setBusy("");
     onToast("已断开服务端会话，当前浏览器本地数据保持完整");
   };
 
   const handleMigratePush = async () => {
     if (!session) return;
-    setBusy("migrate");
+    const busyLock = claimBusy("migrate");
+    if (!busyLock) return;
     setErrorBanner("");
     setConflictState(null);
     const ticket = beginRequest();
@@ -429,13 +516,14 @@ export function CloudWorkbench({
       if (!isLive(ticket)) return;
       setErrorBanner(err instanceof Error ? err.message : "本地数据迁入失败");
     } finally {
-      setBusy("");
+      releaseBusy(busyLock);
     }
   };
 
   const handlePullFromServer = async () => {
     if (!session) return;
-    setBusy("pull");
+    const busyLock = claimBusy("pull");
+    if (!busyLock) return;
     setErrorBanner("");
     setConflictState(null);
     const ticket = beginRequest();
@@ -457,14 +545,15 @@ export function CloudWorkbench({
         err instanceof Error ? err.message : "拉取服务端工作区失败",
       );
     } finally {
-      setBusy("");
+      releaseBusy(busyLock);
     }
   };
 
   const handleSyncToServer = async () => {
     if (!session) return;
     const expectedRev = session.revision ?? 1;
-    setBusy("sync");
+    const busyLock = claimBusy("sync");
+    if (!busyLock) return;
     setErrorBanner("");
     setConflictState(null);
     const ticket = beginRequest();
@@ -493,7 +582,7 @@ export function CloudWorkbench({
         setErrorBanner(err instanceof Error ? err.message : "同步服务端失败");
       }
     } finally {
-      setBusy("");
+      releaseBusy(busyLock);
     }
   };
 
@@ -524,7 +613,8 @@ export function CloudWorkbench({
   const handleGenerateSuggestion = async (e: FormEvent) => {
     e.preventDefault();
     if (!session) return;
-    setBusy("generate");
+    const busyLock = claimBusy("generate");
+    if (!busyLock) return;
     setErrorBanner("");
     const ticket = beginRequest();
     try {
@@ -563,13 +653,14 @@ export function CloudWorkbench({
       if (!isLive(ticket)) return;
       setErrorBanner(err instanceof Error ? err.message : "文案建议生成失败");
     } finally {
-      setBusy("");
+      releaseBusy(busyLock);
     }
   };
 
   const handleBatchGenerateMissing = async () => {
     if (!session) return;
-    setBusy("batch-ai");
+    const busyLock = claimBusy("batch-ai");
+    if (!busyLock) return;
     setErrorBanner("");
     const ticket = beginRequest();
     try {
@@ -601,7 +692,7 @@ export function CloudWorkbench({
         err instanceof Error ? err.message : "批量生成候选文案失败",
       );
     } finally {
-      setBusy("");
+      releaseBusy(busyLock);
     }
   };
 
@@ -611,7 +702,8 @@ export function CloudWorkbench({
     force = false,
   ) => {
     if (!session) return;
-    setBusy(`${action}-${sug.id}`);
+    const busyLock = claimBusy(`${action}-${sug.id}`);
+    if (!busyLock) return;
     setErrorBanner("");
     const ticket = beginRequest();
     try {
@@ -633,7 +725,7 @@ export function CloudWorkbench({
           action === "accept" ? sug.content : (sug.previousValue ?? "");
         if (actualVal !== expectedVal) {
           throw new Error(
-            "P0-A 读回完整性校验未通过：服务端持久化文本与预期字节不一致，请刷新重试",
+            "文案变更读回校验未通过：服务端保存结果与预期内容不一致，本地数据未变更。请重新打开此页，在候选建议审核队列中核对状态。",
           );
         }
         activeSession = { ...session, revision: verifiedWs.revision };
@@ -664,13 +756,14 @@ export function CloudWorkbench({
         );
       }
     } finally {
-      setBusy("");
+      releaseBusy(busyLock);
     }
   };
 
   const handleToggleCircuit = async () => {
     if (!session || !budget) return;
-    setBusy("budget");
+    const busyLock = claimBusy("budget");
+    if (!busyLock) return;
     setErrorBanner("");
     const ticket = beginRequest();
     try {
@@ -689,14 +782,15 @@ export function CloudWorkbench({
       if (!isLive(ticket)) return;
       setErrorBanner(err instanceof Error ? err.message : "更新熔断开关失败");
     } finally {
-      setBusy("");
+      releaseBusy(busyLock);
     }
   };
 
   const handleSaveShopifyConn = async (e: FormEvent) => {
     e.preventDefault();
     if (!session) return;
-    setBusy("shopify-save");
+    const busyLock = claimBusy("shopify-save");
+    if (!busyLock) return;
     setErrorBanner("");
     const ticket = beginRequest();
     try {
@@ -723,13 +817,14 @@ export function CloudWorkbench({
         err instanceof Error ? err.message : "保存 Shopify 连接失败",
       );
     } finally {
-      setBusy("");
+      releaseBusy(busyLock);
     }
   };
 
   const handleGenerateOAuthUrl = async () => {
     if (!session) return;
-    setBusy("shopify-oauth");
+    const busyLock = claimBusy("shopify-oauth");
+    if (!busyLock) return;
     setErrorBanner("");
     const ticket = beginRequest();
     try {
@@ -743,13 +838,14 @@ export function CloudWorkbench({
         err instanceof Error ? err.message : "生成 OAuth 链接失败",
       );
     } finally {
-      setBusy("");
+      releaseBusy(busyLock);
     }
   };
 
   const handleShopifyPull = async () => {
     if (!session) return;
-    setBusy("shopify-pull");
+    const busyLock = claimBusy("shopify-pull");
+    if (!busyLock) return;
     setErrorBanner("");
     const ticket = beginRequest();
     try {
@@ -771,13 +867,14 @@ export function CloudWorkbench({
         err instanceof Error ? err.message : "从 Shopify 拉取商品失败",
       );
     } finally {
-      setBusy("");
+      releaseBusy(busyLock);
     }
   };
 
   const handleShopifyPush = async () => {
     if (!session) return;
-    setBusy("shopify-push");
+    const busyLock = claimBusy("shopify-push");
+    if (!busyLock) return;
     setErrorBanner("");
     const ticket = beginRequest();
     try {
@@ -795,13 +892,14 @@ export function CloudWorkbench({
         err instanceof Error ? err.message : "推送商品至 Shopify 失败",
       );
     } finally {
-      setBusy("");
+      releaseBusy(busyLock);
     }
   };
 
   const handleSimulateRemoteConflict = async () => {
     if (!session) return;
-    setBusy("shopify-sim");
+    const busyLock = claimBusy("shopify-sim");
+    if (!busyLock) return;
     setErrorBanner("");
     const ticket = beginRequest();
     try {
@@ -822,7 +920,7 @@ export function CloudWorkbench({
       if (!isLive(ticket)) return;
       setErrorBanner(err instanceof Error ? err.message : "模拟远端变更失败");
     } finally {
-      setBusy("");
+      releaseBusy(busyLock);
     }
   };
 
@@ -831,7 +929,8 @@ export function CloudWorkbench({
     strategy: "keep_local" | "accept_remote",
   ) => {
     if (!session) return;
-    setBusy(`conflict-${localProductId}`);
+    const busyLock = claimBusy(`conflict-${strategy}-${localProductId}`);
+    if (!busyLock) return;
     setErrorBanner("");
     const ticket = beginRequest();
     try {
@@ -857,13 +956,14 @@ export function CloudWorkbench({
       if (!isLive(ticket)) return;
       setErrorBanner(err instanceof Error ? err.message : "裁决同步冲突失败");
     } finally {
-      setBusy("");
+      releaseBusy(busyLock);
     }
   };
 
   const handleRetryWebhook = async (jobId: string) => {
     if (!session) return;
-    setBusy(`wh-${jobId}`);
+    const busyLock = claimBusy(`wh-${jobId}`);
+    if (!busyLock) return;
     setErrorBanner("");
     const ticket = beginRequest();
     try {
@@ -882,14 +982,15 @@ export function CloudWorkbench({
       if (!isLive(ticket)) return;
       setErrorBanner(err instanceof Error ? err.message : "Webhook 重试失败");
     } finally {
-      setBusy("");
+      releaseBusy(busyLock);
     }
   };
 
   const handleSaveScheduler = async (e: FormEvent) => {
     e.preventDefault();
     if (!session) return;
-    setBusy("sched-save");
+    const busyLock = claimBusy("sched-save");
+    if (!busyLock) return;
     setErrorBanner("");
     const ticket = beginRequest();
     try {
@@ -911,13 +1012,14 @@ export function CloudWorkbench({
       if (!isLive(ticket)) return;
       setErrorBanner(err instanceof Error ? err.message : "保存调度配置失败");
     } finally {
-      setBusy("");
+      releaseBusy(busyLock);
     }
   };
 
   const handleRunServerSchedulerNow = async () => {
     if (!session) return;
-    setBusy("sched-run");
+    const busyLock = claimBusy("sched-run");
+    if (!busyLock) return;
     setErrorBanner("");
     const ticket = beginRequest();
     try {
@@ -937,7 +1039,7 @@ export function CloudWorkbench({
       if (!isLive(ticket)) return;
       setErrorBanner(err instanceof Error ? err.message : "执行云端巡检失败");
     } finally {
-      setBusy("");
+      releaseBusy(busyLock);
     }
   };
 
@@ -954,7 +1056,8 @@ export function CloudWorkbench({
       return;
     }
     setMemberPasswordError("");
-    setBusy("member");
+    const busyLock = claimBusy("member");
+    if (!busyLock) return;
     setErrorBanner("");
     const ticket = beginRequest();
     try {
@@ -977,7 +1080,7 @@ export function CloudWorkbench({
         setErrorBanner(err instanceof Error ? err.message : "成员权限设置失败");
       }
     } finally {
-      setBusy("");
+      releaseBusy(busyLock);
     }
   };
 
@@ -1018,7 +1121,7 @@ export function CloudWorkbench({
       <div className="page-header">
         <div>
           <div className="eyebrow">
-            DUAL-TRACK MONOLITH · MULTI-LLM · SHOPIFY CONNECTOR
+            双轨 · 多模型 · Shopify
           </div>
           <h1>云端同步、AI 内容与外部渠道连接器</h1>
           <p>
@@ -1042,6 +1145,8 @@ export function CloudWorkbench({
           <button
             type="button"
             className="button button-secondary"
+            disabled={healthLoading}
+            aria-busy={healthLoading ? "true" : undefined}
             onClick={() => void refreshHealth()}
           >
             刷新服务状态
@@ -1056,7 +1161,7 @@ export function CloudWorkbench({
       >
         <div className="card-heading">
           <div>
-            <div className="eyebrow">SERVER &amp; PROVIDER ADAPTERS</div>
+            <div className="eyebrow">服务端与模型接口</div>
             <h2>模块化单体与三方大模型网关状态</h2>
           </div>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
@@ -1076,44 +1181,50 @@ export function CloudWorkbench({
           </div>
         </div>
 
-        {health ? (
-          <div className="provider-badge-grid">
-            {(["openai", "anthropic", "gemini", "mock"] as const).map((pid) => {
-              const info = health.providers[pid];
-              return (
-                <div
-                  key={pid}
-                  className="provider-pill-card"
-                  data-testid={`provider-card-${pid}`}
-                >
-                  <div className="provider-pill-top">
-                    <strong>{PROVIDER_LABELS[pid]}</strong>
-                    <span
-                      className={`status-chip ${info.configured ? "chip-ready" : "chip-review"}`}
-                    >
-                      {pid === "mock"
-                        ? info.configured
-                          ? "开发可用"
-                          : "生产已禁用"
-                        : info.configured
-                          ? "密钥已配置"
-                          : "待配环境变量"}
+        <div
+          className="cloud-health-result"
+          aria-busy={healthLoading ? "true" : undefined}
+        >
+          {healthLoading && <SkeletonRegion lines={2} />}
+          {health ? (
+            <div className="provider-badge-grid">
+              {(["openai", "anthropic", "gemini", "mock"] as const).map((pid) => {
+                const info = health.providers[pid];
+                return (
+                  <div
+                    key={pid}
+                    className="provider-pill-card"
+                    data-testid={`provider-card-${pid}`}
+                  >
+                    <div className="provider-pill-top">
+                      <strong>{PROVIDER_LABELS[pid]}</strong>
+                      <span
+                        className={`status-chip ${info.configured ? "chip-ready" : "chip-review"}`}
+                      >
+                        {pid === "mock"
+                          ? info.configured
+                            ? "开发可用"
+                            : "生产已禁用"
+                          : info.configured
+                            ? "密钥已配置"
+                            : "待配环境变量"}
+                      </span>
+                    </div>
+                    <span className="provider-model-hint">
+                      默认模型：{info.defaultModel} · 提示词版本：
+                      {health.promptVersion}
                     </span>
                   </div>
-                  <span className="provider-model-hint">
-                    默认模型：{info.defaultModel} · 提示词版本：
-                    {health.promptVersion}
-                  </span>
-                </div>
-              );
-            })}
-          </div>
-        ) : (
-          <p className="cloud-muted-note" role="status">
-            {healthError ||
-              "当前未连接后端进程，商品、门面视觉与本地自动化功能仍可在浏览器完整使用。"}
-          </p>
-        )}
+                );
+              })}
+            </div>
+          ) : healthLoading ? null : (
+            <p className="cloud-muted-note" role="status">
+              {healthError ||
+                "当前未连接后端进程，商品、门面视觉与本地自动化功能仍可在浏览器完整使用。"}
+            </p>
+          )}
+        </div>
         <p className="cloud-security-note">
           安全边界：所有模型密钥与 Shopify Admin Token 均在 <code>server/</code>{" "}
           进程环境变量或 AES-256-GCM 加密列中隔离存储，前端与审计日志零明文暴露。
@@ -1151,6 +1262,8 @@ export function CloudWorkbench({
             <button
               type="button"
               className="button button-primary"
+              disabled={Boolean(busy)}
+              aria-busy={busy === `revoke-${revokeConflictPrompt.sug.id}` ? "true" : undefined}
               onClick={() =>
                 void handleSuggestionAction(
                   revokeConflictPrompt.sug,
@@ -1183,6 +1296,8 @@ export function CloudWorkbench({
             <button
               type="button"
               className="button button-secondary"
+              disabled={Boolean(busy)}
+              aria-busy={busy === "pull" ? "true" : undefined}
               onClick={handlePullFromServer}
             >
               拉取服务端最新版本 (r{conflictState.serverRevision})
@@ -1191,6 +1306,8 @@ export function CloudWorkbench({
               <button
                 type="button"
                 className="button button-primary"
+                disabled={Boolean(busy)}
+                aria-busy={busy === "migrate" ? "true" : undefined}
                 onClick={handleMigratePush}
               >
                 以当前本地数据覆盖迁入
@@ -1204,20 +1321,22 @@ export function CloudWorkbench({
         <section className="card cloud-auth-card" aria-label="租户连接与登录">
           <div className="card-heading">
             <div>
-              <div className="eyebrow">TENANT SESSION (G1 / G2 / G3)</div>
+              <div className="eyebrow">租户会话</div>
               <h2>连接商家租户工作区</h2>
             </div>
             {health?.demoSessionEnabled !== false && (
               <button
                 type="button"
                 className="button button-primary"
-                disabled={busy === "demo"}
+                disabled={Boolean(busy)}
+                aria-busy={busy === "demo" ? "true" : undefined}
                 onClick={handleConnectDemo}
               >
-                {busy === "demo" ? "连接中…" : "一键连接本地演示租户"}
+                <BusyLabel busy={busy === "demo"} idle="一键连接本地演示租户" active="连接中…" />
               </button>
             )}
           </div>
+          {(busy === "demo" || busy === "auth") && <SkeletonRegion lines={2} />}
 
           <div className="cloud-auth-tabs" role="tablist" aria-label="认证方式">
             <button
@@ -1286,7 +1405,8 @@ export function CloudWorkbench({
               <button
                 type="submit"
                 className="button button-secondary"
-                disabled={busy === "auth"}
+                disabled={Boolean(busy)}
+                aria-busy={busy === "auth" ? "true" : undefined}
               >
                 {authMode === "register" ? "创建租户并登录" : "登录服务端"}
               </button>
@@ -1298,7 +1418,7 @@ export function CloudWorkbench({
           <section className="card cloud-sync-card" aria-label="双轨工作区同步">
             <div className="card-heading">
               <div>
-                <div className="eyebrow">ACTIVE TENANT WORKSPACE</div>
+                <div className="eyebrow">已连接云端租户</div>
                 <h2>
                   {session.tenant.name}（<code>{session.tenant.slug}</code>）
                 </h2>
@@ -1306,7 +1426,7 @@ export function CloudWorkbench({
                   当前账号：{session.user.displayName} ({session.user.email}) ·
                   角色：
                   <strong>{ROLE_LABELS[session.role]}</strong> · 服务端基准版本：
-                  <strong data-testid="cloud-revision-badge">
+                  <strong className="cloud-revision-count" data-testid="cloud-revision-badge">
                     r{session.revision ?? 1}
                   </strong>
                   {hasUnsyncedLocalDiff && (
@@ -1323,6 +1443,7 @@ export function CloudWorkbench({
               <button
                 type="button"
                 className="button button-secondary"
+                aria-busy={busy === "logout" ? "true" : undefined}
                 onClick={handleLogout}
               >
                 断开云端会话
@@ -1333,6 +1454,7 @@ export function CloudWorkbench({
               <button
                 type="button"
                 className="button button-primary"
+                aria-busy={busy === "sync" ? "true" : undefined}
                 disabled={Boolean(busy)}
                 onClick={handleSyncToServer}
               >
@@ -1341,6 +1463,7 @@ export function CloudWorkbench({
               <button
                 type="button"
                 className="button button-secondary"
+                aria-busy={busy === "pull" ? "true" : undefined}
                 disabled={Boolean(busy)}
                 onClick={handlePullFromServer}
               >
@@ -1350,6 +1473,7 @@ export function CloudWorkbench({
                 <button
                   type="button"
                   className="button button-secondary"
+                  aria-busy={busy === "migrate" ? "true" : undefined}
                   disabled={Boolean(busy)}
                   onClick={handleMigratePush}
                 >
@@ -1367,9 +1491,7 @@ export function CloudWorkbench({
           >
             <div className="card-heading">
               <div>
-                <div className="eyebrow">
-                  P1-A EXTERNAL PLATFORM CONNECTOR · SHOPIFY
-                </div>
+                <div className="eyebrow">外部渠道 · Shopify</div>
                 <h2>Shopify 店铺双向同步连接器</h2>
                 <p className="cloud-muted-note">
                   支持真实 Shopify Custom App Token / OAuth 2.0 授权，或开启「沙箱模拟店铺」离线演练拉取、已审核商品推送、字段级冲突裁决与 Webhook 幂等重试。
@@ -1452,14 +1574,16 @@ export function CloudWorkbench({
                   <button
                     type="submit"
                     className="button button-primary"
-                    disabled={busy === "shopify-save"}
+                    aria-busy={busy === "shopify-save" ? "true" : undefined}
+                    disabled={Boolean(busy)}
                   >
-                    {busy === "shopify-save" ? "保存中…" : "保存连接配置"}
+                    <BusyLabel busy={busy === "shopify-save"} idle="保存连接配置" active="保存中…" />
                   </button>
                   <button
                     type="button"
                     className="button button-secondary"
-                    disabled={busy === "shopify-oauth"}
+                    aria-busy={busy === "shopify-oauth" ? "true" : undefined}
+                    disabled={Boolean(busy)}
                     onClick={() => void handleGenerateOAuthUrl()}
                   >
                     生成 OAuth 2.0 授权链接
@@ -1469,6 +1593,7 @@ export function CloudWorkbench({
                       <button
                         type="button"
                         className="button button-secondary"
+                        aria-busy={busy === "shopify-pull" ? "true" : undefined}
                         disabled={Boolean(busy)}
                         onClick={() => void handleShopifyPull()}
                       >
@@ -1477,6 +1602,7 @@ export function CloudWorkbench({
                       <button
                         type="button"
                         className="button button-secondary"
+                        aria-busy={busy === "shopify-push" ? "true" : undefined}
                         disabled={Boolean(busy)}
                         onClick={() => void handleShopifyPush()}
                       >
@@ -1486,6 +1612,7 @@ export function CloudWorkbench({
                         <button
                           type="button"
                           className="button button-secondary"
+                          aria-busy={busy === "shopify-sim" ? "true" : undefined}
                           disabled={Boolean(busy)}
                           onClick={() => void handleSimulateRemoteConflict()}
                         >
@@ -1551,6 +1678,7 @@ export function CloudWorkbench({
                       <button
                         type="button"
                         className="button button-secondary"
+                        aria-busy={busy === `conflict-keep_local-${m.localProductId}` ? "true" : undefined}
                         disabled={Boolean(busy)}
                         onClick={() =>
                           void handleResolveShopifyConflict(
@@ -1564,6 +1692,7 @@ export function CloudWorkbench({
                       <button
                         type="button"
                         className="button button-primary"
+                        aria-busy={busy === `conflict-accept_remote-${m.localProductId}` ? "true" : undefined}
                         disabled={Boolean(busy)}
                         onClick={() =>
                           void handleResolveShopifyConflict(
@@ -1649,6 +1778,7 @@ export function CloudWorkbench({
                         <button
                           type="button"
                           className="button button-secondary"
+                          aria-busy={busy === `wh-${job.id}` ? "true" : undefined}
                           disabled={Boolean(busy)}
                           onClick={() => void handleRetryWebhook(job.id)}
                         >
@@ -1670,7 +1800,7 @@ export function CloudWorkbench({
           >
             <div className="card-heading">
               <div>
-                <div className="eyebrow">P1-B SERVER BACKGROUND SCHEDULER</div>
+                <div className="eyebrow">后台定时调度</div>
                 <h2>云端后台定时巡检与自动核销</h2>
                 <p className="cloud-muted-note">
                   脱离浏览器标签页存活的后端定时调度器：按设定周期自动扫描低库存与缺内容商品，并在库存或文案补齐后自动核销历史待办。
@@ -1757,19 +1887,19 @@ export function CloudWorkbench({
                   <button
                     type="submit"
                     className="button button-primary"
-                    disabled={busy === "sched-save"}
+                    aria-busy={busy === "sched-save" ? "true" : undefined}
+                    disabled={Boolean(busy)}
                   >
                     保存云端调度配置
                   </button>
                   <button
                     type="button"
                     className="button button-secondary"
-                    disabled={busy === "sched-run"}
+                    aria-busy={busy === "sched-run" ? "true" : undefined}
+                    disabled={Boolean(busy)}
                     onClick={() => void handleRunServerSchedulerNow()}
                   >
-                    {busy === "sched-run"
-                      ? "正在执行云端巡检…"
-                      : "立即执行云端巡检与自动核销"}
+                    <BusyLabel busy={busy === "sched-run"} idle="立即执行云端巡检与自动核销" active="正在执行云端巡检…" />
                   </button>
                 </div>
               </form>
@@ -1790,9 +1920,7 @@ export function CloudWorkbench({
           >
             <div className="card-heading">
               <div>
-                <div className="eyebrow">
-                  N3 MULTI-PROVIDER COPYWRITING (P0-A VERIFIED REVERSIBLE)
-                </div>
+                <div className="eyebrow">多模型可逆文案</div>
                 <h2>AI 文案建议工作台（人工审核采纳制）</h2>
                 <p className="cloud-muted-note">
                   事实隔离与逐字节可逆承诺：AI 仅生成候选建议；采纳或撤销均经服务端二次读回逐字节校验，已审核商品采纳新文案后自动退回待审核复核，撤销后原样还原文本与原状态。
@@ -1808,7 +1936,8 @@ export function CloudWorkbench({
                     <button
                       type="button"
                       className="button button-secondary"
-                      disabled={busy === "budget"}
+                      aria-busy={busy === "budget" ? "true" : undefined}
+                      disabled={Boolean(busy)}
                       onClick={handleToggleCircuit}
                     >
                       {budget.aiCircuitOpen
@@ -1953,6 +2082,7 @@ export function CloudWorkbench({
                 <button
                   type="submit"
                   className="button button-primary"
+                  aria-busy={busy === "generate" ? "true" : undefined}
                   disabled={
                     Boolean(busy) ||
                     singleBlocked ||
@@ -1960,25 +2090,29 @@ export function CloudWorkbench({
                   }
                   aria-describedby={singleBlocked ? modelFieldId : undefined}
                 >
-                  {busy === "generate" ? "正在请求模型生成…" : "生成文案建议"}
+                  <BusyLabel busy={busy === "generate"} idle="生成文案建议" active="正在请求模型生成…" />
                 </button>
                 <button
                   type="button"
                   className="button button-secondary"
+                  aria-busy={busy === "batch-ai" ? "true" : undefined}
                   disabled={Boolean(busy) || batchBlocked}
                   aria-describedby={batchBlocked ? modelFieldId : undefined}
                   onClick={() => void handleBatchGenerateMissing()}
                 >
-                  {busy === "batch-ai"
-                    ? "正在批量生成…"
-                    : `一键批量补齐缺内容商品建议（当前缺文案 ${missingCopyProducts.length} 件）`}
+                  <BusyLabel busy={busy === "batch-ai"} idle={`一键批量补齐缺内容商品建议（当前缺文案 ${missingCopyProducts.length} 件）`} active="正在批量生成…" />
                 </button>
               </div>
             </form>
 
             {/* 建议审核列表 */}
-            <div className="suggestion-queue" data-testid="suggestion-queue">
+            <div
+              className="suggestion-queue"
+              data-testid="suggestion-queue"
+              aria-busy={busy === "generate" || busy === "batch-ai" ? "true" : undefined}
+            >
               <h3>候选建议审核队列（共 {suggestions.length} 条）</h3>
+              {(busy === "generate" || busy === "batch-ai") && <SkeletonRegion lines={2} />}
               {suggestions.length === 0 ? (
                 <p className="cloud-muted-note">
                   当前暂无文案建议记录。选择上方商品或站点字段并点击「生成文案建议」即可体验。
@@ -2035,6 +2169,7 @@ export function CloudWorkbench({
                                 <button
                                   type="button"
                                   className="button button-primary"
+                                  aria-busy={busy === `accept-${sug.id}` ? "true" : undefined}
                                   disabled={Boolean(busy)}
                                   onClick={() =>
                                     void handleSuggestionAction(sug, "accept")
@@ -2045,6 +2180,7 @@ export function CloudWorkbench({
                                 <button
                                   type="button"
                                   className="button button-secondary"
+                                  aria-busy={busy === `reject-${sug.id}` ? "true" : undefined}
                                   disabled={Boolean(busy)}
                                   onClick={() =>
                                     void handleSuggestionAction(sug, "reject")
@@ -2058,6 +2194,7 @@ export function CloudWorkbench({
                               <button
                                 type="button"
                                 className="button button-secondary"
+                                aria-busy={busy === `revoke-${sug.id}` ? "true" : undefined}
                                 disabled={Boolean(busy)}
                                 onClick={() =>
                                   void handleSuggestionAction(sug, "revoke")
@@ -2082,7 +2219,7 @@ export function CloudWorkbench({
               <div className="card" aria-label="成员角色权限管理">
                 <div className="card-heading">
                   <div>
-                    <div className="eyebrow">RBAC MEMBERSHIPS (G3)</div>
+                    <div className="eyebrow">成员与权限</div>
                     <h2>添加或调整租户成员角色</h2>
                   </div>
                 </div>
@@ -2153,7 +2290,8 @@ export function CloudWorkbench({
                     <button
                       type="submit"
                       className="button button-secondary"
-                      disabled={busy === "member"}
+                      aria-busy={busy === "member" ? "true" : undefined}
+                      disabled={Boolean(busy)}
                     >
                       保存成员权限
                     </button>
@@ -2169,12 +2307,17 @@ export function CloudWorkbench({
             >
               <div className="card-heading">
                 <div>
-                  <div className="eyebrow">IMMUTABLE AUDIT LOGS (G4 / G9)</div>
+                  <div className="eyebrow">审计记录</div>
                   <h2>租户关键动作审计流（只增不可删改）</h2>
                 </div>
               </div>
               {auditLogs.length === 0 ? (
-                <p className="cloud-muted-note">暂无审计记录</p>
+                <EmptyState
+                  compact
+                  className="audit-empty"
+                  title="暂无审计记录"
+                  description="连接云端租户并执行成员变更、文案采纳或渠道同步后，这里会自动记录审计流水。"
+                />
               ) : (
                 <div className="audit-log-list">
                   {auditLogs.slice(0, 12).map((log) => (

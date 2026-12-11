@@ -1,4 +1,9 @@
 import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { BusyLabel, SkeletonRegion } from "./AsyncFeedback";
+import { EmptyState } from "./EmptyState";
+import { Icon } from "./Icon";
+import { formatInlineSuggestionError } from "./p14ErrorCopy";
+import { ProductThumbCell } from "./ProductThumbCell";
 import { createPortal } from "react-dom";
 import { GenerationModelField } from "./GenerationModelField";
 import { useGenerationModelSelector } from "./useGenerationModelSelector";
@@ -417,7 +422,7 @@ export function InteractiveStorefrontCanvas({
                       className="site-pdp-buy-btn"
                       style={{
                         background: tokens.ink,
-                        color: "#fff",
+                        color: "var(--shop-on-ink)",
                         borderRadius: radiusPx,
                       }}
                     >
@@ -487,7 +492,7 @@ export function InteractiveStorefrontCanvas({
                       className="site-hero-ext-btn"
                       style={{
                         background: tokens.ink,
-                        color: "#fff",
+                        color: "var(--shop-on-ink)",
                         borderRadius: radiusPx,
                       }}
                     >
@@ -808,12 +813,16 @@ export function Catalog({
   const [liveStatus, setLiveStatus] = useState("");
   const [localMediaTick, setLocalMediaTick] = useState(0);
   const [inlineAiBusy, setInlineAiBusy] = useState<"" | "description" | "seoTitle">("");
+  // WS1 P1-4: synchronous lock so back-to-back clicks fire at most 1 request.
+  const inlineAiBusyRef = useRef<"" | "description" | "seoTitle">("");
   const [inlineAiPreview, setInlineAiPreview] = useState<{
     field: "description" | "seoTitle";
     content: string;
     sourceLabel: string;
   } | null>(null);
   const editFormRef = useRef<HTMLFormElement>(null);
+  // WS1 P1-10：记录打开商品编辑的控件，关闭时在 React 卸载阶段直接把焦点还给它。
+  const editorOpenerRef = useRef<HTMLElement | null>(null);
 
   const imageInputRef = useRef<HTMLInputElement>(null);
   const uploadTriggerRef = useRef<HTMLLabelElement>(null);
@@ -941,6 +950,11 @@ export function Catalog({
     cancelUploadRef.current = false;
     setInlineAiPreview(null);
     setFocusUploadOnOpen(focusUpload);
+    const opener = document.activeElement;
+    editorOpenerRef.current =
+      opener instanceof HTMLElement && opener !== document.body && !opener.closest('[role="dialog"]')
+        ? opener
+        : null;
     setEditing(targetId);
   };
 
@@ -955,6 +969,33 @@ export function Catalog({
     setFocusUploadOnOpen(false);
     setUploadProgress(null);
   };
+
+  const editorOpen = Boolean(editing);
+  useEffect(() => {
+    if (!editorOpen) return;
+    const form = editFormRef.current;
+    if (form && !form.contains(document.activeElement)) {
+      form
+        .querySelector<HTMLElement>(
+          'input:not([type="hidden"]):not([disabled]), select:not([disabled]), textarea:not([disabled]), button:not([disabled])',
+        )
+        ?.focus();
+    }
+    return () => {
+      const opener = editorOpenerRef.current;
+      editorOpenerRef.current = null;
+      const active = document.activeElement;
+      // 焦点已被用户移到对话框外的其他控件时不抢回。
+      if (active && active !== document.body && active.isConnected && !active.closest('[role="dialog"]')) return;
+      const label = opener?.getAttribute("aria-label");
+      const target = opener?.isConnected
+        ? opener
+        : label
+          ? document.querySelector<HTMLElement>(`button[aria-label="${CSS.escape(label)}"]`)
+          : null;
+      target?.focus();
+    };
+  }, [editorOpen]);
 
   useEffect(() => {
     if (!editing || !focusUploadOnOpen) return;
@@ -1095,7 +1136,7 @@ export function Catalog({
     <>
       <div className="page-header">
         <div>
-          <div className="eyebrow">CATALOG / SINGLE SOURCE OF TRUTH</div>
+          <div className="eyebrow">商品目录 · 唯一事实源</div>
           <h1>商品</h1>
           <p>维护商品事实，审核内容，再准备发布。</p>
         </div>
@@ -1115,7 +1156,8 @@ export function Catalog({
             className="button button-primary"
             onClick={() => openEditor("new", false)}
           >
-            ＋ 新增商品
+            <Icon name="plus" size={16} />
+            新增商品
           </button>
         </div>
       </div>
@@ -1323,53 +1365,16 @@ export function Catalog({
                       />
                     </td>
                     <td>
-                      <div className="product-name-cell">
-                        {cover && coverUrl ? (
-                          <img
-                            className="product-thumb product-thumb-img"
-                            src={coverUrl}
-                            alt={cover.alt}
-                          />
-                        ) : (
-                          <div className="product-thumb-wrap">
-                            <div
-                              className={`product-thumb palette-${p.palette}`}
-                              aria-hidden="true"
-                            >
-                              {p.name[0]}
-                            </div>
-                          </div>
-                        )}
-                        <div>
-                          <strong>{p.name}</strong>
-                          <span>{p.category}</span>
-                          {!cover && (
-                            <div>
-                              <button
-                                type="button"
-                                className="thumb-action-link"
-                                aria-label={`给 ${p.name} 补图`}
-                                onClick={() => openEditor(p.id, true)}
-                              >
-                                补图
-                              </button>
-                            </div>
-                          )}
-                          {isMissing && (
-                            <div className="thumb-missing-badge" role="status">
-                              <span>图片文件缺失</span>
-                              <button
-                                type="button"
-                                className="thumb-action-link"
-                                aria-label={`重新上传 ${p.name} 的图片`}
-                                onClick={() => openEditor(p.id, true)}
-                              >
-                                重新上传
-                              </button>
-                            </div>
-                          )}
-                        </div>
-                      </div>
+                      <ProductThumbCell
+                        name={p.name}
+                        category={p.category}
+                        palette={p.palette}
+                        cover={cover}
+                        coverUrl={coverUrl}
+                        isMissing={isMissing}
+                        onAddImage={() => openEditor(p.id, true)}
+                        onReupload={() => openEditor(p.id, true)}
+                      />
                     </td>
                     <td>{p.sku}</td>
                     <td>{money(p.priceCents)}</td>
@@ -1468,45 +1473,47 @@ export function Catalog({
           </table>
           {!list.length &&
             (state.products.every((p) => p.status === "archived") ? (
-              <div
-                className="empty-state"
-                role="status"
-                data-testid="catalog-empty"
-              >
-                <p>还没有商品。先添加一件商品，才能生成站点。</p>
-                <button
-                  type="button"
-                  className="button button-primary"
-                  onClick={() => openEditor("new", false)}
-                >
-                  ＋ 新增商品
-                </button>
-              </div>
+              <EmptyState
+                testId="catalog-empty"
+                icon="package"
+                title="还没有商品"
+                description="先添加一件商品，才能生成站点。"
+                action={
+                  <button
+                    type="button"
+                    className="button button-primary"
+                    onClick={() => openEditor("new", false)}
+                  >
+                    <Icon name="plus" size={16} />
+                    新增商品
+                  </button>
+                }
+              />
             ) : (
-              <div
-                className="empty-state"
-                role="status"
-                data-testid="catalog-no-match"
-              >
-                <p>
-                  没有匹配商品。当前筛选：
-                  {status === "all"
+              <EmptyState
+                testId="catalog-no-match"
+                icon="package"
+                title="没有匹配商品"
+                description={noMatchGuidance(
+                  status === "all"
                     ? "全部"
                     : (statusLabels[status as keyof typeof statusLabels] ??
-                      status)}
-                  {query ? ` / 关键字「${query}」` : ""}。
-                </p>
-                <button
-                  type="button"
-                  className="button button-primary"
-                  onClick={() => {
-                    setStatus("all");
-                    setQuery("");
-                  }}
-                >
-                  清除筛选
-                </button>
-              </div>
+                        status),
+                  query,
+                )}
+                action={
+                  <button
+                    type="button"
+                    className="button button-primary"
+                    onClick={() => {
+                      setStatus("all");
+                      setQuery("");
+                    }}
+                  >
+                    清除筛选
+                  </button>
+                }
+              />
             ))}
         </div>
         <div className="table-footer">
@@ -1534,6 +1541,7 @@ export function Catalog({
             onKeyDown={(e) => {
               if (e.key === "Escape") {
                 e.preventDefault();
+                e.stopPropagation();
                 closeEditor();
               }
             }}
@@ -1881,7 +1889,10 @@ export function Catalog({
                     className="button button-secondary"
                     disabled={Boolean(inlineAiBusy) || inlineBlocked}
                     aria-describedby={inlineBlocked ? inlineModelFieldId : undefined}
+                    aria-busy={inlineAiBusy === field ? "true" : undefined}
                     onClick={async () => {
+                      if (inlineAiBusyRef.current) return;
+                      inlineAiBusyRef.current = field;
                       const formEl = editFormRef.current;
                       const curName =
                         (
@@ -1949,12 +1960,10 @@ export function Catalog({
                       } catch (err) {
                         // A cancelled generation (editor closed) is not an error.
                         if (controller.signal.aborted) return;
-                        setError(
-                          err instanceof Error
-                            ? err.message
-                            : "生成候选文案失败",
-                        );
+                        setError(formatInlineSuggestionError(err, field));
                       } finally {
+                        // WS1 P1-4: release this call's synchronous lock (closeEditor does not).
+                        inlineAiBusyRef.current = "";
                         if (inlineAbortRef.current === controller) {
                           inlineAbortRef.current = null;
                           setInlineAiBusy("");
@@ -1962,15 +1971,20 @@ export function Catalog({
                       }
                     }}
                   >
-                    {inlineAiBusy === field
-                      ? "生成中…"
-                      : field === "description"
-                        ? "生成详情描述建议"
-                        : "生成 SEO 标题建议"}
+                    <BusyLabel
+                      busy={inlineAiBusy === field}
+                      idle={
+                        field === "description"
+                          ? "生成详情描述建议"
+                          : "生成 SEO 标题建议"
+                      }
+                      active="生成中…"
+                    />
                   </button>
                 ))}
               </div>
-              {inlineAiPreview && (
+              {inlineAiBusy && <SkeletonRegion className="inline-ai-pending" />}
+              {!inlineAiBusy && inlineAiPreview && (
                 <div className="inline-ai-preview" role="region" aria-label="AI 候选草稿预览">
                   <div className="inline-ai-preview-meta">
                     <strong>
@@ -2711,6 +2725,19 @@ export function Builder({
   });
   const [mobile, setMobile] = useState(false);
   const [check, setCheck] = useState(false);
+  // WS1 P1-10：发布检查对话框打开时焦点移入，关闭时直接还给打开它的控件。
+  const checkDialogRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!check) return;
+    const previous = document.activeElement;
+    const opener = previous instanceof HTMLElement && previous !== document.body ? previous : null;
+    checkDialogRef.current?.querySelector<HTMLElement>("button:not([disabled]), [href]")?.focus();
+    return () => {
+      const active = document.activeElement;
+      if (active && active !== document.body && active.isConnected && !active.closest('[role="dialog"]')) return;
+      if (opener?.isConnected) opener.focus();
+    };
+  }, [check]);
   const [showPending, setShowPending] = useState(false);
   // N4 静态站点导出状态机（#24）+ N2 本地图片加载与缺图提示（#41 §8.2）。
   const [exportOpen, setExportOpen] = useState(false);
@@ -2912,19 +2939,28 @@ export function Builder({
   };
   useEffect(() => {
     if (!exportOpen && !unsavedPrompt) return;
-    exportModalRef.current?.focus();
+    const modal = exportModalRef.current;
+    (modal?.querySelector<HTMLElement>("button:not([disabled])") ?? modal)?.focus();
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") closeExport();
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      // Only the topmost layer closes: Ctrl+K search above this dialog handles its own Escape.
+      const layers = document.querySelectorAll('[role="dialog"][aria-modal="true"], [role="alertdialog"]');
+      if (layers.length > 0 && layers[layers.length - 1] !== exportModalRef.current) return;
+      e.preventDefault();
+      closeExport();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [exportOpen, unsavedPrompt]);
+  }, [exportOpen, unsavedPrompt, exportPreview]);
   const exportUrlCheck = normalizeSiteUrl(exportSiteUrl);
   // 错误条＋重试：模态打开时渲染在模态内（避免被模态背板拦截点击），关闭时渲染在页面级。
   const exportErrorBar = exportError ? (
     <div className="export-banner export-error" role="alert" data-testid="export-error">
-      <span>⚠ {exportError}</span>
+      <span>
+        <Icon name="alert" size={16} />
+        {exportError}
+      </span>
       <button
         className="button button-secondary"
         data-testid="export-retry"
@@ -2960,7 +2996,7 @@ export function Builder({
     <>
       <div className="page-header">
         <div>
-          <div className="eyebrow">STOREFRONT / DRAFT STUDIO</div>
+          <div className="eyebrow">站点门面 · 本地草稿工坊</div>
           <h1>生成你的品牌站点</h1>
           <p>模板驱动生成 · 本地预览 · 人工审核后保存快照</p>
         </div>
@@ -3047,7 +3083,10 @@ export function Builder({
           role="alert"
           data-testid="restore-storage-error"
         >
-          <span>⚠ {restoreStorageError.message}</span>
+          <span>
+            <Icon name="alert" size={16} />
+            {restoreStorageError.message}
+          </span>
           <button
             type="button"
             className="button button-secondary"
@@ -3158,42 +3197,46 @@ export function Builder({
               </ul>
             </>
           ) : (
-            <div className="selection-empty" role="status">
-              <strong>还没有已审核商品</strong>
-              <p>
-                需要至少 1 件已审核商品才能生成草稿。站点只能使用已审核商品，请到「商品」页完成审核后再回到本页选择。
-              </p>
-              <button
-                type="button"
-                className="button button-primary"
-                style={{ marginBottom: 8 }}
-                onClick={() => onNavigateProducts?.({ status: "review" })}
-              >
-                去审核商品
-              </button>
-              {pendingProducts.length > 0 && (
-                <>
-                  <button
-                    type="button"
-                    className="button button-secondary"
-                    aria-expanded={showPending}
-                    onClick={() => setShowPending((v) => !v)}
-                  >
-                    查看待审核商品（{pendingProducts.length} 件）
-                  </button>
-                  {showPending && (
-                    <ul className="pending-list">
-                      {pendingProducts.map((p) => (
-                        <li key={p.id}>
-                          <strong>{p.name}</strong>
-                          <span>{p.sku}</span>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                </>
-              )}
-            </div>
+            <EmptyState
+              compact
+              className="selection-empty"
+              title="还没有已审核商品"
+              description="需要至少 1 件已审核商品才能生成草稿，请先到「商品」页完成审核后再选择。"
+              action={
+                <button
+                  type="button"
+                  className="button button-primary"
+                  style={{ marginBottom: 8 }}
+                  onClick={() => onNavigateProducts?.({ status: "review" })}
+                >
+                  去审核商品
+                </button>
+              }
+              extra={
+                pendingProducts.length > 0 && (
+                  <>
+                    <button
+                      type="button"
+                      className="button button-secondary"
+                      aria-expanded={showPending}
+                      onClick={() => setShowPending((v) => !v)}
+                    >
+                      查看待审核商品（{pendingProducts.length} 件）
+                    </button>
+                    {showPending && (
+                      <ul className="pending-list">
+                        {pendingProducts.map((p) => (
+                          <li key={p.id}>
+                            <strong>{p.name}</strong>
+                            <span>{p.sku}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </>
+                )
+              }
+            />
           )}
           <div className="ai-tip">
             首版使用确定性模板，不调用 AI，也不虚构商品材质和认证。
@@ -3417,7 +3460,8 @@ export function Builder({
                       setDraft({ ...draft, faqItems: nextFaqs });
                     }}
                   >
-                    ＋ 添加问答
+                    <Icon name="plus" size={14} />
+                    添加问答
                   </button>
                 )}
               </div>
@@ -3508,7 +3552,7 @@ export function Builder({
       >
         <div className="card-heading release-history-head">
           <div>
-            <div className="eyebrow">LOCAL SNAPSHOT HISTORY</div>
+            <div className="eyebrow">本地快照记录</div>
             <h2 id="release-history-heading">本地版本历史与差异恢复</h2>
             <p className="release-limit-note">
               最多保留 {RELEASES_STORAGE_LIMIT} 份本地快照（超出自动淘汰最旧版本，恢复保护副本不占配额；大目录≥
@@ -3520,29 +3564,31 @@ export function Builder({
         </div>
 
         {state.releases.length === 0 ? (
-          <div
-            className="empty-state release-empty"
-            role="status"
-            data-testid="release-empty"
-          >
-            <p>还没有保存过本地版本快照。先生成草稿并保存首个快照，即可随时对比和恢复。</p>
-            <button
-              type="button"
-              className="button button-primary"
-              onClick={() => {
-                if (state.site.generated && selectedProducts.length > 0) {
-                  setCheck(true);
-                } else if (selection.length > 0) {
-                  submit();
-                  setCheck(true);
-                } else {
-                  onNavigateProducts?.({ status: "review" });
-                }
-              }}
-            >
-              去保存首个快照
-            </button>
-          </div>
+          <EmptyState
+            className="release-empty"
+            icon="layers"
+            testId="release-empty"
+            title="还没有保存过本地版本快照"
+            description="先生成草稿并保存首个快照，即可随时对比和恢复。"
+            action={
+              <button
+                type="button"
+                className="button button-primary"
+                onClick={() => {
+                  if (state.site.generated && selectedProducts.length > 0) {
+                    setCheck(true);
+                  } else if (selection.length > 0) {
+                    submit();
+                    setCheck(true);
+                  } else {
+                    onNavigateProducts?.({ status: "review" });
+                  }
+                }}
+              >
+                去保存首个快照
+              </button>
+            }
+          />
         ) : (
           <div className="release-history-body">
             <ul className="release-list" aria-label="本地版本快照列表">
@@ -3788,21 +3834,35 @@ export function Builder({
       {check && (
         <div className="form-modal">
           <div
+            ref={checkDialogRef}
             className="card"
             role="dialog"
             aria-modal="true"
             aria-label="发布检查"
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                e.preventDefault();
+                e.stopPropagation();
+                setCheck(false);
+              }
+            }}
           >
             <h2>发布前检查</h2>
             <p>只生成本地版本快照，不发布到公网。</p>
             <div className="check-group">
               <strong className="check-group-title">本地快照必检项</strong>
               <ul className="check-list">
-                <li>{state.site.generated ? "✓" : "○"} 已保存站点草稿</li>
                 <li>
-                  {selectedProducts.length && staleDraftProducts.length === 0
-                    ? "✓"
-                    : "○"}{" "}
+                  <span className="sr-only">{state.site.generated ? "已完成：" : "待处理："}</span>
+                  <Icon name={state.site.generated ? "check" : "circle"} size={14} />
+                  已保存站点草稿
+                </li>
+                <li>
+                  <span className="sr-only">{selectedProducts.length && staleDraftProducts.length === 0 ? "已完成：" : "待处理："}</span>
+                  <Icon
+                    name={selectedProducts.length && staleDraftProducts.length === 0 ? "check" : "circle"}
+                    size={14}
+                  />
                   至少一个已审核商品
                   {staleDraftProducts.length > 0
                     ? `（有 ${staleDraftProducts.length} 件需重新审核）`
@@ -3813,7 +3873,10 @@ export function Builder({
             <div className="check-group check-group-info">
               <strong className="check-group-title">外部环境说明（不计入本地阻断）</strong>
               <ul className="check-list">
-                <li>○ 生产域名和 BusinessHub API 尚未连接</li>
+                <li>
+                  <Icon name="circle" size={14} />
+                  生产域名和 BusinessHub API 尚未连接
+                </li>
               </ul>
             </div>
             <div className="modal-actions">
@@ -3839,7 +3902,8 @@ export function Builder({
       )}
       {exportSuccess && (
         <div className="export-banner export-success" role="status" data-testid="export-success">
-          ✓ {exportSuccess}
+          <Icon name="check" size={16} />
+          {exportSuccess}
         </div>
       )}
       {!exportOpen && exportErrorBar}
@@ -3849,12 +3913,12 @@ export function Builder({
             className="card"
             role="dialog"
             aria-modal="true"
-            aria-label="先保存草稿"
+            aria-labelledby="export-unsaved-title"
             tabIndex={-1}
             ref={exportModalRef}
             data-testid="export-unsaved-prompt"
           >
-            <h2>先保存草稿</h2>
+            <h2 id="export-unsaved-title">先保存草稿</h2>
             <p>当前草稿有未保存改动。静态导出以已保存草稿为准，请先保存后再导出。</p>
             {unsavedSaveError && (
               <p
@@ -3890,12 +3954,12 @@ export function Builder({
             className="card"
             role="dialog"
             aria-modal="true"
-            aria-label="导出静态站点"
+            aria-labelledby="export-summary-title"
             tabIndex={-1}
             ref={exportModalRef}
             data-testid="export-summary-modal"
           >
-            <h2>导出静态站点</h2>
+            <h2 id="export-summary-title">导出静态站点</h2>
             <p>生成部署无关的静态站点 zip（首页＋商品页＋CSS＋sitemap＋robots），不发布到公网。</p>
             <ul className="check-list">
               <li>品牌：{exportPreview.brand}</li>
@@ -3911,12 +3975,14 @@ export function Builder({
             </ul>
             {exportPreview.missingImageCount > 0 && (
               <p className="export-warning" role="alert" data-testid="export-missing-images">
-                ⚠ {exportPreview.missingImageCount} 张图片文件缺失，导出将使用色块
+                <Icon name="alert" size={16} />
+                {exportPreview.missingImageCount} 张图片文件缺失，导出将使用色块
               </p>
             )}
             {!exportUrlCheck.url && (
               <p className="export-warning" role="status">
-                ⚠ 部署前需补全域名，sitemap 才会被搜索引擎识别（未达搜索引擎收录条件）
+                <Icon name="alert" size={16} />
+                部署前需补全域名，sitemap 才会被搜索引擎识别（未达搜索引擎收录条件）
               </p>
             )}
             <label className="field-label">
@@ -3934,7 +4000,10 @@ export function Builder({
               填写后 sitemap 与 robots 生成完整 URL；不填则用相对占位，部署前需补全域名。
             </span>
             {exportUrlCheck.error && (
-              <p className="export-warning" role="alert">⚠ {exportUrlCheck.error}</p>
+              <p className="export-warning" role="alert">
+                <Icon name="alert" size={16} />
+                {exportUrlCheck.error}
+              </p>
             )}
             {exportErrorBar}
             <div className="modal-actions">
@@ -3987,6 +4056,26 @@ function runAbsoluteTime(iso: string | undefined): string {
 // 旧记录缺可选计数时显示「—」，不伪填 0（规格 §3）。
 const runCount = (v: number | undefined) => (v === undefined ? "—" : String(v));
 
+// WS1 slice 10b (P1-3 #4): echo at most 12 code points of the search query
+// so the guidance line stays inside VS-COPY-04's 12–42 range (copy.md §2.2).
+const NO_MATCH_QUERY_PREVIEW_CODEPOINTS = 12;
+function noMatchGuidance(statusLabel: string, query: string): string {
+  if (query === "") return `当前筛选：${statusLabel}，请调整条件或清除筛选。`;
+  const codepoints = Array.from(query);
+  const queryPreview =
+    codepoints.length > NO_MATCH_QUERY_PREVIEW_CODEPOINTS
+      ? `${codepoints.slice(0, NO_MATCH_QUERY_PREVIEW_CODEPOINTS).join("")}…`
+      : query;
+  return `当前筛选：${statusLabel} / 关键字「${queryPreview}」，请调整条件或清除筛选。`;
+}
+
+// WS1 slice 10b (P1-3 #7a): only the 3 seed workflow names fit VS-COPY-03;
+// custom or blank imported names fall back to 运行巡检 (copy.md §2.4).
+const CANONICAL_WORKFLOW_NAMES = new Set(["低库存检查", "商品内容检查", "发布就绪检查"]);
+function runEnabledCta(name: string): string {
+  return CANONICAL_WORKFLOW_NAMES.has(name) ? `运行「${name}」` : "运行巡检";
+}
+
 export function Flows({
   state,
   onRun,
@@ -3997,6 +4086,7 @@ export function Flows({
   runError,
   onDismissRunError,
   onOpenTasks,
+  onImportBackup,
 }: {
   state: StudioState;
   onRun: (id: string) => void;
@@ -4010,6 +4100,8 @@ export function Flows({
   runError: { runId: string; workflowId: string; reason: string } | null;
   onDismissRunError: () => void;
   onOpenTasks: (run: Run) => void;
+  /** Opens App's existing backup file picker (same flow as the topbar 导入备份). */
+  onImportBackup?: () => void;
 }) {
   const currentThreshold = getLowStockThreshold(state);
   const [thresholdInput, setThresholdInput] = useState<string>(
@@ -4035,7 +4127,7 @@ export function Flows({
     <>
       <div className="page-header">
         <div>
-          <div className="eyebrow">OPERATIONS / CONTROLLABLE RULE ENGINE</div>
+          <div className="eyebrow">运营流程 · 可控规则引擎</div>
           <h1>运营自动化</h1>
           <p>
             手动试运行即实际执行，将创建任务；同时支持自定义阈值、变更自动巡检、修复后自动核销与云端后台定时轮询。
@@ -4155,9 +4247,8 @@ export function Flows({
                         })
                       }
                     >
-                      {f.config?.autoRunOnChange
-                        ? "✓ 目录变更时自动巡检"
-                        : "○ 目录变更时自动巡检"}
+                      <Icon name={f.config?.autoRunOnChange ? "check" : "circle"} size={14} />
+                      目录变更时自动巡检
                     </button>
                   </div>
                 )}
@@ -4165,6 +4256,7 @@ export function Flows({
               <div className="automation-row-btns">
                 <button
                   className="button button-secondary"
+                  data-paused-toggle={f.enabled ? undefined : ""}
                   onClick={() => onToggle(f.id)}
                 >
                   {f.enabled ? "暂停" : "启用"}
@@ -4191,19 +4283,52 @@ export function Flows({
             </span>
           </div>
           {!state.runs.length ? (
-            <div className="empty-state run-empty">
-              <p>暂无记录，运行一个流程开始。</p>
-              {firstEnabled ? (
-                <button
-                  className="button button-primary"
-                  onClick={() => triggerRun(firstEnabled.id)}
-                >
-                  运行「{firstEnabled.name}」
-                </button>
-              ) : (
-                <p>启用一个流程后即可运行。</p>
-              )}
-            </div>
+            <EmptyState
+              className="run-empty"
+              icon="repeat"
+              title="暂无运行记录"
+              description={
+                firstEnabled
+                  ? "运行一个已启用流程开始巡检，这里会记录每次执行结果与生成任务。"
+                  : state.workflows.length > 0
+                    ? "先启用一个自动化流程后即可运行，这里会记录每次执行结果。"
+                    : "当前没有可用自动化流程，导入含流程的备份后即可运行并记录结果。"
+              }
+              action={
+                firstEnabled ? (
+                  <button
+                    type="button"
+                    className="button button-primary"
+                    onClick={() => triggerRun(firstEnabled.id)}
+                  >
+                    {runEnabledCta(firstEnabled.name)}
+                  </button>
+                ) : state.workflows.length > 0 ? (
+                  <button
+                    type="button"
+                    className="button button-primary"
+                    onClick={() => {
+                      // 7b: hand focus to the first paused row's existing 启用 toggle.
+                      const toggle = document.querySelector<HTMLButtonElement>(
+                        "[data-paused-toggle]",
+                      );
+                      toggle?.scrollIntoView({ block: "center" });
+                      toggle?.focus();
+                    }}
+                  >
+                    选择流程
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="button button-primary"
+                    onClick={() => onImportBackup?.()}
+                  >
+                    导入备份
+                  </button>
+                )
+              }
+            />
           ) : (
             state.runs.slice(0, RUNS_DISPLAY_LIMIT).map((r) => {
               const failed = r.status === "failed";
@@ -4398,7 +4523,7 @@ export function Board({
     <>
       <div className="page-header">
         <div>
-          <div className="eyebrow">TEAM / TASK BOARD</div>
+          <div className="eyebrow">团队协作 · 任务看板</div>
           <h1>任务</h1>
           <p>
             用卡片上的按钮显式推进状态：待处理 → 进行中 →
@@ -4409,7 +4534,8 @@ export function Board({
           className="button button-primary"
           onClick={() => setModal({ mode: "create" })}
         >
-          ＋ 新建任务
+          <Icon name="plus" size={16} />
+          新建任务
         </button>
       </div>
       {taskFilter && (
@@ -4492,7 +4618,8 @@ export function Board({
                       )}
                       {t.autoResolvedAt && (
                         <span className="kanban-meta" style={{ color: "var(--teal)" }}>
-                          ✓ 已由巡检自动核销（{dateLabel(t.autoResolvedAt)}）
+                          <Icon name="check" size={14} />
+                          已由巡检自动核销（{dateLabel(t.autoResolvedAt)}）
                         </span>
                       )}
                       <div className="kanban-actions">
@@ -4551,17 +4678,23 @@ export function Board({
                   );
                 })}
                 {list.length === 0 && (
-                  <div className="kanban-empty">
-                    <p>暂无{taskStateLabels[s]}任务</p>
-                    <button
-                      type="button"
-                      className="kanban-add"
-                      aria-label={`＋ 新建任务（${taskStateLabels[s]}列）`}
-                      onClick={() => setModal({ mode: "create" })}
-                    >
-                      ＋ 新建任务
-                    </button>
-                  </div>
+                  <EmptyState
+                    compact
+                    className="kanban-empty"
+                    title={`暂无${taskStateLabels[s]}任务`}
+                    description="通过新建任务或自动化创建的任务均先进入待处理，推进卡片状态即可转入进行中或已完成。"
+                    action={
+                      <button
+                        type="button"
+                        className="kanban-add"
+                        aria-label={`新建任务（${taskStateLabels[s]}列）`}
+                        onClick={() => setModal({ mode: "create" })}
+                      >
+                        <Icon name="plus" size={14} />
+                        新建任务
+                      </button>
+                    }
+                  />
                 )}
               </div>
             </section>
@@ -4723,14 +4856,14 @@ function TaskModal({
         className="card"
         role="dialog"
         aria-modal="true"
-        aria-label={label}
+        aria-labelledby="task-form-title"
         onSubmit={submit}
         onKeyDown={onKeyDown}
         noValidate
       >
         <div className="form-modal-head">
           <div>
-            <h2>{label}</h2>
+            <h2 id="task-form-title">{label}</h2>
             <p>
               {mode === "create"
                 ? "标题必填；负责人、截止时间与描述可选。"
@@ -4743,7 +4876,7 @@ function TaskModal({
             aria-label="关闭浮层"
             onClick={onClose}
           >
-            ✕
+            <Icon name="x" size={16} />
           </button>
         </div>
         {mode === "create" && (

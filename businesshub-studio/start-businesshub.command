@@ -36,15 +36,40 @@ find_root() {
 
 # 2. 加载 macOS 常见 Node.js 路径（Intel /usr/local/bin、Apple Silicon /opt/homebrew/bin、Volta、NVM、fnm）
 load_node_paths() {
-  export PATH="/usr/local/bin:/opt/homebrew/opt/node@22/bin:/opt/homebrew/bin:$HOME/.volta/bin:$PATH"
+  # Preserve an explicit Node, including an unsupported version, for the gate.
+  if command -v node >/dev/null 2>&1; then return 0; fi
+
+  local fallback caller_path="$PATH"
+  for fallback in /usr/local/bin /opt/homebrew/opt/node@22/bin /opt/homebrew/bin "$HOME/.volta/bin"; do
+    if (export PATH="$PATH:$fallback"; node_version_ok && command -v npm >/dev/null 2>&1); then
+      export PATH="$PATH:$fallback"
+      return 0
+    fi
+  done
+  export PATH="$PATH:/usr/local/bin:/opt/homebrew/opt/node@22/bin:/opt/homebrew/bin:$HOME/.volta/bin"
+  # A supported fallback Node may need npm from a different fallback directory.
+  for fallback in /usr/local/bin /opt/homebrew/opt/node@22/bin /opt/homebrew/bin "$HOME/.volta/bin"; do
+    if (export PATH="$caller_path:$fallback:$PATH"; node_version_ok && command -v npm >/dev/null 2>&1); then
+      export PATH="$caller_path:$fallback:$PATH"
+      return 0
+    fi
+  done
 
   if [ -s "$HOME/.nvm/nvm.sh" ]; then
     # shellcheck disable=SC1090
     . "$HOME/.nvm/nvm.sh" >/dev/null 2>&1 || true
   fi
 
-  if command -v fnm >/dev/null 2>&1; then
+  if ! (node_version_ok && command -v npm >/dev/null 2>&1) && command -v fnm >/dev/null 2>&1; then
     eval "$(fnm env 2>/dev/null)" || true
+  fi
+
+  if ! (node_version_ok && command -v npm >/dev/null 2>&1) && [ -d "$HOME/.nvm/versions/node" ]; then
+    local latest
+    latest="$(find "$HOME/.nvm/versions/node" -maxdepth 1 -type d -name 'v2[2-9]*' | sort -V | tail -n 1)"
+    if [ -n "$latest" ] && [ -x "$latest/bin/node" ]; then
+      export PATH="$latest/bin:$PATH"
+    fi
   fi
 }
 
@@ -89,31 +114,75 @@ install_deps() {
   (cd "$root/app" && npm ci --ignore-scripts --no-audit) || return $?
 }
 
-# 端口占用探测：只读绑定测试，不枚举、不终止任何进程
+# 查询所有地址和协议族的监听者；只有明确的无匹配结果才视为空闲。
+# 返回 0=占用，1=空闲，2=探测失败；绝不向查询到的 PID 发送信号。
 port_in_use() {
-  local port="$1"
-  node -e "
-    const net = require('net');
-    const s = net.createServer();
-    s.once('error', () => process.exit(0));
-    s.once('listening', () => process.exit(1));
-    s.listen($port, '127.0.0.1');
-  " 2>/dev/null
+  local port="$1" probe status result=2 pid
+  command -v lsof >/dev/null 2>&1 || return 2
+  probe="$(mktemp -d)" || return 2
+  # Only the command body can replace 2, after both captures opened successfully.
+  status=2
+  {
+    lsof -nP -iTCP:"$port" -sTCP:LISTEN -t >&3 2>&4
+    status=$?
+  } 2>/dev/null 3> "$probe/pids" 4> "$probe/errors"
+  if [ ! -s "$probe/errors" ]; then
+    if [ "$status" -eq 1 ] && [ ! -s "$probe/pids" ]; then
+      result=1
+    elif [ "$status" -eq 0 ] && [ -s "$probe/pids" ] &&
+         LC_ALL=C tr -d '0-9\n' < "$probe/pids" > "$probe/invalid" && [ ! -s "$probe/invalid" ]; then
+      result=0
+      while IFS= read -r pid || [ -n "$pid" ]; do
+        case "$pid" in ''|*[!0-9]*) result=2; break ;; esac
+        case "$pid" in *[1-9]*) ;; *) result=2; break ;; esac
+      done < "$probe/pids"
+    fi
+  fi
+  rm -f "$probe/pids" "$probe/errors" "$probe/invalid" && rmdir "$probe" || return 2
+  return "$result"
 }
 
 # 端口被无关进程占用时明确报错退出，绝不 kill 无关进程
 require_ports_free() {
-  local port
+  local port status
   for port in 4180 4173; do
-    if port_in_use "$port"; then
-      echo "❌ 端口 $port 已被其他进程占用。本启动器不会终止无关进程；请先自行停止占用该端口的程序后重试。"
-      return 1
-    fi
+    port_in_use "$port"; status=$?
+    case "$status" in
+      0)
+        echo "❌ 端口 $port 已被其他进程占用。本启动器不会终止无关进程；请先自行停止占用该端口的程序后重试。"
+        return 1 ;;
+      1) ;;
+      *)
+        echo "❌ 端口 $port 探测失败，无法确认端口空闲。请检查 lsof 后重试。"
+        return 1 ;;
+    esac
   done
   return 0
 }
 
 BH_OWN_PIDS=""
+BH_REGISTERING=0
+BH_EXIT_STATUS=""
+BH_INTERRUPTED_SPAWN=""
+
+request_exit() {
+  BH_EXIT_STATUS="${BH_EXIT_STATUS:-$1}"
+  # Defer during registration without making a not-yet-spawned child ignore TERM.
+  if [ "$BH_REGISTERING" -eq 0 ]; then
+    trap '' INT TERM HUP
+    exit "$BH_EXIT_STATUS"
+  fi
+}
+
+finish_registration() {
+  # $! was captured by the parent; an interrupted jobs substitution cannot lose it.
+  # Every later signal still requires live job-table ownership.
+  BH_OWN_PIDS="$BH_OWN_PIDS $1"
+  BH_INTERRUPTED_SPAWN="$1"
+  BH_REGISTERING=0
+  [ -z "$BH_EXIT_STATUS" ] || request_exit "$BH_EXIT_STATUS"
+  BH_INTERRUPTED_SPAWN=""
+}
 
 # Bash's live job table retains ownership; a recycled numeric PID is not a job.
 own_job_running() {
@@ -126,42 +195,122 @@ own_job_running() {
 }
 
 remember_pid() {
-  own_job_running "$1" || return 0
+  job_active "$1" || return 0
   BH_OWN_PIDS="$BH_OWN_PIDS $1"
+}
+
+job_active() {
+  local pid running stopped
+  case "$1" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$1" -gt 1 ] || return 1
+  running="$(jobs -pr)" || return 1
+  stopped="$(jobs -ps)" || return 1
+  for pid in $running $stopped; do
+    [ "$pid" = "$1" ] && return 0
+  done
+  return 1
+}
+
+own_job_active() {
+  local pid
+  for pid in $BH_OWN_PIDS ${BH_CLEANUP_PIDS:-}; do
+    if [ "$pid" = "$1" ]; then job_active "$1"; return $?; fi
+  done
+  return 1
+}
+
+# Recheck the ancestry as well as the root job before each fallback signal.
+own_descendant() {
+  local root="$1" target="$2" kid children
+  children="$(pgrep -P "$root" 2>/dev/null)" || return 1
+  for kid in $children; do
+    [ "$kid" = "$target" ] && return 0
+    own_descendant "$kid" "$target" && return 0
+  done
+  return 1
+}
+
+signal_own_descendants() {
+  local root="$1" parent="$2" kid children signal
+  own_job_active "$root" || return 0
+  children="$(pgrep -P "$parent" 2>/dev/null)" || return 0
+  for kid in $children; do
+    signal_own_descendants "$root" "$kid"
+    # Resume a stopped descendant before terminating its ownership ancestor.
+    for signal in TERM CONT; do
+      own_job_active "$root" && own_descendant "$root" "$kid" || break
+      kill "-$signal" "$kid" 2>/dev/null || true
+    done
+  done
 }
 
 # 只清理本启动器自己启动的进程组（含其子进程），不触碰任何其他进程
 kill_own_tree() {
-  local pid="$1"
-  kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
-  # 兜底：仅递归收割自己的后代进程（pgrep -P 只列亲生子），绝不枚举无关进程
+  local pid="$1" signal
+  # TERM stays pending on a stopped group until CONT lets it terminate.
+  # Job queries and signals are not atomic; PID/PGID reuse remains a race.
+  own_job_active "$pid" || return 0
+  # Descendants can have their own groups; finish TERM/CONT while the root lives.
   if command -v pgrep >/dev/null 2>&1; then
-    local kid
-    for kid in $(pgrep -P "$pid" 2>/dev/null || true); do
-      kill_own_tree "$kid"
-    done
+    signal_own_descendants "$pid" "$pid"
   fi
+  for signal in TERM CONT; do
+    own_job_active "$pid" || return 0
+    if ! kill "-$signal" -- "-$pid" 2>/dev/null; then
+      # 兜底：仅递归收割自己的后代进程（pgrep -P 只列亲生子），绝不枚举无关进程
+      own_job_active "$pid" || return 0
+      kill "-$signal" "$pid" 2>/dev/null || true
+    fi
+  done
 }
 
 cleanup() {
+  # EXIT also runs after startup failure; never interrupt its owned snapshot.
+  trap '' INT TERM HUP
   echo ""
   echo "🛑 正在关闭 BusinessHub Studio 前后端服务..."
-  local pid pids="$BH_OWN_PIDS"
+  local pid BH_CLEANUP_PIDS="$BH_OWN_PIDS" interrupted="$BH_INTERRUPTED_SPAWN"
   BH_OWN_PIDS=""
-  for pid in $pids; do
-    if own_job_running "$pid"; then
+  BH_INTERRUPTED_SPAWN=""
+  for pid in $BH_CLEANUP_PIDS; do
+    if own_job_active "$pid"; then
       kill_own_tree "$pid"
     fi
   done
+  # Signal every root first; one slow root must not postpone another root's TERM.
+  # Never wait unboundedly on a service that ignores shutdown.
+  local deadline=$((SECONDS + 5)) remaining retry_at=$((SECONDS + 1))
+  while :; do
+    remaining=0
+    for pid in $BH_CLEANUP_PIDS; do
+      if own_job_active "$pid" && builtin kill -0 "$pid" 2>/dev/null; then
+        remaining=1
+        # A just-spawned service can cross exec/handler setup after the first TERM.
+        # Retry only that interrupted spawn, with fresh ownership for every signal.
+        if [ "$pid" = "$interrupted" ] && [ "$SECONDS" -ge "$retry_at" ] && [ "$SECONDS" -lt "$deadline" ]; then
+          kill_own_tree "$pid"
+          retry_at=$((SECONDS + 1))
+        fi
+      fi
+    done
+    [ "$remaining" -ne 0 ] || return 0
+    [ "$SECONDS" -lt "$deadline" ] || break
+    sleep 0.05
+  done
+  echo "❌ 自有服务未在关闭期限内退出。" >&2
+  return 1
 }
 
 wait_url() {
   local url="$1"
   local retries="${2:-40}"
+  local pid="${3:-}"
   local i=0
   while [ "$i" -lt "$retries" ]; do
+    own_job_running "$pid" || return 1
     if node -e "fetch('$url').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))" 2>/dev/null; then
-      return 0
+      own_job_running "$pid"
+      return $?
     fi
     sleep 0.5
     i=$((i + 1))
@@ -172,23 +321,27 @@ wait_url() {
 # 运行时由 Node 自己加载 .env（--env-file），绝不在 shell 中 source 密钥文件，也不打印其内容。
 # 参数整体加引号：项目路径含空格时 --env-file 仍是一个完整参数（不被词分割）。
 start_server() {
-  local root="$1"
+  local root="$1" pid
+  BH_REGISTERING=1
   if [ -f "$root/server/.env" ]; then
-    (cd "$root/server" && PORT=4180 HOST=127.0.0.1 exec node --env-file="$root/server/.env" dist/index.js) &
+    (cd "$root/server" && PORT=4180 HOST=127.0.0.1 exec node --env-file="$root/server/.env" dist/index.js) < /dev/null &
   else
-    (cd "$root/server" && PORT=4180 HOST=127.0.0.1 exec node dist/index.js) &
+    (cd "$root/server" && PORT=4180 HOST=127.0.0.1 exec node dist/index.js) < /dev/null &
   fi
-  remember_pid $!
+  pid=$!
+  finish_registration "$pid"
 }
 
 start_app() {
-  local root="$1"
-  (cd "$root/app" && exec ./node_modules/.bin/vite --host 127.0.0.1 --port 4173 --strictPort) &
-  remember_pid $!
+  local root="$1" pid
+  BH_REGISTERING=1
+  (cd "$root/app" && exec ./node_modules/.bin/vite --host 127.0.0.1 --port 4173 --strictPort) < /dev/null &
+  pid=$!
+  finish_registration "$pid"
 }
 
 main() {
-  local ROOT_DIR
+  local ROOT_DIR server_pid app_pid
   ROOT_DIR="$(find_root)" || {
     echo "========================================================"
     echo "❌ 未找到 businesshub-studio 项目目录。"
@@ -200,13 +353,6 @@ main() {
   }
 
   load_node_paths
-
-  if ! node_version_ok && [ -d "$HOME/.nvm/versions/node" ]; then
-    LATEST_NVM_NODE="$(find "$HOME/.nvm/versions/node" -maxdepth 1 -type d -name 'v2[2-9]*' | sort -V | tail -n 1)"
-    if [ -n "$LATEST_NVM_NODE" ] && [ -x "$LATEST_NVM_NODE/bin/node" ]; then
-      export PATH="$LATEST_NVM_NODE/bin:$PATH"
-    fi
-  fi
 
   if ! node_version_ok; then
     echo "========================================================"
@@ -220,6 +366,8 @@ main() {
     exit 1
   fi
 
+  command -v npm >/dev/null 2>&1 || fail "未找到 npm，请重新安装包含 npm 的 Node.js。"
+
   echo "========================================================"
   echo "🚀 BusinessHub Studio v0.3.0 全栈工作台启动器"
   echo "📂 项目目录: $ROOT_DIR"
@@ -231,22 +379,30 @@ main() {
   init_env_file "$ROOT_DIR"
   install_deps "$ROOT_DIR" || fail "依赖安装失败（npm ci），请检查网络连接与锁文件后重试。" $?
 
-  trap cleanup INT TERM EXIT
+  trap cleanup EXIT
+  trap 'request_exit 130' INT
+  trap 'request_exit 143' TERM
+  trap 'request_exit 129' HUP
   # 让每个后台服务自成进程组，清理时只杀自己的组
   set -m
 
   echo "⚙️  正在编译并启动双轨后端服务 (http://127.0.0.1:4180)..."
   (cd "$ROOT_DIR/server" && npm run build) || fail "后端编译失败，请检查上方输出日志。"
   start_server "$ROOT_DIR"
-  if ! wait_url "http://127.0.0.1:4180/api/v1/health" 40; then
-    fail "后端服务启动超时，请检查上方输出日志。"
+  server_pid=$!
+  if ! wait_url "http://127.0.0.1:4180/api/v1/health" 40 "$server_pid"; then
+    fail "后端服务启动失败或超时，请检查上方输出日志。"
   fi
 
   echo "🎨 正在启动前端可视化工作台 (http://127.0.0.1:4173)..."
   start_app "$ROOT_DIR"
-  if ! wait_url "http://127.0.0.1:4173" 40; then
-    fail "前端服务启动超时，请检查上方输出日志。"
+  app_pid=$!
+  if ! wait_url "http://127.0.0.1:4173" 40 "$app_pid"; then
+    fail "前端服务启动失败或超时，请检查上方输出日志。"
   fi
+
+  own_job_running "$server_pid" || fail "后端服务已退出，启动失败。"
+  own_job_running "$app_pid" || fail "前端服务已退出，启动失败。"
 
   echo ""
   echo "========================================================"

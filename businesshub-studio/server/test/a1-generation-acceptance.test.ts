@@ -9,7 +9,7 @@ import { IncomingMessage, ServerResponse, type RequestListener } from "node:http
 import { Socket, type AddressInfo } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createBusinessHubServer } from "../src/app.js";
-import { SqliteRepository } from "../src/db/repository.js";
+import { beginAiModelGeneration, SqliteRepository } from "../src/db/repository.js";
 import { readAiStartupConfig } from "../src/startup-config.js";
 
 const cleanup: Array<() => Promise<void>> = [];
@@ -477,7 +477,7 @@ describe("B3 authenticated acceptance and captured generation (offline)", () => 
       expect(await other.getAiModelPreference(f.scope)).toEqual(explicit ? { ...f.scope, ...second } : null);
     });
 
-  it.fails("W1-S6-F01 keeps the newer generation's remembered model when an older write resumes", async () => {
+  it("W1-S6-F01 keeps the newer generation's remembered model when an older write resumes", async () => {
     const f = await fixture("ordinary", "openai", "in-process");
     const path = paths[0];
     f.transport.mockImplementation(async (_url, init) => {
@@ -497,6 +497,30 @@ describe("B3 authenticated acceptance and captured generation (offline)", () => 
     expect(older.status).toBe(201);
     expect(f.transport).toHaveBeenCalledTimes(2);
     expect(await f.repo.getAiModelPreference(f.scope)).toEqual({ ...f.scope, ...second });
+  });
+
+  it("evicts completed preference scopes during rolling generation overlap", async () => {
+    const repo = new SqliteRepository();
+    cleanup.push(() => repo.close());
+    const { tenant, user } = await repo.registerUserWithTenant({
+      email: "rolling-overlap@fixture.invalid", password: "synthetic-password",
+      displayName: "Rolling overlap", tenantName: "Rolling overlap",
+    });
+    const deleted = vi.spyOn(Map.prototype, "delete");
+    let current = beginAiModelGeneration(repo, tenant.id);
+    for (let index = 0; index < 6; index++) {
+      const next = beginAiModelGeneration(repo, tenant.id);
+      const scope = { tenantId: tenant.id, userId: user.id, provider: "fixture", region: `region-${index}` };
+      const key = JSON.stringify([scope.userId, scope.provider, scope.region]);
+      await repo.acceptAiModelPreference({ ...scope, model: first, generationOrder: current.order });
+      expect(deleted).not.toHaveBeenCalledWith(key);
+      current.finish();
+      expect(deleted).toHaveBeenCalledWith(key);
+      expect(deleted).not.toHaveBeenCalledWith(tenant.id);
+      expect(await repo.getAiModelPreference(scope)).toEqual({ ...scope, ...first });
+      current = next;
+    }
+    current.finish();
   });
 
   it("preserves no-op batch acceptance without a request reservation", async () => {

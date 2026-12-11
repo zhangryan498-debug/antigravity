@@ -11,7 +11,7 @@ export class AiGenerationSelectionError extends Error {
 }
 
 /** Resolve once before acceptance. A saved pin is a client preset, never a server fallback. */
-export async function prepareAiGeneration(repo: Repository, tenantId: string, userId: string,
+export async function prepareAiGeneration(repo: Repository, tenantId: string, userId: string, generationOrder: number,
   input: { provider: LlmProviderId; model?: unknown }, config: ProviderEnvConfig,
   options: { aiModelConfiguration?: AiModelConfiguration; aiConfiguredRoutes?: AiRouteConfiguration;
     aiQualifiedModels?: readonly QualifiedModelList[]; aiCredentialKeys?: CredentialKeys }) {
@@ -40,7 +40,7 @@ export async function prepareAiGeneration(repo: Repository, tenantId: string, us
     [`${provider}BaseUrl`]: route.baseUrl, [`${provider}Model`]: model.modelId,
     ...(credential ? { [`${provider}ApiKey`]: credential.apiKey } : {}) };
   selectProviderAdapter(provider, captured);
-  const acceptance: AiModelAcceptance = { tenantId, userId, provider: context.provider, region: context.region,
+  const acceptance: AiModelAcceptance = { tenantId, userId, provider: context.provider, region: context.region, generationOrder,
     ...(explicit ? { model: { modelId: model.modelId, displayName: model.displayName } } : {}) };
   return { provider, config: captured, acceptance };
 }

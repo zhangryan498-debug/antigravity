@@ -363,9 +363,9 @@ function runC8(root) {
           const path = /^\.\.?\//.test(target)
             ? posix.join(posix.dirname(file.toLowerCase()), target)
             : target;
-          const exact = path.endsWith('.md') || (embed && posix.extname(path));
-          const key = exact ? path : path + '.md';
-          const matches = target.includes('/') ? Number(paths.has(key)) : counts.get(key) ?? 0;
+          const count = key => target.includes('/') ? Number(paths.has(key)) : counts.get(key) ?? 0;
+          const note = path.endsWith('.md') ? path : path + '.md';
+          const matches = count(note) + (embed && path !== note ? count(path) : 0);
           if (matches > 1) ambiguous.add(target);
           if (!matches) {
             broken++;

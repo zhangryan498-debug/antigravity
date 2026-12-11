@@ -57,7 +57,7 @@ function Assert-SourceDirectoryStreams([string]$Path) {
     Stop-Backup 8
 }
 
-function Stop-InventoryCapacity {
+function Stop-BackupCapacity {
     $result.capExceeded++
     Stop-Backup 8
 }
@@ -79,7 +79,7 @@ function Get-Inventory {
         $entries = [IO.DirectoryInfo]::new($folder).EnumerateFileSystemInfos().GetEnumerator()
         try {
             while ($entries.MoveNext()) {
-                if ($walkEntries -ge $ws3MaxInventoryWalkEntries) { Stop-InventoryCapacity }
+                if ($walkEntries -ge $ws3MaxInventoryWalkEntries) { Stop-BackupCapacity }
                 $walkEntries++
                 $entry = $entries.Current
                 $path = if ($parent) { "$parent/$($entry.Name)" } else { $entry.Name }
@@ -87,7 +87,7 @@ function Get-Inventory {
                     $parent.EndsWith('/memory/log', [StringComparison]::Ordinal)
                 if ($inMemory -or $path -imatch $allowedFile -or $path -imatch $allowedDir) {
                     Assert-Entry $entry
-                    if ($seen.Count -ge $ws3MaxInventorySeenEntries) { Stop-InventoryCapacity }
+                    if ($seen.Count -ge $ws3MaxInventorySeenEntries) { Stop-BackupCapacity }
                     if (-not $seen.Add($path)) { Stop-Backup 8 }
                 }
                 if ($entry -is [IO.DirectoryInfo]) {
@@ -98,7 +98,7 @@ function Get-Inventory {
                     if ([regex]::IsMatch($path, $deny)) {
                         if ($inMemory) { $counts.deniedInScope++ }
                     } elseif ([regex]::IsMatch($path, $allowedDir)) {
-                        if ($dirs.Count -ge $ws3MaxAllowedDirs) { Stop-InventoryCapacity }
+                        if ($dirs.Count -ge $ws3MaxAllowedDirs) { Stop-BackupCapacity }
                         $dirs.Add($path)
                         $queue.Enqueue($path)
                     } elseif ($inMemory) {
@@ -109,7 +109,7 @@ function Get-Inventory {
                 } elseif ([regex]::IsMatch($path, $deny)) {
                     if ($inMemory) { $counts.deniedInScope++ }
                 } elseif ([regex]::IsMatch($path, $allowedFile)) {
-                    if ($files.Count -ge $ws3HardMaxFiles) { Stop-InventoryCapacity }
+                    if ($files.Count -ge $ws3HardMaxFiles) { Stop-BackupCapacity }
                     Assert-RegularFile $entry.FullName
                     $files.Add($path)
                 } elseif ($inMemory) {
@@ -161,7 +161,7 @@ function Get-RequiredMissing([string[]]$Paths, [string[]]$Dirs) {
     if (-not @($Paths | Where-Object { $_ -clike '*/memory/*' }).Count) { '<notes-any>' }
 }
 
-function Read-Source([string]$RelativePath) {
+function Read-Source([string]$RelativePath, [long]$MaxBytes) {
     $path = Join-Path $source $RelativePath
     try {
         Assert-RegularFile $path
@@ -178,11 +178,12 @@ function Read-Source([string]$RelativePath) {
     try {
         $metadata = [Ws3BackupNative]::Describe($stream.SafeFileHandle)
         if ($metadata.Reparse) { Stop-Backup 8 }
-        $buffer = [IO.MemoryStream]::new()
-        try {
-            $stream.CopyTo($buffer)
-            $bytes = $buffer.ToArray()
-        } finally { $buffer.Dispose() }
+        $read = Read-Ws3BoundedStream $stream $MaxBytes
+        if (-not $read.ok) {
+            if ($read.status -ceq 'capExceeded') { return @{ state = 'capExceeded' } }
+            return @{ state = 'io' }
+        }
+        $bytes = $read.bytes
         return @{ state = 'ok'; data = $bytes; size = $bytes.LongLength; sha = Get-Digest $bytes
             identity = $metadata.Identity; modified = $metadata.LastWriteUtc; handleLength = $metadata.Length }
     } catch {
@@ -199,11 +200,21 @@ function Test-SameRead($First, $Second) {
 }
 
 function Get-Capture([string]$Path, [string]$Payload) {
+    $parts = $Path.Split('/')
+    $workspace = if ($parts.Length -gt 1) { $parts[1] } else { '' }
+    $class = switch ($parts.Length) {
+        1 { 'team' }
+        3 { 'standing' }
+        4 { 'notes' }
+        5 { 'logs' }
+    }
+    $maxBytes = Get-Ws3ClassMaxBytes $policy $class
     $changedAttempts = 0
     $target = if ($Payload) { Join-Path $Payload $Path }
     for ($attempt = 1; $attempt -le 3; $attempt++) {
         $result.attempts++
-        $first = Read-Source $Path
+        $first = Read-Source $Path $maxBytes
+        if ($first.state -ceq 'capExceeded') { Stop-BackupCapacity }
         if ($first.state -eq 'vanished') { return @{ reason = 'vanished'; attempts = $attempt } }
         if ($first.state -eq 'ok') {
             $stableFailure = 0
@@ -218,6 +229,7 @@ function Get-Capture([string]$Path, [string]$Payload) {
             }
             if (-not $stableFailure) {
                 Assert-ContentAllowed $first.sha
+                if ($capturedBytes + $first.size -gt $policy.limits.maxTotalBytes) { Stop-BackupCapacity }
                 $stage = $true
             }
             if ($stage -and $Payload) {
@@ -225,13 +237,25 @@ function Get-Capture([string]$Path, [string]$Payload) {
                     [IO.File]::WriteAllBytes($target, $first.data)
                     $result.captureWrites++
                     Assert-RegularFile $target
-                    $stagedDigest = Get-Digest ([IO.File]::ReadAllBytes($target))
+                    $stream = [IO.File]::OpenRead($target)
+                    try { $staged = Read-Ws3BoundedStream $stream $maxBytes }
+                    finally { $stream.Dispose() }
+                    if ($staged.status -ceq 'capExceeded') {
+                        [IO.File]::Delete($target)
+                        Stop-BackupCapacity
+                    }
+                    if (-not $staged.ok) { Stop-Backup 8 }
+                    $stagedDigest = Get-Digest $staged.bytes
                     if (-not [string]::Equals($stagedDigest, $first.sha, [StringComparison]::OrdinalIgnoreCase)) {
                         Stop-Backup 8
                     }
                 } catch { Stop-Backup 8 }
             }
-            $comparison = Read-Source $Path
+            $comparison = Read-Source $Path $maxBytes
+            if ($comparison.state -ceq 'capExceeded') {
+                if ($stage -and $Payload) { [IO.File]::Delete($target) }
+                Stop-BackupCapacity
+            }
             if ($comparison.state -eq 'vanished') {
                 if ($stage -and $Payload) { [IO.File]::Delete($target) }
                 return @{ reason = 'vanished'; attempts = $attempt }
@@ -243,14 +267,6 @@ function Get-Capture([string]$Path, [string]$Payload) {
                 }
                 if ($same -and $stableFailure) { Stop-Backup $stableFailure }
                 if ($same) {
-                    $parts = $Path.Split('/')
-                    $workspace = if ($parts.Length -gt 1) { $parts[1] } else { '' }
-                    $class = switch ($parts.Length) {
-                        1 { 'team' }
-                        3 { 'standing' }
-                        4 { 'notes' }
-                        5 { 'logs' }
-                    }
                     return @{ file = [ordered]@{ class = $class; workspace = $workspace
                         path = $Path; bytes = $first.size; sha256 = $first.sha
                         lastWriteUtc = $first.modified.ToString('o', [Globalization.CultureInfo]::InvariantCulture) } }
@@ -577,7 +593,7 @@ try {
             Stop-Backup 2
         }
     }
-    if ($inventory.files.Count -gt $policy.limits.maxFiles) { Stop-InventoryCapacity }
+    if ($inventory.files.Count -gt $policy.limits.maxFiles) { Stop-BackupCapacity }
 
     $result.step = 'R3'
     if (@(Get-RequiredMissing $inventory.files $inventory.dirs).Count) { Stop-Backup 3 }
@@ -652,9 +668,11 @@ try {
             foreach ($path in $inventory.dirs) { [void][IO.Directory]::CreateDirectory((Join-Path $payload $path)) }
         }
         $result.step = if ($dry) { 'R4' } else { 'W4' }
+        [long]$capturedBytes = 0
         foreach ($path in $inventory.files) {
             $capture = Get-Capture $path $payload
             if ($capture.file) {
+                $capturedBytes += $capture.file.bytes
                 $captured.Add($capture.file)
                 $result.classCounts[$capture.file.class]++
             } else {

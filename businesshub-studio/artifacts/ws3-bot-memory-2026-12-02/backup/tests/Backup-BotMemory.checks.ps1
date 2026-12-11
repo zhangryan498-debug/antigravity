@@ -102,6 +102,219 @@ function Write-Policy([int]$MaxFiles = 16) {
     [IO.File]::WriteAllText($approval, (ConvertTo-Json -InputObject $data -Depth 5), $utf8)
 }
 
+function New-CaptureFixtureDriver([string]$Bin) {
+    [void][IO.Directory]::CreateDirectory($Bin)
+    Copy-Item (Join-Path $PSScriptRoot '..\WS3-Gates.ps1') $Bin
+    $code = [IO.File]::ReadAllText($backupScript)
+    $call = '-Manifest $parsedManifest -Staged $stagePath))'
+    if ([regex]::Matches($code,[regex]::Escape($call)).Count -ne 1) { throw 'Missing W8 fixture boundary.' }
+    $driver = Join-Path $Bin 'Backup-BotMemory.ps1'
+    [IO.File]::WriteAllText($driver,$code.Replace($call,'-Manifest $parsedManifest -Staged $stagePath -Policy $policy).ok)'),$utf8)
+    # Downstream restore still consumes schema 1. Check actual bytes at the child boundary.
+    $child = @'
+param($RunLock,$Version,$FallbackVersions,[switch]$ValidateOnly,[switch]$ReadHistory,
+    [switch]$VerifyCapturedSubset,$ExpectedParentApprovalSha256,$EligibleFallbackNotePaths,$FixtureRoot,$FixtureApprovalSha256)
+$manifest = Get-Content (Join-Path $Version 'manifest.json') -Raw | ConvertFrom-Json
+if ($manifest.approvalSha256 -cne $ExpectedParentApprovalSha256) { throw 'Fixture pin mismatch.' }
+foreach ($file in $manifest.files) {
+    $body = Get-Item (Join-Path "$Version/payload" $file.path)
+    if ($body.Length -ne $file.bytes -or (Get-FileHash $body.FullName).Hash -ine $file.sha256) { throw 'Invalid capture.' }
+}
+$supplied = 0
+if (!$manifest.classCounts.notes -and $manifest.fallbackNotePaths.Count) {
+    foreach ($prior in $FallbackVersions) {
+        $old = Get-Content (Join-Path $prior 'manifest.json') -Raw | ConvertFrom-Json
+        $copy = $old.files | Where-Object { $_.path -cin $manifest.fallbackNotePaths } | Select-Object -First 1
+        if ($copy -and (Get-FileHash (Join-Path "$prior/payload" $copy.path)).Hash -ieq $copy.sha256) {
+            $supplied = 1
+            break
+        }
+    }
+}
+$missing = @($manifest.unrestorableRequired)
+$exitCode = if ($missing.Count -and !$VerifyCapturedSubset) { 9 } else { 0 }
+@{ exit=$exitCode; phase=$(if ($exitCode) {'V'} else {'W'}); manifest=$manifest; missingRequired=$missing.Count
+    missingRequiredPaths=$missing; verifiedHashes=$manifest.fileCount+$supplied; fallbackSupplied=$supplied
+    admissionFailures=0; approvalInputInvalid=0; capExceeded=0 } | ConvertTo-Json -Depth 12 -Compress
+exit $exitCode
+'@
+    [IO.File]::WriteAllText((Join-Path $Bin 'Restore-Drill.ps1'),$child,$utf8)
+    return $driver
+}
+
+function Test-CaptureLimits {
+    $backupScript = New-CaptureFixtureDriver (Join-Path $fixture 'capture-bin')
+    $endLine = (Select-String -LiteralPath $backupScript -SimpleMatch '$late = Get-Inventory').LineNumber
+    $firstLine = (Select-String -LiteralPath $backupScript -SimpleMatch '$first = Read-Source $Path').LineNumber
+    $compareLine = (Select-String -LiteralPath $backupScript -SimpleMatch '$comparison = Read-Source $Path').LineNumber
+    $stagedLine = (Select-String -LiteralPath $backupScript -SimpleMatch 'Assert-RegularFile $target').LineNumber
+    foreach ($mode in 'manual','dry') {
+        foreach ($case in 'denied','oversized','later denied','later oversized','team denied','team oversized','comparison growth','stage growth','total','retry','skip','torn JSON','torn UTF8','all changing','missing standing','fallback') {
+            if ($mode -eq 'dry' -and $case -eq 'stage growth') { continue }
+            if ($mode -eq 'dry' -and $case -in 'all changing','missing standing','fallback') { continue }
+            $caseRoot = Join-Path ([IO.Path]::GetTempPath()) ('ws3-backup-fixture-' + [guid]::NewGuid().ToString('N'))
+            $source = Join-Path $caseRoot 'source'
+            $backup = Join-Path $caseRoot 'backup'
+            $approval = Join-Path $caseRoot 'approvals.json'
+            [void][IO.Directory]::CreateDirectory($backup)
+            foreach ($id in $ids) {
+                [void][IO.Directory]::CreateDirectory((Join-Path $source "workspaces/$id/memory"))
+                Set-FixtureFile "workspaces/$id/MEMORY.md" 'standing'
+            }
+            Set-FixtureFile $team '{}'
+            Set-FixtureFile $note 'clean'
+            Set-FixtureFile "$workspace/memory/other.md" 'other'
+            if ($case -eq 'fallback') { [IO.File]::Delete((Join-Path $source "$workspace/memory/other.md")) }
+            Write-Policy
+            $policyDoc = Get-Content -Raw $approval | ConvertFrom-Json
+            $policyDoc.limits.maxTeamMemoryBytes = 16
+            $policyDoc.limits.maxMarkdownFileBytes = 16
+            $exact = 2 + 8 * $ids.Count + 10
+            $policyDoc.limits.maxTotalBytes = $exact
+            if ($case -eq 'total') { $policyDoc.limits.maxTotalBytes = $exact - 1 }
+            Set-FixtureFile $note 'blocked'
+            $policyDoc.revocations.blockedContentSha256 = @((Get-FileHash (Join-Path $source $note)).Hash.ToLowerInvariant())
+            Set-FixtureFile $note 'clean'
+            [IO.File]::WriteAllText($approval, ($policyDoc | ConvertTo-Json -Depth 5), $utf8)
+            $pathUnderTest = $note
+            if ($case -like 'team *') {
+                $pathUnderTest = $team
+                if ($case -eq 'team denied') {
+                    $policyDoc.revocations.blockedContentSha256 = @((Get-FileHash (Join-Path $source $team)).Hash.ToLowerInvariant())
+                    [IO.File]::WriteAllText($approval, ($policyDoc | ConvertTo-Json -Depth 5), $utf8)
+                } else {
+                    # Keep the Markdown cap above this length to detect a wrong class lookup.
+                    $policyDoc.limits.maxMarkdownFileBytes = 32
+                    [IO.File]::WriteAllText($approval, ($policyDoc | ConvertTo-Json -Depth 5), $utf8)
+                    Set-FixtureFile $team ('"' + ('x' * 15) + '"')
+                }
+            }
+            if ($case -eq 'missing standing') { $pathUnderTest = "$workspace/MEMORY.md" }
+            if ($case -eq 'fallback') {
+                $seed = Invoke-Backup 0 P2 @('-Trigger','manual','-NowUtc','2026-11-01T00:00:00Z') -FixturePath $caseRoot -Published 1
+            }
+            if ($case -like 'torn*') {
+                if ($case -eq 'torn JSON') { $pathUnderTest = $team }
+                if ($case -eq 'torn JSON') { Set-FixtureFile $team '{' }
+                else { [IO.File]::WriteAllBytes((Join-Path $source $pathUnderTest), [byte[]]@(255)) }
+            }
+            $probe = @{ path = $pathUnderTest; file = Join-Path $source $pathUnderTest; sibling = Join-Path $source "$workspace/memory/other.md"; case = $case; n = 0; writes = 0 }
+            $global:Ws3CaptureTest = $probe
+            $hooks = @()
+            try {
+                $hooks += Set-PSBreakpoint -Script $backupScript -Line $firstLine -Action {
+                    $t = $global:Ws3CaptureTest
+                    if ($Path -ceq $t.path) {
+                        $t.n++
+                        if ($t.n -eq 1) { $t.writes = $result.captureWrites }
+                        if ($t.case -ceq 'denied' -or ($t.case -ceq 'later denied' -and $t.n -eq 2)) {
+                            [IO.File]::WriteAllText($t.file,'blocked')
+                        }
+                        if ($t.case -ceq 'oversized' -or ($t.case -ceq 'later oversized' -and $t.n -eq 2)) {
+                            [IO.File]::WriteAllText($t.file,('X' * 17))
+                        }
+                    }
+                }
+                $hooks += Set-PSBreakpoint -Script $backupScript -Line $compareLine -Action {
+                    $t = $global:Ws3CaptureTest
+                    if ($t.case -eq 'all changing') {
+                        $body = if ($Path -ceq 'team-memory.json') { '{"v":' + $attempt + '}' } else { 'test' + $attempt }
+                        [IO.File]::WriteAllText((Join-Path $source $Path),$body)
+                    } elseif ($Path -ceq $t.path) {
+                        if ($t.case -eq 'skip' -and $t.n -eq 1) {
+                            [IO.File]::WriteAllText($t.sibling,'fresh')
+                        }
+                        if ($t.case -ceq 'comparison growth') { [IO.File]::WriteAllText($t.file,('Y' * 17)) }
+                        elseif ($t.case -in 'skip','missing standing','fallback' -or ($t.case -eq 'retry' -and $t.n -lt 3) -or ($t.case -like 'later*' -and $t.n -eq 1)) {
+                            [IO.File]::WriteAllText($t.file,('test' + $t.n))
+                        } elseif ($t.case -like 'torn*' -and $t.n -eq 1) { [IO.File]::WriteAllText($t.file,'{}') }
+                    }
+                }
+                $hooks += Set-PSBreakpoint -Script $backupScript -Line $stagedLine -Action {
+                    if ($Path -ceq $global:Ws3CaptureTest.path -and $global:Ws3CaptureTest.case -ceq 'stage growth') {
+                        [IO.File]::WriteAllText($target,('Z' * 17))
+                    }
+                }
+                $hooks += Set-PSBreakpoint -Script $backupScript -Line $endLine -Action {
+                    $t = $global:Ws3CaptureTest
+                    $file = Join-Path $payload $t.path
+                    $t.staged = if ([IO.File]::Exists($file)) { [IO.File]::ReadAllText($file) }
+                    $t.committed = $capturedBytes
+                    $t.stageCount = @(Get-ChildItem $payload -File -Recurse).Count
+                }
+                $skipped = $case -in 'skip','missing standing','fallback'
+                $success = $skipped -or $case -in 'retry','torn JSON','torn UTF8'
+                $expected = if ($case -like '*denied') { 2 } elseif ($skipped) { 6 } elseif ($case -eq 'all changing') { 5 } elseif ($success) { 0 } else { 8 }
+                $opts = if ($mode -eq 'dry') { '-DryRun' } else { '-Trigger','manual' }
+                $step = if ($mode -eq 'dry') { 'R4' } else { 'W4' }
+                $publish = $mode -eq 'manual' -and $success
+                if ($publish) { $step = 'P2' }
+                if ($case -eq 'all changing') { $step = 'W5' }
+                if ($case -eq 'fallback') { $opts += '-NowUtc','2026-11-02T00:00:00Z' }
+                $r = Invoke-Backup $expected $step $opts -FixturePath $caseRoot -Published ([int]$publish)
+                Assert-Case "$mode $case classification" ($r.capExceeded -eq [int]($expected -eq 8) -and
+                    $r.admissionFailures -eq [int]($expected -eq 2) -and $r.approvalInputInvalid -eq 0)
+                if ($case -ne 'total') {
+                    $attempts = if ($skipped -or $case -in 'all changing','retry') { 3 } elseif ($success -or $case -like 'later*') { 2 } else { 1 }
+                    Assert-Case "$mode $case attempts" ($probe.n -eq $attempts)
+                }
+                if ($mode -eq 'dry') { Assert-Case "$case dry writes" ($r.captureWrites -eq 0 -and $r.logWritten -eq 0) }
+                elseif ($publish) {
+                    $version = Join-Path $backup "versions/$($r.version)"
+                    $manifest = Get-Content (Join-Path $version 'manifest.json') -Raw | ConvertFrom-Json
+                    $path = Join-Path "$version/payload" $pathUnderTest
+                    $sum = ($manifest.files | Measure-Object bytes -Sum).Sum
+                    $expectedBody = if ($case -eq 'retry') { 'test2' } else { '{}' }
+                    $extraWrites = if ($skipped) { 3 } elseif ($case -eq 'retry') { 2 } else { 0 }
+                    Assert-Case "$case capture accounting at publication" ($probe.committed -eq $sum -and
+                        $probe.stageCount -eq $manifest.fileCount -and $r.captureWrites -eq $manifest.fileCount + $extraWrites -and
+                        $r.attempts -eq $r.candidateFiles + $attempts - 1)
+                    if ($skipped) {
+                        Assert-Case "$case discards changed bytes" ($null -eq $probe.staged -and ![IO.File]::Exists($path) -and
+                            $manifest.skipped.Count -eq 1 -and $manifest.skipped[0].path -ceq $pathUnderTest -and
+                            $manifest.skipped[0].reason -ceq 'changing-after-3-attempts' -and $manifest.skipped[0].attempts -eq 3)
+                    } else {
+                        Assert-Case "$case accepted stage and publication" ($probe.staged -ceq $expectedBody -and
+                            [IO.File]::ReadAllText($path) -ceq $expectedBody -and !$manifest.skipped.Count)
+                    }
+                    if ($case -eq 'skip') {
+                        Assert-Case 'F11a changed sibling published under original pin' (
+                            [IO.File]::ReadAllText((Join-Path $version "payload/$workspace/memory/other.md")) -ceq 'fresh')
+                    }
+                    if ($case -eq 'fallback') {
+                        Assert-Case 'F55 exact prior path' ($manifest.fallbackNotePaths.Count -eq 1 -and
+                            $manifest.fallbackNotePaths[0] -ceq $note -and !$manifest.unrestorableRequiredCount -and
+                            $r.fallbackSupplied -eq 1 -and [IO.File]::ReadAllText((Join-Path $backup "versions/$($seed.version)/payload/$note")) -ceq 'clean')
+                    }
+                    if ($case -eq 'missing standing') {
+                        Assert-Case 'F54 first snapshot missing standing' ($manifest.unrestorableRequiredCount -eq 1 -and
+                            $manifest.unrestorableRequired[0] -ceq $pathUnderTest -and !$r.fallbackSupplied)
+                    }
+                } elseif ($case -eq 'all changing') {
+                    Assert-Case 'F41 zero surviving entries' ($probe.committed -eq 0 -and $probe.stageCount -eq 0 -and
+                        $r.attempts -eq 3 * $r.candidateFiles -and $r.captureWrites -eq $r.attempts -and
+                        @(Get-ChildItem (Join-Path $backup 'pending')).Count -eq 0 -and
+                        @(Get-ChildItem (Join-Path $backup 'versions')).Count -eq 0)
+                } else {
+                    $writes = if ($case -eq 'total') { $ids.Count + 2 }
+                        elseif ($case -like 'later*' -or $case -like '*growth') { $probe.writes + 1 } else { $probe.writes }
+                    $log = (Get-Content (Join-Path $backup 'runs.log') -Tail 1 | ConvertFrom-Json)
+                    Assert-Case "$case writes cleanup and P3" ($r.captureWrites -eq $writes -and $log.exit -eq $expected -and
+                        $log.capExceeded -eq $r.capExceeded -and $log.admissionFailures -eq $r.admissionFailures -and
+                        @(Get-ChildItem (Join-Path $backup 'pending')).Count -eq 0)
+                }
+            } finally {
+                foreach ($hook in $hooks) { Remove-PSBreakpoint -Breakpoint $hook }
+                Remove-Variable Ws3CaptureTest -Scope Global
+                if ([IO.Path]::GetDirectoryName($caseRoot) -ieq [IO.Path]::GetTempPath().TrimEnd('\') -and
+                    [IO.Path]::GetFileName($caseRoot) -cmatch '\Aws3-backup-fixture-[a-f0-9]{32}\z') {
+                    [IO.Directory]::Delete($caseRoot,$true)
+                }
+            }
+        }
+    }
+}
+
 function Test-Authority {
     $bin = Join-Path $fixture 'bin'
     [void][IO.Directory]::CreateDirectory($bin)
@@ -346,7 +559,7 @@ try {
         [void][Management.Automation.Language.Parser]::ParseFile($script, [ref]$tokens, [ref]$errors)
         Assert-Case 'PS5.1 parser' ($errors.Count -eq 0)
     }
-    if ($AuthorityOnly) { Test-Authority }
+    if ($AuthorityOnly) { Test-CaptureLimits; Test-Authority }
     else { Test-InventoryCapacity }
     if ($InventoryOnly -or $AuthorityOnly) {
         $total = 0

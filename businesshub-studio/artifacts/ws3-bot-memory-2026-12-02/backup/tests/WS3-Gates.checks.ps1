@@ -1,4 +1,5 @@
 # Synthetic WS3 r8 gate checks for Windows PowerShell 5.1. The temporary tree uses no live inputs.
+param([switch]$SharedPolicyOnly)
 $ErrorActionPreference = 'Stop'
 $scriptPath = Join-Path $PSScriptRoot '..\WS3-Gates.ps1'
 $tokens = $null
@@ -13,6 +14,211 @@ function Assert-Check([bool]$Passed, [string]$Case) {
 
 Assert-Check ($parseErrors.Count -eq 0) 'PowerShell parser'
 . $scriptPath
+
+function Test-SharedPolicyHelpers {
+    $before = $script:assertions
+    $utf8 = [Text.UTF8Encoding]::new($false, $true)
+    $stamp = '20240229T235959Z'
+    $nextStamp = '20240301T000000Z'
+    $digest = 'a' * 64
+    $nextDigest = 'b' * 64
+    $json = '{"schema":2,"policyRevision":1,"gateProfile":"' + $ws3GateProfile +
+        '","limits":{"maxMarkdownFileBytes":4194304,"maxTeamMemoryBytes":8388608,"maxTotalBytes":134217728,"maxFiles":4096,"maxManifestBytes":4194304},' +
+        '"revocations":{"blockedVersions":["' + $stamp + '","' + $nextStamp + '"],"blockedContentSha256":["' + $digest + '","' + $nextDigest + '"]}}'
+
+    $policy = Read-Ws3ApprovalPolicy ($utf8.GetBytes($json))
+    Assert-Check ($policy.schema -eq 2 -and $policy.policyRevision -eq 1 -and
+        $policy.limits.maxTotalBytes -eq 134217728 -and $policy.limits.maxFiles -eq 4096 -and
+        $policy.limits.maxManifestBytes -eq 4194304 -and $policy.revocations.blockedVersions.Count -eq 2 -and
+        $policy.revocations.blockedContentSha256.Count -eq 2) 'F53(b) exact hard maxima and populated revocations'
+    $wideRevision = Read-Ws3ApprovalPolicy ($utf8.GetBytes($json.Replace('"policyRevision":1', '"policyRevision":9223372036854775809')))
+    Assert-Check ($wideRevision.policyRevision.ToString() -ceq '9223372036854775809') 'F53(b) exact wide revision'
+    $emptyPolicy = Read-Ws3ApprovalPolicy ($utf8.GetBytes($json.Replace('["' + $stamp + '","' + $nextStamp + '"]', '[]').Replace('["' + $digest + '","' + $nextDigest + '"]', '[]')))
+    Assert-Check ($emptyPolicy.revocations.blockedVersions.Count -eq 0 -and $emptyPolicy.revocations.blockedContentSha256.Count -eq 0) 'F53(b) empty arrays'
+
+    $tightJson = $json.Replace('"maxMarkdownFileBytes":4194304', '"maxMarkdownFileBytes":1').
+        Replace('"maxTeamMemoryBytes":8388608', '"maxTeamMemoryBytes":2').
+        Replace('"maxTotalBytes":134217728', '"maxTotalBytes":2').
+        Replace('["' + $stamp + '","' + $nextStamp + '"]', '["' + $stamp + '"]')
+    $tightPolicy = Read-Ws3ApprovalPolicy ($utf8.GetBytes($tightJson))
+    Assert-Check ((Get-Ws3ClassMaxBytes -Policy $tightPolicy -Class 'notes') -eq 1 -and
+        (Get-Ws3ClassMaxBytes -Policy $tightPolicy -Class 'team') -eq 2 -and
+        $tightPolicy.revocations.blockedVersions.Count -eq 1) 'F53(b,c) lower limits, equality with total and singleton array'
+    $invalid = [ordered]@{
+        legacy = $json.Replace('"schema":2', '"schema":1')
+        schemaString = $json.Replace('"schema":2', '"schema":"2"')
+        schemaDecimal = $json.Replace('"schema":2', '"schema":2.0')
+        schemaExponent = $json.Replace('"schema":2', '"schema":2e0')
+        revisionZero = $json.Replace('"policyRevision":1', '"policyRevision":0')
+        revisionNegative = $json.Replace('"policyRevision":1', '"policyRevision":-1')
+        revisionBoolean = $json.Replace('"policyRevision":1', '"policyRevision":true')
+        revisionString = $json.Replace('"policyRevision":1', '"policyRevision":"1"')
+        revisionNull = $json.Replace('"policyRevision":1', '"policyRevision":null')
+        missingRevision = $json.Replace('"policyRevision":1,', '')
+        wrongKeyCase = $json.Replace('"schema"', '"Schema"')
+        wrongProfile = $json.Replace($ws3GateProfile, $ws3GateProfile.ToUpperInvariant())
+        profileNonString = $json.Replace('"' + $ws3GateProfile + '"', '[]')
+        profileNul = $json.Replace($ws3GateProfile, $ws3GateProfile + '\u0000')
+        unknownRootKey = $json.Replace('"schema":2', '"schema":2,"label":"synthetic"')
+        duplicateRootKey = $json.Replace('"schema":2', '"schema":2,"schema":2')
+        duplicateFoldedKey = $json.Replace('"schema":2', '"schema":2,"SCHEMA":2')
+        duplicateEscapedKey = $json.Replace('"schema":2', '"schema":2,"\u0073chema":2')
+        wrongLimitKeyCase = $json.Replace('"maxFiles"', '"MaxFiles"')
+        unknownLimitKey = $json.Replace('"maxFiles":4096', '"maxFiles":4096,"maxConf":1')
+        duplicateLimitKey = $json.Replace('"maxFiles":4096', '"maxFiles":4096,"maxFiles":1')
+        missingLimitKey = $json.Replace('"maxFiles":4096,', '')
+        limitsNotObject = [regex]::Replace($json, '"limits":\{[^}]+\}', '"limits":[]')
+        wrongRevocationKeyCase = $json.Replace('"blockedVersions"', '"BlockedVersions"')
+        unknownRevocationKey = $json.Replace('"blockedVersions":', '"extra":[],"blockedVersions":')
+        missingRevocationKey = $json.Replace('"blockedVersions":["' + $stamp + '","' + $nextStamp + '"],', '')
+        duplicateRevocationKey = $json.Replace('"blockedVersions":', '"blockedVersions":[],"blockedVersions":')
+        revocationsNotObject = [regex]::Replace($json, '"revocations":\{[^}]+\}', '"revocations":[]')
+        stampsNotArray = $json.Replace('["' + $stamp + '","' + $nextStamp + '"]', '"' + $stamp + '"')
+        digestsNotArray = $json.Replace('["' + $digest + '","' + $nextDigest + '"]', '{}')
+        stampsNullMember = $json.Replace('"' + $stamp + '"', 'null')
+        digestsNumericMember = $json.Replace('"' + $digest + '"', '1')
+        invalidDay = $json.Replace($stamp, '20230229T235959Z')
+        invalidTime = $json.Replace($stamp, '20240229T240000Z')
+        invalidStampCase = $json.Replace($stamp, $stamp.ToLowerInvariant())
+        invalidStampOffset = $json.Replace($stamp, '20240229T235959+00:00')
+        duplicateStamp = $json.Replace($nextStamp, $stamp)
+        unsortedStamps = $json.Replace($stamp, '20240401T000000Z')
+        invalidDigestCase = $json.Replace($digest, $digest.ToUpperInvariant())
+        invalidDigestLength = $json.Replace($digest, 'a' * 63)
+        invalidDigestSuffix = $json.Replace($digest, $digest + ' ')
+        duplicateDigest = $json.Replace($nextDigest, $digest)
+        unsortedDigests = $json.Replace($digest, 'c' * 64)
+        markdownAboveTotal = $json.Replace('"maxTotalBytes":134217728', '"maxTotalBytes":4194303')
+        teamAboveTotal = $json.Replace('"maxTotalBytes":134217728', '"maxTotalBytes":8388607')
+        trailingJson = $json + '{}'
+        rootArray = '[' + $json + ']'
+    }
+    $maxima = [ordered]@{
+        maxMarkdownFileBytes = 4194304
+        maxTeamMemoryBytes = 8388608
+        maxTotalBytes = 134217728
+        maxFiles = 4096
+        maxManifestBytes = 4194304
+    }
+    foreach ($name in $maxima.Keys) {
+        $entry = '"' + $name + '":'
+        foreach ($badValue in '0', '-1', '"1"', '1.0', [string]($maxima[$name] + 1)) {
+            $invalid["$name/$badValue"] = $json.Replace($entry + $maxima[$name], $entry + $badValue)
+        }
+    }
+    foreach ($case in $invalid.GetEnumerator()) {
+        $failure = $null
+        try { $null = Read-Ws3ApprovalPolicy ($utf8.GetBytes($case.Value)) }
+        catch [IO.InvalidDataException] { $failure = $_ }
+        Assert-Check ($null -ne $failure -and $failure.Exception.Message -ceq 'Invalid approval policy.') "F53(b) $($case.Key)"
+    }
+    $failure = $null
+    try { $null = Read-Ws3ApprovalPolicy ([byte[]](0xc3, 0x28)) }
+    catch [IO.InvalidDataException] { $failure = $_ }
+    Assert-Check ($null -ne $failure) 'F53(b) invalid UTF-8'
+
+    foreach ($class in 'standing', 'notes', 'logs', 'team') {
+        $expected = if ($class -ceq 'team') { 8388608 } else { 4194304 }
+        Assert-Check ((Get-Ws3ClassMaxBytes -Policy $policy -Class $class) -eq $expected) "F53(c) $class class limit"
+    }
+    $failure = $null
+    try { $null = Get-Ws3ClassMaxBytes -Policy $policy -Class 'unknown' }
+    catch [ArgumentException] { $failure = $_ }
+    Assert-Check ($null -ne $failure) 'F53(c) unknown class rejected'
+
+    foreach ($size in 0, 65535, 65536, 65537) {
+        $data = [byte[]]::new($size)
+        if ($size) { $data[$size - 1] = 42 }
+        $stream = [IO.MemoryStream]::new($data)
+        try {
+            $read = Read-Ws3BoundedStream -Stream $stream -MaxBytes 65536
+            if ($size -le 65536) {
+                Assert-Check ($read.ok -and $read.status -ceq 'ok' -and $read.bytes -is [byte[]] -and
+                    [Convert]::ToBase64String($read.bytes) -ceq [Convert]::ToBase64String($data) -and
+                    $stream.Position -eq $size -and $stream.CanRead) "F53(c) $size bytes"
+            } else {
+                Assert-Check (-not $read.ok -and $read.status -ceq 'capExceeded' -and
+                    $null -eq $read.bytes -and $stream.Position -eq 0) 'F53(c) static overflow rejected before reading'
+            }
+        } finally { $stream.Dispose() }
+    }
+    $read = Read-Ws3BoundedStream -Stream $stream -MaxBytes 65536
+    Assert-Check (-not $read.ok -and $read.status -ceq 'error' -and $null -eq $read.bytes) 'F53(c) closed stream error'
+
+    Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+
+public sealed class Ws3BoundedReadFixture : MemoryStream {
+    private readonly bool fail;
+    public int BytesRead { get; private set; }
+
+    public Ws3BoundedReadFixture(byte[] bytes, bool failAfterFirstRead) : base(bytes) {
+        fail = failAfterFirstRead;
+    }
+
+    // The first length check sees an exact-cap file before two bytes arrive.
+    public override long Length { get { return base.Length - (BytesRead == 0 ? 2 : 0); } }
+
+    public override int Read(byte[] buffer, int offset, int count) {
+        if (fail && BytesRead != 0) throw new IOException("Synthetic read failure.");
+        int read = base.Read(buffer, offset, Math.Min(count, 701));
+        BytesRead += read;
+        return read;
+    }
+}
+'@
+    foreach ($fail in $false, $true) {
+        $stream = [Ws3BoundedReadFixture]::new([byte[]]::new(65538), $fail)
+        try {
+            $read = Read-Ws3BoundedStream -Stream $stream -MaxBytes 65536
+            $expectedStatus = if ($fail) { 'error' } else { 'capExceeded' }
+            $expectedRead = if ($fail) { 701 } else { 65537 }
+            Assert-Check (-not $read.ok -and $read.status -ceq $expectedStatus -and $null -eq $read.bytes -and
+                $stream.BytesRead -eq $expectedRead) "F53(c) chunked read $expectedStatus"
+        } finally { $stream.Dispose() }
+    }
+
+    foreach ($value in $digest, $nextDigest) {
+        Assert-Check (Test-Ws3DigestDenied -Policy $policy -Sha256 $value) 'F53(d) exact digest match'
+    }
+    foreach ($value in $digest.ToUpperInvariant(), ('c' * 64), $digest.Substring(1), ($digest + [char]0)) {
+        Assert-Check (-not (Test-Ws3DigestDenied -Policy $policy -Sha256 $value)) 'F53(d) distinct digest'
+    }
+    foreach ($value in $stamp, $nextStamp) {
+        Assert-Check (Test-Ws3VersionHeld -Policy $policy -Stamp $value) 'F53(d) exact version match'
+    }
+    foreach ($value in $stamp.ToLowerInvariant(), '20240229T235958Z', $stamp.Substring(1), ($stamp + [char]0)) {
+        Assert-Check (-not (Test-Ws3VersionHeld -Policy $policy -Stamp $value)) 'F53(d) distinct version'
+    }
+    Assert-Check (-not (Test-Ws3DigestDenied -Policy $emptyPolicy -Sha256 $digest) -and
+        -not (Test-Ws3VersionHeld -Policy $emptyPolicy -Stamp $stamp)) 'F53(d) empty revocations'
+
+    $requiredDirs = @('workspaces') + @(foreach ($id in $ids) { "workspaces/$id"; "workspaces/$id/memory" })
+    $optionalDirs = @(foreach ($id in $ids) { "workspaces/$id/memory/log" })
+    $allDirs = $requiredDirs + $optionalDirs
+    Assert-Check ($requiredDirs.Count -eq 21 -and $optionalDirs.Count -eq 10 -and
+        (Test-DirSet $requiredDirs $requiredDirs) -and (Test-DirSet $allDirs $allDirs)) 'F25 rule DS with zero or all optional dirs'
+    foreach ($dir in $allDirs) {
+        Assert-Check (Test-Ws3PathInFixedScope -Path $dir -Directory) "F25 directory $dir"
+    }
+    $incomplete = @($allDirs | Where-Object { $_ -cne $requiredDirs[2] })
+    Assert-Check (-not (Test-Ws3PathInFixedScope -Path 'workspaces/unpinned' -Directory) -and
+        -not (Test-Ws3PathInFixedScope -Path "$($optionalDirs[0])/extra" -Directory) -and
+        -not (Test-DirSet $incomplete $incomplete)) 'F44 directory closure'
+    $root = $requiredDirs[1]
+    foreach ($path in 'team-memory.json', "$root/MEMORY.md", "$root/memory/Road map.md", "$root/memory/log/Design note.md") {
+        Assert-Check (Test-Ws3PathInFixedScope -Path $path) "F38 allowed file $path"
+    }
+    foreach ($path in 'Team-Memory.json', "$root/memory/nested/note.md", "$root/memory/.hidden.md",
+        "$root/memory/secret.md", "$root/memory/Note.MD", "$root\memory\Note.md", "workspaces/unpinned/MEMORY.md") {
+        Assert-Check (-not (Test-Ws3PathInFixedScope -Path $path)) "F38 excluded file $path"
+    }
+    Write-Output ('Slice 03 F53(b,c,d) and F25/F38/F44: {0} assertions passed' -f ($script:assertions - $before))
+}
+
+Test-SharedPolicyHelpers
+if ($SharedPolicyOnly) { return }
 
 Assert-Check ($ws3GateProfile -ceq 'ws3-r8-10ws-4class-k1k7-s1s5-jsoncred-utf8-2000ms') 'ws3GateProfile'
 Assert-Check ($ws3MaxApprovalBytes -eq 1048576) 'ws3MaxApprovalBytes'

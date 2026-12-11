@@ -291,6 +291,146 @@ function Read-Ws3ApprovalSnapshot {
     }
 }
 
+# The caller owns the checked handle and positions it at the start of the file.
+function Read-Ws3BoundedStream {
+    param([IO.Stream]$Stream, [long]$MaxBytes)
+
+    try {
+        if ($MaxBytes -lt 0 -or $MaxBytes -gt $ws3HardMaxTotalBytes) { throw 'Invalid read cap.' }
+        if ($Stream.Length -gt $MaxBytes) {
+            return @{ ok = $false; status = 'capExceeded'; bytes = $null }
+        }
+
+        $chunk = [byte[]]::new(64KB)
+        $buffer = [IO.MemoryStream]::new()
+        try {
+            while ($true) {
+                $count = [int][Math]::Min($chunk.Length, ($MaxBytes + 1 - $buffer.Length))
+                $read = $Stream.Read($chunk, 0, $count)
+                if ($read -eq 0) { return @{ ok = $true; status = 'ok'; bytes = $buffer.ToArray() } }
+                if ($buffer.Length + $read -gt $MaxBytes) {
+                    return @{ ok = $false; status = 'capExceeded'; bytes = $null }
+                }
+                $buffer.Write($chunk, 0, $read)
+            }
+        } finally { $buffer.Dispose() }
+    } catch {
+        return @{ ok = $false; status = 'error'; bytes = $null }
+    }
+}
+
+# Input is the raw bytes from the caller's pinned approval snapshot.
+function Read-Ws3ApprovalPolicy {
+    param([byte[]]$Bytes)
+
+    try {
+        if ($Bytes.Length -gt $ws3MaxApprovalBytes) { throw 'Invalid input.' }
+        $text = [Text.UTF8Encoding]::new($false, $true).GetString($Bytes)
+        if ($text.StartsWith([string][char]0xFEFF, [StringComparison]::Ordinal)) { $text = $text.Substring(1) }
+        Add-Ws3RestoreNativeSupport
+        $policy = [Ws3RestoreNative]::ReadApprovalPolicyJson($text)
+
+        $maxima = @{
+            maxMarkdownFileBytes = $ws3HardMaxMarkdownBytes
+            maxTeamMemoryBytes = $ws3HardMaxTeamMemoryBytes
+            maxTotalBytes = $ws3HardMaxTotalBytes
+            maxFiles = $ws3HardMaxFiles
+            maxManifestBytes = $ws3HardMaxManifestBytes
+        }
+        $revocationFormats = @{
+            blockedVersions = '\A[0-9]{8}T[0-9]{6}Z\z'
+            blockedContentSha256 = '\A[0-9a-f]{64}\z'
+        }
+        $keys = @('schema', 'policyRevision', 'gateProfile', 'limits', 'revocations')
+        if ($policy -isnot [Collections.Generic.Dictionary[string,object]] -or $policy.Count -ne $keys.Count) {
+            throw 'Invalid input.'
+        }
+        foreach ($key in $keys) {
+            if (-not $policy.ContainsKey($key)) { throw 'Invalid input.' }
+        }
+        $revision = $policy['policyRevision']
+        if ($policy['schema'] -isnot [long] -or $policy['schema'] -ne 2 -or
+            ($revision -isnot [long] -and $revision -isnot [bigint]) -or $revision -lt 1 -or
+            $policy['gateProfile'] -isnot [string] -or
+            -not [string]::Equals($policy['gateProfile'], $ws3GateProfile, [StringComparison]::Ordinal)) {
+            throw 'Invalid input.'
+        }
+
+        $limits = $policy['limits']
+        if ($limits -isnot [Collections.Generic.Dictionary[string,object]] -or $limits.Count -ne $maxima.Count) {
+            throw 'Invalid input.'
+        }
+        foreach ($key in $maxima.Keys) {
+            $value = $limits[$key]
+            if ($value -isnot [long] -or $value -lt 1 -or $value -gt $maxima[$key]) {
+                throw 'Invalid input.'
+            }
+        }
+        if ($limits['maxMarkdownFileBytes'] -gt $limits['maxTotalBytes'] -or
+            $limits['maxTeamMemoryBytes'] -gt $limits['maxTotalBytes']) {
+            throw 'Invalid input.'
+        }
+
+        $revocations = $policy['revocations']
+        if ($revocations -isnot [Collections.Generic.Dictionary[string,object]] -or
+            $revocations.Count -ne $revocationFormats.Count) {
+            throw 'Invalid input.'
+        }
+        foreach ($key in $revocationFormats.Keys) {
+            $entries = $revocations[$key]
+            if ($entries -isnot [Collections.Generic.List[object]]) { throw 'Invalid input.' }
+            $previous = $null
+            foreach ($entry in $entries) {
+                if ($entry -isnot [string] -or $entry -cnotmatch $revocationFormats[$key] -or
+                    [string]::CompareOrdinal($previous, $entry) -ge 0) {
+                    throw 'Invalid input.'
+                }
+                if ($key -ceq 'blockedVersions') {
+                    $when = [datetime]::MinValue
+                    if (-not [datetime]::TryParseExact($entry, "yyyyMMdd'T'HHmmss'Z'",
+                            [Globalization.CultureInfo]::InvariantCulture,
+                            [Globalization.DateTimeStyles]'AssumeUniversal, AdjustToUniversal', [ref]$when)) {
+                        throw 'Invalid input.'
+                    }
+                }
+                $previous = $entry
+            }
+        }
+        return ,$policy
+    } catch {
+        throw [IO.InvalidDataException]::new('Invalid approval policy.')
+    }
+}
+
+function Get-Ws3ClassMaxBytes {
+    param($Policy, [string]$Class)
+
+    switch -CaseSensitive -Regex ($Class) {
+        '\Ateam\z' { return $Policy.limits.maxTeamMemoryBytes }
+        '\A(?:standing|notes|logs)\z' { return $Policy.limits.maxMarkdownFileBytes }
+        default { throw [ArgumentException]::new('Unknown WS3 payload class.') }
+    }
+}
+
+function Test-Ws3PathInFixedScope {
+    param([string]$Path, [switch]$Directory)
+
+    $allowed = if ($Directory) { $allowedDir } else { $allowedFile }
+    return ([regex]::IsMatch($Path, $allowed) -and -not [regex]::IsMatch($Path, $deny))
+}
+
+function Test-Ws3DigestDenied {
+    param($Policy, [string]$Sha256)
+
+    return $Policy.revocations.blockedContentSha256.Contains($Sha256)
+}
+
+function Test-Ws3VersionHeld {
+    param($Policy, [string]$Stamp)
+
+    return $Policy.revocations.blockedVersions.Contains($Stamp)
+}
+
 function Assert-Ws3RunLockPath([IO.DirectoryInfo]$Root, [string]$Path, [switch]$AllowMissing) {
     $category = if (-not (Test-Ws3DirectoryChain $Root $Root.Root)) {
         'reparse'
@@ -336,7 +476,7 @@ function Open-Ws3RunLockLease([string]$BackupRoot, [switch]$Create) {
 
 function Add-Ws3RestoreNativeSupport {
     if ('Ws3RestoreNative' -as [type]) { return }
-    Add-Type -Language CSharp -TypeDefinition @'
+    Add-Type -Language CSharp -ReferencedAssemblies 'System.dll', 'System.Core.dll', 'System.Numerics.dll' -TypeDefinition @'
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -478,12 +618,14 @@ public static class Ws3RestoreNative {
     private sealed class JsonReader {
         private readonly string text;
         private readonly bool decode;
+        private readonly bool preserveWideIntegers;
         private int next;
         private string token;
 
-        internal JsonReader(string value, bool decode) {
+        internal JsonReader(string value, bool decode, bool preserveWideIntegers = false) {
             text = value;
             this.decode = decode;
+            this.preserveWideIntegers = preserveWideIntegers;
             Advance();
         }
 
@@ -532,7 +674,7 @@ public static class Ws3RestoreNative {
             return true;
         }
 
-        private static object DecodeScalar(string token) {
+        private object DecodeScalar(string token) {
             if (token[0] == '"') return DecodeString(token);
             if (token == "null") return null;
             if (token == "true") return true;
@@ -543,6 +685,10 @@ public static class Ws3RestoreNative {
             decimal fraction;
             double floating;
             if (long.TryParse(token, System.Globalization.NumberStyles.Integer, culture, out integer)) return integer;
+            // Policy revisions have no specified upper bound. Keep integer tokens exact.
+            if (preserveWideIntegers && token.IndexOf('.') < 0 && token.IndexOf('e') < 0 && token.IndexOf('E') < 0) {
+                return System.Numerics.BigInteger.Parse(token, System.Globalization.NumberStyles.Integer, culture);
+            }
             if (decimal.TryParse(token, System.Globalization.NumberStyles.Number, culture, out fraction)) return fraction;
             if (double.TryParse(token, System.Globalization.NumberStyles.Float, culture, out floating)) return floating;
             throw new FormatException("JSON number is out of range.");
@@ -556,6 +702,12 @@ public static class Ws3RestoreNative {
     public static bool IsJson(string text) {
         object ignored;
         return new JsonReader(text, false).Complete(out ignored);
+    }
+
+    public static object ReadApprovalPolicyJson(string text) {
+        object value;
+        if (!new JsonReader(text, true, true).Complete(out value)) throw new FormatException("Invalid JSON.");
+        return value;
     }
 
     // Team memory needs ordinary dictionary keys, including empty strings and __type.

@@ -27,5 +27,8 @@ jobs:
             businesshub-studio/server/package-lock.json
       - run: npm --prefix app ci
       - run: npm --prefix server ci
+      # Rule-doc consistency checks (zero-install; see scripts/rule-checks).
+      - name: Rule-doc checks
+        run: npm --prefix app run check:rules
       - run: npm --prefix app exec -- playwright install --with-deps chromium
       - run: npm --prefix app run check

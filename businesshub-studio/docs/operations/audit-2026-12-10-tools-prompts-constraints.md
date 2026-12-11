@@ -32,7 +32,6 @@ Disposition key: keep / optimize / remove. Reason key: NI = negative impact, CC 
 | No host install outside He's remit (2026-12-09) | optimize | CC: blocked free mature tools | replaced for free mature tools by rule T1 (applied) |
 | Gemini web for retrospectives and programming only | optimize | OUT | widened by rule G1 to online search (applied) |
 | One tab per lane, no new chats | keep | OK: prevents lost context and duplicate runs | none |
-| Round cap 15 tool calls / 8 minutes with partial reports | keep | OK: partial reports keep long work recoverable; pass 2 reviews the numbers | none |
 | PRs draft, no merge to main without Ryan | keep | OK: Ryan's standing hold | none |
 | Track A / Track B review chain | keep | OK | none |
 | Team-wide pause note (2026-12-05) in team memory | remove | OUT: lifted 2026-12-09 | removed from team memory 2026-12-10 ~08:35 MT (applied, tool confirmed) |

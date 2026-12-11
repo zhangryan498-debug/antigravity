@@ -282,7 +282,8 @@ function runC2(root) {
 
 const ADMISSIONS = 'knowledge-base/06-Operations/tool-admissions.md';
 const TA3 = '| 2026-12-10 | (none assessed in this run) | - | - | - | - | - |';
-const PIN = /\b(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64}|v\d+(?:\.\d+)*(?:[-+][\w.-]+)?)\b/;
+const HASH_PIN = /\b(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})\b/;
+const VERSION_PIN = /(?<![~^<>=|-]\s*)(?:^|[\s`([/@])v\d+(?:\.\d+)*(?:-[\w-]+(?:\.[\w-]+)*)?(?:\+[\w-]+(?:\.[\w-]+)*)?(?=$|[\s`),\]])(?!\s*(?:\|\||-\s))/;
 
 function admissionCells(line) {
   return line.trim().replace(/^\||\|$/g, '').split(/(?<!\\)\|/).map(cell => cell.trim());
@@ -315,7 +316,7 @@ function runC4(root) {
     else if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || Number.isNaN(parsed.valueOf()) ||
              parsed.toISOString().slice(0, 10) !== date) error = 'invalid ISO date';
     else if (!cells[4]) error = 'empty Decision';
-    else if (!PIN.test(source)) error = 'missing source pin';
+    else if (!HASH_PIN.test(source) && !VERSION_PIN.test(source)) error = 'missing source pin';
     if (error) {
       console.error(`${ADMISSIONS}:${i + 1}: ${error}`);
       return 1;

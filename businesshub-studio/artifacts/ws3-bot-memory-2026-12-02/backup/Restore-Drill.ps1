@@ -42,7 +42,8 @@ function Get-Digest([byte[]]$Bytes) {
     finally { $sha.Dispose() }
 }
 
-function Read-Json([string]$Text) {
+function Read-Json([string]$Text, [switch]$TeamMemory) {
+    if ($TeamMemory) { return ,([Ws3RestoreNative]::ReadTeamMemoryJson($Text)) }
     # Windows PowerShell's ConvertFrom-Json accepts syntax outside JSON.
     if (-not [Ws3RestoreNative]::IsJson($Text)) { throw 'Invalid JSON.' }
     if ($Text.Trim() -ceq 'null') { return ,$null }
@@ -225,8 +226,8 @@ function Read-ScannedText([byte[]]$Bytes) {
     return $decoded
 }
 
-function Read-ScannedJson([string]$Text) {
-    try { $object = Read-Json $Text } catch { Stop-Drill contentErrors }
+function Read-ScannedJson([string]$Text, [switch]$TeamMemory) {
+    try { $object = Read-Json $Text -TeamMemory:$TeamMemory } catch { Stop-Drill contentErrors }
     Assert-Gate (Test-ContentGate -Json $object)
     return ,$object
 }
@@ -282,7 +283,7 @@ function Read-VerifiedTree([string]$Root, $Files, [string[]]$Dirs, [switch]$Outp
             continue
         }
         $decoded = Read-ScannedText $bytes
-        if ($path -ceq 'team-memory.json') { $null = Read-ScannedJson $decoded }
+        if ($path -ceq 'team-memory.json') { $null = Read-ScannedJson $decoded -TeamMemory }
         $key = Get-ApprovedDigestKey $path $hash
         if (-not $approvals.digests.ContainsKey($key) -or $approvals.digests[$key] -ne $bytes.LongLength) {
             Stop-Drill admissionFailures

@@ -278,6 +278,14 @@ try {
         $r = Invoke-Backup 2 R4
         Assert-Case 'F9 dry-run team JSON' ($r.captureWrites -eq 0 -and $r.sourceBodyOpens -eq 1)
     }
+    Set-FixtureFile $team '{"group":{"":{"note":"synthetic"}'
+    Write-Approvals
+    $r = Invoke-Backup 3 R4
+    Assert-Case 'Malformed JSON under empty key fails closed' ($r.captureWrites -eq 0)
+    Set-FixtureFile $team '{"group":{"":{"to\u006ben":"!"}}}'
+    Write-Approvals
+    $r = Invoke-Backup 2 R4
+    Assert-Case 'Escaped credential under empty key fails closed' ($r.captureWrites -eq 0 -and $r.sourceBodyOpens -eq 1)
     Set-FixtureFile $team '{"fixture":true}'
 
     foreach ($sample in 'token = }', 'token: ]', 'token: )', 'token: ")') {
@@ -687,6 +695,10 @@ try {
     $originalVersion = Join-Path $versions '20261201T120000Z'
     $existingManifest = Join-Path $originalVersion 'manifest.json'
     $readHistory = Select-String -LiteralPath $backupScript -SimpleMatch '$fallbacks = @($history'
+    # Cross the serializer size boundary without exercising the content regex timeout.
+    $emptyKeyTeamJson = '{"group":{"":{"note":"synthetic"}},"__type":"benign"' + (' ' * 2097153) + '}'
+    Assert-Case 'Team JSON fixture exceeds parser size boundary' ($emptyKeyTeamJson.Length -gt 2097152)
+    Set-FixtureFile $team $emptyKeyTeamJson
     $global:Ws3PublicationProbe = @{ held = $false }
     $holdProbe = Set-PSBreakpoint -Script $backupScript -Line $readHistory.LineNumber -Action {
         $global:Ws3PublicationProbe.held = $runLease.IsCurrent($lockPath)
@@ -700,6 +712,9 @@ try {
         Remove-PSBreakpoint -Breakpoint $holdProbe
         Remove-Variable -Name Ws3PublicationProbe -Scope Global
     }
+    Assert-Case 'Team JSON with a nested empty key survives capture and restore validation' (
+        $r.drillVerifiedHashes -eq $r.candidateFiles -and
+        [IO.File]::ReadAllText((Join-Path $originalVersion "payload/$team"), $utf8) -ceq $emptyKeyTeamJson)
     $originalHash = (Get-FileHash -LiteralPath $existingManifest).Hash
     Assert-Case 'W10 commits the exact manifest once' ($r.manifestSha256 -ieq $originalHash -and
         @(Get-ChildItem -LiteralPath $versions).Count -eq 1)

@@ -122,7 +122,8 @@ function Get-Digest([byte[]]$Bytes) {
     finally { $sha.Dispose() }
 }
 
-function Read-Json([string]$Text) {
+function Read-Json([string]$Text, [switch]$TeamMemory) {
+    if ($TeamMemory) { return ,([Ws3RestoreNative]::ReadTeamMemoryJson($Text)) }
     # Windows PowerShell's ConvertFrom-Json accepts syntax outside JSON.
     if (-not [Ws3BackupNative]::IsJson($Text)) { throw 'Invalid JSON.' }
     if ($Text.Trim() -ceq 'null') { return ,$null }
@@ -241,7 +242,7 @@ function Get-Capture([string]$Path, [string]$Payload) {
             if (-not $stableFailure) {
                 Add-GateCounts $result.gate (Test-ContentGate -Text $decoded)
                 if ($Path -ceq 'team-memory.json') {
-                    try { $json = Read-Json $decoded } catch { $stableFailure = 3 }
+                    try { $json = Read-Json $decoded -TeamMemory } catch { $stableFailure = 3 }
                     if (-not $stableFailure) { Add-GateCounts $result.gate (Test-ContentGate -Json $json) }
                 }
             }
@@ -796,7 +797,7 @@ try {
                     $bytes = [IO.File]::ReadAllBytes($entry.FullName)
                     $text = Get-Text $bytes
                     Add-GateCounts $result.gate (Test-ContentGate -Text $text)
-                    if ($path -ceq 'team-memory.json') { Add-GateCounts $result.gate (Test-ContentGate -Json (Read-Json $text)) }
+                    if ($path -ceq 'team-memory.json') { Add-GateCounts $result.gate (Test-ContentGate -Json (Read-Json $text -TeamMemory)) }
                     Assert-ApprovedTuple $path $bytes.LongLength (Get-Digest $bytes)
                 }
                 if (-not (Test-PublishSet -Source @{files=$captured; dirs=$inventory.dirs} -Skipped $skips `

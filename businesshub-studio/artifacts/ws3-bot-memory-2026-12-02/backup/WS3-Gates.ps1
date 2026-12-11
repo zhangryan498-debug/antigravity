@@ -439,7 +439,7 @@ public static class Ws3RestoreNative {
         RegexOptions.CultureInvariant, TimeSpan.FromSeconds(2));
     private static readonly Regex Escape = new Regex(@"\\(u[0-9a-fA-F]{4}|.)");
 
-    private static string DecodeName(string token) {
+    private static string DecodeString(string token) {
         return Escape.Replace(token.Substring(1, token.Length - 2), match => {
             string code = match.Groups[1].Value;
             switch (code) {
@@ -456,10 +456,15 @@ public static class Ws3RestoreNative {
 
     private sealed class JsonReader {
         private readonly string text;
+        private readonly bool decode;
         private int next;
         private string token;
 
-        internal JsonReader(string value) { text = value; Advance(); }
+        internal JsonReader(string value, bool decode) {
+            text = value;
+            this.decode = decode;
+            Advance();
+        }
 
         private void Advance() {
             Match match = Token.Match(text, next);
@@ -473,34 +478,71 @@ public static class Ws3RestoreNative {
             return true;
         }
 
-        private bool Value(int depth) {
+        private bool Value(int depth, out object value) {
+            value = null;
             if (depth > 100 || token.Length == 0) return false;
             bool members = Take("{");
             if (members || Take("[")) {
                 var names = members ? new HashSet<string>(StringComparer.OrdinalIgnoreCase) : null;
+                var fields = decode && members ? new Dictionary<string, object>(StringComparer.Ordinal) : null;
+                var items = decode && !members ? new List<object>() : null;
+                value = members ? (object)fields : items;
                 string close = members ? "}" : "]";
                 if (Take(close)) return true;
                 do {
+                    string name = null;
                     if (members) {
-                        if (!token.StartsWith("\"", StringComparison.Ordinal) || !names.Add(DecodeName(token))) return false;
+                        if (!token.StartsWith("\"", StringComparison.Ordinal)) return false;
+                        name = DecodeString(token);
+                        if (!names.Add(name)) return false;
                         Advance();
                         if (!Take(":")) return false;
                     }
-                    if (!Value(depth + 1)) return false;
+                    object child;
+                    if (!Value(depth + 1, out child)) return false;
+                    if (fields != null) fields.Add(name, child);
+                    if (items != null) items.Add(child);
                 } while (Take(","));
                 return Take(close);
             }
             if (token == "}" || token == "]" || token == ":" || token == ",") return false;
+            if (decode) value = DecodeScalar(token);
             Advance();
             return true;
         }
 
-        internal bool Complete() {
-            return Value(0) && token.Length == 0 && text.Substring(next).Trim(' ', '\t', '\r', '\n').Length == 0;
+        private static object DecodeScalar(string token) {
+            if (token[0] == '"') return DecodeString(token);
+            if (token == "null") return null;
+            if (token == "true") return true;
+            if (token == "false") return false;
+
+            var culture = System.Globalization.CultureInfo.InvariantCulture;
+            long integer;
+            decimal fraction;
+            double floating;
+            if (long.TryParse(token, System.Globalization.NumberStyles.Integer, culture, out integer)) return integer;
+            if (decimal.TryParse(token, System.Globalization.NumberStyles.Number, culture, out fraction)) return fraction;
+            if (double.TryParse(token, System.Globalization.NumberStyles.Float, culture, out floating)) return floating;
+            throw new FormatException("JSON number is out of range.");
+        }
+
+        internal bool Complete(out object value) {
+            return Value(0, out value) && token.Length == 0 && text.Substring(next).Trim(' ', '\t', '\r', '\n').Length == 0;
         }
     }
 
-    public static bool IsJson(string text) { return new JsonReader(text).Complete(); }
+    public static bool IsJson(string text) {
+        object ignored;
+        return new JsonReader(text, false).Complete(out ignored);
+    }
+
+    // Team memory needs ordinary dictionary keys, including empty strings and __type.
+    public static object ReadTeamMemoryJson(string text) {
+        object value;
+        if (!new JsonReader(text, true).Complete(out value)) throw new FormatException("Invalid JSON.");
+        return value;
+    }
 }
 '@
 }

@@ -13,7 +13,7 @@ BusinessHub Studio (`businesshub-studio`) is a local-first e-commerce operations
 
 ## Governance & ownership
 
-Human decision-maker Ryan sets project direction and approves escalations, budgets, and releases. Since 2026-12-01, He (Chief of Staff) serves as Project Owner of `businesshub-studio`, consolidating reviews and acting as the sole poster to the `Businesshub` room. Milestone or complex deliverables follow Track A (parallel framework alignment and alternating cross-review between Role 1 and Role 2), while small bounded tasks follow Track B (direct dispatch by He, line lead or Art Director acceptance, and single-reviewer acceptance). Standing project decisions and operational rules are recorded in [[decision-log-he-memory]], [[project-operating-rules]], and [[operating-rules-addendum-2026-12-11]].
+Human decision-maker Ryan sets project direction and approves escalations, budgets, and releases. Since 2026-12-01, He (Chief of Staff) serves as Project Owner of `businesshub-studio`, consolidating reviews and acting as the sole poster to the `Businesshub` room. Milestone or complex deliverables follow Track A (parallel framework alignment and alternating cross-review between Role 1 and Role 2), while small bounded tasks follow Track B (direct dispatch by He, line lead or Art Director acceptance, and single-reviewer acceptance). Standing project decisions and operational rules are recorded in [[decision-log-he-memory]], [project-operating-rules](../../docs/operations/project-operating-rules.md), and [[operating-rules-addendum-2026-12-11]].
 
 ## Workspace, assets & vault boundaries
 
@@ -25,7 +25,7 @@ Read the knowledge base in this sequence before accepting a slice:
 
 1. [[Home]] and [[project-overview]] — vault layout, scope, and workspace boundaries.
 2. [[team-roster-and-review-chain]] — 11-bot hierarchy, Track A and Track B routing, and thread conventions.
-3. [[project-operating-rules]] and [[operating-rules-addendum-2026-12-11]] — Rules G1 and T1, Gemlatch-w1 lane routing, and tool admission checks.
+3. [project-operating-rules](../../docs/operations/project-operating-rules.md) and [[operating-rules-addendum-2026-12-11]] — Rules G1 and T1, Gemlatch-w1 lane routing, and tool admission checks.
 4. [[repo-and-branch-map]] — main baseline, worktree isolation, and branch rules.
 5. [[glossary]] — canonical project terms, lanes, workstreams, and severity labels.
 6. [[pr-register]], [[pr-register-addendum-2026-12-11]], and active workstreams: [[work-log]], [[ws1-redesign]], [[ws3-backup]], [[u-17]], and [[short-video]].

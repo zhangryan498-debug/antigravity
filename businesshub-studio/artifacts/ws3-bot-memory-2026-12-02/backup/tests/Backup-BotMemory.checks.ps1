@@ -1,4 +1,6 @@
-# Synthetic checks for the capture slice of WS3 design r8. Windows PowerShell 5.1.
+# Synthetic checks for WS3 backup. Windows PowerShell 5.1.
+param([switch]$InventoryOnly)
+
 $ErrorActionPreference = 'Stop'
 $backupScript = Join-Path $PSScriptRoot '..\Backup-BotMemory.ps1'
 . (Join-Path $PSScriptRoot '..\WS3-Gates.ps1')
@@ -90,6 +92,91 @@ function Invoke-Backup([int]$Expected, [string]$Step, [string[]]$Options = @('-D
     return $summary
 }
 
+
+function Test-InventoryCapacity {
+    $lateInventory = Select-String -LiteralPath $backupScript -SimpleMatch '$late = Get-Inventory'
+    Assert-Case 'C7 inventory fixture hook' (@($lateInventory).Count -eq 1)
+
+    foreach ($case in 'candidate files', 'excluded entries') {
+        $fixture = Join-Path ([IO.Path]::GetTempPath()) ('ws3-backup-fixture-' + [guid]::NewGuid().ToString('N'))
+        $source = Join-Path $fixture 'source'
+        $backup = Join-Path $fixture 'backup'
+        $approval = Join-Path $fixture 'approvals.json'
+        $prepared = Join-Path $fixture 'late-log'
+        $log = Join-Path $source "$workspace/memory/log"
+        $probe = @{ prepared = $prepared; log = $log; injected = $false; backupRootReads = 0 }
+        $global:Ws3InventoryFixture = $probe
+        try {
+            foreach ($id in $ids) {
+                [void][IO.Directory]::CreateDirectory((Join-Path $source "workspaces/$id/memory"))
+                Set-FixtureFile "workspaces/$id/MEMORY.md" 'Synthetic standing memory.'
+            }
+            Set-FixtureFile $note 'Synthetic approved note.'
+            Set-FixtureFile $team '{"fixture":true}'
+            $baseCandidates = $ids.Count + 2
+            Write-Approvals
+            $pin = (Get-FileHash -LiteralPath $approval).Hash
+
+            [void][IO.Directory]::CreateDirectory($prepared)
+            if ($case -ceq 'candidate files') {
+                $batchCount = 4097 - $baseCandidates
+                $extension = 'md'
+            } else {
+                $batchCount = 8193
+                $extension = 'txt'
+            }
+            for ($index = 0; $index -lt $batchCount; $index++) {
+                [IO.File]::WriteAllText((Join-Path $prepared "entry-$index.$extension"), 'Synthetic inventory entry.', $utf8)
+            }
+
+            [IO.Directory]::Move($prepared, $log)
+            $readProbe = Set-PSBreakpoint -Script $backupScript -Variable backup -Mode Read -Action {
+                if ($result.step -ceq 'R1') { $global:Ws3InventoryFixture.backupRootReads++ }
+            }
+            try {
+                $r = Invoke-Backup 8 R1 @('-Trigger', 'scheduled') -FixturePath $fixture -Pin $pin
+            } finally { Remove-PSBreakpoint -Breakpoint $readProbe }
+            Assert-Case "F51/F53(c) R1 $case capacity receipt" (
+                $r.capExceeded -eq 1 -and $r.approvalInputInvalid -eq 0 -and $r.admissionFailures -eq 0 -and
+                $r.heldVersions -eq 0 -and $r.heldOverdue -eq 0 -and $r.trigger -ceq 'scheduled')
+            Assert-Case "F51/F53(c) R1 $case pre-lock rejection" (
+                $r.sourceBodyOpens -eq 0 -and $r.captureWrites -eq 0 -and $r.logWritten -eq 0 -and
+                $r.logMissing -eq 1 -and $probe.backupRootReads -eq 0 -and (Get-BackupSnapshot $backup) -ceq 'absent')
+
+            [IO.Directory]::Move($log, $prepared)
+            [void][IO.Directory]::CreateDirectory($backup)
+            $hook = Set-PSBreakpoint -Script $backupScript -Line $lateInventory.LineNumber -Action {
+                $fixtureProbe = $global:Ws3InventoryFixture
+                [IO.Directory]::Move($fixtureProbe.prepared, $fixtureProbe.log)
+                $fixtureProbe.injected = $true
+            }
+            try {
+                $r = Invoke-Backup 8 W4 @('-Trigger', 'scheduled') -FixturePath $fixture -Pin $pin
+            } finally { Remove-PSBreakpoint -Breakpoint $hook }
+            Assert-Case "F53(c) C7 $case capacity receipt" (
+                $probe.injected -and $r.capExceeded -eq 1 -and $r.approvalInputInvalid -eq 0 -and
+                $r.admissionFailures -eq 0 -and $r.heldVersions -eq 0 -and $r.heldOverdue -eq 0 -and
+                $r.sourceBodyOpens -eq (2 * $baseCandidates) -and $r.captureWrites -eq $baseCandidates)
+            $claims = [IO.File]::ReadAllLines((Join-Path $backup 'claims.log'), $utf8)
+            Assert-Case "F53(c) C7 $case owned cleanup" (
+                $claims.Count -eq 2 -and $claims[0] -cmatch '^claim (p-[^ ]+)$' -and $claims[1] -ceq "release $($Matches[1])" -and
+                @(Get-ChildItem -LiteralPath (Join-Path $backup 'pending') -Force).Count -eq 0 -and
+                @(Get-ChildItem -LiteralPath (Join-Path $backup 'versions') -Force).Count -eq 0)
+            $runs = [IO.File]::ReadAllLines((Join-Path $backup 'runs.log'), $utf8)
+            Assert-Case "F53(c) C7 $case single P3 row" ($runs.Count -eq 1)
+            $p3 = ConvertFrom-Json -InputObject $runs[0]
+            Assert-Case "F53(c) C7 $case P3 preserves receipt" (
+                $r.logWritten -eq 1 -and $r.logMissing -eq 0 -and $r.logWriteFailed -eq 0 -and
+                $p3.runId -ceq $r.runId -and $p3.trigger -ceq $r.trigger -and $p3.step -ceq $r.step -and
+                $p3.exit -eq 8 -and $p3.capExceeded -eq 1 -and $p3.published -eq 0 -and $p3.logWritten -eq 1 -and
+                $p3.approvalInputInvalid -eq 0 -and $p3.heldVersions -eq 0 -and $p3.heldOverdue -eq 0)
+        } finally {
+            Remove-Variable -Name Ws3InventoryFixture -Scope Global
+            if ([IO.Directory]::Exists($fixture)) { [IO.Directory]::Delete($fixture, $true) }
+        }
+    }
+}
+
 try {
     foreach ($script in $backupScript, $PSCommandPath) {
         $tokens = $null
@@ -97,11 +184,21 @@ try {
         [void][Management.Automation.Language.Parser]::ParseFile($script, [ref]$tokens, [ref]$errors)
         Assert-Case 'PS5.1 parser' ($errors.Count -eq 0)
     }
+    Test-InventoryCapacity
+    if ($InventoryOnly) {
+        $total = 0
+        foreach ($case in $passes.Keys) {
+            Write-Output "$case $($passes[$case]) passed"
+            $total += $passes[$case]
+        }
+        Write-Output "Slice 05 inventory assertions: $total passed"
+        exit 0
+    }
+    Set-FixtureFile $team '{"fixture":true}'
     foreach ($id in $ids) {
         [void][IO.Directory]::CreateDirectory((Join-Path $source "workspaces/$id/memory"))
         Set-FixtureFile "workspaces/$id/MEMORY.md" 'Synthetic standing memory.'
     }
-    Set-FixtureFile $team '{"fixture":true}'
     $r = Invoke-Backup 1 R0 @('-NamesOnly')
     Assert-Case 'R0 invalid arguments' ($r.sourceBodyOpens -eq 0 -and $r.logWritten -eq 0 -and
         (Get-BackupSnapshot) -eq 'absent')

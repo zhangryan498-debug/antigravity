@@ -10,6 +10,7 @@ $result = [ordered]@{
     stamp = $now.ToString("yyyyMMdd'T'HHmmss'Z'", [Globalization.CultureInfo]::InvariantCulture)
     phase = 'R'; step = 'R0'; exit = 0
     published = 0; version = ''; refresh = $false; logWritten = 0; logMissing = 0; logWriteFailed = 0
+    approvalInputInvalid = 0; capExceeded = 0; heldVersions = 0; heldOverdue = 0
     admissionFailures = 0; unknownWorkspaces = 0; deniedInScope = 0; offAllowlist = 0
     excludedDepth = [ordered]@{ threads = 0; other = 0 }
     sourceBodyOpens = 0; attempts = 0; skippedCount = 0; addedDuringRun = 0
@@ -56,6 +57,11 @@ function Assert-SourceDirectoryStreams([string]$Path) {
     Stop-Backup 8
 }
 
+function Stop-InventoryCapacity {
+    $result.capExceeded++
+    Stop-Backup 8
+}
+
 function Get-Inventory {
     $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $files = [Collections.Generic.List[string]]::new()
@@ -63,44 +69,54 @@ function Get-Inventory {
     $queue = [Collections.Generic.Queue[string]]::new()
     $counts = [ordered]@{ unknownWorkspaces = 0; deniedInScope = 0; offAllowlist = 0
         excludedDepth = [ordered]@{ threads = 0; other = 0 } }
+    $walkEntries = 0
     $queue.Enqueue('')
     while ($queue.Count -gt 0) {
         $parent = $queue.Dequeue()
         $folder = if ($parent) { Join-Path $source $parent } else { $source }
         Assert-Directory $folder
         Assert-SourceDirectoryStreams $folder
-        foreach ($entry in Get-ChildItem -LiteralPath $folder -Force) {
-            $path = if ($parent) { "$parent/$($entry.Name)" } else { $entry.Name }
-            $inMemory = $parent.EndsWith('/memory', [StringComparison]::Ordinal) -or
-                $parent.EndsWith('/memory/log', [StringComparison]::Ordinal)
-            if ($inMemory -or $path -imatch $allowedFile -or $path -imatch $allowedDir) {
-                Assert-Entry $entry
-                if (-not $seen.Add($path)) { Stop-Backup 8 }
-            }
-            if ($entry -is [IO.DirectoryInfo]) {
-                if ($parent -ceq 'workspaces' -and $entry.Name -cnotin $ids) {
-                    $counts.unknownWorkspaces++
-                    continue
+        $entries = [IO.DirectoryInfo]::new($folder).EnumerateFileSystemInfos().GetEnumerator()
+        try {
+            while ($entries.MoveNext()) {
+                if ($walkEntries -ge $ws3MaxInventoryWalkEntries) { Stop-InventoryCapacity }
+                $walkEntries++
+                $entry = $entries.Current
+                $path = if ($parent) { "$parent/$($entry.Name)" } else { $entry.Name }
+                $inMemory = $parent.EndsWith('/memory', [StringComparison]::Ordinal) -or
+                    $parent.EndsWith('/memory/log', [StringComparison]::Ordinal)
+                if ($inMemory -or $path -imatch $allowedFile -or $path -imatch $allowedDir) {
+                    Assert-Entry $entry
+                    if ($seen.Count -ge $ws3MaxInventorySeenEntries) { Stop-InventoryCapacity }
+                    if (-not $seen.Add($path)) { Stop-Backup 8 }
                 }
-                if ([regex]::IsMatch($path, $deny)) {
+                if ($entry -is [IO.DirectoryInfo]) {
+                    if ($parent -ceq 'workspaces' -and $entry.Name -cnotin $ids) {
+                        $counts.unknownWorkspaces++
+                        continue
+                    }
+                    if ([regex]::IsMatch($path, $deny)) {
+                        if ($inMemory) { $counts.deniedInScope++ }
+                    } elseif ([regex]::IsMatch($path, $allowedDir)) {
+                        if ($dirs.Count -ge $ws3MaxAllowedDirs) { Stop-InventoryCapacity }
+                        $dirs.Add($path)
+                        $queue.Enqueue($path)
+                    } elseif ($inMemory) {
+                        if ($parent.EndsWith('/memory') -and $entry.Name -ceq 'threads') {
+                            $counts.excludedDepth.threads++
+                        } else { $counts.excludedDepth.other++ }
+                    }
+                } elseif ([regex]::IsMatch($path, $deny)) {
                     if ($inMemory) { $counts.deniedInScope++ }
-                } elseif ([regex]::IsMatch($path, $allowedDir)) {
-                    $dirs.Add($path)
-                    $queue.Enqueue($path)
+                } elseif ([regex]::IsMatch($path, $allowedFile)) {
+                    if ($files.Count -ge $ws3HardMaxFiles) { Stop-InventoryCapacity }
+                    Assert-RegularFile $entry.FullName
+                    $files.Add($path)
                 } elseif ($inMemory) {
-                    if ($parent.EndsWith('/memory') -and $entry.Name -ceq 'threads') {
-                        $counts.excludedDepth.threads++
-                    } else { $counts.excludedDepth.other++ }
+                    $counts.offAllowlist++
                 }
-            } elseif ([regex]::IsMatch($path, $deny)) {
-                if ($inMemory) { $counts.deniedInScope++ }
-            } elseif ([regex]::IsMatch($path, $allowedFile)) {
-                Assert-RegularFile $entry.FullName
-                $files.Add($path)
-            } elseif ($inMemory) {
-                $counts.offAllowlist++
             }
-        }
+        } finally { $entries.Dispose() }
     }
     $files.Sort([StringComparer]::Ordinal)
     $dirs.Sort([StringComparer]::Ordinal)

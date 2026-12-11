@@ -1,0 +1,5 @@
+﻿{
+    "exitCode":  0,
+    "command":  "npm --prefix server test -- a1-model-preferences m1-migrations m1-migration-regression",
+    "externalProviderCalls":  0
+}

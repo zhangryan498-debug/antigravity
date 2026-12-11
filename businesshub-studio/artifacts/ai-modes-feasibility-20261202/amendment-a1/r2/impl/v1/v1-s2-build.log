@@ -1,0 +1,16 @@
+{
+  "name": "build",
+  "command": [
+    "node",
+    "server/test/v1-run-offline.mjs",
+    "build"
+  ],
+  "cwd": "D:\\work\\antigravity\\.worktrees\\v1-s2-price-basis\\businesshub-studio\\",
+  "startedAtUtc": "2026-12-03T16:07:03.812Z",
+  "finishedAtUtc": "2026-12-03T16:07:05.153Z",
+  "exit": 0,
+  "signal": null,
+  "errorCode": null
+}
+V1_EGRESS {"externalAttempts":0,"rejectedAttempts":0,"controlAttempts":0,"controlRejected":0,"unexpectedAttempts":0,"delegatedTransports":0,"externalDelegations":0,"externalConnections":0,"loopbackConnections":0}
+V1_EGRESS {"externalAttempts":0,"rejectedAttempts":0,"controlAttempts":0,"controlRejected":0,"unexpectedAttempts":0,"delegatedTransports":0,"externalDelegations":0,"externalConnections":0,"loopbackConnections":0}

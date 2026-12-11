@@ -1,10 +1,13 @@
-import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { BusyLabel, SkeletonRegion } from "./AsyncFeedback";
 import { EmptyState } from "./EmptyState";
 import { Icon } from "./Icon";
 import { formatInlineSuggestionError } from "./p14ErrorCopy";
 import { ProductThumbCell } from "./ProductThumbCell";
 import { createPortal } from "react-dom";
+import { GenerationModelField } from "./GenerationModelField";
+import { useGenerationModelSelector } from "./useGenerationModelSelector";
+import { canSubmitFor, submitValue } from "./domain/modelSelectorWiring";
 import {
   productInputSchema,
   taskInputSchema,
@@ -749,6 +752,15 @@ export function Catalog({
     if (preset.query !== undefined) setQuery(preset.query);
   }, [preset]);
   const [editing, setEditing] = useState<string | null>(null);
+  // A1r2 F2-S2: inline generation shares the session-scoped selector store;
+  // opening or switching the edited product reopens it on the committed choice.
+  const inlineModels = useGenerationModelSelector(cloudSession ?? null, {
+    reopenKey: editing,
+    open: Boolean(cloudSession && editing && editing !== "new"),
+  });
+  const inlineModelFieldId = useId();
+  const inlineCloud = Boolean(cloudSession && editing && editing !== "new");
+  const inlineBlocked = inlineCloud && !canSubmitFor(inlineModels.snapshot, "inline");
   const [focusUploadOnOpen, setFocusUploadOnOpen] = useState(false);
   const [error, setError] = useState("");
   const [highlightCount, setHighlightCount] = useState(0);
@@ -946,7 +958,12 @@ export function Catalog({
     setEditing(targetId);
   };
 
+  const inlineAbortRef = useRef<AbortController | null>(null);
+
   const closeEditor = () => {
+    inlineAbortRef.current?.abort();
+    inlineAbortRef.current = null;
+    setInlineAiBusy("");
     cancelUploadRef.current = true;
     setEditing(null);
     setFocusUploadOnOpen(false);
@@ -1856,13 +1873,22 @@ export function Catalog({
                   : "本地结构化草稿模板"}
                 ）
               </span>
+              {inlineCloud ? (
+                <GenerationModelField
+                  id={inlineModelFieldId}
+                  kind="inline"
+                  snapshot={inlineModels.snapshot}
+                  controller={inlineModels.controller}
+                />
+              ) : null}
               <div className="inline-ai-actions">
                 {(["description", "seoTitle"] as const).map((field) => (
                   <button
                     key={field}
                     type="button"
                     className="button button-secondary"
-                    disabled={Boolean(inlineAiBusy)}
+                    disabled={Boolean(inlineAiBusy) || inlineBlocked}
+                    aria-describedby={inlineBlocked ? inlineModelFieldId : undefined}
                     aria-busy={inlineAiBusy === field ? "true" : undefined}
                     onClick={async () => {
                       if (inlineAiBusyRef.current) return;
@@ -1885,19 +1911,34 @@ export function Catalog({
                         product?.category ||
                         "日常选品";
                       setError("");
+                      inlineAbortRef.current?.abort();
+                      const controller = new AbortController();
+                      inlineAbortRef.current = controller;
                       setInlineAiBusy(field);
                       try {
                         if (cloudSession && editing && editing !== "new") {
-                          const res = await generateSuggestion(cloudSession, {
-                            target: {
-                              kind: "product",
-                              productId: editing,
-                              field,
-                            },
-                            provider: "auto",
-                            language: "zh-CN",
-                          });
-                          setInlineAiPreview({
+                          const session = cloudSession;
+                          const productId = editing;
+                          const res = submitValue(
+                            await inlineModels.controller.submit(
+                              (model, routeProvider) =>
+                                generateSuggestion(
+                                  session,
+                                  {
+                                    target: { kind: "product", productId, field },
+                                    draft: { name: curName, category: curCat },
+                                    provider: routeProvider ?? "auto",
+                                    ...model,
+                                    language: "zh-CN",
+                                  },
+                                  "",
+                                  undefined,
+                                  controller.signal,
+                                ),
+                              "inline",
+                            ),
+                          );
+                          if (res && !controller.signal.aborted) setInlineAiPreview({
                             field,
                             content: res.suggestion.content,
                             sourceLabel: `云端模型建议 (${res.suggestion.generatedBy})`,
@@ -1917,10 +1958,16 @@ export function Catalog({
                           });
                         }
                       } catch (err) {
+                        // A cancelled generation (editor closed) is not an error.
+                        if (controller.signal.aborted) return;
                         setError(formatInlineSuggestionError(err, field));
                       } finally {
+                        // WS1 P1-4: release this call's synchronous lock (closeEditor does not).
                         inlineAiBusyRef.current = "";
-                        setInlineAiBusy("");
+                        if (inlineAbortRef.current === controller) {
+                          inlineAbortRef.current = null;
+                          setInlineAiBusy("");
+                        }
                       }
                     }}
                   >

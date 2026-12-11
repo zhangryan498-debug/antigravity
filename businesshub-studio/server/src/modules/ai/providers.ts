@@ -12,7 +12,41 @@ export const PROMPT_VERSION = "n3-v1.1";
 export const MAX_OUTPUT_TOKENS = 512;
 export const DEFAULT_CLIENT_USER_AGENT = "BusinessHub-Studio/0.3.0";
 
+// Internal adapter support does not qualify a customer-selectable model.
+export type AdapterProviderId = Exclude<LlmProviderId, "auto"> | "bailian";
+export const BAILIAN_BASE_URLS: Readonly<Record<string, string>> = Object.freeze({
+  "cn-beijing": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+  "ap-southeast-1": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+});
+function isBailianHost(baseUrl: string | undefined): boolean {
+  try { return /^dashscope(?:-[a-z0-9-]+)?\.aliyuncs\.com$/i.test(new URL(baseUrl ?? "").hostname); }
+  catch { return false; }
+}
+
+// Integer microdollars per million tokens; synthetic evidence never qualifies production.
+export type ModelPrice = {
+  provider: string;
+  region: string;
+  modelId: string;
+  inputUsdMicrosPerMillionTokens: number;
+  outputUsdMicrosPerMillionTokens: number;
+  evidence: { kind: "synthetic"; reference: string } |
+    { kind: "verified"; reference: string; checkedAt: string; contractReference: string };
+};
+
+export function captureModelPrice(price: ModelPrice | undefined, provider: string, region: string, modelId: string): ModelPrice | undefined {
+  if (!price || price.provider !== provider || price.region !== region || price.modelId !== modelId ||
+      ![price.inputUsdMicrosPerMillionTokens, price.outputUsdMicrosPerMillionTokens].every(value => Number.isSafeInteger(value) && value >= 0) ||
+      !price.evidence?.reference?.trim() || !["synthetic", "verified"].includes(price.evidence.kind)) return undefined;
+  if (price.evidence.kind === "verified" && (!price.evidence.contractReference?.trim() || !Number.isFinite(Date.parse(price.evidence.checkedAt)))) return undefined;
+  return Object.freeze({ ...price, evidence: Object.freeze({ ...price.evidence }) });
+}
+
 export type ProviderEnvConfig = {
+  bailianApiKey?: string;
+  bailianModel?: string;
+  modelPrice?: ModelPrice;
+  modelRegion?: string;
   openaiApiKey?: string;
   openaiBaseUrl?: string;
   openaiModel?: string;
@@ -36,7 +70,7 @@ export type GenerationContext = {
 };
 
 export type RawAdapterResult = {
-  provider: Exclude<LlmProviderId, "auto">;
+  provider: AdapterProviderId;
   model: string;
   rawObject: unknown;
   inputTokens: number;
@@ -45,7 +79,7 @@ export type RawAdapterResult = {
 };
 
 export interface LlmProviderAdapter {
-  readonly id: Exclude<LlmProviderId, "auto">;
+  readonly id: AdapterProviderId;
   isConfigured(cfg: ProviderEnvConfig): boolean;
   generate(
     ctx: GenerationContext,
@@ -58,12 +92,14 @@ export class LlmSuggestionError extends Error {
   readonly errorCode:
     | "PROVIDER_NOT_CONFIGURED"
     | "PROVIDER_HTTP_ERROR"
+    | "PROVIDER_IDENTITY_INVALID"
     | "PROVIDER_TIMEOUT"
     | "PROVIDER_BODY_TOO_LARGE"
     | "PROVIDER_RATE_LIMITED"
     | "OUTPUT_SCHEMA_INVALID"
     | "TARGET_NOT_FOUND"
     | "BUDGET_EXCEEDED";
+  attempt?: { provider: AdapterProviderId; model: string };
   readonly retryable: boolean;
   readonly statusCode: number;
 
@@ -84,25 +120,39 @@ function resolveUserAgent(cfg: ProviderEnvConfig): string {
   return cfg.userAgent?.trim() || DEFAULT_CLIENT_USER_AGENT;
 }
 
+export class AiRequestBudgetError extends LlmSuggestionError {}
+
 // Implementation default, shared across providers and single/batch entrypoints.
 export class AiRequestBudget {
   private readonly buckets = new Map<string, { count: number; resetAt: number }>();
 
   consume(tenantId: string): void {
+    this.reserve(tenantId);
+  }
+
+  reserve(tenantId: string): () => void {
     const now = Date.now();
     let bucket = this.buckets.get(tenantId);
     if (!bucket || bucket.resetAt <= now) {
       for (const [key, value] of this.buckets) if (value.resetAt <= now) this.buckets.delete(key);
       if (!tenantId || this.buckets.size >= 1024) {
-        throw new LlmSuggestionError("PROVIDER_RATE_LIMITED", "Model request budget is unavailable", true, 429);
+        throw new AiRequestBudgetError("PROVIDER_RATE_LIMITED", "Model request budget is unavailable", true, 429);
       }
       bucket = { count: 0, resetAt: now + 60_000 };
       this.buckets.set(tenantId, bucket);
     }
     if (bucket.count >= 60) {
-      throw new LlmSuggestionError("PROVIDER_RATE_LIMITED", "Model request limit reached; retry later", true, 429);
+      throw new AiRequestBudgetError("PROVIDER_RATE_LIMITED", "Model request limit reached; retry later", true, 429);
     }
     bucket.count++;
+    const reservedBucket = bucket;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      reservedBucket.count--;
+      if (reservedBucket.count === 0 && this.buckets.get(tenantId) === reservedBucket) this.buckets.delete(tenantId);
+    };
   }
 }
 const defaultRequestBudget = new AiRequestBudget();
@@ -274,35 +324,105 @@ function parseJsonObjectFromText(rawText: string): unknown {
   }
 }
 
-function estimateMicros(
+// No inferred aliases or request echoes: snapshot mappings need their own evidence.
+function verifiedModelIdentity(returned: unknown, requested: string): string {
+  if (typeof returned !== "string" || returned !== requested) {
+    throw new LlmSuggestionError("PROVIDER_IDENTITY_INVALID", "Upstream model identity is missing or mismatched; result rejected", false, 502);
+  }
+  return returned;
+}
+
+function invalidProviderOutput(): never {
+  throw new LlmSuggestionError("OUTPUT_SCHEMA_INVALID", "Upstream response structure or usage is invalid; result rejected", false, 502);
+}
+
+function responseRecord(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) invalidProviderOutput();
+  return value as Record<string, unknown>;
+}
+
+function responseObjects(value: unknown): Record<string, unknown>[] {
+  if (!Array.isArray(value) || !value.length) invalidProviderOutput();
+  return value.map(responseRecord);
+}
+
+function responseText(value: unknown): string {
+  if (typeof value !== "string") invalidProviderOutput();
+  return value;
+}
+
+function responseTokens(usage: unknown, field: string, fallback: number, strict = false): number {
+  const value = usage === undefined ? undefined : responseRecord(usage)[field];
+  if (value === undefined) { if (strict) invalidProviderOutput(); return fallback; }
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) invalidProviderOutput();
+  return value;
+}
+
+async function readProviderJson(response: Response): Promise<Record<string, unknown>> {
+  let body: unknown;
+  try { body = await response.json(); }
+  catch { throw new LlmSuggestionError("OUTPUT_SCHEMA_INVALID", "Upstream response is not valid JSON; result rejected", false, 502); }
+  return responseRecord(body);
+}
+
+function configuredModel(provider: AdapterProviderId, cfg: ProviderEnvConfig): string {
+  if (provider === "bailian") return cfg.bailianModel?.trim() || "qwen3.8-max";
+  if (provider === "openai") return cfg.openaiModel?.trim() || "gpt-4o-mini";
+  if (provider === "anthropic") return cfg.anthropicModel?.trim() || "claude-3-5-haiku-latest";
+  if (provider === "gemini") return cfg.geminiModel?.trim() || "gemini-2.5-flash";
+  return "editorial-local-v1";
+}
+
+// Compatibility estimate for server-managed callers before tenant opt-in only.
+function legacyEstimateMicros(
   inputTokens: number,
   outputTokens: number,
   ratePer1kMicros = 600,
 ): number {
-  return Math.max(
+  const result = Math.max(
     1,
     Math.round(((inputTokens + outputTokens * 3) / 1000) * ratePer1kMicros),
   );
+  if (!Number.isSafeInteger(result)) invalidProviderOutput();
+  return result;
+}
+
+function pricedMicros(price: ModelPrice, inputTokens: number, outputTokens: number): number {
+  // Round the combined exact rational amount once, half up, to whole microdollars.
+  const numerator = BigInt(inputTokens) * BigInt(price.inputUsdMicrosPerMillionTokens) +
+    BigInt(outputTokens) * BigInt(price.outputUsdMicrosPerMillionTokens);
+  const rounded = (numerator + 500_000n) / 1_000_000n;
+  if (rounded > BigInt(Number.MAX_SAFE_INTEGER)) invalidProviderOutput();
+  return Number(rounded);
+}
+
+function selectedPrice(cfg: ProviderEnvConfig, provider: string, model: string): ModelPrice | undefined {
+  if (cfg.modelPrice === undefined && cfg.modelRegion === undefined) return undefined;
+  const price = captureModelPrice(cfg.modelPrice, provider, cfg.modelRegion ?? "", model);
+  if (!price) throw new LlmSuggestionError("PROVIDER_NOT_CONFIGURED", "Selected model has no applicable verified rate", false, 400);
+  return price;
 }
 
 // ===== Adapter 1: OpenAI =====
-export const openAiAdapter: LlmProviderAdapter = {
-  id: "openai",
-  isConfigured: (cfg) => Boolean(cfg.openaiApiKey?.trim()),
+function openAiCompatibleAdapter(id: "openai" | "bailian"): LlmProviderAdapter { return {
+  id,
+  isConfigured: (cfg) => id === "bailian"
+    ? Boolean(cfg.bailianApiKey?.trim() && Object.hasOwn(BAILIAN_BASE_URLS, cfg.modelRegion ?? "") && cfg.modelPrice)
+    : Boolean(cfg.openaiApiKey?.trim()) && !isBailianHost(cfg.openaiBaseUrl),
   async generate(ctx, cfg, fetchImpl = fetch) {
-    const apiKey = cfg.openaiApiKey?.trim();
-    if (!apiKey) {
+    const apiKey = (id === "bailian" ? cfg.bailianApiKey : cfg.openaiApiKey)?.trim();
+    if (!apiKey || !this.isConfigured(cfg)) {
       throw new LlmSuggestionError(
         "PROVIDER_NOT_CONFIGURED",
-        "服务端未配置 OPENAI_API_KEY",
+        "Selected provider credential or official route is unavailable",
         false,
         400,
       );
     }
-    const baseUrl = (
-      cfg.openaiBaseUrl?.trim() || "https://api.openai.com/v1"
-    ).replace(/\/+$/, "");
-    const model = cfg.openaiModel?.trim() || "gpt-4o-mini";
+    const baseUrl = id === "bailian" ? BAILIAN_BASE_URLS[cfg.modelRegion!]
+      : (cfg.openaiBaseUrl?.trim() || "https://api.openai.com/v1").replace(/\/+$/, "");
+    const model = configuredModel(id, cfg);
+    const price = selectedPrice(cfg, id, model);
     const { systemPrompt, userPrompt } = buildSafePrompts(ctx);
 
     const resp = await fetchWithTimeout(
@@ -317,6 +437,7 @@ export const openAiAdapter: LlmProviderAdapter = {
         },
         body: JSON.stringify({
           model,
+          ...(id === "bailian" ? { enable_thinking: false } : {}),
           max_tokens: MAX_OUTPUT_TOKENS,
           temperature: 0.4,
           response_format: { type: "json_object" },
@@ -332,31 +453,29 @@ export const openAiAdapter: LlmProviderAdapter = {
     if (!resp.ok) {
       throw new LlmSuggestionError(
         "PROVIDER_HTTP_ERROR",
-        `OpenAI 接口返回异常状态（HTTP ${resp.status}），可重试`,
+        `${id} 接口返回异常状态（HTTP ${resp.status}）`,
         resp.status >= 500 || resp.status === 429,
         502,
       );
     }
-    const body = (await resp.json()) as {
-      choices?: Array<{ message?: { content?: string } }>;
-      usage?: { prompt_tokens?: number; completion_tokens?: number };
-    };
-    const text = body.choices?.[0]?.message?.content ?? "";
-    const inputTokens =
-      body.usage?.prompt_tokens ??
-      Math.ceil((systemPrompt.length + userPrompt.length) / 3);
-    const outputTokens =
-      body.usage?.completion_tokens ?? Math.ceil(text.length / 3);
+    const body = await readProviderJson(resp);
+    const actualModel = verifiedModelIdentity(body.model, model);
+    const text = responseText(responseRecord(responseObjects(body.choices)[0].message).content);
+    const inputTokens = responseTokens(body.usage, "prompt_tokens", Math.ceil((systemPrompt.length + userPrompt.length) / 3), Boolean(price));
+    const outputTokens = responseTokens(body.usage, "completion_tokens", Math.ceil(text.length / 3), Boolean(price));
     return {
-      provider: "openai",
-      model,
+      provider: id,
+      model: actualModel,
       rawObject: parseJsonObjectFromText(text),
       inputTokens,
       outputTokens,
-      estimatedUsdMicros: estimateMicros(inputTokens, outputTokens, 500),
+      estimatedUsdMicros: price ? pricedMicros(price, inputTokens, outputTokens) : legacyEstimateMicros(inputTokens, outputTokens, 500),
     };
   },
-};
+}; }
+
+export const openAiAdapter = openAiCompatibleAdapter("openai");
+export const bailianAdapter = openAiCompatibleAdapter("bailian");
 
 // ===== Adapter 2: Anthropic =====
 export const anthropicAdapter: LlmProviderAdapter = {
@@ -375,7 +494,8 @@ export const anthropicAdapter: LlmProviderAdapter = {
     const baseUrl = (
       cfg.anthropicBaseUrl?.trim() || "https://api.anthropic.com"
     ).replace(/\/+$/, "");
-    const model = cfg.anthropicModel?.trim() || "claude-3-5-haiku-latest";
+    const model = configuredModel("anthropic", cfg);
+    const price = selectedPrice(cfg, "anthropic", model);
     const { systemPrompt, userPrompt } = buildSafePrompts(ctx);
 
     const resp = await fetchWithTimeout(
@@ -408,26 +528,19 @@ export const anthropicAdapter: LlmProviderAdapter = {
         502,
       );
     }
-    const body = (await resp.json()) as {
-      content?: Array<{ type?: string; text?: string }>;
-      usage?: { input_tokens?: number; output_tokens?: number };
-    };
-    const text =
-      body.content?.find((c) => c.type === "text")?.text ??
-      body.content?.[0]?.text ??
-      "";
-    const inputTokens =
-      body.usage?.input_tokens ??
-      Math.ceil((systemPrompt.length + userPrompt.length) / 3);
-    const outputTokens =
-      body.usage?.output_tokens ?? Math.ceil(text.length / 3);
+    const body = await readProviderJson(resp);
+    const actualModel = verifiedModelIdentity(body.model, model);
+    const content = responseObjects(body.content);
+    const text = responseText((content.find(c => c.type === "text") ?? content[0]).text);
+    const inputTokens = responseTokens(body.usage, "input_tokens", Math.ceil((systemPrompt.length + userPrompt.length) / 3), Boolean(price));
+    const outputTokens = responseTokens(body.usage, "output_tokens", Math.ceil(text.length / 3), Boolean(price));
     return {
       provider: "anthropic",
-      model,
+      model: actualModel,
       rawObject: parseJsonObjectFromText(text),
       inputTokens,
       outputTokens,
-      estimatedUsdMicros: estimateMicros(inputTokens, outputTokens, 800),
+      estimatedUsdMicros: price ? pricedMicros(price, inputTokens, outputTokens) : legacyEstimateMicros(inputTokens, outputTokens, 800),
     };
   },
 };
@@ -450,7 +563,8 @@ export const geminiAdapter: LlmProviderAdapter = {
       cfg.geminiBaseUrl?.trim() ||
       "https://generativelanguage.googleapis.com/v1beta"
     ).replace(/\/+$/, "");
-    const model = cfg.geminiModel?.trim() || "gemini-2.5-flash";
+    const model = configuredModel("gemini", cfg);
+    const price = selectedPrice(cfg, "gemini", model);
     const { systemPrompt, userPrompt } = buildSafePrompts(ctx);
 
     const url = `${baseUrl}/models/${encodeURIComponent(model)}:generateContent`;
@@ -485,28 +599,19 @@ export const geminiAdapter: LlmProviderAdapter = {
         502,
       );
     }
-    const body = (await resp.json()) as {
-      candidates?: Array<{
-        content?: { parts?: Array<{ text?: string }> };
-      }>;
-      usageMetadata?: {
-        promptTokenCount?: number;
-        candidatesTokenCount?: number;
-      };
-    };
-    const text = body.candidates?.[0]?.content?.parts?.[0]?.text ?? "";
-    const inputTokens =
-      body.usageMetadata?.promptTokenCount ??
-      Math.ceil((systemPrompt.length + userPrompt.length) / 3);
-    const outputTokens =
-      body.usageMetadata?.candidatesTokenCount ?? Math.ceil(text.length / 3);
+    const body = await readProviderJson(resp);
+    const actualModel = verifiedModelIdentity(body.modelVersion, model);
+    const content = responseRecord(responseObjects(body.candidates)[0].content);
+    const text = responseText(responseObjects(content.parts)[0].text);
+    const inputTokens = responseTokens(body.usageMetadata, "promptTokenCount", Math.ceil((systemPrompt.length + userPrompt.length) / 3), Boolean(price));
+    const outputTokens = responseTokens(body.usageMetadata, "candidatesTokenCount", Math.ceil(text.length / 3), Boolean(price));
     return {
       provider: "gemini",
-      model,
+      model: actualModel,
       rawObject: parseJsonObjectFromText(text),
       inputTokens,
       outputTokens,
-      estimatedUsdMicros: estimateMicros(inputTokens, outputTokens, 350),
+      estimatedUsdMicros: price ? pricedMicros(price, inputTokens, outputTokens) : legacyEstimateMicros(inputTokens, outputTokens, 350),
     };
   },
 };
@@ -566,7 +671,7 @@ export const mockAdapter: LlmProviderAdapter = {
 
     return {
       provider: "mock",
-      model: "editorial-local-v1",
+      model: configuredModel("mock", cfg),
       rawObject: { content, rationale },
       inputTokens: 80,
       outputTokens: Math.max(12, content.length),
@@ -576,9 +681,10 @@ export const mockAdapter: LlmProviderAdapter = {
 };
 
 export const ADAPTER_REGISTRY: Record<
-  Exclude<LlmProviderId, "auto">,
+  AdapterProviderId,
   LlmProviderAdapter
 > = {
+  bailian: bailianAdapter,
   openai: openAiAdapter,
   anthropic: anthropicAdapter,
   gemini: geminiAdapter,
@@ -586,7 +692,7 @@ export const ADAPTER_REGISTRY: Record<
 };
 
 export function selectProviderAdapter(
-  requested: LlmProviderId,
+  requested: LlmProviderId | "bailian",
   cfg: ProviderEnvConfig,
 ): LlmProviderAdapter {
   if (requested !== "auto") {
@@ -618,19 +724,20 @@ export function selectProviderAdapter(
 }
 
 export async function runValidatedSuggestionGeneration(
-  requestedProvider: LlmProviderId,
+  requestedProvider: LlmProviderId | "bailian",
   target: SuggestionTarget,
   state: StudioState,
   cfg: ProviderEnvConfig,
   opts: {
     tenantId: string;
     requestBudget?: AiRequestBudget;
+    beforeGenerate?: () => Promise<void>;
     tone?: string;
     language?: string;
     fetchImpl?: typeof fetch;
   },
 ): Promise<{
-  provider: Exclude<LlmProviderId, "auto">;
+  provider: AdapterProviderId;
   model: string;
   generatedBy: string;
   output: ProviderOutput;
@@ -641,45 +748,59 @@ export async function runValidatedSuggestionGeneration(
   const key = `${target.kind}.${target.field}`;
   const maxChars = TARGET_FIELD_MAX_LENGTH[key] ?? 600;
   const adapter = selectProviderAdapter(requestedProvider, cfg);
-  if (adapter.id !== "mock") (opts.requestBudget ?? defaultRequestBudget).consume(opts.tenantId);
-  const raw = await adapter.generate(
-    {
-      target,
-      state,
-      tone: opts?.tone,
-      language: opts?.language,
-      maxChars,
-    },
-    cfg,
-    opts?.fetchImpl,
-  );
-
-  const parsed = providerOutputSchema.safeParse(raw.rawObject);
-  if (!parsed.success) {
-    throw new LlmSuggestionError(
-      "OUTPUT_SCHEMA_INVALID",
-      `模型返回结构未通过严格 Schema 校验：${parsed.error.issues[0]?.message ?? "包含未授权字段或空内容"}`,
-      true,
-      502,
-    );
+  const attempt = { provider: adapter.id, model: configuredModel(adapter.id, cfg) };
+  // Reject mismatched pricing before reservation and preference acceptance.
+  if (adapter.id !== "mock") selectedPrice(cfg, adapter.id, attempt.model);
+  const release = adapter.id !== "mock" ? (opts.requestBudget ?? defaultRequestBudget).reserve(opts.tenantId) : undefined;
+  try {
+    await opts.beforeGenerate?.();
+  } catch (err) {
+    release?.();
+    throw err;
   }
-
-  if (parsed.data.content.length > maxChars) {
-    throw new LlmSuggestionError(
-      "OUTPUT_SCHEMA_INVALID",
-      `模型生成字数（${parsed.data.content.length}）超出目标字段上限（${maxChars} 字），已拒绝入库`,
-      true,
-      502,
+  try {
+    const raw = await adapter.generate(
+      {
+        target,
+        state,
+        tone: opts?.tone,
+        language: opts?.language,
+        maxChars,
+      },
+      cfg,
+      opts?.fetchImpl,
     );
-  }
 
-  return {
-    provider: raw.provider,
-    model: raw.model,
-    generatedBy: `${raw.provider}:${raw.model}`,
-    output: parsed.data,
-    inputTokens: raw.inputTokens,
-    outputTokens: raw.outputTokens,
-    estimatedUsdMicros: raw.estimatedUsdMicros,
-  };
+    const parsed = providerOutputSchema.safeParse(raw.rawObject);
+    if (!parsed.success) {
+      throw new LlmSuggestionError(
+        "OUTPUT_SCHEMA_INVALID",
+        "模型返回结构未通过严格 Schema 校验，已拒绝入库",
+        true,
+        502,
+      );
+    }
+
+    if (parsed.data.content.length > maxChars) {
+      throw new LlmSuggestionError(
+        "OUTPUT_SCHEMA_INVALID",
+        `模型生成字数（${parsed.data.content.length}）超出目标字段上限（${maxChars} 字），已拒绝入库`,
+        true,
+        502,
+      );
+    }
+
+    return {
+      provider: raw.provider,
+      model: raw.model,
+      generatedBy: `${raw.provider}:${raw.model}`,
+      output: parsed.data,
+      inputTokens: raw.inputTokens,
+      outputTokens: raw.outputTokens,
+      estimatedUsdMicros: raw.estimatedUsdMicros,
+    };
+  } catch (err) {
+    if (err instanceof LlmSuggestionError) err.attempt = attempt;
+    throw err;
+  }
 }

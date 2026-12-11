@@ -1,0 +1,63 @@
+V1_EGRESS {"externalAttempts":0,"rejectedAttempts":0,"controlAttempts":0,"controlRejected":0,"unexpectedAttempts":0,"delegatedTransports":0,"externalDelegations":0,"externalConnections":0,"loopbackConnections":0}
+
+[1m[46m RUN [49m[22m [36mv3.2.7 [39m[90mD:/work/antigravity/businesshub-studio/.worktrees/v1-adapter-contract/businesshub-studio/server[39m
+
+[90mstdout[2m | test/v1-adapter-contract.test.ts
+[22m[39mV1_TARGETED {"externalAttempts":2,"rejectedAttempts":2,"controlAttempts":2,"controlRejected":2,"unexpectedAttempts":0,"delegatedTransports":0,"externalDelegations":0,"externalConnections":0,"loopbackConnections":0,"stubCalls":45,"bailianTransports":0}
+
+ [32m✓[39m test/v1-adapter-contract.test.ts[2m > [22mV1 production adapters, isolated transport; qualification pending[2m > [22mblocks native network and default fetch before any connection[32m 2[2mms[22m[39m
+ [32m✓[39m test/v1-adapter-contract.test.ts[2m > [22mV1 production adapters, isolated transport; qualification pending[2m > [22m'openai'/'gpt-4o-mini'/'global' exact identity, schema, length, usage and synthetic arithmetic[32m 12[2mms[22m[39m
+ [32m✓[39m test/v1-adapter-contract.test.ts[2m > [22mV1 production adapters, isolated transport; qualification pending[2m > [22m'anthropic'/'claude-3-5-haiku-latest'/'global' exact identity, schema, length, usage and synthetic arithmetic[32m 2[2mms[22m[39m
+ [32m✓[39m test/v1-adapter-contract.test.ts[2m > [22mV1 production adapters, isolated transport; qualification pending[2m > [22m'gemini'/'gemini-2.5-flash'/'global' exact identity, schema, length, usage and synthetic arithmetic[32m 1[2mms[22m[39m
+ [32m✓[39m test/v1-adapter-contract.test.ts[2m > [22mV1 production adapters, isolated transport; qualification pending[2m > [22m'openai' '401' fails explicitly with one attempt and no text[32m 1[2mms[22m[39m
+ [32m✓[39m test/v1-adapter-contract.test.ts[2m > [22mV1 production adapters, isolated transport; qualification pending[2m > [22m'openai' '403' fails explicitly with one attempt and no text[32m 1[2mms[22m[39m
+ [32m✓[39m test/v1-adapter-contract.test.ts[2m > [22mV1 production adapters, isolated transport; qualification pending[2m > [22m'openai' 'unknown-model-404' fails explicitly with one attempt and no text[32m 0[2mms[22m[39m
+ [32m✓[39m test/v1-adapter-contract.test.ts[2m > [22mV1 production adapters, isolated transport; qualification pending[2m > [22m'openai' '429' fails explicitly with one attempt and no text[32m 0[2mms[22m[39m
+ [32m✓[39m test/v1-adapter-contract.test.ts[2m > [22mV1 production adapters, isolated transport; qualification pending[2m > [22m'openai' '500' fails explicitly with one attempt and no text[32m 0[2mms[22m[39m
+ [32m✓[39m test/v1-adapter-contract.test.ts[2m > [22mV1 production adapters, isolated transport; qualification pending[2m > [22m'openai' '503' fails explicitly with one attempt and no text[32m 1[2mms[22m[39m
+ [32m✓[39m test/v1-adapter-contract.test.ts[2m > [22mV1 production adapters, isolated transport; qualification pending[2m > [22m'openai' 'timeout' fails explicitly with one attempt and no text[32m 6[2mms[22m[39m
+ [32m✓[39m test/v1-adapter-contract.test.ts[2m > [22mV1 production adapters, isolated transport; qualification pending[2m > [22m'openai' 'identity-missing' fails explicitly with one attempt and no text[32m 1[2mms[22m[39m
+ [32m✓[39m test/v1-adapter-contract.test.ts[2m > [22mV1 production adapters, isolated transport; qualification pending[2m > [22m'openai' 'identity-mismatch' fails explicitly with one attempt and no text[32m 1[2mms[22m[39m
+ [32m✓[39m test/v1-adapter-contract.test.ts[2m > [22mV1 production adapters, isolated transport; qualification pending[2m > [22m'openai' 'outer-json' fails explicitly with one attempt and no text[32m 1[2mms[22m[39m
+ [32m✓[39m test/v1-adapter-contract.test.ts[2m > [22mV1 production adapters, isolated transport; qualification pending[2m > [22m'openai' 'inner-json' fails explicitly with one attempt and no text[32m 1[2mms[22m[39m
+ [32m✓[39m test/v1-adapter-contract.test.ts[2m > [22mV1 production adapters, isolated transport; qualification pending[2m > [22m'openai' 'invalid-schema' fails explicitly with one attempt and no text[32m 1[2mms[22m[39m
+ [32m✓[39m test/v1-adapter-contract.test.ts[2m > [22mV1 production adapters, isolated transport; qualification pending[2m > [22m'openai' 'too-long' fails explicitly with one attempt and no text[32m 0[2mms[22m[39m
+ [32m✓[39m test/v1-adapter-contract.test.ts[2m > [22mV1 production adapters, isolated transport; qualification pending[2m > [22m'openai' 'missing-usage' fails explicitly with one attempt and no text[32m 1[2mms[22m[39m
+ [32m✓[39m test/v1-adapter-contract.test.ts[2m > [22mV1 production adapters, isolated transport; qualification pending[2m > [22m'anthropic' '401' fails explicitly with one attempt and no text[32m 0[2mms[22m[39m
+ [32m✓[39m test/v1-adapter-contract.test.ts[2m > [22mV1 production adapters, isolated transport; qualification pending[2m > [22m'anthropic' '403' fails explicitly with one attempt and no text[32m 0[2mms[22m[39m
+ [32m✓[39m test/v1-adapter-contract.test.ts[2m > [22mV1 production adapters, isolated transport; qualification pending[2m > [22m'anthropic' 'unknown-model-404' fails explicitly with one attempt and no text[32m 0[2mms[22m[39m
+ [32m✓[39m test/v1-adapter-contract.test.ts[2m > [22mV1 production adapters, isolated transport; qualification pending[2m > [22m'anthropic' '429' fails explicitly with one attempt and no text[32m 0[2mms[22m[39m
+ [32m✓[39m test/v1-adapter-contract.test.ts[2m > [22mV1 production adapters, isolated transport; qualification pending[2m > [22m'anthropic' '500' fails explicitly with one attempt and no text[32m 0[2mms[22m[39m
+ [32m✓[39m test/v1-adapter-contract.test.ts[2m > [22mV1 production adapters, isolated transport; qualification pending[2m > [22m'anthropic' '503' fails explicitly with one attempt and no text[32m 0[2mms[22m[39m
+ [32m✓[39m test/v1-adapter-contract.test.ts[2m > [22mV1 production adapters, isolated transport; qualification pending[2m > [22m'anthropic' 'timeout' fails explicitly with one attempt and no text[32m 8[2mms[22m[39m
+ [32m✓[39m test/v1-adapter-contract.test.ts[2m > [22mV1 production adapters, isolated transport; qualification pending[2m > [22m'anthropic' 'identity-missing' fails explicitly with one attempt and no text[32m 1[2mms[22m[39m
+ [32m✓[39m test/v1-adapter-contract.test.ts[2m > [22mV1 production adapters, isolated transport; qualification pending[2m > [22m'anthropic' 'identity-mismatch' fails explicitly with one attempt and no text[32m 0[2mms[22m[39m
+ [32m✓[39m test/v1-adapter-contract.test.ts[2m > [22mV1 production adapters, isolated transport; qualification pending[2m > [22m'anthropic' 'outer-json' fails explicitly with one attempt and no text[32m 0[2mms[22m[39m
+ [32m✓[39m test/v1-adapter-contract.test.ts[2m > [22mV1 production adapters, isolated transport; qualification pending[2m > [22m'anthropic' 'inner-json' fails explicitly with one attempt and no text[32m 0[2mms[22m[39m
+ [32m✓[39m test/v1-adapter-contract.test.ts[2m > [22mV1 production adapters, isolated transport; qualification pending[2m > [22m'anthropic' 'invalid-schema' fails explicitly with one attempt and no text[32m 0[2mms[22m[39m
+ [32m✓[39m test/v1-adapter-contract.test.ts[2m > [22mV1 production adapters, isolated transport; qualification pending[2m > [22m'anthropic' 'too-long' fails explicitly with one attempt and no text[32m 0[2mms[22m[39m
+ [32m✓[39m test/v1-adapter-contract.test.ts[2m > [22mV1 production adapters, isolated transport; qualification pending[2m > [22m'anthropic' 'missing-usage' fails explicitly with one attempt and no text[32m 0[2mms[22m[39m
+ [32m✓[39m test/v1-adapter-contract.test.ts[2m > [22mV1 production adapters, isolated transport; qualification pending[2m > [22m'gemini' '401' fails explicitly with one attempt and no text[32m 0[2mms[22m[39m
+ [32m✓[39m test/v1-adapter-contract.test.ts[2m > [22mV1 production adapters, isolated transport; qualification pending[2m > [22m'gemini' '403' fails explicitly with one attempt and no text[32m 0[2mms[22m[39m
+ [32m✓[39m test/v1-adapter-contract.test.ts[2m > [22mV1 production adapters, isolated transport; qualification pending[2m > [22m'gemini' 'unknown-model-404' fails explicitly with one attempt and no text[32m 0[2mms[22m[39m
+ [32m✓[39m test/v1-adapter-contract.test.ts[2m > [22mV1 production adapters, isolated transport; qualification pending[2m > [22m'gemini' '429' fails explicitly with one attempt and no text[32m 0[2mms[22m[39m
+ [32m✓[39m test/v1-adapter-contract.test.ts[2m > [22mV1 production adapters, isolated transport; qualification pending[2m > [22m'gemini' '500' fails explicitly with one attempt and no text[32m 0[2mms[22m[39m
+ [32m✓[39m test/v1-adapter-contract.test.ts[2m > [22mV1 production adapters, isolated transport; qualification pending[2m > [22m'gemini' '503' fails explicitly with one attempt and no text[32m 0[2mms[22m[39m
+ [32m✓[39m test/v1-adapter-contract.test.ts[2m > [22mV1 production adapters, isolated transport; qualification pending[2m > [22m'gemini' 'timeout' fails explicitly with one attempt and no text[32m 11[2mms[22m[39m
+ [32m✓[39m test/v1-adapter-contract.test.ts[2m > [22mV1 production adapters, isolated transport; qualification pending[2m > [22m'gemini' 'identity-missing' fails explicitly with one attempt and no text[32m 1[2mms[22m[39m
+ [32m✓[39m test/v1-adapter-contract.test.ts[2m > [22mV1 production adapters, isolated transport; qualification pending[2m > [22m'gemini' 'identity-mismatch' fails explicitly with one attempt and no text[32m 0[2mms[22m[39m
+ [32m✓[39m test/v1-adapter-contract.test.ts[2m > [22mV1 production adapters, isolated transport; qualification pending[2m > [22m'gemini' 'outer-json' fails explicitly with one attempt and no text[32m 0[2mms[22m[39m
+ [32m✓[39m test/v1-adapter-contract.test.ts[2m > [22mV1 production adapters, isolated transport; qualification pending[2m > [22m'gemini' 'inner-json' fails explicitly with one attempt and no text[32m 0[2mms[22m[39m
+ [32m✓[39m test/v1-adapter-contract.test.ts[2m > [22mV1 production adapters, isolated transport; qualification pending[2m > [22m'gemini' 'invalid-schema' fails explicitly with one attempt and no text[32m 0[2mms[22m[39m
+ [32m✓[39m test/v1-adapter-contract.test.ts[2m > [22mV1 production adapters, isolated transport; qualification pending[2m > [22m'gemini' 'too-long' fails explicitly with one attempt and no text[32m 0[2mms[22m[39m
+ [32m✓[39m test/v1-adapter-contract.test.ts[2m > [22mV1 production adapters, isolated transport; qualification pending[2m > [22m'gemini' 'missing-usage' fails explicitly with one attempt and no text[32m 0[2mms[22m[39m
+ [32m✓[39m test/v1-adapter-contract.test.ts[2m > [22mV1 production adapters, isolated transport; qualification pending[2m > [22mBailian/cn-beijing has no qualified model and sends no request[32m 0[2mms[22m[39m
+ [32m✓[39m test/v1-adapter-contract.test.ts[2m > [22mV1 production adapters, isolated transport; qualification pending[2m > [22mBailian/ap-southeast-1 has no qualified model and sends no request[32m 0[2mms[22m[39m
+
+[2m Test Files [22m [1m[32m1 passed[39m[22m[90m (1)[39m
+[2m      Tests [22m [1m[32m48 passed[39m[22m[90m (48)[39m
+[2m   Start at [22m 21:56:26
+[2m   Duration [22m 564ms[2m (transform 58ms, setup 0ms, collect 217ms, tests 62ms, environment 0ms, prepare 90ms)[22m
+
+V1_EGRESS {"externalAttempts":0,"rejectedAttempts":0,"controlAttempts":0,"controlRejected":0,"unexpectedAttempts":0,"delegatedTransports":0,"externalDelegations":0,"externalConnections":0,"loopbackConnections":0}
+V1_COMMAND_EXIT=0

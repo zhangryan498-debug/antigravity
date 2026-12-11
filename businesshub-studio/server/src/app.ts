@@ -1,4 +1,8 @@
 import { randomBytes } from "node:crypto";
+import { AiGenerationSelectionError, prepareAiGeneration } from "./modules/ai/acceptance.js";
+import { readAiModels, selectableAiModels, type TenantAiModelContext } from "./modules/ai/models.js";
+import { AiSettingsError, maskedAiCredential, readTenantAiContext, sealAiCredential } from "./modules/ai/settings.js";
+import { configuredAiRoute, type QualifiedModelList, type AiModelConfiguration, type AiRouteConfiguration } from "./modules/ai/configuration.js";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { z } from "zod";
 import { outboundClient, OutboundRequestError, type OutboundClient } from "./modules/outbound.js";
@@ -29,6 +33,8 @@ import {
 import {
   VersionConflictError,
   MemberPasswordRequiredError,
+  AiModelAcceptanceError,
+  beginAiModelGeneration,
   type Repository,
   type SessionContext,
   type StoredShopifyConnection,
@@ -38,8 +44,10 @@ import {
   DEFAULT_CLIENT_USER_AGENT,
   LlmSuggestionError,
   AiRequestBudget,
+  AiRequestBudgetError,
   PROMPT_VERSION,
   runValidatedSuggestionGeneration,
+  buildSafePrompts,
   type ProviderEnvConfig,
 } from "./modules/ai/providers.js";
 import {
@@ -59,6 +67,11 @@ export type ServerOptions = {
   repo: Repository;
   appEnv?: AppEnv;
   providerConfig?: ProviderEnvConfig;
+  aiModelContexts?: Readonly<Record<string, TenantAiModelContext>>;
+  aiModelConfiguration?: AiModelConfiguration;
+  aiConfiguredRoutes?: AiRouteConfiguration;
+  aiCredentialKeys?: CredentialKeys;
+  aiQualifiedModels?: readonly QualifiedModelList[];
   fetchImpl?: typeof fetch;
   outboundClient?: OutboundClient;
   corsOrigin?: string;
@@ -765,6 +778,7 @@ export function createBusinessHubServer(options: ServerOptions) {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
     const path = url.pathname;
     const clientIp = req.socket.remoteAddress || "local";
+    let finishAiModelGeneration: (() => void) | undefined;
 
     if (method === "OPTIONS") {
       res.writeHead(204, resolveCorsHeaders(req));
@@ -1311,6 +1325,45 @@ export function createBusinessHubServer(options: ServerOptions) {
           return;
         }
 
+        if ((method === "GET" && ["/ai/models", "/ai/settings"].includes(subPath)) ||
+            (method === "PATCH" && subPath === "/ai/settings")) {
+          const { session } = await requireTenantAccess(req, tenantId,
+            method === "GET" && subPath === "/ai/models" ? "ai:generate" : "tenant:manage");
+          if (url.search) throw new HttpError(422, "INVALID_AI_CONTEXT", "Model context is server-owned");
+          const current = options.aiModelConfiguration === undefined
+            ? { context: options.aiModelContexts?.[tenantId], settings: await repo.getTenantAiSettings(tenantId) }
+            : await readTenantAiContext(repo, tenantId, options.aiModelConfiguration, options.aiQualifiedModels, options.aiConfiguredRoutes);
+          let context = current.context;
+          if (method === "PATCH") {
+            const parsed = z.union([
+              z.object({ defaultModel: z.string().min(1).max(200).nullable() }).strict(),
+              z.object({ provider: z.string().min(1).max(100), region: z.string().min(1).max(100),
+                apiKey: z.string().min(1).max(8192).refine(value => value.trim().length > 0),
+                defaultModel: z.string().min(1).max(200).nullable().optional() }).strict(),
+            ]).safeParse(await readJsonBody(req, 16_384));
+            // Do not echo arbitrary request fields or credentials in validation errors.
+            if (!parsed.success) throw new HttpError(422, "VALIDATION_FAILED", "Invalid model settings");
+            const input = parsed.data;
+            if ("provider" in input) context = configuredAiRoute(input.provider, input.region, options.aiQualifiedModels, options.aiConfiguredRoutes);
+            if (!context) throw new HttpError(409, "LLM_ROUTE_UNSUPPORTED", "Tenant model route is unsupported");
+            const model = input.defaultModel;
+            if (model !== undefined && model !== null && !selectableAiModels(context).some(option => option.modelId === model)) {
+              throw new HttpError(422, "LLM_MODEL_NOT_ALLOWED", "Select an authorized model");
+            }
+            if ("provider" in input) {
+              const encryptedCredential = sealAiCredential(tenantId, context.provider, context.region, input.apiKey, options.aiCredentialKeys);
+              await repo.saveTenantAiSettings(tenantId, { provider: context.provider, region: context.region, encryptedCredential }, model);
+            } else if (!await repo.setTenantDefaultModel(tenantId, model ?? undefined, current.settings)) {
+              throw new HttpError(409, "LLM_ROUTE_CHANGED", "Tenant model route changed; reload settings");
+            }
+          }
+          if (!context) throw new HttpError(409, "LLM_ROUTE_UNSUPPORTED", "Tenant model route is unsupported");
+          const payload = await readAiModels(repo, tenantId, session.user.id, context);
+          sendJson(req, res, 200, subPath === "/ai/settings"
+            ? { ...payload, credential: maskedAiCredential(await repo.getTenantAiSettings(tenantId)) } : payload, traceId);
+          return;
+        }
+
         // 3.4 AI Budget & Circuit Breaker
         if (method === "GET" && subPath === "/ai-budget") {
           await requireTenantAccess(req, tenantId, "workspace:read");
@@ -1370,6 +1423,8 @@ export function createBusinessHubServer(options: ServerOptions) {
         }
 
         if (method === "POST" && subPath === "/suggestions/generate") {
+          const generation = beginAiModelGeneration(repo, tenantId);
+          finishAiModelGeneration = generation.finish;
           const { session, role } = await requireTenantAccess(
             req,
             tenantId,
@@ -1403,18 +1458,32 @@ export function createBusinessHubServer(options: ServerOptions) {
           }
 
           const ws = await repo.getWorkspace(tenantId);
+          const selected = await prepareAiGeneration(repo, tenantId, session.user.id, generation.order, input, getProviderConfig(), options);
+          buildSafePrompts({ target: input.target, state: ws.state, maxChars: 1 });
+          const { draft, target } = input;
+          const promptState = draft && target.kind === "product"
+            ? {
+                ...ws.state,
+                products: ws.state.products.map(product =>
+                  product.id === target.productId && product.status !== "archived"
+                    ? { ...product, ...draft }
+                    : product,
+                ),
+              }
+            : ws.state;
           try {
             const gen = await runValidatedSuggestionGeneration(
-              input.provider,
+              selected.provider,
               input.target,
-              ws.state,
-              getProviderConfig(),
+              promptState,
+              selected.config,
               {
                 tone: input.tone,
                 language: input.language,
                 fetchImpl: options.fetchImpl,
                 tenantId,
                 requestBudget: aiRequestBudget,
+                beforeGenerate: async () => { if (selected.acceptance) await repo.acceptAiModelPreference(selected.acceptance); },
               },
             );
             await repo.recordAiAttempt({
@@ -1425,6 +1494,7 @@ export function createBusinessHubServer(options: ServerOptions) {
               inputTokens: gen.inputTokens,
               outputTokens: gen.outputTokens,
               estimatedUsdMicros: gen.estimatedUsdMicros,
+              pricing: selected.config.modelPrice,
             });
             const suggestion = await repo.createSuggestion({
               tenantId,
@@ -1441,20 +1511,19 @@ export function createBusinessHubServer(options: ServerOptions) {
                 estimatedUsdMicros: gen.estimatedUsdMicros,
               },
               createdBy: session.user.id,
-            });
-            await repo.appendAudit({
+            }, {
               tenantId,
               actorId: session.user.id,
               actorEmail: session.user.email,
               actorRole: role,
               action: "ai.suggestion_generated",
               resourceType: "suggestion",
-              resourceId: suggestion.id,
               traceId,
               metadata: {
-                generatedBy: suggestion.generatedBy,
-                target: suggestion.target,
-                estimatedUsdMicros: suggestion.cost.estimatedUsdMicros,
+                generatedBy: gen.generatedBy,
+                target: input.target,
+                estimatedUsdMicros: gen.estimatedUsdMicros,
+                pricing: selected.config.modelPrice,
               },
             });
             const payload = { suggestion };
@@ -1472,10 +1541,10 @@ export function createBusinessHubServer(options: ServerOptions) {
             return;
           } catch (err) {
             if (err instanceof LlmSuggestionError) {
-              await repo.recordAiAttempt({
+              if (!(err instanceof AiRequestBudgetError) && err.attempt) await repo.recordAiAttempt({
                 tenantId,
-                provider: input.provider,
-                model: "unknown",
+                provider: err.attempt!.provider,
+                model: err.attempt!.model,
                 status: "failed",
                 errorCode: err.errorCode,
                 reason: err.message,
@@ -1492,6 +1561,8 @@ export function createBusinessHubServer(options: ServerOptions) {
         }
 
         if (method === "POST" && subPath === "/suggestions/batch-generate") {
+          const generation = beginAiModelGeneration(repo, tenantId);
+          finishAiModelGeneration = generation.finish;
           const { session, role } = await requireTenantAccess(
             req,
             tenantId,
@@ -1519,6 +1590,12 @@ export function createBusinessHubServer(options: ServerOptions) {
 
           const created: Suggestion[] = [];
           let skippedCount = 0;
+          const selected = await prepareAiGeneration(repo, tenantId, session.user.id, generation.order, input, getProviderConfig(), options);
+          if (selected.acceptance && await repo.getTodayAiSpendMicros(tenantId) >= tenant.dailyBudgetUsdMicros) {
+            throw new HttpError(429, "BUDGET_EXCEEDED", "已达到租户今日 AI 成本上限");
+          }
+          if (!candidates.length && selected.acceptance) await repo.acceptAiModelPreference(selected.acceptance);
+          let accepted = false;
 
           for (const prod of candidates) {
             for (const field of input.fields) {
@@ -1527,6 +1604,9 @@ export function createBusinessHubServer(options: ServerOptions) {
 
               const spentToday = await repo.getTodayAiSpendMicros(tenantId);
               if (spentToday >= tenant.dailyBudgetUsdMicros) {
+                if (selected.acceptance && !accepted) {
+                  throw new HttpError(429, "BUDGET_EXCEEDED", "已达到租户今日 AI 成本上限");
+                }
                 skippedCount += 1;
                 continue;
               }
@@ -1538,16 +1618,21 @@ export function createBusinessHubServer(options: ServerOptions) {
               };
               try {
                 const gen = await runValidatedSuggestionGeneration(
-                  input.provider,
+                  selected.provider,
                   target,
                   ws.state,
-                  getProviderConfig(),
+                  selected.config,
                   {
                     tone: input.tone,
                     language: input.language,
                     fetchImpl: options.fetchImpl,
                     tenantId,
                     requestBudget: aiRequestBudget,
+                    beforeGenerate: async () => {
+                      if (accepted) return;
+                      if (selected.acceptance) await repo.acceptAiModelPreference(selected.acceptance);
+                      accepted = true;
+                    },
                   },
                 );
                 await repo.recordAiAttempt({
@@ -1558,6 +1643,7 @@ export function createBusinessHubServer(options: ServerOptions) {
                   inputTokens: gen.inputTokens,
                   outputTokens: gen.outputTokens,
                   estimatedUsdMicros: gen.estimatedUsdMicros,
+                  pricing: selected.config.modelPrice,
                 });
                 const sug = await repo.createSuggestion({
                   tenantId,
@@ -1574,14 +1660,19 @@ export function createBusinessHubServer(options: ServerOptions) {
                     estimatedUsdMicros: gen.estimatedUsdMicros,
                   },
                   createdBy: session.user.id,
+                }, {
+                  tenantId, actorId: session.user.id, actorEmail: session.user.email, actorRole: role,
+                  action: "ai.suggestion_generated", resourceType: "suggestion", traceId,
+                  metadata: { generatedBy: gen.generatedBy, target,
+                    estimatedUsdMicros: gen.estimatedUsdMicros, pricing: selected.config.modelPrice },
                 });
                 created.push(sug);
               } catch (err) {
                 if (err instanceof LlmSuggestionError) {
-                  await repo.recordAiAttempt({
+                  if (!(err instanceof AiRequestBudgetError) && err.attempt) await repo.recordAiAttempt({
                     tenantId,
-                    provider: input.provider,
-                    model: "unknown",
+                    provider: err.attempt!.provider,
+                    model: err.attempt!.model,
                     status: "failed",
                     errorCode: err.errorCode,
                     reason: err.message,
@@ -2422,6 +2513,15 @@ export function createBusinessHubServer(options: ServerOptions) {
 
       throw new HttpError(404, "NOT_FOUND", `未找到接口路径：${method} ${path}`);
     } catch (err) {
+      if (err instanceof AiGenerationSelectionError || err instanceof AiModelAcceptanceError) {
+        const status = err instanceof AiModelAcceptanceError ? (err.code === "MEMBERSHIP_REQUIRED" ? 403 : 429) : 409;
+        sendJson(req, res, status, { error: { code: err.code, message: err.message } }, traceId);
+        return;
+      }
+      if (err instanceof LlmSuggestionError) {
+        sendJson(req, res, err.statusCode, { error: { code: err.errorCode, message: err.message, retryable: err.retryable } }, traceId);
+        return;
+      }
       if (err instanceof WorkspaceChangeError) {
         sendJson(req, res, err.statusCode, { error: { code: err.code, message: err.message,
           ...(err.deniedAreas ? { details: { deniedAreas: err.deniedAreas } } : {}) } }, traceId);
@@ -2429,6 +2529,10 @@ export function createBusinessHubServer(options: ServerOptions) {
       }
       if (err instanceof MemberPasswordRequiredError) {
         sendJson(req, res, 422, { error: { code: "MEMBER_PASSWORD_REQUIRED", message: err.message } }, traceId);
+        return;
+      }
+      if (err instanceof AiSettingsError) {
+        sendJson(req, res, 503, { error: { code: err.code, message: "AI credential configuration unavailable" } }, traceId);
         return;
       }
       if (err instanceof ShopifyCredentialError) {
@@ -2476,6 +2580,8 @@ export function createBusinessHubServer(options: ServerOptions) {
       sendJson(req, res, 500, {
         error: { code: "INTERNAL_ERROR", message },
       }, traceId);
+    } finally {
+      finishAiModelGeneration?.();
     }
   });
 

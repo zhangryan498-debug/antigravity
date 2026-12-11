@@ -1,0 +1,15 @@
+{
+  "name": "arithmetic",
+  "command": [
+    "node",
+    "D:\\work\\antigravity\\.worktrees\\v1-s2-price-basis\\businesshub-studio\\artifacts\\ai-modes-feasibility-20261202\\amendment-a1\\r2\\impl\\v1\\v1-s2-arithmetic.mjs"
+  ],
+  "cwd": "D:\\work\\antigravity\\.worktrees\\v1-s2-price-basis\\businesshub-studio\\",
+  "startedAtUtc": "2026-12-03T16:34:01.151Z",
+  "finishedAtUtc": "2026-12-03T16:34:02.443Z",
+  "exit": 0,
+  "signal": null,
+  "errorCode": null
+}
+V1_S2_ARITHMETIC PASS: usage=10/5; OpenAI=4.5 -> 5 micros; Gemini replacement=15.5 -> 16 micros; Anthropic historical family=28 micros (alias unqualified); legacy=13/20/9; source blobs unchanged
+V1_EGRESS {"externalAttempts":0,"rejectedAttempts":0,"controlAttempts":0,"controlRejected":0,"unexpectedAttempts":0,"delegatedTransports":0,"externalDelegations":0,"externalConnections":0,"loopbackConnections":0}

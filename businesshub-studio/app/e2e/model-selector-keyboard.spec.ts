@@ -33,10 +33,10 @@ async function mountLoadingThenPinned(page: Page, blocked: string[], data: unkno
     return route.abort();
   });
   await page.goto("/e2e/fixtures/model-selector.html");
-  const listbox = page.getByRole("listbox", { name: "[Model]" });
+  const listbox = page.getByRole("listbox", { name: "模型" });
   // While loading the listbox has no options (zero height), so assert presence.
   await expect(listbox).toBeAttached();
-  await expect(page.getByText("[Loading models]")).toBeVisible();
+  await expect(page.getByText("正在加载模型列表…")).toBeVisible();
   await expect(page.getByTestId("request")).toHaveText("blocked");
   await page.waitForFunction(() => typeof (window as FixtureWindow).__resolveModelLoad === "function");
   await page.evaluate((resolved) => (window as FixtureWindow).__resolveModelLoad?.(resolved), data);
@@ -61,7 +61,7 @@ test.describe("A1r2 F2-S1 ModelSelector mounted keyboard", () => {
     await page.keyboard.press("Home");
     await page.keyboard.press("Enter");
     await expect(page.getByTestId("request")).toHaveText("{}");
-    await expect(page.getByRole("option", { name: "[Use tenant default: Model A1]" })).toHaveAttribute(
+    await expect(page.getByRole("option", { name: "使用租户默认" })).toHaveAttribute(
       "aria-selected",
       "true",
     );

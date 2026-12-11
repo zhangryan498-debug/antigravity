@@ -28,6 +28,7 @@ describe("Stage C & Audit Release Gates: N6/N3 + P0-A + P1-A/B/C", () => {
     if (url.includes("/chat/completions")) {
       return new Response(
         JSON.stringify({
+          model: body.model,
           choices: [
             { message: { content: JSON.stringify(nextMockProviderReply) } },
           ],
@@ -39,6 +40,7 @@ describe("Stage C & Audit Release Gates: N6/N3 + P0-A + P1-A/B/C", () => {
     if (url.includes("/messages")) {
       return new Response(
         JSON.stringify({
+          model: body.model,
           content: [
             { type: "text", text: JSON.stringify(nextMockProviderReply) },
           ],
@@ -50,6 +52,7 @@ describe("Stage C & Audit Release Gates: N6/N3 + P0-A + P1-A/B/C", () => {
     if (url.includes(":generateContent")) {
       return new Response(
         JSON.stringify({
+          modelVersion: decodeURIComponent(url.split("/models/")[1].split(":generateContent")[0]),
           candidates: [
             {
               content: {

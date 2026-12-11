@@ -1,3 +1,4 @@
+import type { ModelPrice } from "../modules/ai/providers.js";
 import { createHash, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
 import { mkdirSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
@@ -36,6 +37,103 @@ export type TenantRecord = {
   aiCircuitOpen: boolean;
   createdAt: string;
 };
+
+export type StoredTenantAiSettings = { provider: string; region: string; encryptedCredential: string };
+
+export type AiModelPreferenceScope = {
+  tenantId: string;
+  userId: string;
+  provider: string;
+  region: string;
+};
+export type AiModelSelection = { modelId: string; displayName: string };
+export type AiModelPreference = AiModelPreferenceScope & AiModelSelection;
+export type AiModelAcceptance = AiModelPreferenceScope & { model?: AiModelSelection; generationOrder?: number };
+
+type PreferenceWrite = { committedOrder: number; pending: number; tail: Promise<void> };
+type TenantGenerations = { nextOrder: number; activeOrders: Set<number>; writes: Map<string, PreferenceWrite> };
+const activeGenerations = new WeakMap<Repository, Map<string, TenantGenerations>>();
+
+function evictPreferenceWrite(state: TenantGenerations, key: string, write: PreferenceWrite) {
+  // Orders enter the set in increasing order. Keep the watermark while a
+  // generation that can still use it is active, including a retry of that order.
+  const oldest = state.activeOrders.values().next().value ?? Infinity;
+  if (write.pending === 0 && write.committedOrder < oldest) state.writes.delete(key);
+}
+
+export function beginAiModelGeneration(repo: Repository, tenantId: string) {
+  let tenants = activeGenerations.get(repo);
+  if (!tenants) {
+    tenants = new Map();
+    activeGenerations.set(repo, tenants);
+  }
+  let tenant = tenants.get(tenantId);
+  if (!tenant) {
+    tenant = { nextOrder: 0, activeOrders: new Set(), writes: new Map() };
+    tenants.set(tenantId, tenant);
+  }
+  const state = tenant;
+  const scopes = tenants;
+  const order = ++state.nextOrder;
+  state.activeOrders.add(order);
+  return {
+    order,
+    finish: () => {
+      const oldest = state.activeOrders.values().next().value;
+      state.activeOrders.delete(order);
+      if (state.activeOrders.size === 0) scopes.delete(tenantId);
+      else if (order === oldest) {
+        for (const [key, write] of state.writes) evictPreferenceWrite(state, key, write);
+      }
+    },
+  };
+}
+
+async function orderAiModelPreference(
+  repo: Repository, input: AiModelAcceptance, commit: (writePreference: boolean) => Promise<void>,
+): Promise<void> {
+  const standalone = input.generationOrder === undefined ? beginAiModelGeneration(repo, input.tenantId) : undefined;
+  try {
+    const order = input.generationOrder ?? standalone!.order;
+    const state = activeGenerations.get(repo)!.get(input.tenantId)!;
+    const key = JSON.stringify([input.userId, input.provider, input.region]);
+    let write = state.writes.get(key);
+    if (!write) {
+      write = { committedOrder: 0, pending: 0, tail: Promise.resolve() };
+      state.writes.set(key, write);
+    }
+    const scope = write;
+    scope.pending += 1;
+    // Hold the queue through commit so failed writes never advance the order.
+    const result = scope.tail.then(async () => {
+      const writePreference = order > scope.committedOrder;
+      await commit(writePreference);
+      if (writePreference) scope.committedOrder = order;
+    }).finally(() => {
+      scope.pending -= 1;
+      evictPreferenceWrite(state, key, scope);
+    });
+    scope.tail = result.catch(() => undefined);
+    await result;
+  } finally {
+    standalone?.finish();
+  }
+}
+
+export class AiModelAcceptanceError extends Error {
+  constructor(readonly code: "MEMBERSHIP_REQUIRED" | "AI_CIRCUIT_OPEN" | "BUDGET_EXCEEDED") { super(code); }
+}
+
+function validateModelAcceptance(input: AiModelAcceptance): void {
+  for (const value of [input.tenantId, input.userId, input.provider, input.region]) {
+    if (typeof value !== "string" || !value.trim()) throw new Error("Invalid model preference scope");
+  }
+  if (input.model !== undefined && (!input.model ||
+      typeof input.model.modelId !== "string" || !input.model.modelId.trim() ||
+      typeof input.model.displayName !== "string" || !input.model.displayName.trim())) {
+    throw new Error("Invalid model preference selection");
+  }
+}
 
 export type MembershipRecord = {
   id: string;
@@ -163,6 +261,16 @@ export interface Repository {
     role: Role;
   }): Promise<{ userId: string; email: string; displayName: string; role: Role }>;
   getTenant(tenantId: string): Promise<TenantRecord | null>;
+  removeMembership(tenantId: string, userId: string): Promise<void>;
+  getAiModelPreference(scope: AiModelPreferenceScope): Promise<AiModelPreference | null>;
+  // Call once per single or whole batch after authorization and model eligibility validation.
+  // Start transport only after this transaction commits; never resolve a model from a stored pin.
+  acceptAiModelPreference(input: AiModelAcceptance): Promise<void>;
+  // Internal settings read; keep AI configuration out of generic tenant/identity responses.
+  getTenantAiSettings(tenantId: string): Promise<StoredTenantAiSettings | null>;
+  saveTenantAiSettings(tenantId: string, settings: StoredTenantAiSettings, defaultModel?: string | null): Promise<void>;
+  getTenantDefaultModel(tenantId: string): Promise<string | undefined>;
+  setTenantDefaultModel(tenantId: string, model: string | undefined, expectedRoute?: Pick<StoredTenantAiSettings, "provider" | "region"> | null): Promise<boolean>;
   updateTenantBudget(
     tenantId: string,
     patch: { dailyBudgetUsdMicros?: number; aiCircuitOpen?: boolean },
@@ -201,8 +309,10 @@ export interface Repository {
     inputTokens: number;
     outputTokens: number;
     estimatedUsdMicros: number;
+    pricing?: ModelPrice;
   }): Promise<void>;
-  createSuggestion(input: Omit<Suggestion, "id" | "createdAt">): Promise<Suggestion>;
+  createSuggestion(input: Omit<Suggestion, "id" | "createdAt">,
+    audit?: Omit<AuditEntry, "id" | "createdAt" | "resourceId">): Promise<Suggestion>;
   listSuggestions(tenantId: string, limit?: number): Promise<Suggestion[]>;
   getSuggestion(tenantId: string, suggestionId: string): Promise<Suggestion | null>;
   updateSuggestionStatus(input: {
@@ -540,6 +650,87 @@ export class SqliteRepository implements Repository {
     return { userId, email, displayName, role: input.role };
   }
 
+  async removeMembership(tenantId: string, userId: string): Promise<void> {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db.prepare("DELETE FROM memberships WHERE tenant_id = ? AND user_id = ?").run(tenantId, userId);
+      // Expire rather than delete sessions, preserving records for retention.
+      const now = new Date().toISOString();
+      this.db.prepare("UPDATE sessions SET expires_at = ? WHERE tenant_id = ? AND user_id = ? AND expires_at > ?")
+        .run(now, tenantId, userId, now);
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  async getTenantAiSettings(tenantId: string): Promise<StoredTenantAiSettings | null> {
+    const row = this.db.prepare("SELECT provider, region, encrypted_credential FROM tenant_ai_settings WHERE tenant_id = ?").get(tenantId);
+    return row ? { provider: String(row.provider), region: String(row.region), encryptedCredential: String(row.encrypted_credential) } : null;
+  }
+
+  async saveTenantAiSettings(tenantId: string, settings: StoredTenantAiSettings, defaultModel?: string | null): Promise<void> {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db.prepare("INSERT INTO tenant_ai_settings (tenant_id, provider, region, encrypted_credential) VALUES (?, ?, ?, ?) ON CONFLICT (tenant_id) DO UPDATE SET provider = excluded.provider, region = excluded.region, encrypted_credential = excluded.encrypted_credential")
+        .run(tenantId, settings.provider, settings.region, settings.encryptedCredential);
+      if (defaultModel !== undefined) this.db.prepare("UPDATE tenants SET default_model = ? WHERE id = ?").run(defaultModel, tenantId);
+      this.db.exec("COMMIT");
+    } catch (error) { this.db.exec("ROLLBACK"); throw error; }
+  }
+
+  async getTenantDefaultModel(tenantId: string): Promise<string | undefined> {
+    const row = this.db.prepare("SELECT default_model FROM tenants WHERE id = ?").get(tenantId);
+    return row?.default_model == null ? undefined : String(row.default_model);
+  }
+
+  async getAiModelPreference(scope: AiModelPreferenceScope): Promise<AiModelPreference | null> {
+    const row = this.db.prepare("SELECT model_id, display_name FROM ai_model_preferences WHERE tenant_id = ? AND user_id = ? AND provider = ? AND region = ?")
+      .get(scope.tenantId, scope.userId, scope.provider, scope.region);
+    return row ? { ...scope, modelId: String(row.model_id), displayName: String(row.display_name) } : null;
+  }
+
+  async setTenantDefaultModel(tenantId: string, model: string | undefined, expectedRoute?: Pick<StoredTenantAiSettings, "provider" | "region"> | null): Promise<boolean> {
+    if (model !== undefined && (typeof model !== "string" || !model.trim())) throw new Error("Invalid default model");
+    if (expectedRoute === undefined) {
+      return this.db.prepare("UPDATE tenants SET default_model = ? WHERE id = ?").run(model ?? null, tenantId).changes > 0;
+    }
+    return this.db.prepare(`UPDATE tenants SET default_model = ? WHERE id = ? AND (
+      (? IS NULL AND NOT EXISTS (SELECT 1 FROM tenant_ai_settings WHERE tenant_id = tenants.id)) OR
+      EXISTS (SELECT 1 FROM tenant_ai_settings WHERE tenant_id = tenants.id AND provider = ? AND region = ?))`)
+      .run(model ?? null, tenantId, expectedRoute?.provider ?? null, expectedRoute?.provider ?? null, expectedRoute?.region ?? null).changes > 0;
+  }
+
+  async acceptAiModelPreference(input: AiModelAcceptance): Promise<void> {
+    validateModelAcceptance(input);
+    await orderAiModelPreference(this, input, write => this.commitAiModelPreference(input, write));
+  }
+
+  private async commitAiModelPreference(input: AiModelAcceptance, writePreference: boolean): Promise<void> {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const tenant = this.db.prepare("SELECT t.* FROM tenants t JOIN memberships m ON m.tenant_id = t.id WHERE t.id = ? AND m.user_id = ? AND m.status = 'active' AND t.status = 'active'")
+        .get(input.tenantId, input.userId);
+      if (!tenant) throw new AiModelAcceptanceError("MEMBERSHIP_REQUIRED");
+      if (tenant.ai_circuit_open) throw new AiModelAcceptanceError("AI_CIRCUIT_OPEN");
+      const spend = this.db.prepare("SELECT COALESCE(SUM(estimated_usd_micros), 0) AS total FROM ai_attempts WHERE tenant_id = ? AND created_at >= ?")
+        .get(input.tenantId, new Date().toISOString().slice(0, 10) + "T00:00:00.000Z");
+      if (Number(spend?.total) >= Number(tenant.daily_budget_usd_micros)) throw new AiModelAcceptanceError("BUDGET_EXCEEDED");
+      if (writePreference && input.model !== undefined) {
+        this.db.prepare("INSERT INTO ai_model_preferences (tenant_id, user_id, provider, region, model_id, display_name) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (tenant_id, user_id, provider, region) DO UPDATE SET model_id = excluded.model_id, display_name = excluded.display_name")
+          .run(input.tenantId, input.userId, input.provider, input.region, input.model.modelId, input.model.displayName);
+      } else if (writePreference) {
+        this.db.prepare("DELETE FROM ai_model_preferences WHERE tenant_id = ? AND user_id = ? AND provider = ? AND region = ?")
+          .run(input.tenantId, input.userId, input.provider, input.region);
+      }
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
   async getTenant(tenantId: string): Promise<TenantRecord | null> {
     const row = this.db
       .prepare("SELECT * FROM tenants WHERE id = ?")
@@ -676,6 +867,10 @@ export class SqliteRepository implements Repository {
   }
 
   async appendAudit(entry: Omit<AuditEntry, "id" | "createdAt">): Promise<AuditEntry> {
+    return this.writeAudit(entry);
+  }
+
+  private writeAudit(entry: Omit<AuditEntry, "id" | "createdAt">): AuditEntry {
     const id = `aud_${randomBytes(8).toString("hex")}`;
     const createdAt = new Date().toISOString();
     const safeMeta = redactMetadata(entry.metadata);
@@ -744,12 +939,13 @@ export class SqliteRepository implements Repository {
     inputTokens: number;
     outputTokens: number;
     estimatedUsdMicros: number;
+    pricing?: ModelPrice;
   }): Promise<void> {
     this.db
       .prepare(
         `INSERT INTO ai_attempts
-         (id, tenant_id, provider, model, status, error_code, reason, input_tokens, output_tokens, estimated_usd_micros, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, tenant_id, provider, model, status, error_code, reason, input_tokens, output_tokens, estimated_usd_micros, pricing_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         `att_${randomBytes(8).toString("hex")}`,
@@ -762,6 +958,7 @@ export class SqliteRepository implements Repository {
         input.inputTokens,
         input.outputTokens,
         input.estimatedUsdMicros,
+        input.pricing ? JSON.stringify(input.pricing) : null,
         new Date().toISOString(),
       );
   }
@@ -813,39 +1010,50 @@ export class SqliteRepository implements Repository {
 
   async createSuggestion(
     input: Omit<Suggestion, "id" | "createdAt">,
+    audit?: Omit<AuditEntry, "id" | "createdAt" | "resourceId">,
   ): Promise<Suggestion> {
     const id = `sug_${randomBytes(8).toString("hex")}`;
     const createdAt = new Date().toISOString();
-    this.db
-      .prepare(
-        `INSERT INTO suggestions
-         (id, tenant_id, target_kind, target_product_id, target_field, content, rationale,
-          generated_by, source, prompt_version, review_status, previous_value, previous_status,
-          input_tokens, output_tokens, estimated_usd_micros, created_by, decided_by, created_at, decided_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'llm_suggestion', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        id,
-        input.tenantId,
-        input.target.kind,
-        input.target.kind === "product" ? input.target.productId : null,
-        input.target.field,
-        input.content,
-        input.rationale ?? null,
-        input.generatedBy,
-        input.promptVersion,
-        input.reviewStatus,
-        input.previousValue ?? null,
-        input.previousStatus ?? null,
-        input.cost.inputTokens,
-        input.cost.outputTokens,
-        input.cost.estimatedUsdMicros,
-        input.createdBy,
-        input.decidedBy ?? null,
-        createdAt,
-        input.decidedAt ?? null,
-      );
-    return (await this.getSuggestion(input.tenantId, id))!;
+    if (audit) this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO suggestions
+           (id, tenant_id, target_kind, target_product_id, target_field, content, rationale,
+            generated_by, source, prompt_version, review_status, previous_value, previous_status,
+            input_tokens, output_tokens, estimated_usd_micros, created_by, decided_by, created_at, decided_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'llm_suggestion', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          id,
+          input.tenantId,
+          input.target.kind,
+          input.target.kind === "product" ? input.target.productId : null,
+          input.target.field,
+          input.content,
+          input.rationale ?? null,
+          input.generatedBy,
+          input.promptVersion,
+          input.reviewStatus,
+          input.previousValue ?? null,
+          input.previousStatus ?? null,
+          input.cost.inputTokens,
+          input.cost.outputTokens,
+          input.cost.estimatedUsdMicros,
+          input.createdBy,
+          input.decidedBy ?? null,
+          createdAt,
+          input.decidedAt ?? null,
+        );
+      if (audit) this.writeAudit({ ...audit, resourceId: id });
+      const row = this.db.prepare("SELECT * FROM suggestions WHERE tenant_id = ? AND id = ?").get(input.tenantId, id);
+      const suggestion = this.mapSuggestion(row as Record<string, unknown>);
+      if (audit) this.db.exec("COMMIT");
+      return suggestion;
+    } catch (error) {
+      if (audit) this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   async listSuggestions(tenantId: string, limit = 30): Promise<Suggestion[]> {
@@ -1464,6 +1672,104 @@ export class PostgresRepository implements Repository {
     return { userId, email, displayName, role: input.role };
   }
 
+  async removeMembership(tenantId: string, userId: string): Promise<void> {
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("DELETE FROM memberships WHERE tenant_id = $1 AND user_id = $2", [tenantId, userId]);
+      // Expire rather than delete sessions, preserving records for retention.
+      await client.query("UPDATE sessions SET expires_at = $1 WHERE tenant_id = $2 AND user_id = $3 AND expires_at > $1",
+        [new Date().toISOString(), tenantId, userId]);
+      await client.query("COMMIT");
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally { client.release(); }
+  }
+
+  async getTenantAiSettings(tenantId: string): Promise<StoredTenantAiSettings | null> {
+    const result = await this.pool.query("SELECT provider, region, encrypted_credential FROM tenant_ai_settings WHERE tenant_id = $1", [tenantId]);
+    const row = result.rows[0];
+    return row ? { provider: String(row.provider), region: String(row.region), encryptedCredential: String(row.encrypted_credential) } : null;
+  }
+
+  async saveTenantAiSettings(tenantId: string, settings: StoredTenantAiSettings, defaultModel?: string | null): Promise<void> {
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("SELECT id FROM tenants WHERE id = $1 FOR UPDATE", [tenantId]);
+      await client.query("INSERT INTO tenant_ai_settings (tenant_id, provider, region, encrypted_credential) VALUES ($1, $2, $3, $4) ON CONFLICT (tenant_id) DO UPDATE SET provider = excluded.provider, region = excluded.region, encrypted_credential = excluded.encrypted_credential",
+        [tenantId, settings.provider, settings.region, settings.encryptedCredential]);
+      if (defaultModel !== undefined) await client.query("UPDATE tenants SET default_model = $1 WHERE id = $2", [defaultModel, tenantId]);
+      await client.query("COMMIT");
+    } catch (error) { await client.query("ROLLBACK"); throw error; }
+    finally { client.release(); }
+  }
+
+  async getTenantDefaultModel(tenantId: string): Promise<string | undefined> {
+    const result = await this.pool.query("SELECT default_model FROM tenants WHERE id = $1", [tenantId]);
+    const value = result.rows[0]?.default_model;
+    return value == null ? undefined : String(value);
+  }
+
+  async getAiModelPreference(scope: AiModelPreferenceScope): Promise<AiModelPreference | null> {
+    const result = await this.pool.query("SELECT model_id, display_name FROM ai_model_preferences WHERE tenant_id = $1 AND user_id = $2 AND provider = $3 AND region = $4",
+      [scope.tenantId, scope.userId, scope.provider, scope.region]);
+    const row = result.rows[0];
+    return row ? { ...scope, modelId: String(row.model_id), displayName: String(row.display_name) } : null;
+  }
+
+  async setTenantDefaultModel(tenantId: string, model: string | undefined, expectedRoute?: Pick<StoredTenantAiSettings, "provider" | "region"> | null): Promise<boolean> {
+    if (model !== undefined && (typeof model !== "string" || !model.trim())) throw new Error("Invalid default model");
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      // Serialize with provider/default updates before checking the current route.
+      await client.query("SELECT id FROM tenants WHERE id = $1 FOR UPDATE", [tenantId]);
+      const result = expectedRoute === undefined
+        ? await client.query("UPDATE tenants SET default_model = $1 WHERE id = $2", [model ?? null, tenantId])
+        : await client.query(`UPDATE tenants SET default_model = $1 WHERE id = $2 AND (
+          ($3::text IS NULL AND NOT EXISTS (SELECT 1 FROM tenant_ai_settings WHERE tenant_id = tenants.id)) OR
+          EXISTS (SELECT 1 FROM tenant_ai_settings WHERE tenant_id = tenants.id AND provider = $3 AND region = $4))`,
+        [model ?? null, tenantId, expectedRoute?.provider ?? null, expectedRoute?.region ?? null]);
+      await client.query("COMMIT");
+      return (result.rowCount ?? 0) > 0;
+    } catch (error) { await client.query("ROLLBACK"); throw error; }
+    finally { client.release(); }
+  }
+
+  async acceptAiModelPreference(input: AiModelAcceptance): Promise<void> {
+    validateModelAcceptance(input);
+    await orderAiModelPreference(this, input, write => this.commitAiModelPreference(input, write));
+  }
+
+  private async commitAiModelPreference(input: AiModelAcceptance, writePreference: boolean): Promise<void> {
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      // Lock membership and tenant even for a reset of an absent preference.
+      const result = await client.query("SELECT t.* FROM tenants t JOIN memberships m ON m.tenant_id = t.id WHERE t.id = $1 AND m.user_id = $2 AND m.status = 'active' AND t.status = 'active' FOR UPDATE OF t, m",
+        [input.tenantId, input.userId]);
+      const tenant = result.rows[0];
+      if (!tenant) throw new AiModelAcceptanceError("MEMBERSHIP_REQUIRED");
+      if (tenant.ai_circuit_open) throw new AiModelAcceptanceError("AI_CIRCUIT_OPEN");
+      const spend = await client.query("SELECT COALESCE(SUM(estimated_usd_micros), 0) AS total FROM ai_attempts WHERE tenant_id = $1 AND created_at >= $2",
+        [input.tenantId, new Date().toISOString().slice(0, 10) + "T00:00:00.000Z"]);
+      if (Number(spend.rows[0].total) >= Number(tenant.daily_budget_usd_micros)) throw new AiModelAcceptanceError("BUDGET_EXCEEDED");
+      if (writePreference && input.model !== undefined) {
+        await client.query("INSERT INTO ai_model_preferences (tenant_id, user_id, provider, region, model_id, display_name) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (tenant_id, user_id, provider, region) DO UPDATE SET model_id = EXCLUDED.model_id, display_name = EXCLUDED.display_name",
+          [input.tenantId, input.userId, input.provider, input.region, input.model.modelId, input.model.displayName]);
+      } else if (writePreference) {
+        await client.query("DELETE FROM ai_model_preferences WHERE tenant_id = $1 AND user_id = $2 AND provider = $3 AND region = $4",
+          [input.tenantId, input.userId, input.provider, input.region]);
+      }
+      await client.query("COMMIT");
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally { client.release(); }
+  }
+
   async getTenant(tenantId: string): Promise<TenantRecord | null> {
     const res = await this.pool.query("SELECT * FROM tenants WHERE id = $1", [tenantId]);
     return res.rows[0] ? this.mapTenant(res.rows[0]) : null;
@@ -1584,10 +1890,15 @@ export class PostgresRepository implements Repository {
   }
 
   async appendAudit(entry: Omit<AuditEntry, "id" | "createdAt">): Promise<AuditEntry> {
+    return this.writeAudit(entry);
+  }
+
+  private async writeAudit(entry: Omit<AuditEntry, "id" | "createdAt">,
+    connection: pg.Pool | pg.PoolClient = this.pool): Promise<AuditEntry> {
     const id = `aud_${randomBytes(8).toString("hex")}`;
     const createdAt = new Date().toISOString();
     const safeMeta = redactMetadata(entry.metadata);
-    await this.pool.query(
+    await connection.query(
       `INSERT INTO audit_logs (id, tenant_id, actor_id, actor_email, actor_role, action, resource_type, resource_id, reason, trace_id, metadata_json, created_at)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12)`,
       [
@@ -1648,10 +1959,11 @@ export class PostgresRepository implements Repository {
     inputTokens: number;
     outputTokens: number;
     estimatedUsdMicros: number;
+    pricing?: ModelPrice;
   }): Promise<void> {
     await this.pool.query(
-      `INSERT INTO ai_attempts (id, tenant_id, provider, model, status, error_code, reason, input_tokens, output_tokens, estimated_usd_micros)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+      `INSERT INTO ai_attempts (id, tenant_id, provider, model, status, error_code, reason, input_tokens, output_tokens, estimated_usd_micros, pricing_json)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb)`,
       [
         `att_${randomBytes(8).toString("hex")}`,
         input.tenantId,
@@ -1663,6 +1975,7 @@ export class PostgresRepository implements Repository {
         input.inputTokens,
         input.outputTokens,
         input.estimatedUsdMicros,
+        input.pricing ? JSON.stringify(input.pricing) : null,
       ],
     );
   }
@@ -1707,34 +2020,46 @@ export class PostgresRepository implements Repository {
     };
   }
 
-  async createSuggestion(input: Omit<Suggestion, "id" | "createdAt">): Promise<Suggestion> {
+  async createSuggestion(input: Omit<Suggestion, "id" | "createdAt">,
+    audit?: Omit<AuditEntry, "id" | "createdAt" | "resourceId">): Promise<Suggestion> {
     const id = `sug_${randomBytes(8).toString("hex")}`;
-    await this.pool.query(
-      `INSERT INTO suggestions
-       (id, tenant_id, target_kind, target_product_id, target_field, content, rationale,
-        generated_by, source, prompt_version, review_status, previous_value, previous_status,
-        input_tokens, output_tokens, estimated_usd_micros, created_by)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'llm_suggestion', $9, $10, $11, $12, $13, $14, $15, $16)`,
-      [
-        id,
-        input.tenantId,
-        input.target.kind,
-        input.target.kind === "product" ? input.target.productId : null,
-        input.target.field,
-        input.content,
-        input.rationale ?? null,
-        input.generatedBy,
-        input.promptVersion,
-        input.reviewStatus,
-        input.previousValue ?? null,
-        input.previousStatus ?? null,
-        input.cost.inputTokens,
-        input.cost.outputTokens,
-        input.cost.estimatedUsdMicros,
-        input.createdBy,
-      ],
-    );
-    return (await this.getSuggestion(input.tenantId, id))!;
+    const connection = await this.pool.connect();
+    try {
+      if (audit) await connection.query("BEGIN");
+      await connection.query(
+        `INSERT INTO suggestions
+         (id, tenant_id, target_kind, target_product_id, target_field, content, rationale,
+          generated_by, source, prompt_version, review_status, previous_value, previous_status,
+          input_tokens, output_tokens, estimated_usd_micros, created_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'llm_suggestion', $9, $10, $11, $12, $13, $14, $15, $16)`,
+        [
+          id,
+          input.tenantId,
+          input.target.kind,
+          input.target.kind === "product" ? input.target.productId : null,
+          input.target.field,
+          input.content,
+          input.rationale ?? null,
+          input.generatedBy,
+          input.promptVersion,
+          input.reviewStatus,
+          input.previousValue ?? null,
+          input.previousStatus ?? null,
+          input.cost.inputTokens,
+          input.cost.outputTokens,
+          input.cost.estimatedUsdMicros,
+          input.createdBy,
+        ],
+      );
+      if (audit) await this.writeAudit({ ...audit, resourceId: id }, connection);
+      const rows = await connection.query("SELECT * FROM suggestions WHERE tenant_id = $1 AND id = $2", [input.tenantId, id]);
+      const suggestion = this.mapPgSuggestion(rows.rows[0]);
+      if (audit) await connection.query("COMMIT");
+      return suggestion;
+    } catch (error) {
+      if (audit) await connection.query("ROLLBACK");
+      throw error;
+    } finally { connection.release(); }
   }
 
   async listSuggestions(tenantId: string, limit = 30): Promise<Suggestion[]> {

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { BusyLabel, SkeletonRegion } from "./AsyncFeedback";
 import { EmptyState } from "./EmptyState";
 import { formatDemoConnectError } from "./p14ErrorCopy";
@@ -45,6 +45,9 @@ import {
   type SuggestionRecord,
   type SuggestionTarget,
 } from "./domain/cloudClient";
+import { GenerationModelField } from "./GenerationModelField";
+import { useGenerationModelSelector } from "./useGenerationModelSelector";
+import { canSubmitFor, submitValue } from "./domain/modelSelectorWiring";
 import {
   buildMemberUpsertInput,
   memberPasswordErrorFromApi,
@@ -600,6 +603,13 @@ export function CloudWorkbench({
     };
   };
 
+  // A1r2 F2-S2: one selector for this form; the single and batch buttons
+  // submit through it ("single" / "batch"), and only batch locks it.
+  const models = useGenerationModelSelector(session);
+  const modelFieldId = useId();
+  const singleBlocked = !canSubmitFor(models.snapshot, "single");
+  const batchBlocked = !canSubmitFor(models.snapshot, "batch");
+
   const handleGenerateSuggestion = async (e: FormEvent) => {
     e.preventDefault();
     if (!session) return;
@@ -619,12 +629,20 @@ export function CloudWorkbench({
               kind: "site",
               field: siteField,
             };
-      const res = await generateSuggestion(session, {
-        target,
-        provider,
-        tone,
-        language: "zh-CN",
-      });
+      const res = submitValue(
+        await models.controller.submit(
+          (model, routeProvider) =>
+            generateSuggestion(session, {
+              target,
+              provider: routeProvider ?? provider,
+              ...model,
+              tone,
+              language: "zh-CN",
+            }),
+          "single",
+        ),
+      );
+      if (res === null) return;
       ensureLive(ticket);
       await refreshTenantResources(session);
       ensureLive(ticket);
@@ -646,12 +664,20 @@ export function CloudWorkbench({
     setErrorBanner("");
     const ticket = beginRequest();
     try {
-      const res = await batchGenerateSuggestions(session, {
-        provider,
-        fields: ["description", "seoTitle"],
-        tone,
-        language: "zh-CN",
-      });
+      const res = submitValue(
+        await models.controller.submit(
+          (model, routeProvider) =>
+            batchGenerateSuggestions(session, {
+              provider: routeProvider ?? provider,
+              ...model,
+              fields: ["description", "seoTitle"],
+              tone,
+              language: "zh-CN",
+            }),
+          "batch",
+        ),
+      );
+      if (res === null) return;
       ensureLive(ticket);
       await refreshTenantResources(session);
       ensureLive(ticket);
@@ -2007,6 +2033,7 @@ export function CloudWorkbench({
                 </label>
               )}
 
+              {models.snapshot.mode === "legacy" ? (
               <label>
                 <span>选择大模型接口</span>
                 <select
@@ -2023,6 +2050,14 @@ export function CloudWorkbench({
                   <option value="mock">{PROVIDER_LABELS.mock}</option>
                 </select>
               </label>
+              ) : (
+                <GenerationModelField
+                  id={modelFieldId}
+                  kind="single"
+                  snapshot={models.snapshot}
+                  controller={models.controller}
+                />
+              )}
 
               <label>
                 <span>品牌语气要求</span>
@@ -2050,8 +2085,10 @@ export function CloudWorkbench({
                   aria-busy={busy === "generate" ? "true" : undefined}
                   disabled={
                     Boolean(busy) ||
+                    singleBlocked ||
                     (targetScope === "product" && activeProducts.length === 0)
                   }
+                  aria-describedby={singleBlocked ? modelFieldId : undefined}
                 >
                   <BusyLabel busy={busy === "generate"} idle="生成文案建议" active="正在请求模型生成…" />
                 </button>
@@ -2059,7 +2096,8 @@ export function CloudWorkbench({
                   type="button"
                   className="button button-secondary"
                   aria-busy={busy === "batch-ai" ? "true" : undefined}
-                  disabled={Boolean(busy)}
+                  disabled={Boolean(busy) || batchBlocked}
+                  aria-describedby={batchBlocked ? modelFieldId : undefined}
                   onClick={() => void handleBatchGenerateMissing()}
                 >
                   <BusyLabel busy={busy === "batch-ai"} idle={`一键批量补齐缺内容商品建议（当前缺文案 ${missingCopyProducts.length} 件）`} active="正在批量生成…" />

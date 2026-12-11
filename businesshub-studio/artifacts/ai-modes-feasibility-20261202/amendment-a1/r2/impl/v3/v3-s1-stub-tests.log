@@ -1,0 +1,38 @@
+COMMAND: npm --prefix server test -- --run test/v3-wire-stub.test.ts
+
+ RUN  v3.2.7 D:/work/antigravity/businesshub-studio/.worktrees/v3-s1-wire-stub/businesshub-studio/server
+
+stdout | test/v3-wire-stub.test.ts > real service wire/schema/price/denial/disconnect: ordinary
+V3_FAIL_CLOSED {"shape":"ordinary","stubRequests":8,"denied":2,"missingIdentityStatus":502,"missingIdentityCode":"PROVIDER_IDENTITY_INVALID","disconnectedStatus":502,"loopbackAttempts":26,"realHostAttempts":0,"adapterRequests":8,"substituteAttempts":0,"requests":[{"host":"api.openai.com","path":"/v1/chat/completions","hasAuth":true,"model":"synthetic-first"},{"host":"api.openai.com","path":"/v1/chat/completions","hasAuth":true,"model":"synthetic-first"},{"host":"api.openai.com","path":"/v1/chat/completions","hasAuth":true,"model":"synthetic-first"},{"host":"api.openai.com","path":"/v1/chat/completions","hasAuth":true,"model":"synthetic-first"},{"host":"api.openai.com","path":"/v1/chat/completions","hasAuth":true,"model":"synthetic-first"},{"host":"api.openai.com","path":"/v1/chat/completions","hasAuth":true,"model":"synthetic-first"},{"host":"api.openai.com","path":"/v1/chat/completions","hasAuth":true,"model":"synthetic-first"},{"host":"api.openai.com","path":"/v1/chat/completions","hasAuth":true,"model":"synthetic-first"}],"plaintextEvidenceHits":0}
+
+stdout | test/v3-wire-stub.test.ts > real service wire/schema/price/denial/disconnect: prefixed
+V3_FAIL_CLOSED {"shape":"prefixed","stubRequests":8,"denied":2,"missingIdentityStatus":502,"missingIdentityCode":"PROVIDER_IDENTITY_INVALID","disconnectedStatus":502,"loopbackAttempts":26,"realHostAttempts":0,"adapterRequests":8,"substituteAttempts":0,"requests":[{"host":"api.openai.com","path":"/v1/chat/completions","hasAuth":true,"model":"synthetic-first"},{"host":"api.openai.com","path":"/v1/chat/completions","hasAuth":true,"model":"synthetic-first"},{"host":"api.openai.com","path":"/v1/chat/completions","hasAuth":true,"model":"synthetic-first"},{"host":"api.openai.com","path":"/v1/chat/completions","hasAuth":true,"model":"synthetic-first"},{"host":"api.openai.com","path":"/v1/chat/completions","hasAuth":true,"model":"synthetic-first"},{"host":"api.openai.com","path":"/v1/chat/completions","hasAuth":true,"model":"synthetic-first"},{"host":"api.openai.com","path":"/v1/chat/completions","hasAuth":true,"model":"synthetic-first"},{"host":"api.openai.com","path":"/v1/chat/completions","hasAuth":true,"model":"synthetic-first"}],"plaintextEvidenceHits":0}
+
+stdout | test/v3-wire-stub.test.ts > forwards string, URL and Request exactly once with identical safe observations
+V3_FETCH_INPUT {"form":"string","status":200,"forwarded":1}
+
+stdout | test/v3-wire-stub.test.ts > forwards string, URL and Request exactly once with identical safe observations
+V3_FETCH_INPUT {"form":"URL","status":200,"forwarded":1}
+
+stdout | test/v3-wire-stub.test.ts > forwards string, URL and Request exactly once with identical safe observations
+V3_FETCH_INPUT {"form":"Request","status":200,"forwarded":1}
+
+stdout | test/v3-wire-stub.test.ts > retains distinct official destinations and detects wrong host/model/extra and rejected attempts
+V3_OBSERVATION_REMEDIATION {"attempts":8,"distinctRegions":true,"wrongHostDetected":true,"wrongModelDetected":true,"extraAfterStopDetected":true,"malformedCounted":true,"denialAttempts":1,"externalCalls":0}
+
+stdout | test/v3-wire-stub.test.ts > actual launcher resolves and clears selected pin: ordinary
+V3_LAUNCHER_REMEDIATION {"shape":"ordinary","defaultModel":"synthetic-first","receivedModels":["synthetic-second","synthetic-first"],"pinCleared":true,"realHostAttempts":0,"substituteAttempts":0}
+
+stdout | test/v3-wire-stub.test.ts > actual launcher resolves and clears selected pin: prefixed
+V3_LAUNCHER_REMEDIATION {"shape":"prefixed","defaultModel":"synthetic-first","receivedModels":["synthetic-second","synthetic-first"],"pinCleared":true,"realHostAttempts":0,"substituteAttempts":0}
+
+ ✓ test/v3-wire-stub.test.ts (17 tests) 1164ms
+   ✓ real service wire/schema/price/denial/disconnect: ordinary  507ms
+
+ Test Files  1 passed (1)
+      Tests  17 passed (17)
+   Start at  22:17:54
+   Duration  2.27s (transform 244ms, setup 0ms, collect 796ms, tests 1.16s, environment 0ms, prepare 111ms)
+
+
+EXIT=0

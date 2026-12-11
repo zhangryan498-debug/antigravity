@@ -18,9 +18,9 @@ let sequence = 0;
 const target = { kind: "site" as const, field: "headline" as const };
 function reply(provider: string) {
   const text = JSON.stringify({ content: "Synthetic copy", rationale: "Synthetic facts" });
-  return JSON.stringify(provider === "openai" ? { choices: [{ message: { content: text } }], usage: { prompt_tokens: 1, completion_tokens: 1 } } :
-    provider === "anthropic" ? { content: [{ type: "text", text }], usage: { input_tokens: 1, output_tokens: 1 } } :
-      { candidates: [{ content: { parts: [{ text }] } }], usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1 } });
+  return JSON.stringify(provider === "openai" ? { model: "gpt-4o-mini", choices: [{ message: { content: text } }], usage: { prompt_tokens: 1, completion_tokens: 1 } } :
+    provider === "anthropic" ? { model: "claude-3-5-haiku-latest", content: [{ type: "text", text }], usage: { input_tokens: 1, output_tokens: 1 } } :
+      { modelVersion: "gemini-2.5-flash", candidates: [{ content: { parts: [{ text }] } }], usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1 } });
 }
 function generate(provider: typeof providers[number], fetchImpl: typeof fetch, options: { tone?: string; tenantId?: string; timeoutMs?: number } = {}) {
   return runValidatedSuggestionGeneration(provider, target, createDefaultStudioSeed(), { ...config, requestTimeoutMs: options.timeoutMs ?? config.requestTimeoutMs },

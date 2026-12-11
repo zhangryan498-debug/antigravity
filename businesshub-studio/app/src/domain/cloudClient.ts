@@ -254,6 +254,7 @@ async function requestJson<T>(
     idempotent?: boolean;
     baseUrl?: string;
     fetchImpl?: typeof fetch;
+    signal?: AbortSignal;
   } = {},
 ): Promise<T> {
   const fetcher = options.fetchImpl ?? fetch;
@@ -276,8 +277,16 @@ async function requestJson<T>(
       headers,
       body:
         options.body !== undefined ? JSON.stringify(options.body) : undefined,
+      signal: options.signal,
     });
-  } catch {
+  } catch (err) {
+    // A cancelled request is not a network failure: rethrow the AbortError as-is.
+    if (
+      options.signal?.aborted ||
+      (typeof err === "object" && err !== null && (err as { name?: unknown }).name === "AbortError")
+    ) {
+      throw err;
+    }
     throw new CloudApiError({
       statusCode: 0,
       code: "NETWORK_UNREACHABLE",
@@ -539,6 +548,31 @@ export async function updateAiBudget(
   );
 }
 
+/** B2 `GET /ai/models` read (`server/src/modules/ai/models.ts`). */
+export type AiModelsResponse = {
+  provider: string;
+  region: string;
+  eligibleModels: Array<{ modelId: string; displayName: string }>;
+  effectiveDefault: { modelId: string; displayName: string; source: "server" | "tenant" } | null;
+  defaultUnavailable: boolean;
+  rememberedModel: { modelId: string; displayName: string; selectable: boolean } | null;
+  rememberedUnavailable: boolean;
+};
+
+export async function getAiModels(
+  session: CloudSession,
+  baseUrl = "",
+  fetchImpl?: typeof fetch,
+): Promise<AiModelsResponse> {
+  return requestJson(
+    `/api/v1/tenants/${encodeURIComponent(session.tenant.id)}/ai/models`,
+    {
+      token: session.token,
+      baseUrl,
+      fetchImpl,
+    },
+  );
+}
 export async function listSuggestions(
   session: CloudSession,
   baseUrl = "",
@@ -558,12 +592,18 @@ export async function generateSuggestion(
   session: CloudSession,
   input: {
     target: SuggestionTarget;
-    provider: ProviderChoice;
+    /** `ProviderChoice` on legacy tenants; the server-named provider in A1 mode. */
+    provider: string;
+    /** A1: present only when a model is pinned; omitted for the tenant default. */
+    model?: string;
     tone?: string;
     language?: string;
+    /** W1-S10-F04: the editor's current, possibly unsaved, name and category. */
+    draft?: { name: string; category: string };
   },
   baseUrl = "",
   fetchImpl?: typeof fetch,
+  signal?: AbortSignal,
 ): Promise<{ suggestion: SuggestionRecord }> {
   return requestJson(
     `/api/v1/tenants/${encodeURIComponent(session.tenant.id)}/suggestions/generate`,
@@ -574,6 +614,7 @@ export async function generateSuggestion(
       body: input,
       baseUrl,
       fetchImpl,
+      signal,
     },
   );
 }
@@ -581,7 +622,8 @@ export async function generateSuggestion(
 export async function batchGenerateSuggestions(
   session: CloudSession,
   input: {
-    provider: ProviderChoice;
+    provider: string;
+    model?: string;
     fields?: Array<"description" | "seoTitle">;
     maxProducts?: number;
     tone?: string;

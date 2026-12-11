@@ -329,6 +329,39 @@ function runC4(root) {
   return 0;
 }
 
+function proseLines(markdown) {
+  const lines = markdown.split(/\r?\n/);
+  let fence = '';
+  let start = 0;
+
+  // A code span may cross soft line breaks. Only an equal backtick run closes it.
+  function maskSpans(end) {
+    if (start === end) return;
+    const paragraph = lines.slice(start, end).join('\n');
+    const masked = paragraph.replace(/(\\\\|\\`)|(?<!`)(`+)(?!`)([\s\S]*?)(?<!`)\2(?!`)/g,
+      (span, escape) => escape ?? span.replace(/[^\n]/g, ' '));
+    const result = masked.split('\n');
+    for (let i = start; i < end; i++) lines[i] = result[i - start];
+  }
+
+  for (let i = 0; i < lines.length; i++) {
+    const content = lines[i].replace(/^(?: {0,3}>[ \t]?)+/, '');
+    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(content);
+    const opens = marker && (marker[1][0] === '~' || !marker[2].includes('`'));
+    if (!fence && !opens && content.trim()) continue;
+    maskSpans(i);
+    if (fence) {
+      if (marker && marker[1].startsWith(fence) && !marker[2].trim()) fence = '';
+    } else if (opens) {
+      fence = marker[1];
+    }
+    lines[i] = '';
+    start = i + 1;
+  }
+  maskSpans(lines.length);
+  return lines;
+}
+
 function runC8(root) {
   const vault = join(root, 'knowledge-base');
   const files = [];
@@ -354,7 +387,7 @@ function runC8(root) {
     let broken = 0;
     const ambiguous = new Set();
     for (const file of files.filter(path => /\.md$/i.test(path)).sort()) {
-      const lines = readFileSync(join(vault, file), 'utf8').split(/\r?\n/);
+      const lines = proseLines(readFileSync(join(vault, file), 'utf8'));
       lines.forEach((line, index) => {
         for (const [link, embed, body] of line.matchAll(/(!?)\[\[([^\[\]]*)\]\]/g)) {
           checked++;

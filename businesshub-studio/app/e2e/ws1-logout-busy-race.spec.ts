@@ -1,4 +1,4 @@
-import { test, expect, type Page } from "@playwright/test";
+import { test, expect, type Page, type Request } from "@playwright/test";
 
 // PR #3 merge, Role 2 Round 2 items 1-2: the cloud-page logout is exempt from
 // the WS1 busy lock but must keep its busy state honest.
@@ -55,24 +55,45 @@ function gate(page: Page, url: string, method: string, token: string) {
   const gateP = new Promise<void>((r) => (release = r));
   const hitP = new Promise<void>((r) => (hit = r));
   const doneP = new Promise<void>((r) => (done = r));
-  let used = false;
+  let gated: Request | null = null;
+  let finish!: () => void;
+  const finishedP = new Promise<void>((r) => (finish = r));
+  page.on("requestfinished", (r) => {
+    if (gated && r === gated) finish();
+  });
   const ready = page.route(url, async (route) => {
     const req = route.request();
     if (
-      used ||
+      gated ||
       req.method() !== method ||
       req.headers()["authorization"] !== `Bearer ${token}`
     ) {
       return route.fallback();
     }
-    used = true;
+    gated = req;
     const resp = await route.fetch();
     hit();
     await gateP;
     await route.fulfill({ response: resp });
     done();
   });
-  return { ready, release, hit: hitP, done: doneP };
+  return { ready, release, hit: hitP, done: doneP, finished: finishedP };
+}
+
+/**
+ * Condition-based settle: wait until the browser has read the released
+ * response, then two animation frames so its handler's microtasks and the
+ * React commit have run before asserting the busy state did not change.
+ */
+async function settled(page: Page, g: { done: Promise<void>; finished: Promise<void> }) {
+  await g.done;
+  await g.finished;
+  await page.evaluate(
+    () =>
+      new Promise<void>((r) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => r())),
+      ),
+  );
 }
 
 const logoutButton = (page: Page) =>
@@ -96,8 +117,7 @@ test.describe("WS1 logout busy state vs U-13 races", () => {
     await out.hit;
 
     pull.release();
-    await pull.done;
-    await page.waitForTimeout(400);
+    await settled(page, pull);
     await expect(logoutButton(page)).toHaveAttribute("aria-busy", "true");
     await expect(pullButton(page)).toBeDisabled();
 
@@ -127,8 +147,7 @@ test.describe("WS1 logout busy state vs U-13 races", () => {
     await out2.hit;
 
     out1.release();
-    await out1.done;
-    await page.waitForTimeout(400);
+    await settled(page, out1);
     await expect(logoutButton(page)).toHaveAttribute("aria-busy", "true");
     await expect(pullButton(page)).toBeDisabled();
 

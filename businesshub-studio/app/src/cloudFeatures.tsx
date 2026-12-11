@@ -464,7 +464,8 @@ export function CloudWorkbench({
     if (!session) return;
     // Exempt from the WS1 busy lock (U-13 (b)/(d)): logout is safe to repeat and
     // stays clickable while any request, including another logout, is in flight.
-    // busy is set only for aria-busy; locks held by other handlers are untouched.
+    // busy is set only for aria-busy. Another handler's lock is kept unless it
+    // belongs to the session being closed; that stale lock is dropped below.
     setBusy("logout");
     // Responses still in flight belong to the session being closed.
     cloudRequestGuard.noteSession(null);

@@ -1,0 +1,211 @@
+#!/usr/bin/env node
+// Rule-document checks (Node built-ins only).
+//
+// Spec: artifacts/rule-codification-2026-12-11/inventory.md
+//   (SHA-256 08DBB581DB2BC1E331E39FD9AE23C9909FAFED727D211457B3B6A1AE96DFDBC9),
+//   section 4 row C3, exemption list X (L110), section 7 order 1.
+//
+// Usage (from the businesshub-studio directory):
+//   node scripts/rule-checks/check-rule-docs.mjs c3 [--root <dir>]
+//
+// Exit codes: 0 = all checks agree, 1 = mismatch (file:line reported),
+//             2 = usage error or the canonical source could not be parsed.
+
+import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { dirname, join, relative, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const DEFAULT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
+
+// Canonical G1 lane table: docs/operations/project-operating-rules.md L8 (segment O3).
+const CANONICAL_FILE = 'docs/operations/project-operating-rules.md';
+const CANONICAL_LINE = 8;
+const EXPECTED_LANES = ['W1-SEARCH', 'W1-RETRO', 'W1-PROG'];
+const EXPECTED_TAB_COUNT = 3;
+
+// Exemption list X (inventory L110). Hard-coded; it may only shrink.
+// Paths are relative to the businesshub-studio root, with forward slashes.
+const EXEMPT = [
+  // (iii) copies
+  { kind: 'exact', path: 'knowledge-base/06-Operations/project-operating-rules.md' }, // K1
+  { kind: 'exact', path: 'knowledge-base/06-Operations/audit-2026-12-10-tools-prompts-constraints.md' }, // V1
+  // dated records
+  { kind: 'exact', path: 'docs/operations/audit-2026-12-10-tools-prompts-constraints.md' }, // U1/U2
+  { kind: 'regex', re: /^docs\/operations\/audit-pass2-[^/]*\.md$/ },
+  { kind: 'exact', path: 'docs/operations/he-dispatch-log.md' },
+  { kind: 'exact', path: 'knowledge-base/06-Operations/kb-gap-audit-2026-12-11.md' },
+  { kind: 'prefix', path: 'knowledge-base/99-Archive/' },
+  // snapshot, per-task and third-party trees
+  { kind: 'prefix', path: 'artifacts/' },
+  { kind: 'prefix', path: '.worktrees/' },
+  { kind: 'segment', name: 'node_modules' },
+];
+const SKIP_DIRS = new Set(['.git']);
+
+function isExempt(rel) {
+  return EXEMPT.some((x) => {
+    if (x.kind === 'exact') return rel === x.path;
+    if (x.kind === 'prefix') return rel.startsWith(x.path);
+    if (x.kind === 'regex') return x.re.test(rel);
+    return rel.split('/').includes(x.name);
+  });
+}
+
+function listMarkdown(root) {
+  const out = [];
+  const walk = (dir) => {
+    for (const name of readdirSync(dir).sort()) {
+      const abs = join(dir, name);
+      const rel = relative(root, abs).split(sep).join('/');
+      const st = statSync(abs);
+      if (st.isDirectory()) {
+        if (SKIP_DIRS.has(name) || isExempt(rel + '/')) continue;
+        walk(abs);
+      } else if (name.toLowerCase().endsWith('.md') && !isExempt(rel)) {
+        out.push(rel);
+      }
+    }
+  };
+  walk(root);
+  return out;
+}
+
+const LANE_RE = /\bW1-([A-Z]{3,})\b/g;
+const TAB_RE = /\btab\s+`?([0-9A-Fa-f]{8})`?(?![0-9A-Za-z])/gi;
+const CHAT_RE = /\bchat\s+`?([0-9a-f]{16})`?(?![0-9A-Za-z])/gi;
+const COUNT_RE = /\b(one|two|three|four|five|six|seven|eight|nine|ten|\d+)(?:\s+tabs\b|-tab\s+boundary\b)/gi;
+const WORDS = { one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10 };
+
+// Parse one line into lane bindings, unbound IDs and tab-count statements.
+// A lane's binding is the first tab/chat ID after it, before the next lane name.
+function parseLine(text) {
+  const lanes = [...text.matchAll(LANE_RE)].map((m) => ({ lane: m[0], at: m.index }));
+  const firstLaneAt = lanes.length ? lanes[0].at : text.length;
+  const bindings = lanes.map((l, i) => {
+    const end = i + 1 < lanes.length ? lanes[i + 1].at : text.length;
+    const seg = text.slice(l.at, end);
+    const tab = [...seg.matchAll(TAB_RE)][0];
+    const chat = [...seg.matchAll(CHAT_RE)][0];
+    return { lane: l.lane, tab: tab ? tab[1].toUpperCase() : null, chat: chat ? chat[1] : null };
+  });
+  const head = text.slice(0, firstLaneAt);
+  const looseTabs = [...head.matchAll(TAB_RE)].map((m) => m[1].toUpperCase());
+  const looseChats = [...head.matchAll(CHAT_RE)].map((m) => m[1]);
+  // IDs after the first lane but not that lane's first binding are also checked as loose IDs.
+  lanes.forEach((l, i) => {
+    const end = i + 1 < lanes.length ? lanes[i + 1].at : text.length;
+    const seg = text.slice(l.at, end);
+    [...seg.matchAll(TAB_RE)].slice(1).forEach((m) => looseTabs.push(m[1].toUpperCase()));
+    [...seg.matchAll(CHAT_RE)].slice(1).forEach((m) => looseChats.push(m[1]));
+  });
+  const counts = [...text.matchAll(COUNT_RE)].map((m) => {
+    const w = m[1].toLowerCase();
+    return { phrase: m[0], n: WORDS[w] ?? Number(w) };
+  });
+  return { bindings, looseTabs, looseChats, counts };
+}
+
+function loadCanonical(root) {
+  let lines;
+  try {
+    lines = readFileSync(join(root, CANONICAL_FILE), 'utf8').split(/\r?\n/);
+  } catch (e) {
+    return { error: `cannot read ${CANONICAL_FILE}: ${e.message}` };
+  }
+  const text = lines[CANONICAL_LINE - 1] ?? '';
+  const { bindings, counts } = parseLine(text);
+  const table = new Map();
+  for (const b of bindings) {
+    if (!b.tab) continue;
+    if (table.has(b.lane)) return { error: `${CANONICAL_FILE}:${CANONICAL_LINE}: lane ${b.lane} bound twice` };
+    table.set(b.lane, { tab: b.tab, chat: b.chat });
+  }
+  const lanes = [...table.keys()].sort();
+  if (lanes.join(',') !== [...EXPECTED_LANES].sort().join(',')) {
+    return { error: `${CANONICAL_FILE}:${CANONICAL_LINE}: expected lane/tab bindings for ${EXPECTED_LANES.join(', ')}, parsed [${lanes.join(', ')}]` };
+  }
+  const tabs = new Set([...table.values()].map((v) => v.tab));
+  if (tabs.size !== EXPECTED_TAB_COUNT) {
+    return { error: `${CANONICAL_FILE}:${CANONICAL_LINE}: expected ${EXPECTED_TAB_COUNT} distinct tabs, parsed ${tabs.size}` };
+  }
+  if (!counts.some((c) => c.n === EXPECTED_TAB_COUNT)) {
+    return { error: `${CANONICAL_FILE}:${CANONICAL_LINE}: three-tab boundary statement not found` };
+  }
+  if (!table.get('W1-SEARCH').chat) {
+    return { error: `${CANONICAL_FILE}:${CANONICAL_LINE}: W1-SEARCH chat ID not found` };
+  }
+  return { table, tabs, chats: new Set([...table.values()].map((v) => v.chat).filter(Boolean)) };
+}
+
+function runC3(root) {
+  const canon = loadCanonical(root);
+  if (canon.error) {
+    console.error(`C3 ERROR: ${canon.error}`);
+    return 2;
+  }
+  const { table, tabs, chats } = canon;
+  const problems = [];
+  let statements = 0;
+  const files = listMarkdown(root);
+  for (const rel of files) {
+    const lines = readFileSync(join(root, rel), 'utf8').split(/\r?\n/);
+    lines.forEach((text, i) => {
+      const where = `${rel}:${i + 1}`;
+      const { bindings, looseTabs, looseChats, counts } = parseLine(text);
+      for (const b of bindings) {
+        if (!b.tab && !b.chat) continue;
+        statements++;
+        const want = table.get(b.lane);
+        if (!want) {
+          problems.push(`${where}: lane ${b.lane} is not in the canonical G1 table (${[...table.keys()].join(', ')})`);
+          continue;
+        }
+        if (b.tab && b.tab !== want.tab) problems.push(`${where}: ${b.lane} tab ${b.tab} != canonical ${want.tab}`);
+        if (b.chat && b.chat !== want.chat) problems.push(`${where}: ${b.lane} chat ${b.chat} != canonical ${want.chat ?? '(none)'}`);
+      }
+      for (const t of looseTabs) {
+        statements++;
+        if (!tabs.has(t)) problems.push(`${where}: tab ${t} is not one of the canonical tabs (${[...tabs].join(', ')})`);
+      }
+      for (const c of looseChats) {
+        statements++;
+        if (!chats.has(c)) problems.push(`${where}: chat ${c} is not a canonical chat (${[...chats].join(', ')})`);
+      }
+      const laneContext = bindings.length > 0 || /Gemlatch/i.test(text);
+      for (const c of counts) {
+        if (!laneContext) continue;
+        statements++;
+        if (c.n !== EXPECTED_TAB_COUNT) problems.push(`${where}: "${c.phrase}" contradicts the canonical ${EXPECTED_TAB_COUNT}-tab boundary`);
+      }
+    });
+  }
+  if (problems.length) {
+    for (const p of problems) console.error(p);
+    console.error(`C3 FAIL: ${problems.length} mismatch(es) in ${files.length} live files (canonical ${CANONICAL_FILE}:${CANONICAL_LINE})`);
+    return 1;
+  }
+  console.log(`C3 OK: ${statements} lane/tab statements in ${files.length} live files agree with ${CANONICAL_FILE}:${CANONICAL_LINE}`);
+  return 0;
+}
+
+const CHECKS = { c3: runC3 };
+
+function main(argv) {
+  const [name, ...rest] = argv;
+  let root = DEFAULT_ROOT;
+  for (let i = 0; i < rest.length; i++) {
+    if (rest[i] === '--root' && rest[i + 1]) root = resolve(rest[++i]);
+    else {
+      console.error(`unknown argument: ${rest[i]}`);
+      return 2;
+    }
+  }
+  const check = CHECKS[name];
+  if (!check) {
+    console.error(`usage: node scripts/rule-checks/check-rule-docs.mjs <${Object.keys(CHECKS).join('|')}> [--root <dir>]`);
+    return 2;
+  }
+  return check(root);
+}
+
+process.exitCode = main(process.argv.slice(2));

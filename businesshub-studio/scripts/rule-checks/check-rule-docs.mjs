@@ -194,12 +194,13 @@ function runC3(root) {
 
 // ---------------------------------------------------------------------------
 // C2: round-cap tuple. Canonical: knowledge-base/06-Operations/team-roster-and-review-chain.md
-// L43 (segment T5). Every "N tool calls / M minutes" tuple in a live file must bind to the
-// roles named just before it, and each role must carry the canonical tuple.
+// L43 (segment T5). Every "N tool calls" cap (an optional legacy "/ M minutes" suffix is
+// accepted and ignored; Ryan 2026-12-11: no time limits) in a live file must bind to the roles
+// named just before it, and each role must carry the canonical call count.
 const C2_CANONICAL_FILE = 'knowledge-base/06-Operations/team-roster-and-review-chain.md';
 const C2_CANONICAL_LINE = 43;
 const C2_ROLES = ['He', 'Backend Lead', 'Frontend Lead', 'Role 1', 'Role 2', 'Art Director', 'Assistants'];
-const CAP_RE = /`?(\d+)`?\s+tool\s+calls\s*\/\s*`?(\d+)`?\s+min(?:ute)?s?\b/gi;
+const CAP_RE = /`?(\d+)`?\s+tool\s+calls\b(?:\s*\/\s*`?\d+`?\s+min(?:ute)?s?\b)?/gi;
 const CAP_KEYWORD_RE = /\b(?:round|turn)\s+caps?\b/i;
 const ROLE_RE = /\b(He|Backend Lead|Frontend Lead|Role 1|Role 2|Art Director|Assistants?)\b/g;
 
@@ -214,7 +215,7 @@ function parseCapLine(text) {
     const seg = text.slice(from, m.index);
     from = m.index + m[0].length;
     const roles = [...new Set([...seg.matchAll(ROLE_RE)].map((r) => (r[1] === 'Assistant' ? 'Assistants' : r[1])))];
-    return { calls: Number(m[1]), minutes: Number(m[2]), text: m[0], roles };
+    return { calls: Number(m[1]), text: m[0], roles };
   });
 }
 
@@ -231,7 +232,7 @@ function loadCapCanonical(root) {
     if (!t.roles.length) return { error: `${where}: cap "${t.text}" is not bound to a role` };
     for (const r of t.roles) {
       if (table.has(r)) return { error: `${where}: role ${r} bound twice` };
-      table.set(r, { calls: t.calls, minutes: t.minutes });
+      table.set(r, { calls: t.calls });
     }
   }
   const got = [...table.keys()].sort().join(', ');
@@ -248,7 +249,6 @@ function runC2(root) {
     return 2;
   }
   const { table } = canon;
-  const fmt = (v) => `${v.calls}/${v.minutes}`;
   const problems = [];
   let statements = 0;
   const files = listMarkdown(root);
@@ -264,8 +264,8 @@ function runC2(root) {
         }
         for (const r of t.roles) {
           const want = table.get(r);
-          if (t.calls !== want.calls || t.minutes !== want.minutes) {
-            problems.push(`${where}: ${r} cap ${t.calls}/${t.minutes} != canonical ${fmt(want)}`);
+          if (t.calls !== want.calls) {
+            problems.push(`${where}: ${r} cap ${t.calls} tool calls != canonical ${want.calls}`);
           }
         }
       }

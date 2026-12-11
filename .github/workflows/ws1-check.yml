@@ -5,6 +5,11 @@
 name: WS1 visual check
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - 'businesshub-studio/**'
+      - '.github/workflows/ws1-check.yml'
   pull_request:
     paths:
       - 'businesshub-studio/**'

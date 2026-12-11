@@ -348,7 +348,15 @@ function proseLines(markdown) {
     const content = lines[i].replace(/^(?: {0,3}>[ \t]?)+/, '');
     const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(content);
     const opens = marker && (marker[1][0] === '~' || !marker[2].includes('`'));
-    if (!fence && !opens && content.trim()) continue;
+    if (!fence && !opens && content.trim()) {
+      if (/^ {0,3}#{1,6}(?:[ \t]|$)/.test(content)) {
+        maskSpans(i);
+        start = i;
+        maskSpans(i + 1);
+        start = i + 1;
+      }
+      continue;
+    }
     maskSpans(i);
     if (fence) {
       if (marker && marker[1].startsWith(fence) && !marker[2].trim()) fence = '';
@@ -389,7 +397,7 @@ function runC8(root) {
     for (const file of files.filter(path => /\.md$/i.test(path)).sort()) {
       const lines = proseLines(readFileSync(join(vault, file), 'utf8'));
       lines.forEach((line, index) => {
-        for (const [link, embed, body] of line.matchAll(/(!?)\[\[([^\[\]]*)\]\]/g)) {
+        for (const [link, embed, body] of line.matchAll(/(!?)\[\[([^[\]]*)\]\]/g)) {
           checked++;
           const target = body.split(/[|#^]/, 1)[0].trim().toLowerCase();
           if (!target && /^[#^]/.test(body.trim())) continue;

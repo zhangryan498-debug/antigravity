@@ -421,10 +421,10 @@ export function runWorkflow(
     }
     if (id === "readiness") {
       // M2-S6a: one inspection per active site. A pure v1 single-site state
-      // keeps emitting the legacy "readiness" key (an alias of
-      // "readiness:site:site-default"); multi-site states emit
-      // "readiness:site:<siteId>" with linkedSiteId.
-      const multiSite = readinessSites.length > 1;
+      // (no `sites` field) keeps emitting the legacy "readiness" key (an alias
+      // of "readiness:site:site-default"); any multi-site state, even one whose
+      // siblings are all archived, emits "readiness:site:<siteId>".
+      const multiSite = next.sites !== undefined;
       readinessSites
         .filter((site) => !isSiteReady(site.draft))
         .forEach((site) => {

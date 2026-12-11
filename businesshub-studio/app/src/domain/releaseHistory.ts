@@ -127,7 +127,7 @@ export function enforceReleaseStorageLimits(
   state: StudioState,
   maxCount = RELEASES_STORAGE_LIMIT,
   maxUtf16Units = LOCAL_STORAGE_BUDGET_UNITS,
-  options: { mode?: ReleaseHistoryMode } = {},
+  options: { mode?: ReleaseHistoryMode; siteId?: string } = {},
 ): ReleaseStorageEnforcement {
   const next = clone(state);
   if (options.mode === "cloud") {
@@ -142,15 +142,29 @@ export function enforceReleaseStorageLimits(
       overBudget: utf16Units > maxUtf16Units,
     };
   }
+  // M2-S6a: trimming is scoped to one site (default: site-default); a
+  // sibling site's snapshots are never evicted. Releases are newest-first.
+  const targetSiteId = resolveSiteId(options.siteId);
+  const isTarget = (release: Release) =>
+    resolveSiteId(release.siteId) === targetSiteId;
   let trimmedByCount = 0;
-  if (next.releases.length > maxCount) {
-    trimmedByCount = next.releases.length - maxCount;
-    next.releases = next.releases.slice(0, maxCount);
-  }
+  let kept = 0;
+  next.releases = next.releases.filter((release) => {
+    if (!isTarget(release)) return true;
+    kept += 1;
+    if (kept <= maxCount) return true;
+    trimmedByCount += 1;
+    return false;
+  });
+  let targetCount = kept - trimmedByCount;
   let trimmedByBytes = 0;
   let utf16Units = estimateStateUtf16Units(next);
-  while (utf16Units > maxUtf16Units && next.releases.length > 1) {
-    next.releases.pop();
+  while (utf16Units > maxUtf16Units && targetCount > 1) {
+    let oldest = next.releases.length - 1;
+    while (oldest >= 0 && !isTarget(next.releases[oldest] as Release))
+      oldest -= 1;
+    next.releases.splice(oldest, 1);
+    targetCount -= 1;
     trimmedByBytes += 1;
     utf16Units = estimateStateUtf16Units(next);
   }

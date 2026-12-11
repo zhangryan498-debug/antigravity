@@ -151,12 +151,12 @@ export type SiteDraft = z.infer<typeof siteSchema>;
 
 /** M2-S6a: the local default site; `state.site` is always this site's draft. */
 export const DEFAULT_SITE_ID = "site-default";
-export const DEFAULT_SITE_SLUG = "site-default";
+export const DEFAULT_SITE_SLUG = "default-site";
 
 /** M2-S6a: a sibling site in local/backup JSON (never the default site). */
 export const siteEntrySchema = z.object({
   id: z.string().min(1).max(80),
-  slug: z.string().trim().min(1).max(60),
+  slug: z.string().trim().min(1).max(64),
   name: z.string().max(80).optional(),
   archived: z.boolean().optional(),
   draft: siteSchema,

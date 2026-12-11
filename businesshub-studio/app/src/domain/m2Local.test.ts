@@ -9,13 +9,18 @@ import {
 import { CloudRequestGuard, SiteRequestFence } from "./cloudRequestGuard";
 import {
   DEFAULT_SITE_ID,
+  DEFAULT_SITE_SLUG,
+  listSites,
   normalizeLocalState,
   siteSchema,
+  stateSchema,
   type StudioState,
   type Task,
 } from "./model";
 import {
   createSiteRelease,
+  enforceReleaseStorageLimits,
+  estimateStateUtf16Units,
   LOCAL_BUDGET_REFUSED_ERROR,
   LOCAL_STORAGE_BUDGET_UNITS,
   releasesForSite,
@@ -503,5 +508,127 @@ describe("M2-S6a ZIP naming", () => {
     expect(siteExportFilename("site-a", release)).not.toBe(
       siteExportFilename("site-b", release),
     );
+  });
+});
+
+describe("M2-S6a Round 1 remediation (Role 2)", () => {
+  it("R1-1: the default site slug is default-site and sibling slugs up to 64 chars are accepted", () => {
+    expect(DEFAULT_SITE_SLUG).toBe("default-site");
+    expect(listSites(singleSite())[0]?.slug).toBe("default-site");
+    expect(
+      siteExportFilename(DEFAULT_SITE_SLUG, { isDraft: false, version: 1 }),
+    ).toBe("default-site-v1.zip");
+    expect(
+      siteExportFilename(DEFAULT_SITE_SLUG, { isDraft: true, version: 1 }),
+    ).toBe("default-site-draft.zip");
+
+    const slug64 = "s".repeat(64);
+    const state = multiSite();
+    must(state.sites?.[0]).slug = slug64;
+    expect(stateSchema.safeParse(state).success).toBe(true);
+    const parsed = parseBackup(JSON.stringify(state));
+    if (!parsed.ok) throw new Error(parsed.reason);
+    expect(parsed.state.sites?.[0]?.slug).toBe(slug64);
+
+    const tooLong = structuredClone(state);
+    must(tooLong.sites?.[0]).slug = "s".repeat(65);
+    expect(stateSchema.safeParse(tooLong).success).toBe(false);
+  });
+
+  /** Default releases v<count>..v1 (newest first) followed by Site B's single, oldest snapshot. */
+  function withSiblingOldest(count: number) {
+    const base = createSiteRelease(multiSite(), SIBLING).state;
+    const sibling = structuredClone(must(releasesForSite(base, SIBLING)[0]));
+    const template = must(createRelease(base).releases[0]);
+    expect(template.siteId).toBeUndefined();
+    const defaults = Array.from({ length: count }, (_, i) => ({
+      ...structuredClone(template),
+      id: `default-${count - i}`,
+      version: count - i,
+    }));
+    const state: StudioState = {
+      ...structuredClone(base),
+      releases: [...defaults, sibling],
+    };
+    return { state, sibling, defaults };
+  }
+
+  it("R1-2: count trimming only evicts default-site snapshots; Site B's oldest snapshot survives byte-for-byte", () => {
+    const { state, sibling } = withSiblingOldest(51);
+    const byCount = enforceReleaseStorageLimits(state);
+    expect(byCount.trimmedByCount).toBe(1);
+    const kept = releasesForSite(byCount.state, DEFAULT_SITE_ID);
+    expect(kept).toHaveLength(50);
+    expect(kept[0]?.version).toBe(51);
+    expect(kept[49]?.version).toBe(2);
+    expect(JSON.stringify(releasesForSite(byCount.state, SIBLING))).toBe(
+      JSON.stringify([sibling]),
+    );
+
+    const at50 = withSiblingOldest(50);
+    const created = createRelease(at50.state);
+    const createdDefault = releasesForSite(created, DEFAULT_SITE_ID);
+    expect(createdDefault).toHaveLength(50);
+    expect(createdDefault[0]?.version).toBe(51);
+    expect(createdDefault.some((r) => r.version === 1)).toBe(false);
+    expect(JSON.stringify(releasesForSite(created, SIBLING))).toBe(
+      JSON.stringify([at50.sibling]),
+    );
+  });
+
+  it("R1-2: byte-budget trimming only evicts default-site snapshots; Site B's oldest snapshot survives byte-for-byte", () => {
+    const { state, sibling, defaults } = withSiblingOldest(51);
+    const budget = estimateStateUtf16Units({
+      ...state,
+      releases: [...defaults.slice(0, 5), sibling],
+    });
+    const byBytes = enforceReleaseStorageLimits(state, 50, budget);
+    expect(byBytes.trimmedByCount).toBe(1);
+    expect(byBytes.trimmedByBytes).toBeGreaterThan(0);
+    expect(byBytes.utf16Units).toBeLessThanOrEqual(budget);
+    expect(releasesForSite(byBytes.state, DEFAULT_SITE_ID)[0]?.version).toBe(
+      51,
+    );
+    expect(JSON.stringify(releasesForSite(byBytes.state, SIBLING))).toBe(
+      JSON.stringify([sibling]),
+    );
+
+    const starved = enforceReleaseStorageLimits(state, 50, 1);
+    const left = releasesForSite(starved.state, DEFAULT_SITE_ID);
+    expect(left).toHaveLength(1);
+    expect(left[0]?.version).toBe(51);
+    expect(starved.trimmedTotal).toBe(50);
+    expect(JSON.stringify(releasesForSite(starved.state, SIBLING))).toBe(
+      JSON.stringify([sibling]),
+    );
+  });
+
+  it("R1-3: a multi-site state whose sibling is archived still emits readiness:site:site-default", () => {
+    const state = toggleWorkflow(multiSite(), "readiness");
+    must(state.sites?.[0]).archived = true;
+    state.site = { ...state.site, generated: false };
+    state.tasks = state.tasks.filter(
+      (t) => !t.dedupeKey?.startsWith("readiness"),
+    );
+    const ran = runWorkflow(state, "readiness");
+    expect(ran.runs[0]?.scannedCount).toBe(1);
+    const emitted = ran.tasks.filter((t) =>
+      t.dedupeKey?.startsWith("readiness"),
+    );
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0]?.dedupeKey).toBe("readiness:site:site-default");
+    expect(emitted[0]?.linkedSiteId).toBe(DEFAULT_SITE_ID);
+
+    // Allowlist-bound v1 bridge: a pure v1 state (no `sites`) keeps the legacy key.
+    const v1 = toggleWorkflow(singleSite(), "readiness");
+    v1.site = { ...v1.site, generated: false };
+    v1.tasks = v1.tasks.filter((t) => !t.dedupeKey?.startsWith("readiness"));
+    const v1Ran = runWorkflow(v1, "readiness");
+    const v1Emitted = v1Ran.tasks.filter((t) =>
+      t.dedupeKey?.startsWith("readiness"),
+    );
+    expect(v1Emitted.map((t) => [t.dedupeKey, t.linkedSiteId])).toEqual([
+      ["readiness", DEFAULT_SITE_ID],
+    ]);
   });
 });

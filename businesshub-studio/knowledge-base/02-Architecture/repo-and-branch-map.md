@@ -23,9 +23,7 @@ Verified local and remote repository topology for BusinessHub Studio (`businessh
 
 | Path | Git status | Purpose and rule |
 |---|---|---|
-| `D:\work\antigravity\businesshub-studio\knowledge-base\` | Excluded locally (`.git\info\exclude`, line 9: `businesshub-studio/knowledge-base/`) | Obsidian Markdown vault; not version-controlled. See versioning options in [[kb-gap-audit-2026-12-11]]. |
 | `D:\work\antigravity\businesshub-studio\.worktrees\` | Excluded locally (`.git\info\exclude`, line 8: `/businesshub-studio/.worktrees/`) | Isolated per-task git worktrees. |
-| `D:\work\antigravity\businesshub-studio\docs\operations\` | Untracked in Git | Operational logs, Audit Pass 2 records, and authoritative `project-operating-rules.md`. See [[kb-gap-audit-2026-12-11]]. |
 | `D:\assets\businesshub-studio\` (`images/`, `copy/`, `video/`) | Outside Git (separate volume) | Canonical archive for art, image, copy, and finished TVC deliverables. Media binaries never enter Git or GitHub. |
 | `C:\assets\businesshub\tvc\` | Outside Git (separate volume) | Local `gflow` render-queue staging (`queue/`, `done/`, `clips/`, `frames/`, `job.schema.json`, `run-jobs.ps1`). |
 

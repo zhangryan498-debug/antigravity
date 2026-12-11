@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { mkdtempSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { checkEnvironment, runChecks } from "./check.mjs";
+import { checkEnvironment, checkSteps, runChecks, WS1_VISUAL_GATE } from "./check.mjs";
 
 test("check strips ambient credentials, database settings and runtime injection", () => {
   const env = checkEnvironment({ PATH: "runtime-path", SystemRoot: "system-path",
@@ -44,3 +44,33 @@ test("check preserves a failed stage's exit code and stops before the next stage
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("check runs the WS1 visual drift gate right after lint, via node, not npm", () => {
+  const steps = checkSteps("npm-cli.js");
+  assert.deepEqual(steps.map(([label]) => label).slice(0, 3),
+    ["app: lint", "ws1: visual drift gate (VS-GOV-01)", "app: test:tooling"]);
+  assert.deepEqual(steps[1][1], [WS1_VISUAL_GATE]);
+  assert.equal(WS1_VISUAL_GATE, "scripts/ws1-visual-check.mjs");
+  assert.equal(steps.length, 10);
+});
+
+for (const code of [1, 2]) {
+  test(`check preserves the drift gate's exit code ${code} and stops before test:tooling`, () => {
+    const dir = mkdtempSync(join(tmpdir(), "businesshub-check-gate-"));
+    const fakeNpm = join(dir, "npm.mjs");
+    const fakeGate = join(dir, "gate.mjs");
+    const calls = join(dir, "calls.txt");
+    try {
+      writeFileSync(fakeNpm, `import { appendFileSync } from 'node:fs';
+        appendFileSync(${JSON.stringify(calls)}, process.argv.slice(2).join(' ') + '\\n');
+        process.exit(0);`);
+      writeFileSync(fakeGate, `import { appendFileSync } from 'node:fs';
+        appendFileSync(${JSON.stringify(calls)}, 'gate\\n');
+        process.exit(${code});`);
+      assert.equal(runChecks(fakeNpm, {}, fakeGate), code);
+      assert.equal(readFileSync(calls, "utf8"), "--prefix app run lint\ngate\n");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}

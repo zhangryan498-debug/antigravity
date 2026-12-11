@@ -241,7 +241,7 @@ exit 0
     $claim = 'p-20261202T000000Z-0123456789abcdef'
     [void][IO.Directory]::CreateDirectory((Join-Path $backupRoot "pending/$claim"))
     $claims = Join-Path $backupRoot 'claims.log'
-    [IO.File]::AppendAllText($claims, ("claim $claim" + [Environment]::NewLine), $utf8)
+    [IO.File]::AppendAllText($claims, ("claim $claim" + "`n"), $utf8)
     $claimsHash = (Get-FileHash -LiteralPath $claims).Hash
     $runsHash = (Get-FileHash -LiteralPath (Join-Path $backupRoot 'runs.log')).Hash
     Invoke-FreshCase names

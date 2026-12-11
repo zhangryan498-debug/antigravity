@@ -15,6 +15,7 @@ export const sqliteMigrations: readonly SqliteMigration[] = [
   { version: 3, name: 'ai-model-preferences', sql: readFileSync(new URL('../../sql/migrations/sqlite/003-ai-model-preferences.sql', import.meta.url), 'utf8') },
   { version: 4, name: 'tenant-ai-settings', sql: readFileSync(new URL('../../sql/migrations/sqlite/004-tenant-ai-settings.sql', import.meta.url), 'utf8') },
   { version: 5, name: 'ai-attempt-pricing', sql: readFileSync(new URL('../../sql/migrations/sqlite/005-ai-attempt-pricing.sql', import.meta.url), 'utf8') },
+  { version: 6, name: 'multi-site-and-site-roles', sql: readFileSync(new URL('../../sql/migrations/sqlite/006-multi-site-and-site-roles.sql', import.meta.url), 'utf8') },
 ];
 
 function checksum(migration: SqliteMigration) {
@@ -48,8 +49,15 @@ export function migrateSqlite(db: DatabaseSync, migrations = sqliteMigrations): 
         && db.prepare('PRAGMA table_info(tenants)').all().some(column => column.name === 'default_model');
       const pricingColumnExists = migration.version === 5 && migration.name === 'ai-attempt-pricing'
         && db.prepare('PRAGMA table_info(ai_attempts)').all().some(column => column.name === 'pricing_json');
-      if (!columnExists && !pricingColumnExists) db.exec(modelColumnExists
-        ? migration.sql.replace('ALTER TABLE tenants ADD COLUMN default_model TEXT;', '') : migration.sql);
+      let sql = migration.sql;
+      if (modelColumnExists) sql = sql.replace('ALTER TABLE tenants ADD COLUMN default_model TEXT;', '');
+      if (migration.version === 6 && migration.name === 'multi-site-and-site-roles') {
+        // SQLite lacks ADD COLUMN IF NOT EXISTS. Adopt each pre-existing column independently.
+        sql = sql.replace(/^ALTER TABLE (suggestions|idempotency_keys) ADD COLUMN (\w+) TEXT;$/gm,
+          (statement, table: string, name: string) =>
+            db.prepare(`PRAGMA table_info(${table})`).all().some(column => column.name === name) ? '' : statement);
+      }
+      if (!columnExists && !pricingColumnExists) db.exec(sql);
       db.prepare('INSERT INTO schema_migrations (version, name, checksum, applied_at) VALUES (?, ?, ?, ?)')
         .run(migration.version, migration.name, checksum(migration), new Date().toISOString());
     }

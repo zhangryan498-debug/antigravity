@@ -104,13 +104,15 @@ describe('B3-S3 additive pricing storage migration', () => {
     const dir = mkdtempSync(join(tmpdir(), 'b3-pricing-upgrade-'));
     const file = join(dir, 'prior.sqlite');
     try {
-      const prior = new SqliteRepository(file);
-      const { tenant } = await prior.registerUserWithTenant({ email: 'historical@fixture.invalid', password: 'synthetic-password', displayName: 'History', tenantName: 'History' });
-      await prior.recordAiAttempt({ tenantId: tenant.id, provider: 'openai', model: 'historical-model', status: 'succeeded', inputTokens: 13, outputTokens: 29, estimatedUsdMicros: 358 });
-      // Reconstruct the previous schema only in this disposable synthetic database.
-      prior.db.exec('ALTER TABLE ai_attempts DROP COLUMN pricing_json; DELETE FROM schema_migrations WHERE version = 5;');
-      const history = prior.db.prepare('SELECT * FROM schema_migrations ORDER BY version').all();
-      await prior.close();
+      const prior = new DatabaseSync(file);
+      migrateSqlite(prior, sqliteMigrations.slice(0, 4));
+      prior.prepare('INSERT INTO tenants (id, name, slug, created_at, updated_at) VALUES (?, ?, ?, ?, ?)')
+        .run('historical-tenant', 'History', 'history', '2026-01-01', '2026-01-01');
+      prior.prepare(`INSERT INTO ai_attempts (id, tenant_id, provider, model, status, input_tokens, output_tokens, estimated_usd_micros, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run('historical-attempt', 'historical-tenant', 'openai', 'historical-model', 'succeeded', 13, 29, 358, '2026-01-01');
+      const history = prior.prepare('SELECT * FROM schema_migrations ORDER BY version').all();
+      prior.close();
       for (let restart = 0; restart < 2; restart++) {
         const upgraded = new SqliteRepository(file);
         try {

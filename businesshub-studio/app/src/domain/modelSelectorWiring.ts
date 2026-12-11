@@ -167,6 +167,26 @@ export function describeRouteOrCredentialError(error: CloudApiError): string | n
   return null;
 }
 
+/**
+ * W1-S1-F07: submit-surface rows for server codes outside Copy-1 / Copy-1A.
+ * Never echo the server message or credential details.
+ */
+export const SUBMIT_ERROR_COPY = {
+  AI_CIRCUIT_OPEN: "当前租户已开启 AI 成本熔断开关，已暂停 AI 生成；请由管理员关闭熔断开关后重试。",
+  BUDGET_EXCEEDED: "当前租户今日 AI 生成预算已达上限；请明日再试，或由管理员调整每日预算后重试。",
+  LLM_CREDENTIAL_KEY_INVALID: "服务端 API 凭据加密配置无效，无法执行本次生成；请由管理员检查服务端加密配置后重试。",
+  LLM_CREDENTIAL_KEY_UNAVAILABLE: "服务端 API 凭据加密配置当前不可用，无法执行本次生成；请稍后重试，若持续失败请联系管理员。",
+  PROVIDER_NOT_CONFIGURED: "当前 AI 服务商尚未完成可用配置，无法执行本次生成；请由管理员检查服务商、区域与 API 凭据配置后重试。",
+  PROVIDER_HTTP_ERROR: "服务商 {provider} 暂时无法处理模型 {model} 的请求，请稍后重试。",
+  PROVIDER_IDENTITY_INVALID: "服务商 {provider} 返回的响应未通过校验，本次生成未完成；请稍后重试。",
+  PROVIDER_TIMEOUT: "服务商 {provider} 响应超时，本次生成未完成；请稍后重试。",
+  PROVIDER_BODY_TOO_LARGE: "本次生成请求或返回内容超出服务端大小上限；请精简输入内容后重试，若持续失败请联系管理员。",
+  PROVIDER_RATE_LIMITED: "当前租户的 AI 生成请求已触发服务端频率限制；请稍后重试。",
+} as const;
+
+const isSubmitErrorCopyCode = (code: string): code is keyof typeof SUBMIT_ERROR_COPY =>
+  Object.prototype.hasOwnProperty.call(SUBMIT_ERROR_COPY, code);
+
 /** Copy-1 / Copy-1A text for a failed submission, or null to keep the existing message. */
 export function describeSubmitError(
   error: unknown,
@@ -179,6 +199,9 @@ export function describeSubmitError(
   const routeOrCredential = describeRouteOrCredentialError(error);
   if (routeOrCredential !== null) return routeOrCredential;
   if (isUpstreamDenial(error)) return fillModel(D4["D4-11"], facts.modelLabel, providerDisplay(facts.provider));
+  if (isSubmitErrorCopyCode(error.code)) {
+    return fillModel(SUBMIT_ERROR_COPY[error.code], facts.modelLabel, providerDisplay(facts.provider));
+  }
   return null;
 }
 

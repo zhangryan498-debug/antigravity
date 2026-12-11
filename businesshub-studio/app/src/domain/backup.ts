@@ -1,4 +1,8 @@
-import { stateSchema, type StudioState } from "./model";
+import {
+  normalizeLocalState,
+  stateSchema,
+  type StudioState,
+} from "./model";
 
 /**
  * O2 数据安全：全量 JSON 导出/导入与损坏/旧版数据的显式保护。
@@ -14,7 +18,11 @@ export const STORAGE_KEY = "businesshub-studio:v1";
 export const BACKUP_MEDIA_NOTICE =
   "备份不含图片文件，换设备恢复后需要重新上传";
 
-/** 收集当前全部商品与历史快照中引用的本地图片 ID（供孤儿清理与缺图检查使用）。 */
+/**
+ * 收集当前全部商品与历史快照中引用的本地图片 ID（供孤儿清理与缺图检查使用）。
+ * M2-S6a：releases 跨全部站点共存（含未激活的兄弟站点快照），站点草稿只引用商品 ID，
+ * 因此仅被兄弟站点引用的图片同样计入，不会被清理。
+ */
 export function collectReferencedMediaIds(state: StudioState): Set<string> {
   const ids = new Set<string>();
   for (const product of state.products) {
@@ -99,7 +107,8 @@ export function inspectStorage(): StorageInspection {
   const version = legacyVersion(parsed);
   if (version !== undefined) return { kind: "legacy", raw, version };
   const result = stateSchema.safeParse(parsed);
-  if (result.success) return { kind: "ok", state: result.data };
+  if (result.success)
+    return { kind: "ok", state: normalizeLocalState(result.data) };
   const issue = result.error.issues[0];
   return {
     kind: "corrupt",
@@ -142,7 +151,7 @@ export function parseBackup(text: string): BackupParseResult {
       reason: `备份内容校验失败：${issue ? `${issue.path.join(".") || "根节点"} ${issue.message}` : "未知错误"}`,
     };
   }
-  return { ok: true, state: result.data };
+  return { ok: true, state: normalizeLocalState(result.data) };
 }
 
 /** 浏览器端文本下载（导出备份/导出原始数据共用）。 */

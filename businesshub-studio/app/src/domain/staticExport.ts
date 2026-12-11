@@ -991,6 +991,18 @@ export function exportFilename(
   return `${filenameSafe(result.brand)}-${result.template}-${versionPart}-${exportTimestamp(now)}.zip`;
 }
 
+/**
+ * M2-S6a: `<site.slug>-v<version>.zip` / `<site.slug>-draft.zip`, so exports of
+ * different sites never collide. Existing callers keep exportFilename.
+ */
+export function siteExportFilename(
+  siteSlug: string,
+  result: Pick<StaticSiteResult, "isDraft" | "version">,
+): string {
+  const versionPart = result.isDraft ? "draft" : `v${result.version}`;
+  return `${filenameSafe(siteSlug)}-${versionPart}.zip`;
+}
+
 export function downloadZip(filename: string, bytes: Uint8Array): void {
   const buffer = bytes.buffer.slice(
     bytes.byteOffset,

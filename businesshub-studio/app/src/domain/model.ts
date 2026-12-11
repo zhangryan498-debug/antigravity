@@ -149,6 +149,29 @@ export const siteSchema = z.object({
 });
 export type SiteDraft = z.infer<typeof siteSchema>;
 
+/** M2-S6a: the local default site; `state.site` is always this site's draft. */
+export const DEFAULT_SITE_ID = "site-default";
+export const DEFAULT_SITE_SLUG = "site-default";
+
+/** M2-S6a: a sibling site in local/backup JSON (never the default site). */
+export const siteEntrySchema = z.object({
+  id: z.string().min(1).max(80),
+  slug: z.string().trim().min(1).max(60),
+  name: z.string().max(80).optional(),
+  archived: z.boolean().optional(),
+  draft: siteSchema,
+});
+export type SiteEntry = z.infer<typeof siteEntrySchema>;
+
+/** M2-S6a: one queued offline save, partitioned by (accountId, tenantId, siteId). */
+export const pendingSiteSaveSchema = z.object({
+  id: z.string().min(1),
+  queuedAt: z.string(),
+  expectedRevision: z.number().int().min(0).optional(),
+  draft: siteSchema,
+});
+export type PendingSiteSave = z.infer<typeof pendingSiteSaveSchema>;
+
 export const viewSchema = z.enum([
   "overview",
   "products",
@@ -170,6 +193,7 @@ export const taskSchema = z.object({
   dueAt: z.string().optional(),
   description: z.string().max(1000).optional(),
   linkedProductId: z.string().optional(),
+  linkedSiteId: z.string().optional(),
   linkedView: viewSchema.optional(),
   autoResolvedAt: z.string().optional(),
 });
@@ -233,6 +257,7 @@ export const releaseSchema = z.object({
   createdAt: z.string(),
   site: siteSchema,
   products: z.array(productSchema),
+  siteId: z.string().min(1).optional(),
 });
 export type Release = z.infer<typeof releaseSchema>;
 
@@ -240,6 +265,7 @@ export const restoreBackupSchema = z.object({
   savedAt: z.string(),
   targetVersion: z.number().int().positive(),
   site: siteSchema,
+  siteId: z.string().min(1).optional(),
 });
 export type RestoreBackup = z.infer<typeof restoreBackupSchema>;
 
@@ -260,6 +286,8 @@ export const stateSchema = z.object({
   releases: z.array(releaseSchema),
   restoreBackup: restoreBackupSchema.optional(),
   onboarding: onboardingSchema.optional(),
+  sites: z.array(siteEntrySchema).optional(),
+  restoreBackupsBySite: z.record(z.string(), restoreBackupSchema).optional(),
 });
 export type StudioState = z.infer<typeof stateSchema>;
 
@@ -274,3 +302,81 @@ export const dateLabel = (iso: string) =>
     hour: "2-digit",
     minute: "2-digit",
   });
+
+// ===== M2-S6a local multi-site helpers (pure) =====
+
+/** One site as seen locally; the default site's draft is `state.site`. */
+export type LocalSite = {
+  id: string;
+  slug: string;
+  archived: boolean;
+  draft: SiteDraft;
+};
+
+/** An omitted or empty `siteId` (legacy v1 rows) resolves to "site-default". */
+export function resolveSiteId(siteId?: string): string {
+  return siteId ? siteId : DEFAULT_SITE_ID;
+}
+
+export function listSites(state: StudioState): LocalSite[] {
+  const siblings = (state.sites ?? [])
+    .filter((entry) => entry.id !== DEFAULT_SITE_ID)
+    .map((entry) => ({
+      id: entry.id,
+      slug: entry.slug,
+      archived: entry.archived === true,
+      draft: entry.draft,
+    }));
+  return [
+    {
+      id: DEFAULT_SITE_ID,
+      slug: DEFAULT_SITE_SLUG,
+      archived: false,
+      draft: state.site,
+    },
+    ...siblings,
+  ];
+}
+
+export function listActiveSites(state: StudioState): LocalSite[] {
+  return listSites(state).filter((site) => !site.archived);
+}
+
+export function findSite(
+  state: StudioState,
+  siteId?: string,
+): LocalSite | undefined {
+  const id = resolveSiteId(siteId);
+  return listSites(state).find((site) => site.id === id);
+}
+
+export function isSiteReady(draft: SiteDraft): boolean {
+  return draft.generated && draft.productIds.length > 0;
+}
+
+/**
+ * Idempotent local/backup upgrade. A v1 single-site state is returned as is;
+ * a sibling entry can never claim "site-default" (state.site stays bound to it)
+ * and duplicate sibling ids keep their first entry.
+ */
+export function normalizeLocalState(state: StudioState): StudioState {
+  if (state.sites === undefined && state.restoreBackupsBySite === undefined)
+    return state;
+  const next: StudioState = { ...state };
+  if (state.sites !== undefined) {
+    const seen = new Set<string>([DEFAULT_SITE_ID]);
+    next.sites = state.sites.filter((entry) => {
+      if (seen.has(entry.id)) return false;
+      seen.add(entry.id);
+      return true;
+    });
+  }
+  if (state.restoreBackupsBySite !== undefined) {
+    next.restoreBackupsBySite = Object.fromEntries(
+      Object.entries(state.restoreBackupsBySite).filter(
+        ([siteId]) => siteId !== DEFAULT_SITE_ID,
+      ),
+    );
+  }
+  return next;
+}

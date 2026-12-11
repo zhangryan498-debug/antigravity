@@ -1,5 +1,8 @@
 import {
+  DEFAULT_SITE_ID,
+  findSite,
   money,
+  resolveSiteId,
   statusLabels,
   type Product,
   type Release,
@@ -89,6 +92,19 @@ export function releaseSaveOutcome(
 ): SaveOutcome {
   return enforced.overBudget
     ? { ok: false, error: CLOUD_HISTORY_OVER_BUDGET_ERROR }
+    : { ok: true };
+}
+
+export const LOCAL_BUDGET_REFUSED_ERROR =
+  "保存失败：本地数据超出浏览器本地存储预算，未删除任何历史快照，本次修改仍保留在当前页面。请导出备份或清理空间后重试";
+
+/** M2-S6a: checks the actual serialized size; never trims anything. */
+export function budgetSaveOutcome(
+  state: StudioState,
+  maxUtf16Units = LOCAL_STORAGE_BUDGET_UNITS,
+): SaveOutcome {
+  return estimateStateUtf16Units(state) > maxUtf16Units
+    ? { ok: false, error: LOCAL_BUDGET_REFUSED_ERROR }
     : { ok: true };
 }
 
@@ -449,13 +465,12 @@ export function restoreRelease(
   if (!check.ok) {
     throw new Error(check.reason);
   }
+  if (resolveSiteId(check.target.siteId) !== DEFAULT_SITE_ID) {
+    throw new Error("该快照属于其他站点，请在对应站点中恢复");
+  }
   const next = clone(state);
   const now = new Date().toISOString();
-  const maxVersion = next.releases.reduce(
-    (max, r) => (r.version > max ? r.version : max),
-    0,
-  );
-  const newVersion = maxVersion + 1;
+  const newVersion = siteMaxVersion(next.releases, DEFAULT_SITE_ID) + 1;
 
   next.restoreBackup = {
     savedAt: now,
@@ -495,4 +510,127 @@ export function revertRestoreBackup(state: StudioState): StudioState {
   next.site = clone(state.restoreBackup.site);
   delete next.restoreBackup;
   return next;
+}
+
+// ===== M2-S6a site-scoped releases & restore =====
+
+/** Highest version among one site's snapshots (omitted siteId = site-default). */
+export function siteMaxVersion(releases: Release[], siteId: string): number {
+  const id = resolveSiteId(siteId);
+  return releases.reduce(
+    (max, r) =>
+      resolveSiteId(r.siteId) === id && r.version > max ? r.version : max,
+    0,
+  );
+}
+
+export function releasesForSite(state: StudioState, siteId: string): Release[] {
+  const id = resolveSiteId(siteId);
+  return state.releases.filter((r) => resolveSiteId(r.siteId) === id);
+}
+
+export type SiteReleaseResult = {
+  state: StudioState;
+  outcome: SaveOutcome;
+  newVersion: number | null;
+};
+
+/** Over budget: the input state comes back unchanged (no snapshot dropped, no edit lost). */
+function settleSiteWrite(
+  original: StudioState,
+  next: StudioState,
+  version: number,
+): SiteReleaseResult {
+  const outcome = budgetSaveOutcome(next);
+  return outcome.ok
+    ? { state: next, outcome, newVersion: version }
+    : { state: original, outcome, newVersion: null };
+}
+
+function newSiteReleaseId(version: number): string {
+  return `release-${crypto.randomUUID?.() ?? `${Date.now()}-${version}`}`;
+}
+
+function requireSite(state: StudioState, siteId: string) {
+  const site = findSite(state, siteId);
+  if (!site) throw new Error("找不到该站点");
+  return site;
+}
+
+/** Snapshot one site's draft, tagged with its siteId; master products are read, never changed. */
+export function createSiteRelease(
+  state: StudioState,
+  siteId: string,
+): SiteReleaseResult {
+  const site = requireSite(state, siteId);
+  const draft = site.draft;
+  if (!draft.generated || !draft.productIds.length)
+    throw new Error("请先保存包含已审核商品的站点草稿");
+  if (
+    draft.productIds.some(
+      (id) => !state.products.some((p) => p.id === id && p.status === "ready"),
+    )
+  )
+    throw new Error("关联商品已变更，请重新审核或生成草稿");
+  const next = clone(state);
+  const version = siteMaxVersion(next.releases, site.id) + 1;
+  next.releases.unshift({
+    id: newSiteReleaseId(version),
+    version,
+    createdAt: new Date().toISOString(),
+    site: clone(draft),
+    products: clone(
+      state.products.filter((product) => draft.productIds.includes(product.id)),
+    ),
+    siteId: site.id,
+  });
+  return settleSiteWrite(state, next, version);
+}
+
+/**
+ * Restore one site's snapshot: only that site's draft and restore backup change,
+ * and a snapshot tagged with that site is appended. Master products and every
+ * sibling site's draft, releases and restore backup stay as they were.
+ */
+export function restoreSiteRelease(
+  state: StudioState,
+  siteId: string,
+  releaseId: string,
+): SiteReleaseResult {
+  const site = requireSite(state, siteId);
+  const target = state.releases.find((r) => r.id === releaseId);
+  if (!target || resolveSiteId(target.siteId) !== site.id)
+    throw new Error("找不到该站点的本地快照版本");
+  const check = checkRestorePreconditions(state, releaseId);
+  if (!check.ok) throw new Error(check.reason);
+  const next = clone(state);
+  const now = new Date().toISOString();
+  const version = siteMaxVersion(next.releases, site.id) + 1;
+  const backup = {
+    savedAt: now,
+    targetVersion: target.version,
+    site: clone(site.draft),
+    siteId: site.id,
+  };
+  const restored: SiteDraft = { ...clone(target.site), generated: true };
+  if (site.id === DEFAULT_SITE_ID) {
+    next.restoreBackup = backup;
+    next.site = restored;
+  } else {
+    next.restoreBackupsBySite = {
+      ...(next.restoreBackupsBySite ?? {}),
+      [site.id]: backup,
+    };
+    const entry = next.sites?.find((s) => s.id === site.id);
+    if (entry) entry.draft = restored;
+  }
+  next.releases.unshift({
+    id: newSiteReleaseId(version),
+    version,
+    createdAt: now,
+    site: clone(restored),
+    products: clone(check.readyProducts),
+    siteId: site.id,
+  });
+  return settleSiteWrite(state, next, version);
 }

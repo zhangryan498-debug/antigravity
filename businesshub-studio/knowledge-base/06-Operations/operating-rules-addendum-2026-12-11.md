@@ -16,7 +16,7 @@ The existing vault page [[project-operating-rules]] reflects the 2026-12-10 text
 
 Authoritative changes over the 2026-12-10 vault copy (Ryan, 2026-12-11, Option B):
 
-- **Dedicated online search lane `W1-SEARCH`**: Project online search tasks now run in their own search-only lane `W1-SEARCH` (tab `8380BB3A`, chat `a76365c54bef364f`), so searches no longer wait behind a running retrospective.
+- **Dedicated online search lane `W1-SEARCH`**: Project online search tasks now run in their own search-only lane `W1-SEARCH` (tab `8380BB3B`, chat `a76365c54bef364f`), so searches no longer wait behind a running retrospective.
 - **Retrospective lane `W1-RETRO`**: Read-only retrospective tasks stay in `W1-RETRO` (tab `911F87FE`).
 - **Programming lane `W1-PROG`**: Write and programming tasks stay in `W1-PROG` (tab `A16C31AF`).
 - **Fixed three-tab boundary**: `W1-RETRO`, `W1-PROG`, and `W1-SEARCH` are the entire `Gemlatch-w1` station. The `W1-SEARCH` approval covers that one tab only; never open additional windows, tabs, or chats. Same-type tasks run sequentially, and the station bus runs one active task at a time.

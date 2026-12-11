@@ -43,7 +43,12 @@ try {
     [void][IO.Directory]::CreateDirectory((Join-Path $backup 'versions'))
     [void][IO.Directory]::CreateDirectory((Join-Path $backup 'restore-tests'))
     [IO.File]::WriteAllText((Join-Path $backup 'run.lock'), '')
-    [IO.File]::WriteAllText((Join-Path $root 'approvals.json'), '{"schema":1,"dirs":[],"files":[]}')
+    . (Join-Path (Split-Path $PSScriptRoot -Parent) 'WS3-Gates.ps1')
+    $encoding = [Text.UTF8Encoding]::new($false)
+    $approvalData = [ordered]@{schema=2; policyRevision=1; gateProfile=$ws3GateProfile
+        limits=@{maxFiles=100; maxMarkdownFileBytes=65536; maxTeamMemoryBytes=65536; maxTotalBytes=1048576; maxManifestBytes=1048576}
+        revocations=@{blockedVersions=@(); blockedContentSha256=@()} }
+    Write-Json (Join-Path $root 'approvals.json') $approvalData
     $version = Join-Path $backup 'versions\20261201T000000Z'
     $output = @(& "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -File $script -FixtureRoot $root -FixtureApprovalSha256 (Get-FixturePin) -Version $version)
     $code = $LASTEXITCODE
@@ -93,8 +98,8 @@ try {
     foreach ($key in @('total','errors','deniedInScope','offAllowlist','unknownWorkspaces')) { $gateCounts[$key] = 0 }
     $gateCounts.excludedDepth = @{ threads=0; other=0 }
     $encoding = [Text.UTF8Encoding]::new($false)
-    [IO.File]::WriteAllText((Join-Path $root 'approvals.json'), (@{schema=1; dirs=@($dirs.ToArray()); files=@($approved)} | ConvertTo-Json -Depth 20 -Compress), $encoding)
-    $manifest = @{ schema=3; createdUtc='20261201T000000Z'; runId='1-1'; trigger='manual'; refresh=$false;
+    Write-Json (Join-Path $root 'approvals.json') $approvalData
+    $manifest = @{ schema=4; createdUtc='20261201T000000Z'; runId='1-1'; trigger='manual'; refresh=$false;
         approvalSha256=(Get-FixturePin).ToLowerInvariant();
         fileCount=12; classCounts=@{standing=10; notes=1; logs=0; team=1}; perWorkspace=$perWorkspace;
         gate=$gateCounts; dirs=@($dirs.ToArray()); files=@($files); skipped=@(); fallbackNotePaths=@();
@@ -120,7 +125,6 @@ try {
     $approvalsPath = Join-Path $root 'approvals.json'
     $claimsPath = Join-Path $backup 'claims.log'
     $initialClaims = [IO.File]::ReadAllText($claimsPath)
-    $approvalData = @{schema=1; dirs=@($dirs.ToArray()); files=$approved}
     $note = "workspaces/$($ids[0])/memory/note.md"
     $noteFile = Join-Path $payload $note
     $noteBytes = [IO.File]::ReadAllBytes($noteFile)
@@ -129,6 +133,137 @@ try {
     $standingFile = Join-Path $payload "workspaces/$($ids[0])/MEMORY.md"
     $standingBytes = [IO.File]::ReadAllBytes($standingFile)
     $baseManifest = [IO.File]::ReadAllText($manifestPath)
+
+    # Reproduce the startup fixture's mixed line endings without changing the journal grammar.
+    $journalRecord = 'claim p-20261202T000000Z-0123456789abcdef'
+    [IO.File]::AppendAllText($claimsPath, $journalRecord + [Environment]::NewLine, $encoding)
+    $journalFault = Invoke-Drill $version
+    Assert-Check ($journalFault.exit -eq 9 -and $journalFault.phase -ceq 'V' -and
+        $journalFault.missingOrMismatch -eq 1) 'CRLF fixture claim is outside the reviewed journal grammar'
+    [IO.File]::WriteAllText($claimsPath, $initialClaims + $journalRecord + [char]10, $encoding)
+    $journalControl = Invoke-Drill $version
+    Assert-Check ($journalControl.exit -eq 0 -and $journalControl.verifiedHashes -eq 12) 'same LF claim permits standalone restore'
+    [IO.File]::WriteAllText($claimsPath, $initialClaims, $encoding)
+
+    # F53 authority must fail before any version, claim or scratch access in every mode.
+    $missingVersion = Join-Path $backup 'versions\20000101T000000Z'
+    $missingPending = Join-Path $backup 'pending\p-20000101T000000Z-0123456789abcdef'
+    foreach ($mode in @(@{Version=$missingVersion}, @{Version=$missingVersion;ValidateOnly=$true},
+            @{Version=$missingVersion;ReadHistory=$true;ValidateOnly=$true},
+            @{Version=$missingVersion;EligibleFallbackNotePaths=@();ValidateOnly=$true},
+            @{Version=$missingPending;VerifyCapturedSubset=$true})) {
+        $output = @(& $script -FixtureRoot $root -FixtureApprovalSha256 (Get-FixturePin) -ExpectedParentApprovalSha256 ('0' * 64) @mode)
+        $fault = $output[0] | ConvertFrom-Json
+        Assert-Check ($LASTEXITCODE -eq 9 -and $output.Count -eq 1 -and $fault.phase -ceq 'V' -and
+            $fault.approvalInputInvalid -eq 1 -and $fault.admissionFailures -eq 1 -and $fault.capExceeded -eq 0 -and
+            $fault.missingOrMismatch -eq 0) 'parent pin mismatch precedes version lookup'
+    }
+    Assert-Check ([IO.File]::ReadAllText($claimsPath) -ceq $initialClaims -and
+        @(Get-ChildItem (Join-Path $backup 'restore-tests') -Force).Count -eq 0) 'authority refusal leaves scratch and claims untouched'
+
+    $originalPolicy = [IO.File]::ReadAllBytes($approvalsPath)
+    $manifest.schema = 3
+    Write-Json $manifestPath $manifest
+    Assert-Rejected 'missingOrMismatch'
+    $manifest.schema = 4
+    Write-Json $manifestPath $manifest
+
+    $padded = [byte[]]::new($ws3MaxApprovalBytes)
+    $originalPolicy.CopyTo($padded,0)
+    for ($i = $originalPolicy.Length; $i -lt $padded.Length; $i++) { $padded[$i] = 32 }
+    [IO.File]::WriteAllBytes($approvalsPath,$padded)
+    $exact = Invoke-Drill $version -ValidateOnly
+    Assert-Check ($exact.exit -eq 0 -and $exact.verifiedHashes -eq 12) 'one MiB policy admits prior-pin retained data'
+    [IO.File]::AppendAllText($approvalsPath,' ',$encoding)
+    $overflow = Invoke-Drill $version
+    Assert-Check ($overflow.exit -eq 9 -and $overflow.approvalInputInvalid -eq 1 -and
+        $overflow.admissionFailures -eq 1 -and $overflow.capExceeded -eq 0) 'approval overflow is an authority fault'
+    [IO.File]::WriteAllBytes($approvalsPath,$originalPolicy)
+
+    $extraVersion = Join-Path $backup 'versions\20260101T000000Z'
+    [void][IO.Directory]::CreateDirectory($extraVersion)
+    foreach ($stamp in '20260101T000000Z','20261201T000000Z') {
+        $approvalData.revocations.blockedVersions = @($stamp)
+        Write-Json $approvalsPath $approvalData
+        $heldReceipt = Invoke-Drill $version @($extraVersion)
+        Assert-Check ($heldReceipt.exit -eq 9 -and $heldReceipt.versionHeld -eq 1 -and $heldReceipt.admissionFailures -eq 1 -and
+            $heldReceipt.approvalInputInvalid -eq 0 -and $heldReceipt.capExceeded -eq 0) 'held primary or unused fallback blocks scratch'
+        Assert-Rejected 'versionHeld' -Fallback @($extraVersion)
+    }
+    $approvalData.revocations.blockedVersions = @()
+    [IO.Directory]::Delete($extraVersion)
+    [IO.File]::WriteAllBytes($approvalsPath, $originalPolicy)
+
+    foreach ($i in 1..15) {
+        [IO.File]::WriteAllText((Join-Path $version "extra-$i"), '')
+        if ($i -in 1,14,15) {
+            $fault = Invoke-Drill $version -ValidateOnly
+            Assert-Check ($fault.exit -eq 9 -and $fault.unlisted -eq [int]($i -lt 15) -and
+                $fault.capExceeded -eq [int]($i -eq 15)) "root has $(2+$i) entries"
+        }
+    }
+    foreach ($i in 1..15) { [IO.File]::Delete((Join-Path $version "extra-$i")) }
+
+    $limits = $approvalData.limits
+    $savedLimits = $limits.Clone()
+    $total = (@($files | ForEach-Object { $_.bytes }) | Measure-Object -Sum).Sum
+    foreach ($case in @(@('maxMarkdownFileBytes',$standingBytes.Length), @('maxTeamMemoryBytes',$teamBytes.Length),
+            @('maxTotalBytes',$total), @('maxFiles',$files.Count), @('maxManifestBytes',([IO.FileInfo]$manifestPath).Length))) {
+        $key = $case[0]
+        foreach ($delta in 0,1) {
+            $limits[$key] = [long]$case[1] - $delta
+            if ($key -ceq 'maxTotalBytes') {
+                $limits.maxMarkdownFileBytes = $standingBytes.Length
+                $limits.maxTeamMemoryBytes = $teamBytes.Length
+            }
+            Write-Json $approvalsPath $approvalData
+            $receipt = Invoke-Drill $version -ValidateOnly
+            Assert-Check ($receipt.exit -eq (9 * $delta) -and $receipt.capExceeded -eq $delta -and
+                $receipt.approvalInputInvalid -eq 0) "$key exact limit and one over"
+            if ($delta) { Assert-Rejected 'capExceeded' }
+        }
+        foreach ($name in $savedLimits.Keys) { $limits[$name] = $savedLimits[$name] }
+    }
+    [IO.File]::WriteAllBytes($approvalsPath, $originalPolicy)
+
+    # File count overflow must win even when enumeration encounters the extra note first.
+    $extraNote = Join-Path $payload "workspaces/$($ids[0])/memory/extra.md"
+    [IO.File]::WriteAllText($extraNote, 'fixture', $encoding)
+    try {
+        foreach ($limit in $files.Count, ($files.Count + 1)) {
+            $limits.maxFiles = $limit
+            Write-Json $approvalsPath $approvalData
+            foreach ($validate in $false,$true) {
+                $fault = Invoke-Drill $version -ValidateOnly:$validate
+                Assert-Check ($fault.exit -eq 9 -and $fault.phase -ceq 'V' -and
+                    $fault.capExceeded -eq [int]($limit -eq $files.Count) -and
+                    $fault.unlisted -eq [int]($limit -gt $files.Count)) 'physical file overflow versus in-bound extra note'
+                Assert-Check ([IO.File]::ReadAllText($claimsPath) -ceq $initialClaims -and
+                    @(Get-ChildItem (Join-Path $backup 'restore-tests') -Force).Count -eq 0) 'tree refusal precedes scratch'
+            }
+        }
+    } finally {
+        [IO.File]::Delete($extraNote)
+        $limits.maxFiles = $savedLimits.maxFiles
+        [IO.File]::WriteAllBytes($approvalsPath, $originalPolicy)
+    }
+
+    # Add one byte to the owned scratch file only after Phase C has finished.
+    $limits.maxMarkdownFileBytes = $standingBytes.Length
+    Write-Json $approvalsPath $approvalData
+    $phaseW = Set-PSBreakpoint -Script $script -Command Read-VerifiedTree -Action {
+        if ($result.phase -ceq 'W') { [IO.File]::AppendAllText((Join-Path $data $note), 'x') }
+    }
+    try { $fault = Invoke-Drill $version } finally { Remove-PSBreakpoint $phaseW }
+    Assert-Check ($fault.exit -eq 9 -and $fault.phase -ceq 'W' -and $fault.capExceeded -eq 1 -and
+        $fault.missingOrMismatch -eq 0) 'scratch capacity fault retains its counter'
+    $afterClaims = [IO.File]::ReadAllLines($claimsPath)
+    Assert-Check ($afterClaims.Count -eq 4 -and $afterClaims[2] -cmatch '^claim (d-\S+)$' -and
+        $afterClaims[3] -ceq ('release ' + $Matches[1]) -and @(Get-ChildItem (Join-Path $backup 'restore-tests')).Count -eq 0) 'scratch cleanup balances ownership'
+    $initialClaims = [IO.File]::ReadAllText($claimsPath)
+    $limits.maxMarkdownFileBytes = $savedLimits.maxMarkdownFileBytes
+    [IO.File]::WriteAllBytes($approvalsPath, $originalPolicy)
+
 
     # Review item 3: reject damaged or unwritable journals before creating scratch.
     $journalPending = 'p-20261201T000000Z-abcdef0123456789'
@@ -204,7 +339,7 @@ try {
                     $borrowed = [IO.File]::Open($lockPath, 'Open', 'ReadWrite', 'None')
                 }
                 if ($case -ceq 'contention') { $live = [IO.File]::Open($lockPath, 'Open', 'ReadWrite', 'None') }
-                $argsForDrill = @{ Version=$(if ($case -ceq 'contention') { $version } else { $pending }); FixtureRoot=$root; FixtureApprovalSha256=(Get-FixturePin); ValidateOnly=$validate }
+                $argsForDrill = @{ Version=$(if ($case -ceq 'contention') { $version } else { $pending }); FixtureRoot=$root; ExpectedParentApprovalSha256=(Get-FixturePin); FixtureApprovalSha256=(Get-FixturePin); ValidateOnly=$validate }
                 if ($null -ne $borrowed) { $argsForDrill.RunLock = $borrowed }
                 $output = @(& $script @argsForDrill)
                 $code = $LASTEXITCODE
@@ -230,7 +365,7 @@ try {
     Assert-Check ($LASTEXITCODE -eq 0 -and $held.IsOpen -and -not $held.PSObject.Properties['IsOpen'].IsSettable) 'issued lease has read-only open state'
     try {
         foreach ($validate in @($true, $false)) {
-            $output = @(& $script -Version $pending -FixtureRoot $root -FixtureApprovalSha256 (Get-FixturePin) -RunLock $held -ValidateOnly:$validate)
+            $output = @(& $script -Version $pending -FixtureRoot $root -FixtureApprovalSha256 (Get-FixturePin) -ExpectedParentApprovalSha256 (Get-FixturePin) -RunLock $held -ValidateOnly:$validate)
             $receipt = if ($output.Count -eq 1) { $output[0] | ConvertFrom-Json } else { $null }
             $assertions += 2
             if ($LASTEXITCODE -ne 0 -or $null -eq $receipt -or $receipt.exit -ne 0 -or -not $held.IsOpen) {
@@ -246,9 +381,6 @@ try {
     # Review items 4 and 5: reject exchanged entry shapes and noncanonical separators.
     $claimBytes = [IO.File]::ReadAllBytes($claimsPath)
     $skipRecord = [pscustomobject]@{path="workspaces/$($ids[0])/memory/skip.md"; reason='vanished'; attempts=1}
-    $skipApproval = Get-ApprovalRecord ($files | Where-Object { $_.path -ceq $note })
-    $skipApproval.path = $skipRecord.path
-    Write-Json $approvalsPath @{schema=1; dirs=$approvalData.dirs; files=@($approved) + @($skipApproval)}
     $control = $baseManifest | ConvertFrom-Json
     $control.skipped = @($skipRecord)
     Write-Json $manifestPath $control
@@ -440,14 +572,10 @@ try {
     Assert-Rejected 'admissionFailures'
     Write-Json $approvalsPath @{schema=2; dirs=$approvalData.dirs; files=$approved}
     Assert-Rejected 'admissionFailures'
-    $approvalData.files = @(foreach ($entry in $approved) {
-        if ($entry.path -ceq $note) { @{path=$entry.path; bytes=$entry.bytes + 1; sha256=$entry.sha256} }
-        else { $entry }
-    })
+    $approvalData.gateProfile = 'wrong'
     Write-Json $approvalsPath $approvalData
     Assert-Rejected 'admissionFailures'
-    $approvalData.files = $approved
-    Write-Json $approvalsPath $approvalData
+    $approvalData.gateProfile = $ws3GateProfile
     Write-Json $approvalsPath @{schema=1; dirs=$approvalData.dirs; files=@($approved) + @($approved[0])}
     Assert-Rejected 'admissionFailures'
     Write-Json $approvalsPath $approvalData
@@ -471,7 +599,11 @@ try {
         $record = Get-FileRecord $note $payload
         $manifest.files = @(foreach ($entry in $files) { if ($entry.path -ceq $note) { $record } else { $entry } })
         Write-Json $manifestPath $manifest
+        $approvalData.revocations.blockedContentSha256 = @($record.sha256.ToLowerInvariant())
+        Write-Json $approvalsPath $approvalData
         Assert-Rejected 'admissionFailures'
+        $approvalData.revocations.blockedContentSha256 = @()
+        Write-Json $approvalsPath $approvalData
     }
     [IO.File]::WriteAllBytes($noteFile, $noteBytes)
     $manifest.files = $files
@@ -506,9 +638,6 @@ try {
             [IO.File]::WriteAllBytes($file, [byte[]]$variant)
             $record = Get-FileRecord $case.path $payload
             $manifest.files = @(foreach ($entry in $files) { if ($entry.path -ceq $case.path) { $record } else { $entry } })
-            $approvalData.files = @(foreach ($entry in $approved) {
-                if ($entry.path -ceq $case.path) { Get-ApprovalRecord $record } else { $entry }
-            })
             Write-Json $manifestPath $manifest
             Write-Json $approvalsPath $approvalData
             if ($case.counter) { Assert-Rejected $case.counter }
@@ -522,7 +651,6 @@ try {
         }
     }
     $manifest.files = $files
-    $approvalData.files = $approved
     Write-Json $manifestPath $manifest
     Write-Json $approvalsPath $approvalData
 
@@ -549,6 +677,30 @@ try {
     Assert-Check ($receipt.exit -eq 9 -and $receipt.missingRequired -eq 1 -and $receipt.unrestorableRequiredCount -eq 1) 'F50 missing standing file without fallback'
     $receipt = Invoke-Drill $version @($fallback) -ValidateOnly
     Assert-Check ($receipt.exit -eq 0 -and $receipt.fallbackSupplied -eq 1 -and $receipt.verifiedHashes -eq 12) 'F40 physical fallback supplies standing file'
+    # Both physical versions fit separately. The longer primary note and the fallback standing file exceed the composite budget.
+    $larger = $encoding.GetBytes(('n' * ($noteBytes.Length + 1)))
+    [IO.File]::WriteAllBytes($noteFile, $larger)
+    $originalFiles = $manifest.files
+    $manifest.files = @(foreach ($entry in $originalFiles) {
+        if ($entry.path -ceq $note) { Get-FileRecord $note $payload } else { $entry }
+    })
+    Write-Json $manifestPath $manifest
+    $limits.maxTotalBytes = $total
+    $limits.maxMarkdownFileBytes = $larger.Length
+    $limits.maxTeamMemoryBytes = $teamBytes.Length
+    Write-Json $approvalsPath $approvalData
+    foreach ($validate in $false,$true) {
+        $fault = Invoke-Drill $version @($fallback) -ValidateOnly:$validate
+        Assert-Check ($fault.exit -eq 9 -and $fault.phase -ceq 'V' -and $fault.fallbackSupplied -eq 1 -and
+            $fault.capExceeded -eq 1 -and $fault.admissionFailures -eq 0) 'composite byte limit before scratch'
+    }
+    Assert-Rejected 'capExceeded' -Fallback @($fallback)
+    foreach ($key in $savedLimits.Keys) { $limits[$key] = $savedLimits[$key] }
+    [IO.File]::WriteAllBytes($approvalsPath, $originalPolicy)
+    [IO.File]::WriteAllBytes($noteFile, $noteBytes)
+    $manifest.files = $originalFiles
+    Write-Json $manifestPath $manifest
+
     $snapshotPin = Get-FixturePin
     $snapshotBytes = [IO.File]::ReadAllBytes($approvalsPath)
     $script:ws3SnapshotProbe = @{ Hits=0 }
@@ -580,7 +732,11 @@ try {
         if ($entry.path -ceq $standing) { Get-FileRecord $standing $fallbackPayload } else { $entry }
     })
     Write-Json $fallbackManifestPath $fallbackManifest
+    $approvalData.revocations.blockedContentSha256 = @((Get-FileHash $fallbackStanding).Hash.ToLowerInvariant())
+    Write-Json $approvalsPath $approvalData
     Assert-Rejected 'admissionFailures' -Fallback @($fallback)
+    $approvalData.revocations.blockedContentSha256 = @()
+    Write-Json $approvalsPath $approvalData
     [IO.File]::WriteAllBytes($fallbackStanding, $standingBytes)
     $fallbackManifest.files = $savedFallbackFiles
     Write-Json $fallbackManifestPath $fallbackManifest
@@ -605,9 +761,6 @@ try {
     $fallbackManifest.classCounts.logs++
     $fallbackManifest.perWorkspace.($ids[0]).logs++
     Write-Json $fallbackManifestPath $fallbackManifest
-    $approvalData.dirs = $fallbackManifest.dirs
-    $approvalData.files = @($approved + (Get-ApprovalRecord $logRecord))
-    Write-Json $approvalsPath $approvalData
 
     [IO.File]::WriteAllBytes($standingFile, $standingBytes)
     [IO.File]::Delete($noteFile)
@@ -647,13 +800,20 @@ try {
     Assert-Check ($LASTEXITCODE -eq 0 -and $heldLock.IsOpen) 'W9 acquisition returns an open lease'
     try {
         $beforeClaim = [IO.File]::ReadAllText($claimsPath)
-        $receipt = & $script -Version $pending -FixtureRoot $root -FixtureApprovalSha256 (Get-FixturePin) -RunLock $heldLock -VerifyCapturedSubset | ConvertFrom-Json
+        $receipt = & $script -Version $pending -FixtureRoot $root -FixtureApprovalSha256 (Get-FixturePin) -ExpectedParentApprovalSha256 (Get-FixturePin) -RunLock $heldLock -VerifyCapturedSubset | ConvertFrom-Json
         Assert-Check ($LASTEXITCODE -eq 9 -and $receipt.phase -ceq 'V') 'unclaimed pending rejected'
         Assert-Check ([IO.File]::ReadAllText($claimsPath) -ceq $beforeClaim) 'unclaimed pending creates no drill claim'
         [IO.File]::AppendAllText($claimsPath, "claim $pendingName" + [char]10, $encoding)
-        $receipt = & $script -Version $pending -FixtureRoot $root -FixtureApprovalSha256 (Get-FixturePin) -RunLock $heldLock -ValidateOnly | ConvertFrom-Json
+        $manifest.approvalSha256 = '0' * 64
+        Write-Json $pendingManifest $manifest
+        $fault = & $script -Version $pending -FixtureRoot $root -FixtureApprovalSha256 (Get-FixturePin) -ExpectedParentApprovalSha256 (Get-FixturePin) -RunLock $heldLock -ValidateOnly | ConvertFrom-Json
+        Assert-Check ($fault.exit -eq 9 -and $fault.admissionFailures -eq 1 -and $fault.approvalInputInvalid -eq 0 -and $fault.capExceeded -eq 0) 'pending provenance must match'
+        $manifest.approvalSha256 = (Get-FixturePin).ToLowerInvariant()
+        Write-Json $pendingManifest $manifest
+
+        $receipt = & $script -Version $pending -FixtureRoot $root -FixtureApprovalSha256 (Get-FixturePin) -ExpectedParentApprovalSha256 (Get-FixturePin) -RunLock $heldLock -ValidateOnly | ConvertFrom-Json
         Assert-Check ($LASTEXITCODE -eq 9 -and $receipt.exit -eq 9 -and $receipt.missingRequired -eq 1) 'locked ValidateOnly reports incomplete pending version'
-        $receipt = & $script -Version $pending -FixtureRoot $root -FixtureApprovalSha256 (Get-FixturePin) -RunLock $heldLock -VerifyCapturedSubset | ConvertFrom-Json
+        $receipt = & $script -Version $pending -FixtureRoot $root -FixtureApprovalSha256 (Get-FixturePin) -ExpectedParentApprovalSha256 (Get-FixturePin) -RunLock $heldLock -VerifyCapturedSubset | ConvertFrom-Json
         Assert-Check ($LASTEXITCODE -eq 0 -and $receipt.phase -ceq 'W' -and $receipt.verifiedHashes -eq 11 -and
             $receipt.missingRequired -eq 1 -and $receipt.fallbackSupplied -eq 0) 'W9 verifies the captured subset with one known missing Note'
         Assert-Check ($heldLock.IsOpen) 'W9 preserves the caller-owned lock'
@@ -663,9 +823,9 @@ try {
         $manifest.unrestorableRequired = @()
         $manifest.unrestorableRequiredCount = 0
         Write-Json $pendingManifest $manifest
-        $receipt = & $script -Version $pending -FixtureRoot $root -FixtureApprovalSha256 (Get-FixturePin) -RunLock $heldLock -VerifyCapturedSubset | ConvertFrom-Json
+        $receipt = & $script -Version $pending -FixtureRoot $root -FixtureApprovalSha256 (Get-FixturePin) -ExpectedParentApprovalSha256 (Get-FixturePin) -RunLock $heldLock -VerifyCapturedSubset | ConvertFrom-Json
         Assert-Check ($LASTEXITCODE -eq 9 -and $receipt.phase -ceq 'V') 'W9 rejects a missing-set mismatch'
-        $receipt = & $script -Version $pending -FixtureRoot $root -FixtureApprovalSha256 (Get-FixturePin) -RunLock $heldLock -FallbackVersions @($fallback) | ConvertFrom-Json
+        $receipt = & $script -Version $pending -FixtureRoot $root -FixtureApprovalSha256 (Get-FixturePin) -ExpectedParentApprovalSha256 (Get-FixturePin) -RunLock $heldLock -FallbackVersions @($fallback) | ConvertFrom-Json
         Assert-Check ($LASTEXITCODE -eq 0 -and $receipt.phase -ceq 'W' -and $receipt.verifiedHashes -eq 12 -and
             $receipt.fallbackSupplied -eq 1) 'W9 verifies the composite restore under the capture lock'
         Assert-Check (@(Get-ChildItem -LiteralPath (Join-Path $backup 'restore-tests') -Force).Count -eq 0) 'W9 scratch removed'

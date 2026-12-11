@@ -11,7 +11,8 @@ param(
     [switch]$CreateRunLock,
     [switch]$ReadHistory,
     [AllowEmptyCollection()][string[]]$EligibleFallbackNotePaths,
-    [string]$FixtureApprovalSha256
+    [string]$FixtureApprovalSha256,
+    [string]$ExpectedParentApprovalSha256
 )
 
 $ErrorActionPreference = 'Stop'
@@ -24,6 +25,7 @@ $result = [ordered]@{
     exit = 9; phase = 'V'; files = 0; dirs = 0; verifiedHashes = 0
     missingRequired = 0; missingOrMismatch = 0; unlisted = 0; excludedPaths = 0; offAllowlist = 0
     altStreams = 0; reparse = 0; contentHits = 0; contentErrors = 0; admissionFailures = 0
+    approvalInputInvalid = 0; capExceeded = 0; versionHeld = 0
     fallbackSupplied = 0; skippedInVersion = 0; unrestorableRequiredCount = 0
 }
 
@@ -50,50 +52,32 @@ function Read-Json([string]$Text, [switch]$TeamMemory) {
     return ,((ConvertFrom-Json -InputObject ('{"value":' + $Text + '}')).value)
 }
 
-function Get-ApprovedDigestKey([string]$Path, [string]$Digest) {
-    # Path spelling is ordinal. Only validated ASCII hex is case-normalized.
-    return "$Path|$($Digest.ToLowerInvariant())"
+function Read-BoundedFile([string]$Path, [long]$Limit) {
+    Assert-RegularFile $Path
+    $stream = [IO.File]::OpenRead($Path)
+    try {
+        if (-not [Ws3RestoreNative]::IsCurrentRegularFile($Path, $stream.SafeFileHandle)) { Stop-Drill missingOrMismatch }
+        $read = Read-Ws3BoundedStream $stream $Limit
+        if ($read.status -ceq 'capExceeded') { Stop-Drill capExceeded }
+        if (-not $read.ok) { Stop-Drill missingOrMismatch }
+        return ,$read.bytes
+    } finally { $stream.Dispose() }
 }
 
-function Read-Approvals([byte[]]$Bytes) {
-    $inputData = Read-Json (Get-Text $Bytes)
-    if ($inputData -isnot [pscustomobject] -or
-        (@($inputData.PSObject.Properties.Name | Sort-Object) -join ',') -cne 'dirs,files,schema' -or
-        $inputData.schema -isnot [int] -or $inputData.schema -ne 1 -or
-        $inputData.dirs -isnot [array] -or $inputData.files -isnot [array]) { throw 'Invalid approval schema.' }
-    $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+function Assert-Unheld([string]$Stamp) {
+    if (Test-Ws3VersionHeld $policy $Stamp) {
+        $result.versionHeld = 1
+        Stop-Drill admissionFailures
+    }
+}
 
-    $digests = [Collections.Generic.Dictionary[string,long]]::new([StringComparer]::Ordinal)
-    $spellings = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::OrdinalIgnoreCase)
-    foreach ($path in $inputData.dirs) {
-        if ($path -isnot [string] -or -not [regex]::IsMatch($path, $allowedDir) -or
-            [regex]::IsMatch($path, $deny) -or -not $names.Add($path)) { throw 'Invalid directory approval.' }
+function Assert-CompositeBudget($Buffers) {
+    if ($Buffers.Count -gt $policy.limits.maxFiles) { Stop-Drill capExceeded }
+    $total = 0L
+    foreach ($entry in $Buffers.Values) {
+        $total += $entry.bytes
+        if ($total -gt $policy.limits.maxTotalBytes) { Stop-Drill capExceeded }
     }
-    foreach ($entry in $inputData.files) {
-        if ($entry -isnot [pscustomobject] -or
-            (@($entry.PSObject.Properties.Name | Sort-Object) -join ',') -cne 'bytes,path,sha256' -or
-            $entry.path -isnot [string] -or -not [regex]::IsMatch($entry.path, $allowedFile) -or
-            [regex]::IsMatch($entry.path, $deny) -or
-            ($entry.bytes -isnot [int] -and $entry.bytes -isnot [long]) -or $entry.bytes -lt 0 -or
-            $entry.sha256 -isnot [string] -or $entry.sha256 -cnotmatch '\A[0-9a-fA-F]{64}\z') {
-            throw 'Invalid file approval.'
-        }
-        $path = $entry.path
-        $digestKey = Get-ApprovedDigestKey $path $entry.sha256
-        if (($spellings.ContainsKey($path) -and
-             -not [string]::Equals($spellings[$path], $path, [StringComparison]::Ordinal)) -or
-            $digests.ContainsKey($digestKey)) {
-            throw 'Conflicting file approval.'
-        }
-        $spellings[$path] = $path
-        $digests[$digestKey] = $entry.bytes
-        [void]$names.Add($path)
-    }
-    foreach ($path in $names) {
-        $slash = $path.LastIndexOf('/')
-        if ($slash -ge 0 -and -not $names.Contains($path.Substring(0, $slash))) { throw 'Missing parent approval.' }
-    }
-    return @{ names = $names; digests = $digests }
 }
 
 function Open-ClaimJournal([string]$Path, [IO.FileMode]$Mode, [switch]$ReadOnly) {
@@ -250,7 +234,11 @@ function Read-VerifiedTree([string]$Root, $Files, [string[]]$Dirs, [switch]$Outp
     while ($folders.Count) {
         $folder = $folders.Dequeue()
         Assert-Directory $folder.FullName
-        foreach ($entry in Get-ChildItem -LiteralPath $folder.FullName -Force) {
+        $cursor = $folder.EnumerateFileSystemInfos().GetEnumerator()
+        try { while ($cursor.MoveNext()) {
+            $entry = $cursor.Current
+            if (($entry -is [IO.DirectoryInfo] -and $walked.Count -ge $ws3MaxAllowedDirs) -or
+                ($entry -is [IO.FileInfo] -and $paths.Count -ge $policy.limits.maxFiles)) { Stop-Drill capExceeded }
             if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { Stop-Drill reparse }
             $relative = $entry.FullName.Substring($rootInfo.FullName.Length + 1).Replace('\', '/')
             if (-not $seen.Add($relative)) { Stop-Drill unlisted }
@@ -261,10 +249,13 @@ function Read-VerifiedTree([string]$Root, $Files, [string[]]$Dirs, [switch]$Outp
                 $folders.Enqueue($entry)
             } else {
                 Assert-Path $relative $allowedFile
-                if (-not $Files.ContainsKey($relative)) { Stop-Drill unlisted }
                 $paths.Add($relative, $entry.FullName)
             }
-        }
+        } } finally { $cursor.Dispose() }
+    }
+    # Count every physical file before reporting an in-limit membership mismatch.
+    foreach ($path in $paths.Keys) {
+        if (-not $Files.ContainsKey($path)) { Stop-Drill unlisted }
     }
     if ($OutputTree) {
         $result.files = $paths.Count
@@ -273,9 +264,11 @@ function Read-VerifiedTree([string]$Root, $Files, [string[]]$Dirs, [switch]$Outp
     if (-not (Test-DirSet -Walked $walked.ToArray() -Expected $Dirs)) { Stop-Drill missingOrMismatch }
     $result.missingOrMismatch += $Files.Count - $paths.Count
     $buffers = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+    $total = 0L
     foreach ($path in $paths.Keys) {
-        Assert-RegularFile $paths[$path]
-        $bytes = [IO.File]::ReadAllBytes($paths[$path])
+        $cap = Get-Ws3ClassMaxBytes $policy (Get-Class $path)
+        $bytes = Read-BoundedFile $paths[$path] ([Math]::Min([long]$cap, [long]($policy.limits.maxTotalBytes - $total)))
+        $total += $bytes.LongLength
         $hash = Get-Digest $bytes
         $entry = $Files[$path]
         if ($bytes.LongLength -ne $entry.bytes -or $hash -ine $entry.sha256) {
@@ -284,10 +277,7 @@ function Read-VerifiedTree([string]$Root, $Files, [string[]]$Dirs, [switch]$Outp
         }
         $decoded = Read-ScannedText $bytes
         if ($path -ceq 'team-memory.json') { $null = Read-ScannedJson $decoded -TeamMemory }
-        $key = Get-ApprovedDigestKey $path $hash
-        if (-not $approvals.digests.ContainsKey($key) -or $approvals.digests[$key] -ne $bytes.LongLength) {
-            Stop-Drill admissionFailures
-        }
+        if (Test-Ws3DigestDenied $policy $hash) { Stop-Drill admissionFailures }
         $buffers.Add($path, @{ data = $bytes; bytes = $bytes.LongLength; sha256 = $hash })
         if ($OutputTree) { $result.verifiedHashes++ }
     }
@@ -296,20 +286,27 @@ function Read-VerifiedTree([string]$Root, $Files, [string[]]$Dirs, [switch]$Outp
 
 function Read-Version($Location, [switch]$PrimaryVersion) {
     Assert-Directory $Location.FullName
-    $entries = @(Get-ChildItem -LiteralPath $Location.FullName -Force)
+    $entries = [Collections.Generic.List[IO.FileSystemInfo]]::new()
+    $cursor = $Location.EnumerateFileSystemInfos().GetEnumerator()
+    try {
+        while ($cursor.MoveNext()) {
+            if ($entries.Count -ge $ws3MaxVersionRootEntries) { Stop-Drill capExceeded }
+            if ($cursor.Current.Attributes -band [IO.FileAttributes]::ReparsePoint) { Stop-Drill reparse }
+            $entries.Add($cursor.Current)
+        }
+    } finally { $cursor.Dispose() }
     if ($entries.Count -ne 2 -or 'manifest.json' -cnotin $entries.Name -or 'payload' -cnotin $entries.Name) {
         Stop-Drill unlisted
     }
     $manifestPath = Join-Path $Location.FullName 'manifest.json'
-    Assert-RegularFile $manifestPath
-    $manifest = Read-ScannedJson (Read-ScannedText ([IO.File]::ReadAllBytes($manifestPath)))
+    $manifest = Read-ScannedJson (Read-ScannedText (Read-BoundedFile $manifestPath $policy.limits.maxManifestBytes))
     Assert-Shape $manifest @('schema','createdUtc','runId','trigger','approvalSha256','refresh','fileCount','classCounts','perWorkspace',
         'gate','dirs','files','skipped','fallbackNotePaths','unrestorableRequiredCount','unrestorableRequired','addedDuringRun')
     Assert-Count $manifest.schema
     Assert-Count $manifest.fileCount
     Assert-Count $manifest.unrestorableRequiredCount
     Assert-Count $manifest.addedDuringRun
-    if ($manifest.schema -ne 3 -or $manifest.createdUtc -isnot [string] -or
+    if ($manifest.schema -ne 4 -or $manifest.createdUtc -isnot [string] -or
         $manifest.createdUtc -cnotmatch $stampPattern -or $manifest.runId -isnot [string] -or
         $manifest.runId -cnotmatch '\A[1-9][0-9]{0,9}-[1-9][0-9]{0,18}\z' -or
         $manifest.trigger -isnot [string] -or $manifest.trigger -cnotin 'manual','scheduled' -or
@@ -319,6 +316,9 @@ function Read-Version($Location, [switch]$PrimaryVersion) {
         $manifest.fallbackNotePaths -isnot [array] -or $manifest.unrestorableRequired -isnot [array] -or
         $manifest.files.Count -ne $manifest.fileCount -or
         $manifest.unrestorableRequired.Count -ne $manifest.unrestorableRequiredCount) { Stop-Drill missingOrMismatch }
+    Assert-Unheld $manifest.createdUtc
+    if ($Location.Parent.Name -ceq 'pending' -and $manifest.approvalSha256 -ine $snapshot.Sha256) { Stop-Drill admissionFailures }
+    if (($manifest.files.Count + $manifest.skipped.Count) -gt $policy.limits.maxFiles) { Stop-Drill capExceeded }
     $null = [datetime]::ParseExact($manifest.createdUtc, $stampFormat, $invariant)
     if (($Location.Parent.Name -ceq 'versions' -and $Location.Name -cne $manifest.createdUtc) -or
         ($Location.Parent.Name -ceq 'pending' -and $Location.Name.Substring(2,16) -cne $manifest.createdUtc)) {
@@ -401,7 +401,6 @@ function Read-Version($Location, [switch]$PrimaryVersion) {
     }
     foreach ($path in @($files.Keys) + @($skips.Keys) + $dirs) {
         Assert-Gate (Test-ContentGate -Text $path)
-        if (-not $approvals.names.Contains($path)) { Stop-Drill admissionFailures }
     }
     foreach ($entry in $manifest.fallbackNotePaths) {
         if ($entry -isnot [string] -or $entry -cnotlike '*/memory/*' -or
@@ -537,9 +536,14 @@ try {
 
     try {
         $snapshot = Read-Ws3ApprovalSnapshot -Path $approvalPath -ExpectedDigest $approvalPin -SourceRoot $source -BackupRoot $backup -ObservedDigest ([ref]$observedApprovalDigest)
-        $approvals = Read-Approvals $snapshot.Bytes
+        $policy = Read-Ws3ApprovalPolicy $snapshot.Bytes
+        if (($Version -match '[\\/]pending[\\/][^\\/]+[\\/]?\z' -or $ReadHistory -or $restrictFallbackNotes -or
+            $PSBoundParameters.ContainsKey('ExpectedParentApprovalSha256')) -and
+            ($ExpectedParentApprovalSha256 -cnotmatch '\A[0-9a-fA-F]{64}\z' -or $ExpectedParentApprovalSha256 -ine $snapshot.Sha256)) {
+            throw 'Parent approval digest mismatch.'
+        }
     } catch {
-        if ($ReadHistory) { $result.approvalInputInvalid = 1 }
+        $result.approvalInputInvalid = 1
         $category = $_.Exception.Data['Ws3Counter']
         if ($category -cin 'reparse', 'altStreams') { $result[$category]++ }
         Stop-Drill admissionFailures
@@ -563,6 +567,8 @@ try {
         $location
     })
 
+    Assert-Unheld $(if ($isPending) { $primaryLocation.Name.Substring(2,16) } else { $primaryLocation.Name })
+    foreach ($fallback in $fallbacks) { Assert-Unheld $fallback.Name }
     if ($usesCallerLease) {
         if ($RunLock -isnot [Ws3RestoreNative+RunLockLease]) { Stop-Drill offAllowlist }
         Assert-RegularFile $lockPath
@@ -599,7 +605,9 @@ try {
     [Array]::Sort($missing, [StringComparer]::Ordinal)
     $result.missingRequired = $missing.Count
     if ($ValidateOnly -and ($isPending -or $restrictFallbackNotes)) { $result.missingRequiredPaths = $missing }
+    Assert-CompositeBudget $primary.buffers
     if ($VerifyCapturedSubset) {
+        Assert-CompositeBudget $restoreBuffers
         if (-not $missing.Count -or ($missing -join '|') -cne ($primary.manifest.unrestorableRequired -join '|')) {
             Stop-Drill missingOrMismatch
         }

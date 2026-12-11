@@ -254,6 +254,7 @@ async function requestJson<T>(
     idempotent?: boolean;
     baseUrl?: string;
     fetchImpl?: typeof fetch;
+    signal?: AbortSignal;
   } = {},
 ): Promise<T> {
   const fetcher = options.fetchImpl ?? fetch;
@@ -276,8 +277,16 @@ async function requestJson<T>(
       headers,
       body:
         options.body !== undefined ? JSON.stringify(options.body) : undefined,
+      signal: options.signal,
     });
-  } catch {
+  } catch (err) {
+    // A cancelled request is not a network failure: rethrow the AbortError as-is.
+    if (
+      options.signal?.aborted ||
+      (typeof err === "object" && err !== null && (err as { name?: unknown }).name === "AbortError")
+    ) {
+      throw err;
+    }
     throw new CloudApiError({
       statusCode: 0,
       code: "NETWORK_UNREACHABLE",
@@ -589,9 +598,12 @@ export async function generateSuggestion(
     model?: string;
     tone?: string;
     language?: string;
+    /** W1-S10-F04: the editor's current, possibly unsaved, name and category. */
+    draft?: { name: string; category: string };
   },
   baseUrl = "",
   fetchImpl?: typeof fetch,
+  signal?: AbortSignal,
 ): Promise<{ suggestion: SuggestionRecord }> {
   return requestJson(
     `/api/v1/tenants/${encodeURIComponent(session.tenant.id)}/suggestions/generate`,
@@ -602,6 +614,7 @@ export async function generateSuggestion(
       body: input,
       baseUrl,
       fetchImpl,
+      signal,
     },
   );
 }

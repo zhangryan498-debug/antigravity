@@ -1460,11 +1460,22 @@ export function createBusinessHubServer(options: ServerOptions) {
           const ws = await repo.getWorkspace(tenantId);
           const selected = await prepareAiGeneration(repo, tenantId, session.user.id, generation.order, input, getProviderConfig(), options);
           buildSafePrompts({ target: input.target, state: ws.state, maxChars: 1 });
+          const { draft, target } = input;
+          const promptState = draft && target.kind === "product"
+            ? {
+                ...ws.state,
+                products: ws.state.products.map(product =>
+                  product.id === target.productId && product.status !== "archived"
+                    ? { ...product, ...draft }
+                    : product,
+                ),
+              }
+            : ws.state;
           try {
             const gen = await runValidatedSuggestionGeneration(
               selected.provider,
               input.target,
-              ws.state,
+              promptState,
               selected.config,
               {
                 tone: input.tone,

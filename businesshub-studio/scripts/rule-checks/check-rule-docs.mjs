@@ -3,15 +3,17 @@
 //
 // Spec: artifacts/rule-codification-2026-12-11/inventory.md
 //   (SHA-256 08DBB581DB2BC1E331E39FD9AE23C9909FAFED727D211457B3B6A1AE96DFDBC9),
-//   section 4 row C3, exemption list X (L110), section 7 order 1.
+//   section 4 rows C2 and C3, exemption list X (L110), section 7 orders 1-2.
 //
 // Usage (from the businesshub-studio directory):
-//   node scripts/rule-checks/check-rule-docs.mjs c3 [--root <dir>]
+//   node scripts/rule-checks/check-rule-docs.mjs <c2|c3> [--root <dir>]
 //
 // Exit codes: 0 = all checks agree, 1 = mismatch (file:line reported),
 //             2 = usage error or the canonical source could not be parsed.
+//
+// The scan never follows symbolic links (files or directories).
 
-import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { lstatSync, readFileSync, readdirSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -57,7 +59,8 @@ function listMarkdown(root) {
     for (const name of readdirSync(dir).sort()) {
       const abs = join(dir, name);
       const rel = relative(root, abs).split(sep).join('/');
-      const st = statSync(abs);
+      const st = lstatSync(abs);
+      if (st.isSymbolicLink()) continue;
       if (st.isDirectory()) {
         if (SKIP_DIRS.has(name) || isExempt(rel + '/')) continue;
         walk(abs);
@@ -72,7 +75,8 @@ function listMarkdown(root) {
 
 const LANE_RE = /\bW1-([A-Z]{3,})\b/g;
 const TAB_RE = /\btab\s+`?([0-9A-Fa-f]{8})`?(?![0-9A-Za-z])/gi;
-const CHAT_RE = /\bchat\s+`?([0-9a-f]{16})`?(?![0-9A-Za-z])/gi;
+// Chat IDs, like tab IDs, match case-insensitively and are normalized (chats to lower case).
+const CHAT_RE = /\bchat\s+`?([0-9A-Fa-f]{16})`?(?![0-9A-Za-z])/gi;
 const COUNT_RE = /\b(one|two|three|four|five|six|seven|eight|nine|ten|\d+)(?:\s+tabs\b|-tab\s+boundary\b)/gi;
 const WORDS = { one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10 };
 
@@ -86,17 +90,17 @@ function parseLine(text) {
     const seg = text.slice(l.at, end);
     const tab = [...seg.matchAll(TAB_RE)][0];
     const chat = [...seg.matchAll(CHAT_RE)][0];
-    return { lane: l.lane, tab: tab ? tab[1].toUpperCase() : null, chat: chat ? chat[1] : null };
+    return { lane: l.lane, tab: tab ? tab[1].toUpperCase() : null, chat: chat ? chat[1].toLowerCase() : null };
   });
   const head = text.slice(0, firstLaneAt);
   const looseTabs = [...head.matchAll(TAB_RE)].map((m) => m[1].toUpperCase());
-  const looseChats = [...head.matchAll(CHAT_RE)].map((m) => m[1]);
+  const looseChats = [...head.matchAll(CHAT_RE)].map((m) => m[1].toLowerCase());
   // IDs after the first lane but not that lane's first binding are also checked as loose IDs.
   lanes.forEach((l, i) => {
     const end = i + 1 < lanes.length ? lanes[i + 1].at : text.length;
     const seg = text.slice(l.at, end);
     [...seg.matchAll(TAB_RE)].slice(1).forEach((m) => looseTabs.push(m[1].toUpperCase()));
-    [...seg.matchAll(CHAT_RE)].slice(1).forEach((m) => looseChats.push(m[1]));
+    [...seg.matchAll(CHAT_RE)].slice(1).forEach((m) => looseChats.push(m[1].toLowerCase()));
   });
   const counts = [...text.matchAll(COUNT_RE)].map((m) => {
     const w = m[1].toLowerCase();
@@ -188,7 +192,95 @@ function runC3(root) {
   return 0;
 }
 
-const CHECKS = { c3: runC3 };
+// ---------------------------------------------------------------------------
+// C2: round-cap tuple. Canonical: knowledge-base/06-Operations/team-roster-and-review-chain.md
+// L43 (segment T5). Every "N tool calls / M minutes" tuple in a live file must bind to the
+// roles named just before it, and each role must carry the canonical tuple.
+const C2_CANONICAL_FILE = 'knowledge-base/06-Operations/team-roster-and-review-chain.md';
+const C2_CANONICAL_LINE = 43;
+const C2_ROLES = ['He', 'Backend Lead', 'Frontend Lead', 'Role 1', 'Role 2', 'Art Director', 'Assistants'];
+const CAP_RE = /`?(\d+)`?\s+tool\s+calls\s*\/\s*`?(\d+)`?\s+min(?:ute)?s?\b/gi;
+const CAP_KEYWORD_RE = /\b(?:round|turn)\s+caps?\b/i;
+const ROLE_RE = /\b(He|Backend Lead|Frontend Lead|Role 1|Role 2|Art Director|Assistants?)\b/g;
+
+// Parse one line into cap tuples, each bound to the roles named between the previous tuple
+// (or the cap keyword, or the line start) and the tuple itself.
+function parseCapLine(text) {
+  const caps = [...text.matchAll(CAP_RE)];
+  if (!caps.length) return [];
+  const kw = CAP_KEYWORD_RE.exec(text);
+  let from = kw && kw.index < caps[0].index ? kw.index : 0;
+  return caps.map((m) => {
+    const seg = text.slice(from, m.index);
+    from = m.index + m[0].length;
+    const roles = [...new Set([...seg.matchAll(ROLE_RE)].map((r) => (r[1] === 'Assistant' ? 'Assistants' : r[1])))];
+    return { calls: Number(m[1]), minutes: Number(m[2]), text: m[0], roles };
+  });
+}
+
+function loadCapCanonical(root) {
+  let lines;
+  try {
+    lines = readFileSync(join(root, C2_CANONICAL_FILE), 'utf8').split(/\r?\n/);
+  } catch (e) {
+    return { error: `cannot read ${C2_CANONICAL_FILE}: ${e.message}` };
+  }
+  const where = `${C2_CANONICAL_FILE}:${C2_CANONICAL_LINE}`;
+  const table = new Map();
+  for (const t of parseCapLine(lines[C2_CANONICAL_LINE - 1] ?? '')) {
+    if (!t.roles.length) return { error: `${where}: cap "${t.text}" is not bound to a role` };
+    for (const r of t.roles) {
+      if (table.has(r)) return { error: `${where}: role ${r} bound twice` };
+      table.set(r, { calls: t.calls, minutes: t.minutes });
+    }
+  }
+  const got = [...table.keys()].sort().join(', ');
+  if (got !== [...C2_ROLES].sort().join(', ')) {
+    return { error: `${where}: expected cap bindings for ${C2_ROLES.join(', ')}, parsed [${got}]` };
+  }
+  return { table };
+}
+
+function runC2(root) {
+  const canon = loadCapCanonical(root);
+  if (canon.error) {
+    console.error(`C2 ERROR: ${canon.error}`);
+    return 2;
+  }
+  const { table } = canon;
+  const fmt = (v) => `${v.calls}/${v.minutes}`;
+  const problems = [];
+  let statements = 0;
+  const files = listMarkdown(root);
+  for (const rel of files) {
+    const lines = readFileSync(join(root, rel), 'utf8').split(/\r?\n/);
+    lines.forEach((text, i) => {
+      const where = `${rel}:${i + 1}`;
+      for (const t of parseCapLine(text)) {
+        statements++;
+        if (!t.roles.length) {
+          problems.push(`${where}: cap "${t.text}" is not bound to a role (canonical caps are tiered per role)`);
+          continue;
+        }
+        for (const r of t.roles) {
+          const want = table.get(r);
+          if (t.calls !== want.calls || t.minutes !== want.minutes) {
+            problems.push(`${where}: ${r} cap ${t.calls}/${t.minutes} != canonical ${fmt(want)}`);
+          }
+        }
+      }
+    });
+  }
+  if (problems.length) {
+    for (const p of problems) console.error(p);
+    console.error(`C2 FAIL: ${problems.length} mismatch(es) in ${files.length} live files (canonical ${C2_CANONICAL_FILE}:${C2_CANONICAL_LINE})`);
+    return 1;
+  }
+  console.log(`C2 OK: ${statements} round-cap statements in ${files.length} live files agree with ${C2_CANONICAL_FILE}:${C2_CANONICAL_LINE}`);
+  return 0;
+}
+
+const CHECKS = { c2: runC2, c3: runC3 };
 
 function main(argv) {
   const [name, ...rest] = argv;
@@ -200,7 +292,8 @@ function main(argv) {
       return 2;
     }
   }
-  const check = CHECKS[name];
+  // Own properties only: names such as `toString` or `__proto__` are usage errors.
+  const check = typeof name === 'string' && Object.hasOwn(CHECKS, name) ? CHECKS[name] : null;
   if (!check) {
     console.error(`usage: node scripts/rule-checks/check-rule-docs.mjs <${Object.keys(CHECKS).join('|')}> [--root <dir>]`);
     return 2;

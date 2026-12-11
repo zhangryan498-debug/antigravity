@@ -259,9 +259,18 @@ function Read-Ws3ApprovalSnapshot {
                 $category = 'altStreams'
                 throw 'Invalid input.'
             }
+            if ($stream.Length -gt $ws3MaxApprovalBytes) { throw 'Invalid input.' }
+            $readLimit = $ws3MaxApprovalBytes + 1
+            $chunk = [byte[]]::new(64KB)
             $buffer = [IO.MemoryStream]::new()
             try {
-                $stream.CopyTo($buffer)
+                while ($buffer.Length -lt $readLimit) {
+                    $count = [int][Math]::Min($chunk.Length, ($readLimit - $buffer.Length))
+                    $read = $stream.Read($chunk, 0, $count)
+                    if ($read -eq 0) { break }
+                    $buffer.Write($chunk, 0, $read)
+                }
+                if ($buffer.Length -eq $readLimit) { throw 'Invalid input.' }
                 $bytes = $buffer.ToArray()
             } finally { $buffer.Dispose() }
         } finally { $stream.Dispose() }

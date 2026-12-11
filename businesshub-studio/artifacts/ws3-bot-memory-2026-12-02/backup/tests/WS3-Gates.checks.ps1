@@ -304,18 +304,22 @@ try {
     $approvalDir = Join-Path $approvalFixture 'authority'
     foreach ($dir in $sourceRoot, $backupRoot, $approvalDir) { [void][IO.Directory]::CreateDirectory($dir) }
     $approvalPath = Join-Path $approvalDir 'approvals.json'
-    $raw = [Text.Encoding]::UTF8.GetBytes('{"approved":true}')
+    $policy = '{"schema":2,"policyRevision":1,"gateProfile":"ws3-r8-10ws-4class-k1k7-s1s5-jsoncred-utf8-2000ms","limits":{"maxMarkdownFileBytes":2097152,"maxTeamMemoryBytes":4194304,"maxTotalBytes":33554432,"maxFiles":1024,"maxManifestBytes":2097152},"revocations":{"blockedVersions":[],"blockedContentSha256":[]}}'
+    $raw = [Text.Encoding]::UTF8.GetBytes($policy)
     [IO.File]::WriteAllBytes($approvalPath, $raw)
     $pin = (Get-FileHash -LiteralPath $approvalPath -Algorithm SHA256).Hash.ToLowerInvariant()
-    function Assert-ApprovalFailure($Path, $Pin, $ExpectedObserved, $Case) {
+    function Assert-ApprovalFailure($Path, $Pin, $ExpectedObserved, $Case, $Counter) {
         $observed = 'sentinel'
-        $output = @()
+        $output = [Collections.Generic.List[object]]::new()
         $caught = $null
         try {
-            $output = @(Read-Ws3ApprovalSnapshot -Path $Path -ExpectedDigest $Pin -SourceRoot $sourceRoot -BackupRoot $backupRoot -ObservedDigest ([ref]$observed))
+            Read-Ws3ApprovalSnapshot -Path $Path -ExpectedDigest $Pin -SourceRoot $sourceRoot -BackupRoot $backupRoot -ObservedDigest ([ref]$observed) | ForEach-Object { $output.Add($_) }
         } catch { $caught = $_ }
         Assert-Check ($null -ne $caught) "$Case throws"
-        Assert-Check ($caught.Exception.Message -ceq 'Invalid approval snapshot.') "$Case generic error"
+        Assert-Check ($caught.Exception -is [IO.InvalidDataException] -and
+            $caught.Exception.Message -ceq 'Invalid approval snapshot.' -and
+            $null -eq $caught.Exception.InnerException) "$Case sanitized invalid-authority exception"
+        Assert-Check ($caught.Exception.Data['Ws3Counter'] -ceq $Counter) "$Case counter"
         Assert-Check ($output.Count -eq 0) "$Case no output"
         Assert-Check ($observed -ceq $ExpectedObserved) "$Case observed digest"
     }
@@ -324,7 +328,7 @@ try {
     Assert-Check ($result.Count -eq 1) 'matching snapshot emits exactly one object'
     Assert-Check (($result[0].Bytes -is [byte[]]) -and [Convert]::ToBase64String($result[0].Bytes) -ceq [Convert]::ToBase64String($raw)) 'matching raw bytes'
     Assert-Check ($result[0].Sha256 -ceq $pin -and $observed -ceq $pin) 'lowercase returned and observed digest'
-    [IO.File]::WriteAllText($approvalPath, '{ "approved": true }', [Text.UTF8Encoding]::new($false))
+    [IO.File]::WriteAllText($approvalPath, $policy.Insert(1, ' '), [Text.UTF8Encoding]::new($false))
     $different = (Get-FileHash -LiteralPath $approvalPath -Algorithm SHA256).Hash.ToLowerInvariant()
     Assert-ApprovalFailure $approvalPath $pin $different 'whitespace mismatch'
     [IO.File]::WriteAllBytes($approvalPath, $raw)
@@ -343,15 +347,81 @@ try {
     $streamPath = $approvalPath + ':fixture'
     Set-Content -LiteralPath $approvalPath -Stream 'fixture' -Value 'synthetic stream' -NoNewline
     Assert-ApprovalFailure $streamPath $pin $null 'named stream path'
-    Assert-ApprovalFailure $approvalPath $pin $null 'default leaf with ADS'
+    Assert-ApprovalFailure $approvalPath $pin $null 'default leaf with ADS' 'altStreams'
     Remove-Item -LiteralPath $approvalPath -Stream 'fixture'
     $junction = Join-Path $approvalFixture 'redirect'
     New-Item -ItemType Junction -Path $junction -Target $approvalDir | Out-Null
-    try { Assert-ApprovalFailure (Join-Path $junction 'approvals.json') $pin $null 'reparse ancestor' } finally { [IO.Directory]::Delete($junction) }
+    try { Assert-ApprovalFailure (Join-Path $junction 'approvals.json') $pin $null 'reparse ancestor' 'reparse' } finally { [IO.Directory]::Delete($junction) }
     $link = Join-Path $approvalDir 'link.json'
     New-Item -ItemType Junction -Path $link -Target $sourceRoot | Out-Null
-    try { Assert-ApprovalFailure $link $pin $null 'reparse leaf' }
+    try { Assert-ApprovalFailure $link $pin $null 'reparse leaf' 'reparse' }
     finally { [IO.Directory]::Delete($link) }
+
+    $exact = [Text.Encoding]::UTF8.GetBytes($policy.PadRight($ws3MaxApprovalBytes))
+    [IO.File]::WriteAllBytes($approvalPath, $exact)
+    $exactPin = (Get-FileHash -LiteralPath $approvalPath).Hash.ToLowerInvariant()
+    $observed = $null
+    $result = @(Read-Ws3ApprovalSnapshot -Path $approvalPath -ExpectedDigest $exactPin -SourceRoot $sourceRoot -BackupRoot $backupRoot -ObservedDigest ([ref]$observed))
+    Assert-Check ($result.Count -eq 1 -and $result[0].Bytes.Length -eq 1048576 -and
+        [Convert]::ToBase64String($result[0].Bytes) -ceq [Convert]::ToBase64String($exact) -and
+        $result[0].Sha256 -ceq $exactPin -and $observed -ceq $exactPin) 'exact 1 MiB raw snapshot'
+
+    [IO.File]::WriteAllBytes($approvalPath, [Text.Encoding]::UTF8.GetBytes($policy.PadRight($ws3MaxApprovalBytes + 1)))
+    $oversizePin = (Get-FileHash -LiteralPath $approvalPath).Hash
+    Assert-ApprovalFailure $approvalPath $oversizePin $null 'matching pin at 1 MiB plus 1'
+
+    # Relax sharing only in the fixture opener. Append after the first real read so
+    # the length check sees exactly 1 MiB and the sentinel must observe the growth.
+    Add-Type -TypeDefinition @"
+using System.IO;
+
+public sealed class Ws3GrowingApprovalFixture : FileStream {
+    private readonly string path;
+    public static int ReadCalls;
+    public static long BytesRead;
+
+    public Ws3GrowingApprovalFixture(string path)
+        : base(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite) {
+        this.path = path;
+    }
+
+    public override int Read(byte[] buffer, int offset, int count) {
+        int read = base.Read(buffer, offset, count);
+        BytesRead += read;
+        if (++ReadCalls == 1 && read > 0) {
+            using (var tail = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite)) {
+                tail.WriteByte(32);
+                tail.WriteByte(32);
+            }
+        }
+        return read;
+    }
+}
+"@
+    # Swap only the opener in a scoped copy. Keep all checks and the read loop intact.
+    $body = (Get-Command Read-Ws3ApprovalSnapshot).ScriptBlock.ToString()
+    $nativeOpen = '[Ws3RestoreNative]::OpenApproval($Path)'
+    Assert-Check ($body.Contains($nativeOpen)) 'fixture opener injection point exists'
+    [IO.File]::WriteAllBytes($approvalPath, $exact)
+    & {
+        $fixtureOpen = '[Ws3GrowingApprovalFixture]::new($Path)'
+        Set-Item -LiteralPath Function:\local:Read-Ws3ApprovalSnapshot -Value ([scriptblock]::Create($body.Replace($nativeOpen, $fixtureOpen)))
+        Assert-ApprovalFailure $approvalPath $exactPin $null 'growth past 1 MiB during the read'
+    }
+    Assert-Check ([Ws3GrowingApprovalFixture]::ReadCalls -gt 1 -and
+        [Ws3GrowingApprovalFixture]::BytesRead -eq 1048577 -and
+        ([IO.FileInfo]::new($approvalPath)).Length -eq 1048578) 'read stops at sentinel despite surplus bytes'
+
+    # Supply a different real handle with identical bytes. Let native identity
+    # validation reject it independently of hashing and the path preflight.
+    [IO.File]::WriteAllBytes($approvalPath, $raw)
+    $otherApproval = Join-Path $approvalDir 'other.json'
+    [IO.File]::WriteAllBytes($otherApproval, $raw)
+    & {
+        $fixtureOpen = '[Ws3RestoreNative]::OpenApproval($otherApproval)'
+        Set-Item -LiteralPath Function:\local:Read-Ws3ApprovalSnapshot -Value ([scriptblock]::Create($body.Replace($nativeOpen, $fixtureOpen)))
+        Assert-ApprovalFailure $approvalPath $pin $null 'different opened file identity' 'reparse'
+    }
 
     # Redirect the already-checked parent before open. The target has the pinned bytes.
     $movedAuthority = Join-Path $approvalFixture 'moved-authority'
@@ -363,7 +433,7 @@ try {
         $case.Fired = $true
     }
     try {
-        Assert-ApprovalFailure $approvalPath $pin $null 'parent redirected after preflight'
+        Assert-ApprovalFailure $approvalPath $pin $null 'parent redirected after preflight' 'reparse'
         Assert-Check $global:Ws3ApprovalRedirectFixture.Fired 'redirect was installed between preflight and open'
     } finally {
         Remove-PSBreakpoint -Breakpoint $fault
@@ -374,5 +444,5 @@ try {
     [IO.Directory]::Delete($approvalFixture, $true)
 }
 Assert-Check (-not (Test-Path -LiteralPath $approvalFixture)) 'approval fixture removed'
-'Approval snapshot checks passed'
+'F53(b) approval reader / Option C group 1: schema 2 raw pin, whitespace mismatch, invalid/unsafe inputs, exact/+1/growth bounds, handle identity and redirection passed'
 [pscustomobject]@{ assertions = $assertions; status = 'passed' } | ConvertTo-Json -Compress

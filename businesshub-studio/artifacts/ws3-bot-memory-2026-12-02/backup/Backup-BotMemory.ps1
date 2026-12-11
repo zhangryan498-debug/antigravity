@@ -948,7 +948,8 @@ try {
                     age = [timespan]::Zero; validation = @{ exit = 0 }
                 } | Sort-Object stamp -Descending)
             }
-            $newest = $versions[0]
+            $newest = $versions | Where-Object { $_.validation.exit -eq 0 } | Select-Object -First 1
+            if ($null -eq $newest) { Stop-Backup 9 }
             $daily = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
             $kept = [Collections.Generic.List[string]]::new()
             $expired = @(foreach ($version in $versions) {
@@ -970,7 +971,9 @@ try {
 
             $validation = Invoke-Ws3Drill $newest.path $kept.ToArray() -ValidateOnly -PrePrune
             if ($validation.exit -ne 0) {
-                if (-not $validation.missingRequiredPaths) {
+                if ((Test-Ws3ChildFault $validation) -or $validation.exit -ne 9 -or
+                    $validation.phase -cne 'V' -or -not $validation.missingRequiredPaths -or
+                    $validation.missingRequired -ne @($validation.missingRequiredPaths).Count) {
                     Merge-Ws3ChildFault $validation
                     Stop-Backup 9
                 }
@@ -978,14 +981,19 @@ try {
                 $allCopies = if ($expired.Count) {
                     Invoke-Ws3Drill $newest.path $allFallbacks -ValidateOnly -PrePrune
                 } else { $validation }
-                Merge-Ws3ChildFault $validation
-                Merge-Ws3ChildFault $allCopies
-                if ($allCopies.exit -ne 0 -and -not $allCopies.missingRequiredPaths) { Stop-Backup 9 }
+                if ((Test-Ws3ChildFault $allCopies) -or ($allCopies.exit -ne 0 -and
+                    ($allCopies.exit -ne 9 -or $allCopies.phase -cne 'V' -or
+                     -not $allCopies.missingRequiredPaths -or
+                     $allCopies.missingRequired -ne @($allCopies.missingRequiredPaths).Count))) {
+                    Merge-Ws3ChildFault $allCopies
+                    Stop-Backup 9
+                }
                 if ($allCopies.missingRequired -lt $validation.missingRequired) {
                     $result.pruneBlockedLastCopy = 1
                     Stop-Backup 9
                 }
-                if (($allCopies.missingRequiredPaths -join '|') -cne ($result.unrestorableRequired -join '|')) {
+                if ($result.heldVersions -gt 0 -or
+                    ($allCopies.missingRequiredPaths -join '|') -cne ($result.unrestorableRequired -join '|')) {
                     Stop-Backup 9
                 }
                 Stop-Backup 6

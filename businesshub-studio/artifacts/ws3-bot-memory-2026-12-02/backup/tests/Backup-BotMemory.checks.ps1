@@ -741,7 +741,8 @@ function Read-ChildVersion([IO.DirectoryInfo]$VerDir, [bool]$PendingVer) {
 }
 $primary = Read-ChildVersion $loc $isPending
 if ($ReadHistory) {
-    if ($null -ne $probe -and $probe.historyFaults.ContainsKey($loc.Name)) {
+    if ($null -ne $probe -and $probe.historyFaults.ContainsKey($loc.Name) -and
+        (-not $probe.freshOnly -or $parentStep -ceq 'P2')) {
         $hf = $probe.historyFaults[$loc.Name]
         foreach ($k in $hf.Keys) { $out[$k] = $hf[$k] }
         Emit-Child 9
@@ -785,7 +786,8 @@ $out.missingRequired = $finalMissing.Count
 if ($ValidateOnly -and ($isPending -or $restrictNotes)) {
     $out.missingRequiredPaths = [string[]]$finalMissing
 }
-if ($null -ne $probe -and $probe.faultStep -ceq $parentStep) {
+if ($null -ne $probe -and $probe.faultStep -ceq $parentStep -and
+    (-not $probe.requireExpired -or $fbDirs.Name -ccontains '20261125T120000Z')) {
     foreach ($fk in $probe.faultFields.Keys) { $out[$fk] = $probe.faultFields[$fk] }
     Emit-Child 9
 }
@@ -1354,6 +1356,231 @@ Emit-Child 0
                 $rec54.ownership -ceq 'verified' -and $rec54.snapshotValid -eq 1 -and $rec54.restoreComplete -eq 0 -and
                 $rec54.unrestorableRequired[0] -ceq $standing0 -and $rec54Unbound.published -ceq 'unknown')
         } finally { Remove-PubRoot $caseRoot }
+
+        foreach ($publish in 0,1) {
+            foreach ($scenario in 'valid','cached','fresh') {
+                $caseRoot = New-PubRoot
+                try {
+                    $fixture = $caseRoot
+                    $source = Join-Path $fixture 'source'
+                    $backup = Join-Path $fixture 'backup'
+                    $approval = Join-Path $fixture 'approvals.json'
+                    Write-Policy -MaxFiles 32
+                    foreach ($day in '2026-11-25','2026-12-10','2026-12-11') {
+                        Set-FixtureFile $note $day
+                        [void](Invoke-Backup 0 P2 @('-Trigger','manual','-NowUtc',($day + 'T12:00:00Z')) -Published 1)
+                    }
+                    $heldStamp = '20261211T120000Z'
+                    $oldStamp = '20261125T120000Z'
+                    $policy = Get-Content $approval -Raw | ConvertFrom-Json
+                    $policy.revocations.blockedVersions = @($heldStamp)
+                    [IO.File]::WriteAllText($approval, (ConvertTo-Json $policy -Depth 8), $utf8)
+                    $heldDir = Join-Path $backup "versions/$heldStamp"
+                    $oldDir = Join-Path $backup "versions/$oldStamp"
+                    $invalid = Join-Path $backup 'versions/20261212T120000Z'
+                    Copy-Item (Join-Path $backup 'versions/20261210T120000Z') $invalid -Recurse
+                    $probe.historyFaults['20261212T120000Z'] = @{ admissionFailures = 1 }
+                    if ($scenario -ne 'valid') {
+                        if ($scenario -eq 'cached') {
+                            $mp = Join-Path $oldDir 'manifest.json'
+                            [IO.File]::WriteAllText($mp, (' ' * ($policy.limits.maxManifestBytes + 1)), $utf8)
+                        } else {
+                            $probe.historyFaults[$oldStamp] = @{ capExceeded = 1 }
+                            $probe.freshOnly = $true
+                        }
+                    }
+                    if ($scenario -eq 'fresh') {
+                        # Keep the recent copy invalid even while the injected old-version fault is restricted to P2.
+                        [IO.File]::WriteAllText((Join-Path $invalid 'manifest.json'), '{}', $utf8)
+                    }
+                    $hs = Get-BackupSnapshot $heldDir
+                    $os = Get-BackupSnapshot $oldDir
+                    $ix = Get-BackupSnapshot $invalid
+                    $keptDir = Join-Path $backup 'versions/20261210T120000Z'
+                    $ks = Get-BackupSnapshot $keptDir
+                    Set-FixtureFile $note $(if ($publish) { 'new note' } else { '2026-12-10' })
+                    $probe.calls.Clear()
+                    $fault = [int]($scenario -ne 'valid')
+                    $r = Invoke-Backup (9 * $fault) P2 @('-Trigger','manual','-NowUtc','2026-12-31T12:00:00Z') -Published $publish
+                    $row = Get-Content (Join-Path $backup 'runs.log') -Tail 1 | ConvertFrom-Json
+                    Assert-Case "F49c $scenario published=$publish exact hold and child accounting" (
+                        $r.heldVersions -eq 1 -and $r.heldOverdue -eq 0 -and $r.admissionFailures -eq 0 -and
+                        $r.pruned -eq (1-$fault) -and $r.overdue -eq $fault -and $r.capExceeded -eq $fault -and
+                        $row.capExceeded -eq $fault -and $row.published -eq $publish -and $row.exit -eq $r.exit -and
+                        $row.pruned -eq $r.pruned -and $row.overdue -eq $r.overdue -and
+                        $row.approvalSha256 -ceq (Get-FileHash $approval).Hash.ToLowerInvariant() -and
+                        (Get-BackupSnapshot $heldDir) -ceq $hs -and (Get-BackupSnapshot $invalid) -ceq $ix -and
+                        (Get-BackupSnapshot $keptDir) -ceq $ks -and
+                        (Get-BackupSnapshot $oldDir) -ceq $(if ($fault) { $os } else { 'absent' }) -and
+                        (-not $fault -or ($r.pruneInvalidCheck -ceq 'capExceeded' -and $r.pruneInvalidStamp -ceq $oldStamp)) -and
+                        @($probe.calls -like "P2|True|*$oldStamp*").Count -eq [int]($scenario -ne 'cached'))
+                } finally {
+                    $probe.historyFaults.Clear()
+                    $probe.freshOnly = $false
+                    Remove-PubRoot $caseRoot
+                }
+            }
+        }
+
+        foreach ($publish in 0,1) {
+            foreach ($failure in 'delete','append','append-and-P3') {
+                $caseRoot = New-PubRoot
+                $breakpoints = @()
+                $global:Ws3RetentionLock = $null
+                try {
+                    $fixture = $caseRoot
+                    $source = Join-Path $fixture 'source'
+                    $backup = Join-Path $fixture 'backup'
+                    $approval = Join-Path $fixture 'approvals.json'
+                    Write-Policy -MaxFiles 32
+                    foreach ($day in '2026-11-24','2026-11-25','2026-11-26','2026-12-10') {
+                        Set-FixtureFile $note $day
+                        [void](Invoke-Backup 0 P2 @('-Trigger','manual','-NowUtc',($day + 'T12:00:00Z')) -Published 1)
+                    }
+                    $versions = Join-Path $backup 'versions'
+                    $runs = Join-Path $backup 'runs.log'
+                    $before = [IO.File]::ReadAllLines($runs).Count
+                    $last = Join-Path $versions '20261124T120000Z'
+                    $second = Join-Path $versions '20261125T120000Z'
+                    $lastSnapshot = Get-BackupSnapshot $last
+                    if ($publish) { Set-FixtureFile $note 'new note' }
+                    if ($failure -ceq 'delete') {
+                        $line = (Select-String -LiteralPath $backupScript -SimpleMatch 'Remove-Ws3OwnedTree $candidate.path').LineNumber
+                        $breakpoints += Set-PSBreakpoint -Script $backupScript -Line $line -Action {
+                            if ($candidate.stamp -ceq '20261125T120000Z') {
+                                $global:Ws3RetentionLock = [IO.File]::Open((Join-Path $candidate.path 'manifest.json'),'Open','Read','None')
+                            }
+                        }
+                    } else {
+                        $line = (Select-String -LiteralPath $backupScript -SimpleMatch 'Write-Ws3Line $runsPath "pruned').LineNumber
+                        $breakpoints += Set-PSBreakpoint -Script $backupScript -Line $line -Action {
+                            if ($candidate.stamp -ceq '20261125T120000Z') {
+                                $global:Ws3RetentionLock = [IO.File]::Open($runsPath,'Open','Read','None')
+                            }
+                        }
+                        if ($failure -ceq 'append') {
+                            $line = (Select-String -LiteralPath $backupScript -SimpleMatch '$record = [ordered]@{ utc').LineNumber
+                            $breakpoints += Set-PSBreakpoint -Script $backupScript -Line $line -Action {
+                                if ($global:Ws3RetentionLock) { $global:Ws3RetentionLock.Dispose() }
+                            }
+                        }
+                    }
+                    $r = Invoke-Backup 1 P2 @('-Trigger','manual','-NowUtc','2026-12-31T12:00:00Z') -Published $publish
+                    if ($global:Ws3RetentionLock) { $global:Ws3RetentionLock.Dispose() }
+                    $delta = @([IO.File]::ReadAllLines($runs) | Select-Object -Skip $before)
+                    $pruned = if ($failure -ceq 'delete') { 1 } else { 2 }
+                    $lost = [int]($failure -ceq 'append-and-P3')
+                    $pin = (Get-FileHash $approval).Hash.ToLowerInvariant()
+                    Assert-Case "F53(c) candidate 2 $failure published=$publish disk stdout and attributed lines" (
+                        $r.pruned -eq $pruned -and $r.overdue -eq (3-$pruned) -and $r.approvalSha256 -ceq $pin -and
+                        $r.logWritten -eq (1-$lost) -and $r.logWriteFailed -eq $lost -and $r.logMissing -eq $lost -and
+                        -not [IO.Directory]::Exists((Join-Path $versions '20261126T120000Z')) -and
+                        [IO.Directory]::Exists($second) -eq ($pruned -eq 1) -and
+                        (Get-BackupSnapshot $last) -ceq $lastSnapshot -and $delta.Count -eq (2-$lost) -and
+                        $delta[0] -ceq "pruned 20261126T120000Z $($r.runId) manual")
+                    if (-not $lost) {
+                        $row = $delta[1] | ConvertFrom-Json
+                        Assert-Case "F53(c) candidate 2 $failure published=$publish P3" (
+                            $row.runId -ceq $r.runId -and $row.exit -eq 1 -and $row.published -eq $publish -and
+                            $row.pruned -eq $pruned -and $row.overdue -eq (3-$pruned) -and $row.approvalSha256 -ceq $pin)
+                    }
+                } finally {
+                    if ($global:Ws3RetentionLock) { $global:Ws3RetentionLock.Dispose() }
+                    Remove-Variable -Scope Global -Name Ws3RetentionLock
+                    foreach ($bp in $breakpoints) { Remove-PSBreakpoint -Breakpoint $bp }
+                    Remove-PubRoot $caseRoot
+                }
+            }
+        }
+
+        foreach ($scenario in 'last-copy','held-copy','missing','missing-log','keep-fault','all-fault') {
+            foreach ($publish in 0,1) {
+                $caseRoot = New-PubRoot
+                $bp = $null
+                $logLock = $null
+                try {
+                    $fixture = $caseRoot
+                    $source = Join-Path $fixture 'source'
+                    $backup = Join-Path $fixture 'backup'
+                    $approval = Join-Path $fixture 'approvals.json'
+                    Write-Policy -MaxFiles 32
+                    $hasOld = $scenario -in 'last-copy','held-copy','all-fault'
+                    if ($hasOld) {
+                        [void](Invoke-Backup 0 P2 @('-Trigger','manual','-NowUtc','2026-11-25T12:00:00Z') -Published 1)
+                    }
+                    $standing = "$workspace/MEMORY.md"
+                    $global:Ws3RetentionChange = @{ path = $standing; full = (Join-Path $source $standing); serial = 0 }
+                    $line = (Select-String -LiteralPath $backupScript -SimpleMatch '$comparison = Read-Source $Path').LineNumber
+                    $bp = Set-PSBreakpoint -Script $backupScript -Line $line -Action {
+                        $state = $global:Ws3RetentionChange
+                        if ($Path -ceq $state.path) {
+                            $state.serial++
+                            [IO.File]::WriteAllText($state.full, "revision-$($state.serial)")
+                        }
+                    }
+                    [void](Invoke-Backup 6 P2 @('-Trigger','manual','-NowUtc','2026-12-10T12:00:00Z') -Published 1)
+                    $old = Join-Path $backup 'versions/20261125T120000Z'
+                    $recent = Join-Path $backup 'versions/20261210T120000Z'
+                    $oldSnapshot = Get-BackupSnapshot $old
+                    $recentSnapshot = Get-BackupSnapshot $recent
+                    if ($scenario -ceq 'held-copy') {
+                        $policy = Get-Content $approval -Raw | ConvertFrom-Json
+                        $policy.revocations.blockedVersions = @('20261125T120000Z')
+                        [IO.File]::WriteAllText($approval, (ConvertTo-Json $policy -Depth 8), $utf8)
+                    }
+                    if ($scenario -in 'keep-fault','all-fault') {
+                        $probe.faultStep = 'P2'
+                        $probe.faultFields = @{ capExceeded = 1 }
+                        $probe.requireExpired = $scenario -ceq 'all-fault'
+                    }
+                    if ($scenario -ceq 'missing-log') {
+                        $logLock = [IO.File]::Open((Join-Path $backup 'runs.log'), 'Open', 'ReadWrite', 'None')
+                    }
+                    if ($publish) { Set-FixtureFile $note 'new note' }
+                    $expected = switch ($scenario) { 'missing' { 6 } 'missing-log' { 1 } default { 9 } }
+                    $probe.calls.Clear()
+                    $r = Invoke-Backup $expected P2 @('-Trigger','manual','-NowUtc','2026-12-31T12:00:00Z') -Published $publish
+                    $blocked = [int]($scenario -ceq 'last-copy')
+                    $held = [int]($scenario -ceq 'held-copy')
+                    $overdue = [int]($hasOld -and -not $held)
+                    $cap = [int]($scenario -in 'keep-fault','all-fault')
+                    $pin = (Get-FileHash $approval).Hash.ToLowerInvariant()
+                    Assert-Case "P2 $scenario published=$publish guards and retained bytes" (
+                        $r.pruned -eq 0 -and $r.overdue -eq $overdue -and $r.heldVersions -eq $held -and
+                        $r.heldOverdue -eq $held -and $r.pruneBlockedLastCopy -eq $blocked -and
+                        $r.capExceeded -eq $cap -and $r.admissionFailures -eq 0 -and $r.approvalSha256 -ceq $pin -and
+                        (Get-BackupSnapshot $old) -ceq $oldSnapshot -and (Get-BackupSnapshot $recent) -ceq $recentSnapshot)
+                    if ($held) {
+                        Assert-Case "F49b excluded held fallback published=$publish" (
+                            ($r.unrestorableRequired -join '|') -ceq $standing -and
+                            @($probe.calls -like 'W9|*20261125T120000Z*').Count -eq 0)
+                    }
+                    if ($blocked) {
+                        $restored = & $pubDrill -FixtureRoot $caseRoot -FixtureApprovalSha256 $pin -Version $old -ValidateOnly | ConvertFrom-Json
+                        Assert-Case "F49a expired copy restore eligibility published=$publish" ($LASTEXITCODE -eq 0 -and $restored.exit -eq 0)
+                    }
+                    if ($logLock) {
+                        Assert-Case "F54 stdout after P3 loss published=$publish" (
+                            $r.logMissing -eq 1 -and $r.logWritten -eq 0 -and $r.logWriteFailed -eq 1 -and
+                            ($r.unrestorableRequired -join '|') -ceq $standing)
+                    } else {
+                        $row = Get-Content (Join-Path $backup 'runs.log') -Tail 1 | ConvertFrom-Json
+                        Assert-Case "P3 $scenario published=$publish" (
+                            $row.exit -eq $expected -and $row.published -eq $publish -and $row.pruned -eq 0 -and
+                            $row.approvalSha256 -ceq $pin -and $row.overdue -eq $overdue -and
+                            $row.pruneBlockedLastCopy -eq $blocked -and $row.capExceeded -eq $cap)
+                    }
+                } finally {
+                    if ($bp) { Remove-PSBreakpoint -Breakpoint $bp }
+                    if ($logLock) { $logLock.Dispose() }
+                    Remove-Variable -Scope Global -Name Ws3RetentionChange -ErrorAction SilentlyContinue
+                    $probe.faultFields = @{}
+                    $probe.faultStep = ''
+                    $probe.requireExpired = $false
+                    Remove-PubRoot $caseRoot
+                }
+            }
+        }
 
         # 7. F55 Publication Eligibility Matrix: F55(a), F55(c), F55(g), F55(d), F55(b/h) V0->V1->V2->T4
         $caseRoot = New-PubRoot

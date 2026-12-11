@@ -446,6 +446,10 @@ function runC5(root) {
         for (const [name, pattern] of SECRET_PATTERNS) {
           for (const match of line.matchAll(pattern)) {
             const value = match[1] ?? match[2] ?? match[0];
+            // Provider patterns end at the token alphabet, before a template suffix.
+            const end = match.index + match[0].length;
+            if (match[0] !== value && match[0].endsWith(value) && /^(?:<|\$\{)/.test(line.slice(end))) continue;
+            if (/^\$[A-Za-z_][A-Za-z0-9_]*$/.test(value)) continue;
             if (/<|\$\{|xxxx|example|redacted|changeme/i.test(value) || /^(.)\1*$/.test(value)) continue;
             console.error(file + ':' + (index + 1) + ': ' + name);
             found = true;

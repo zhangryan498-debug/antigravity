@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
+import { sqliteMigrations } from '../src/db/migrations.js';
 import { SqliteRepository } from '../src/db/repository.js';
 
 const ledgerSql = `CREATE TABLE schema_migrations (
@@ -19,7 +20,7 @@ describe('U-A2 startup migration regression on temporary SQLite', () => {
     try {
       expect(historyExists(repo.db), 'versioned migration history exists').toBe(true);
       const rows = repo.db.prepare('SELECT version, name, checksum FROM schema_migrations ORDER BY version').all();
-      expect(rows.map(row => row.version)).toEqual([1, 2]);
+      expect(rows.map(row => row.version)).toEqual(sqliteMigrations.map(migration => migration.version));
       for (const row of rows) expect(row.checksum).toMatch(/^[a-f0-9]{64}$/);
     } finally { await repo.close(); }
   });

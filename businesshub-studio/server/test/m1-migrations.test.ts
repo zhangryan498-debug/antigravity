@@ -12,11 +12,11 @@ describe('U-A2 atomic migration and backup recovery', () => {
     try {
       expect(() => migrateSqlite(db, [
         ...sqliteMigrations,
-        { version: 3, name: 'synthetic-failure', sql: 'CREATE TABLE fixture_partial (id TEXT); SELECT * FROM fixture_missing;' },
+        { version: sqliteMigrations.length + 1, name: 'synthetic-failure', sql: 'CREATE TABLE fixture_partial (id TEXT); SELECT * FROM fixture_missing;' },
       ])).toThrow();
       expect(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all()).toEqual([]);
       migrateSqlite(db);
-      expect(db.prepare('SELECT COUNT(*) AS n FROM schema_migrations').get()?.n).toBe(2);
+      expect(db.prepare('SELECT COUNT(*) AS n FROM schema_migrations').get()?.n).toBe(sqliteMigrations.length);
       expect(db.prepare("SELECT name FROM sqlite_master WHERE name='fixture_partial'").get()).toBeUndefined();
       expect(db.prepare('PRAGMA foreign_keys').get()?.foreign_keys).toBe(1);
     } finally { db.close(); }
@@ -29,7 +29,7 @@ describe('U-A2 atomic migration and backup recovery', () => {
       const before = db.prepare('SELECT * FROM schema_migrations ORDER BY version').all();
       db.exec("INSERT INTO users VALUES ('fixture', 'fixture@example.invalid', 'Fixture', 'synthetic', '2026-01-01')");
       expect(() => migrateSqlite(db, [...sqliteMigrations,
-        { version: 3, name: 'synthetic-later-failure', sql: 'UPDATE users SET display_name=\'changed\'; SELECT * FROM fixture_missing;' },
+        { version: sqliteMigrations.length + 1, name: 'synthetic-later-failure', sql: 'UPDATE users SET display_name=\'changed\'; SELECT * FROM fixture_missing;' },
       ])).toThrow();
       expect(db.prepare('SELECT * FROM schema_migrations ORDER BY version').all()).toEqual(before);
       expect(db.prepare('SELECT display_name FROM users').get()?.display_name).toBe('Fixture');
@@ -74,7 +74,7 @@ describe('U-A2 atomic migration and backup recovery', () => {
         expect(verify.prepare('SELECT name, sql FROM sqlite_master ORDER BY name').all()).toEqual(schema);
       } finally { verify.close(); }
       migrateSqlite(db);
-      expect(db.prepare('SELECT COUNT(*) AS n FROM schema_migrations').get()?.n).toBe(2);
+      expect(db.prepare('SELECT COUNT(*) AS n FROM schema_migrations').get()?.n).toBe(sqliteMigrations.length);
       db.close();
       open = false;
       // Stop the upgraded writer, then restore its database from the verified backup.
@@ -95,5 +95,30 @@ describe('U-A2 atomic migration and backup recovery', () => {
       expect(() => migrateSqlite(db, [{ version: 2, name: 'synthetic-gap', sql: 'SELECT 1' }])).toThrow(/consecutive/);
       expect(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all()).toEqual([]);
     } finally { db.close(); }
+  });
+});
+
+
+describe('B3-S3 additive pricing storage migration', () => {
+  it('preserves historical costs without inventing rates across upgrade and restart', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'b3-pricing-upgrade-'));
+    const file = join(dir, 'prior.sqlite');
+    try {
+      const prior = new SqliteRepository(file);
+      const { tenant } = await prior.registerUserWithTenant({ email: 'historical@fixture.invalid', password: 'synthetic-password', displayName: 'History', tenantName: 'History' });
+      await prior.recordAiAttempt({ tenantId: tenant.id, provider: 'openai', model: 'historical-model', status: 'succeeded', inputTokens: 13, outputTokens: 29, estimatedUsdMicros: 358 });
+      // Reconstruct the previous schema only in this disposable synthetic database.
+      prior.db.exec('ALTER TABLE ai_attempts DROP COLUMN pricing_json; DELETE FROM schema_migrations WHERE version = 5;');
+      const history = prior.db.prepare('SELECT * FROM schema_migrations ORDER BY version').all();
+      await prior.close();
+      for (let restart = 0; restart < 2; restart++) {
+        const upgraded = new SqliteRepository(file);
+        try {
+          expect(upgraded.db.prepare('SELECT * FROM schema_migrations WHERE version < 5 ORDER BY version').all()).toEqual(history);
+          expect(upgraded.db.prepare('SELECT COUNT(*) AS n FROM schema_migrations WHERE version = 5').get()!.n).toBe(1);
+          expect(upgraded.db.prepare('SELECT model, input_tokens, output_tokens, estimated_usd_micros, pricing_json FROM ai_attempts').get()).toMatchObject({ model: 'historical-model', input_tokens: 13, output_tokens: 29, estimated_usd_micros: 358, pricing_json: null });
+        } finally { await upgraded.close(); }
+      }
+    } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });

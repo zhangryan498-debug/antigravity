@@ -1,0 +1,359 @@
+# Synthetic WS3 r8 gate checks for Windows PowerShell 5.1. The temporary tree uses no live inputs.
+$ErrorActionPreference = 'Stop'
+$scriptPath = Join-Path $PSScriptRoot '..\WS3-Gates.ps1'
+$tokens = $null
+$parseErrors = $null
+[void][System.Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$tokens, [ref]$parseErrors)
+
+$assertions = 0
+function Assert-Check([bool]$Passed, [string]$Case) {
+    $script:assertions++
+    if (-not $Passed) { throw "Failed: $Case" }
+}
+
+Assert-Check ($parseErrors.Count -eq 0) 'PowerShell parser'
+. $scriptPath
+$w = "workspaces/$($ids[0])"
+$unlisted = 'workspaces/00000000-0000-0000-0000-000000000000'
+
+$fileYes = @('team-memory.json', "$w/MEMORY.md", "$w/memory/x.md", "$w/memory/log/x.md", "$w/memory/log.md")
+$fileNo = @("$w/memory/a/b.md", "$w/memory/log/a/b.md", "$w/memory/a/log/x.md",
+    "$w/memory/x.txt", "$w/memory/x.md/y.md", "$w/memory/.md", "$unlisted/MEMORY.md", ("team-memory.json" + [char]10))
+$dirYes = @('workspaces', $w, "$w/memory", "$w/memory/log")
+$dirNo = @("$w/memory/a", "$w/memory/log/a", "$w/memory/a/log")
+Assert-Check (@($fileYes | Where-Object { [regex]::IsMatch($_, $allowedFile) }).Count -eq 5) 'file accept'
+Assert-Check (@($fileNo | Where-Object { [regex]::IsMatch($_, $allowedFile) }).Count -eq 0) 'file reject'
+Assert-Check (@($dirYes | Where-Object { [regex]::IsMatch($_, $allowedDir) }).Count -eq 4) 'dir accept'
+Assert-Check (@($dirNo | Where-Object { [regex]::IsMatch($_, $allowedDir) }).Count -eq 0) 'dir reject'
+
+$oq5 = [ordered]@{
+    'team-memory.json' = $true
+    "$w/MEMORY.md" = $true
+    "$w/memory/x.md" = $true
+    "$w/memory/log/y.md" = $true
+    "$w/memory/threads/t.md" = $false
+    "$w/memory/a/b.md" = $false
+    "$w/memory/a/log/d.md" = $false
+    "$w/memory/log/z/c.md" = $false
+    "$w/memory/team-memory.json" = $false
+}
+$shape = $allowedFile.Replace($bot, 'x')
+foreach ($path in $oq5.Keys) {
+    $expected = $oq5[$path]
+    Assert-Check ([regex]::IsMatch($path, $allowedFile) -eq $expected) 'OQ5 pinned ID'
+    Assert-Check ([regex]::IsMatch($path.Replace($w, 'workspaces/x'), $shape) -eq $expected) 'OQ5 shape'
+}
+Assert-Check (-not [regex]::IsMatch('workspaces/x/MEMORY.md', $allowedFile)) 'unpinned ID'
+Assert-Check (-not [regex]::IsMatch("$w/memory/X.MD", $allowedFile)) 'case-sensitive file'
+$denied = @('config.json.bak.1','bots.json','SOUL.md','.env.local','hook-tokens/x','providers/x',
+    'sessions.json','x.db-journal.md','x.db3.md','a.db2/n.md','checkpoints/x','x.pem','id_ed25519',
+    'memory-journal/x','skills/x','secret.md','credential.md','a.md:stream','../x.md','bad /x.md')
+foreach ($path in $denied) {
+    Assert-Check ([regex]::IsMatch($path, $deny)) 'deny rule at root'
+    Assert-Check ([regex]::IsMatch("$w/memory/$path", $deny)) 'deny rule under memory'
+}
+Assert-Check (-not [regex]::IsMatch("$w/memory/log/normal.md", $deny)) 'deny control'
+
+$positive = [ordered]@{
+    K1 = '-----BEGIN ' + 'RSA PRIVATE' + ' KEY-----'
+    K2 = ('A' + 'KIA') + 'ABCDEFGHIJKLMNOP'
+    K3 = 'eyJ' + 'hbGciOi' + '.eyJ' + 'zdWIiOi' + '.' + 'abcdef123'
+    K4 = 'Basic ' + 'dXNlcjpwYXNzd29yZDE2'
+    K5 = 'https://' + 'user' + ':' + 'pw12' + '@example.invalid/'
+    K6 = 'api_key = ' + ('Zq9' * 6)
+    K7 = 'api_key = !'
+    S1 = ('s' + 'k-') + ('Ab3' * 8)
+    S2 = '-----BEGIN ' + 'PRIVATE' + ' KEY-----'
+    S3 = 'eyJ' + ('a' * 12) + '.eyJ' + ('b' * 12) + '.' + ('c' * 12)
+    S4 = 'Bearer ' + ('abcdefghij' * 3)
+    S5 = 'password= ' + ('Zq9' * 6)
+}
+foreach ($class in $positive.Keys) {
+    $counts = Test-ContentGate -Text $positive[$class]
+    Assert-Check ($counts[$class] -ge 1 -and $counts.errors -eq 0) "class $class"
+}
+
+$k7 = @('{"token":"x"}', '{"api_key":"!"}', '{"pwd":0}', '{"secret":false}', '{"credentials":[0]}',
+    '{"client_secret":{"test":null}}', 'password: "@!"', 'auth_token = !', 'private_key: x',
+    ('{"access_key":' + [char]10 + '"?"}'))
+foreach ($sample in $k7) {
+    $counts = Test-ContentGate -Text $sample
+    Assert-Check ($counts.K7 -ge 1 -and $counts.errors -eq 0) 'K7 raw short/symbol'
+    if ($sample.StartsWith('{')) {
+        $parsed = ConvertFrom-Json -InputObject $sample
+        Assert-Check ((Test-JsonCredentialFields $parsed) -eq 1) 'K7 structured short/symbol'
+    }
+}
+
+foreach ($sample in 'token = }', 'token: ]', 'token: )', 'token: ")') {
+    $counts = Test-ContentGate -Text $sample
+    Assert-Check ($counts.K7 -eq 1 -and $counts.total -eq 1 -and $counts.errors -eq 0) "K7 standalone closer: $sample"
+}
+
+foreach ($sample in '"token": )', '"token": }', '"token" = }', '{token: }', '(token: )', '[token: ]') {
+    $counts = Test-ContentGate -Text $sample
+    Assert-Check ($counts.K7 -eq 0 -and $counts.total -eq 0 -and $counts.errors -eq 0) "K7 bare closer control: $sample"
+}
+
+$quotedJson = '{"token":")"}'
+$counts = Test-ContentGate -Text $quotedJson
+Assert-Check ($counts.K7 -eq 1 -and $counts.errors -eq 0) 'K7 raw quoted JSON closer value'
+Assert-Check ((Test-JsonCredentialFields (ConvertFrom-Json -InputObject $quotedJson)) -eq 1) 'K7 structured JSON closer value'
+
+$comment = 'token:' + (' ' * 65536) + '# harmless comment'
+$timer = [Diagnostics.Stopwatch]::StartNew()
+$counts = Test-ContentGate -Text $comment
+$timer.Stop()
+Assert-Check ($counts.total -eq 0 -and $counts.errors -eq 0) 'K7 long whitespace comment has no hits or errors'
+Assert-Check ($timer.Elapsed.TotalSeconds -lt 2) 'K7 long whitespace comment completes under two seconds'
+
+$originalGate = $gate
+try {
+    $gate = [ordered]@{ K7 = '^(a+)+$' }
+    $timeoutInput = ('a' * 64) + '!'
+    $timeoutThrown = $false
+    try {
+        [void][regex]::Matches($timeoutInput, $gate.K7, [Text.RegularExpressions.RegexOptions]::None,
+            [TimeSpan]::FromMilliseconds(1)).get_Count()
+    } catch {
+        $timeoutThrown = $_.Exception.GetBaseException() -is [Text.RegularExpressions.RegexMatchTimeoutException]
+        if (-not $timeoutThrown) { throw }
+    }
+    Assert-Check $timeoutThrown 'MatchCollection get_Count throws RegexMatchTimeoutException'
+    $counts = Test-ContentGate -Text $timeoutInput
+    Assert-Check ($counts.errors -eq 1 -and $counts.total -eq 0) 'content gate counts regex timeout as an error'
+} finally {
+    $gate = $originalGate
+}
+
+$escaped = ConvertFrom-Json '{"outer":[{"\u0074oken":"!"},{"note":"\u0073k-Ab3Ab3Ab3Ab3Ab3Ab3Ab3Ab3"}]}'
+$counts = Test-ContentGate -Json $escaped
+Assert-Check ($counts.K7 -ge 1 -and $counts.K2 -ge 1 -and $counts.errors -eq 0) 'decoded JSON scans'
+Assert-Check ((Test-JsonCredentialFields ([ordered]@{Keys='test';token='x';credential=[ordered]@{Count=0}})) -eq 2) 'dictionary member names'
+
+$counts = Test-ContentGate -Json (ConvertFrom-Json '"\u0073k-Ab3Ab3Ab3Ab3Ab3Ab3Ab3Ab3"')
+Assert-Check ($counts.K2 -ge 1 -and $counts.S1 -ge 1 -and $counts.errors -eq 0) 'decoded top-level JSON string'
+$counts = Test-ContentGate -Json (ConvertFrom-Json '"\u0074oken = !"')
+Assert-Check ($counts.K7 -ge 1 -and $counts.errors -eq 0) 'decoded top-level credential assignment'
+$escapedArray = ConvertFrom-Json '[{"\u0074oken":"!"}]'
+Assert-Check (@(Get-Ws3JsonMembers $escapedArray).Count -eq 1) 'decoded top-level array member count'
+Assert-Check ((Test-JsonCredentialFields $escapedArray) -eq 1) 'decoded top-level array credential count'
+$wrapped = [ordered]@{ pwd = [psobject]0; secret = [psobject]$false; token = [psobject]$true }
+Assert-Check ((Test-JsonCredentialFields $wrapped) -eq 3) 'wrapped JSON credential scalars'
+
+$controls = @(
+    '{"api_key":"","token":null,"api_secret":"none"}'
+    '{"client_secret":"<redacted>","password":"[REDACTED]"}'
+    '{"private_key":"<placeholder>","access_key":"***"}'
+    '{"credentials":{},"secret":[]}'
+    '{"max_tokens":4096,"openai_max_token":1024}'
+    'max-token: 512'
+    'pwd = <unset>'
+    'password: none; token: ***'
+)
+foreach ($sample in $controls) {
+    $counts = Test-ContentGate -Text $sample
+    Assert-Check ($counts.total -eq 0 -and $counts.errors -eq 0) 'F48 raw control'
+    if ($sample.StartsWith('{')) {
+        $counts = Test-ContentGate -Json (ConvertFrom-Json -InputObject $sample)
+        Assert-Check ($counts.total -eq 0 -and $counts.errors -eq 0) 'F48 parsed control'
+    }
+}
+
+$prose = @(
+    'Rotated the token budget for the copy run to 4000 tokens.'
+    'The password field label stays as in the terminology table.'
+    'Bearer of the bad news: slice 3 was rejected in round 1.'
+    'api_key handling is described in providers.ts and never logged.'
+    'Secret: none; the review found no credential in the diff.'
+    'Use Basic authentication only on the mock server.'
+    'Token Plan keys are not rejected as a category.'
+    'See https://example.invalid/docs for the access key rotation guide.'
+    'pwd: D:\work\antigravity\businesshub-studio'
+    'The refresh token expires after 30 days according to the doc.'
+)
+foreach ($sample in $prose) {
+    $counts = Test-ContentGate -Text $sample
+    Assert-Check ($counts.total -eq 0 -and $counts.errors -eq 0) 'F10 pinned line'
+}
+
+$required = @('workspaces') + @(foreach ($id in $ids) { "workspaces/$id"; "workspaces/$id/memory" })
+Assert-Check (Test-DirSet ($required.Replace('/', '\')) $required) 'F25 normalized 21 directories'
+$withLog = $required + "$w/memory/log"
+Assert-Check (Test-DirSet $withLog $withLog) 'F25 22 directories'
+foreach ($missing in $required) {
+    $reduced = @($required | Where-Object { $_ -cne $missing })
+    Assert-Check (-not (Test-DirSet $reduced $required)) 'F44 one missing'
+    Assert-Check (-not (Test-DirSet $reduced $reduced)) 'F44 both missing'
+}
+foreach ($extra in "$w/other", $unlisted, 'extra', "$w/memory/threads") {
+    $expanded = $required + $extra
+    $unlistedCount = 0
+    Assert-Check (-not (Test-DirSet $expanded $required ([ref]$unlistedCount))) 'F44 extra walked'
+    Assert-Check ($unlistedCount -eq 1) 'unlisted directory count'
+    Assert-Check (-not (Test-DirSet $expanded $expanded)) 'F44 extra in both'
+}
+$file = @{path="$w/memory/x.md"; bytes=1; sha256=('0' * 64)}
+$logFile = @{path="$w/memory/log/y.md"; bytes=1; sha256=('1' * 64)}
+$source = @{files=@($file,$logFile); dirs=$withLog}
+$manifest = @{files=@($file); dirs=$withLog; skipped=@(); fileCount=1}
+Assert-Check (-not (Test-PublishSet -Source $source -Skipped @() -Manifest $manifest -Staged 'unused')) 'F24 omitted log before walk'
+
+$fixture = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot ('ws3-checks-' + [guid]::NewGuid().ToString('N'))))
+Assert-Check ([string]::Equals([IO.Path]::GetDirectoryName($fixture), $PSScriptRoot, [StringComparison]::OrdinalIgnoreCase)) 'fixture stays under tests'
+Assert-Check (-not (Test-Path -LiteralPath $fixture)) 'fixture is new'
+[void][IO.Directory]::CreateDirectory($fixture)
+try {
+    $root = Join-Path $fixture 'backup'
+    $volumeRoot = [IO.Path]::GetPathRoot($root)
+    $pendingName = 'p-20261210T120000Z-0123456789abcdef'
+    $restoreName = 'd-20261210T120001Z-0123456789abcdef'
+    $pending = Join-Path $root "pending\$pendingName"
+    $restore = Join-Path $root "restore-tests\$restoreName"
+    $foreign = Join-Path $root 'pending\p-20261210T120004Z-0123456789ABCDEF'
+    $claim = "claim $pendingName"
+    $softHyphen = [char]0x00AD
+    $distinctRoot = $root + $softHyphen
+    $distinctParent = Join-Path $root "pend$($softHyphen)ing\$pendingName"
+    $wrongCaseRoot = Join-Path $fixture 'wrong-case-parent'
+    $wrongCaseParent = Join-Path $wrongCaseRoot "Pending\$pendingName"
+    foreach ($folder in $pending, $restore, $foreign, $distinctRoot, $distinctParent, $wrongCaseParent) {
+        [void][IO.Directory]::CreateDirectory($folder)
+    }
+
+    $boundary = [IO.DirectoryInfo]::new($root + '\')
+    Assert-Check ((Get-Ws3NormalizedDirectoryPath $volumeRoot) -ceq $volumeRoot) 'volume root keeps separator'
+    Assert-Check (Test-Ws3DirectoryChain ([IO.DirectoryInfo]::new($volumeRoot)) ([IO.DirectoryInfo]::new($volumeRoot))) 'volume root chain'
+    Assert-Check (Test-Ws3DirectoryChain ([IO.DirectoryInfo]::new($pending + '\')) $boundary) 'clean chain with trailing separators'
+    Assert-Check (-not (Test-Ws3DirectoryChain ([IO.DirectoryInfo]::new($pending)) ([IO.DirectoryInfo]::new($distinctRoot)))) 'distinct chain boundary'
+
+    $junction = Join-Path $root 'junction'
+    $junctionTarget = Join-Path $fixture 'junction-target'
+    [void][IO.Directory]::CreateDirectory((Join-Path $junctionTarget 'leaf'))
+    New-Item -ItemType Junction -Path $junction -Target $junctionTarget | Out-Null
+    try {
+        Assert-Check (-not (Test-Ws3DirectoryChain ([IO.DirectoryInfo]::new((Join-Path $junction 'leaf'))) $boundary)) 'junction in chain with trailing boundary separator'
+    } finally {
+        [IO.Directory]::Delete($junction)
+    }
+
+    Assert-Check (Test-Owned $pending ($root + '\') @($claim)) 'open pending claim'
+    Assert-Check (Test-Owned $restore $root @("claim $restoreName")) 'open restore-tests claim'
+    Assert-Check (Test-Owned $pending $root.ToUpperInvariant() @($claim)) 'ancestor comparison ignores case'
+    Assert-Check (-not (Test-Owned $pending $root @($claim, "release $pendingName"))) 'released claim'
+    Assert-Check (-not (Test-Owned $pending $distinctRoot @($claim))) 'distinct backup root'
+    Assert-Check (-not (Test-Owned $distinctParent $root @($claim))) 'distinct parent spelling'
+    Assert-Check (-not (Test-Owned $pending $root @("cl$($softHyphen)aim $pendingName"))) 'non-identical claim line'
+    Assert-Check (Test-Owned $pending $root @($claim, "re$($softHyphen)lease $pendingName")) 'non-identical release line'
+    $foreignLower = Join-Path $root 'pending\p-20261210T120004Z-0123456789abcdef'
+    Assert-Check (-not (Test-Owned $foreignLower $root @('claim p-20261210T120004Z-0123456789abcdef'))) 'wrong-case on-disk child'
+    Assert-Check (-not (Test-Owned (Join-Path $wrongCaseRoot "pending\$pendingName") $wrongCaseRoot @($claim))) 'wrong-case on-disk parent'
+
+    $staged = Join-Path $fixture 'staged'
+    $payload = Join-Path $staged 'payload'
+    foreach ($dir in $required) {
+        [void][IO.Directory]::CreateDirectory((Join-Path $payload $dir))
+    }
+    $stagedFile = Join-Path $payload $file.path
+    [IO.File]::WriteAllText($stagedFile, 'x', [Text.Encoding]::ASCII)
+    $hash = (Get-FileHash -LiteralPath $stagedFile -Algorithm SHA256).Hash
+    $hashSource = @{files=@(@{path=$file.path; bytes=1; sha256=$hash}); dirs=$required}
+    $hashRecord = @{path=$file.path; bytes=1; sha256=$hash.ToLowerInvariant()}
+    $hashManifest = @{files=@($hashRecord); dirs=$required; skipped=@(); fileCount=1}
+    Assert-Check (Test-PublishSet -Source $hashSource -Skipped @() -Manifest $hashManifest -Staged $staged) 'manifest SHA-256 accepts ASCII case difference'
+    $hashRecord.sha256 = $hashRecord.sha256.Insert(8, [string]$softHyphen)
+    Assert-Check (-not (Test-PublishSet -Source $hashSource -Skipped @() -Manifest $hashManifest -Staged $staged)) 'manifest SHA-256 rejects 65 characters with U+00AD'
+} finally {
+    [IO.Directory]::Delete($fixture, $true)
+}
+Assert-Check (-not (Test-Path -LiteralPath $fixture)) 'temporary tree removed'
+
+'Parser 0 errors; allowedFile 5 accept/8 reject; allowedDir 4 accept/3 reject; OQ5 9/9 pinned and 9/9 shape; deny exclusions pass'
+'K1-K7/S1-S5 12/12; K7 short/symbol 10/10; F48 0/8 hits; F10 0/10 hits'
+'Decoded JSON and F25/F44 directory checks pass; F24 manifest omission rejected'
+'Top-level JSON, wrapped scalars, path roots, junction rejection, and exact ownership checks pass; temporary tree removed'
+'Round 4: K7 standalone, quoted-key, inline, and JSON closer checks and 65,536-space comment pass'
+'Round 3: MatchCollection timeout throws and the content gate reports an error'
+'Round 3: SHA-256 case control passes and 65-character U+00AD injection is rejected'
+
+# Approval snapshot checks use only a new OS temporary directory.
+$approvalFixture = Join-Path ([IO.Path]::GetTempPath()) ('ws3-approval-' + [guid]::NewGuid().ToString('N'))
+[void][IO.Directory]::CreateDirectory($approvalFixture)
+try {
+    $sourceRoot = Join-Path $approvalFixture 'source'
+    $backupRoot = Join-Path $approvalFixture 'backup'
+    $approvalDir = Join-Path $approvalFixture 'authority'
+    foreach ($dir in $sourceRoot, $backupRoot, $approvalDir) { [void][IO.Directory]::CreateDirectory($dir) }
+    $approvalPath = Join-Path $approvalDir 'approvals.json'
+    $raw = [Text.Encoding]::UTF8.GetBytes('{"approved":true}')
+    [IO.File]::WriteAllBytes($approvalPath, $raw)
+    $pin = (Get-FileHash -LiteralPath $approvalPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    function Assert-ApprovalFailure($Path, $Pin, $ExpectedObserved, $Case) {
+        $observed = 'sentinel'
+        $output = @()
+        $caught = $null
+        try {
+            $output = @(Read-Ws3ApprovalSnapshot -Path $Path -ExpectedDigest $Pin -SourceRoot $sourceRoot -BackupRoot $backupRoot -ObservedDigest ([ref]$observed))
+        } catch { $caught = $_ }
+        Assert-Check ($null -ne $caught) "$Case throws"
+        Assert-Check ($caught.Exception.Message -ceq 'Invalid approval snapshot.') "$Case generic error"
+        Assert-Check ($output.Count -eq 0) "$Case no output"
+        Assert-Check ($observed -ceq $ExpectedObserved) "$Case observed digest"
+    }
+    $observed = 'sentinel'
+    $result = @(Read-Ws3ApprovalSnapshot -Path $approvalPath -ExpectedDigest $pin.ToUpperInvariant() -SourceRoot $sourceRoot -BackupRoot $backupRoot -ObservedDigest ([ref]$observed))
+    Assert-Check ($result.Count -eq 1) 'matching snapshot emits exactly one object'
+    Assert-Check (($result[0].Bytes -is [byte[]]) -and [Convert]::ToBase64String($result[0].Bytes) -ceq [Convert]::ToBase64String($raw)) 'matching raw bytes'
+    Assert-Check ($result[0].Sha256 -ceq $pin -and $observed -ceq $pin) 'lowercase returned and observed digest'
+    [IO.File]::WriteAllText($approvalPath, '{ "approved": true }', [Text.UTF8Encoding]::new($false))
+    $different = (Get-FileHash -LiteralPath $approvalPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    Assert-ApprovalFailure $approvalPath $pin $different 'whitespace mismatch'
+    [IO.File]::WriteAllBytes($approvalPath, $raw)
+    Assert-ApprovalFailure $approvalPath '' $null 'missing pin'
+    Assert-ApprovalFailure $approvalPath ('g' * 64) $null 'malformed pin'
+    Assert-ApprovalFailure $approvalPath ('a' * 63) $null 'short pin'
+    Assert-ApprovalFailure (Join-Path $approvalDir 'missing.json') $pin $null 'missing file'
+    foreach ($root in $sourceRoot, $backupRoot) {
+        $inside = Join-Path $root 'approvals.json'
+        [IO.File]::WriteAllBytes($inside, $raw)
+        Assert-ApprovalFailure $inside $pin $null 'inside root'
+    }
+    Assert-ApprovalFailure $approvalDir $pin $null 'directory leaf'
+    $locked = [IO.File]::Open($approvalPath, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    try { Assert-ApprovalFailure $approvalPath $pin $null 'unreadable locked file' } finally { $locked.Dispose() }
+    $streamPath = $approvalPath + ':fixture'
+    Set-Content -LiteralPath $approvalPath -Stream 'fixture' -Value 'synthetic stream' -NoNewline
+    Assert-ApprovalFailure $streamPath $pin $null 'named stream path'
+    Assert-ApprovalFailure $approvalPath $pin $null 'default leaf with ADS'
+    Remove-Item -LiteralPath $approvalPath -Stream 'fixture'
+    $junction = Join-Path $approvalFixture 'redirect'
+    New-Item -ItemType Junction -Path $junction -Target $approvalDir | Out-Null
+    try { Assert-ApprovalFailure (Join-Path $junction 'approvals.json') $pin $null 'reparse ancestor' } finally { [IO.Directory]::Delete($junction) }
+    $link = Join-Path $approvalDir 'link.json'
+    New-Item -ItemType Junction -Path $link -Target $sourceRoot | Out-Null
+    try { Assert-ApprovalFailure $link $pin $null 'reparse leaf' }
+    finally { [IO.Directory]::Delete($link) }
+
+    # Redirect the already-checked parent before open. The target has the pinned bytes.
+    $movedAuthority = Join-Path $approvalFixture 'moved-authority'
+    $global:Ws3ApprovalRedirectFixture = @{ Original=$approvalDir; Moved=$movedAuthority; Fired=$false }
+    $fault = Set-PSBreakpoint -Script $scriptPath -Command Add-Ws3RestoreNativeSupport -Action {
+        $case = $global:Ws3ApprovalRedirectFixture
+        [IO.Directory]::Move($case.Original, $case.Moved)
+        New-Item -ItemType Junction -Path $case.Original -Target $case.Moved | Out-Null
+        $case.Fired = $true
+    }
+    try {
+        Assert-ApprovalFailure $approvalPath $pin $null 'parent redirected after preflight'
+        Assert-Check $global:Ws3ApprovalRedirectFixture.Fired 'redirect was installed between preflight and open'
+    } finally {
+        Remove-PSBreakpoint -Breakpoint $fault
+        if ($global:Ws3ApprovalRedirectFixture.Fired) { [IO.Directory]::Delete($approvalDir) }
+        Remove-Variable -Scope Global -Name Ws3ApprovalRedirectFixture
+    }
+} finally {
+    [IO.Directory]::Delete($approvalFixture, $true)
+}
+Assert-Check (-not (Test-Path -LiteralPath $approvalFixture)) 'approval fixture removed'
+'Approval snapshot checks passed'
+[pscustomobject]@{ assertions = $assertions; status = 'passed' } | ConvertTo-Json -Compress

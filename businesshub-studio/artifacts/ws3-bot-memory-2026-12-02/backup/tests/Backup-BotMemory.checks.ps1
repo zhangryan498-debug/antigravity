@@ -155,8 +155,8 @@ function Test-CaptureLimits {
     $compareLine = (Select-String -LiteralPath $backupScript -SimpleMatch '$comparison = Read-Source $Path').LineNumber
     $stagedLine = (Select-String -LiteralPath $backupScript -SimpleMatch 'Assert-RegularFile $target').LineNumber
     foreach ($mode in 'manual','dry') {
-        foreach ($case in 'denied','oversized','later denied','later oversized','team denied','team oversized','comparison growth','stage growth','total','retry','skip','torn JSON','torn UTF8','all changing','missing standing','fallback') {
-            if ($mode -eq 'dry' -and $case -eq 'stage growth') { continue }
+        foreach ($case in 'C4 locked growth','C5 locked growth','denied','oversized','later denied','later oversized','team denied','team oversized','comparison growth','stage growth','total','retry','skip','torn JSON','torn UTF8','all changing','missing standing','fallback') {
+            if ($mode -eq 'dry' -and $case -in 'stage growth','C4 locked growth','C5 locked growth') { continue }
             if ($mode -eq 'dry' -and $case -in 'all changing','missing standing','fallback') { continue }
             $caseRoot = Join-Path ([IO.Path]::GetTempPath()) ('ws3-backup-fixture-' + [guid]::NewGuid().ToString('N'))
             $source = Join-Path $caseRoot 'source'
@@ -230,14 +230,14 @@ function Test-CaptureLimits {
                         if ($t.case -eq 'skip' -and $t.n -eq 1) {
                             [IO.File]::WriteAllText($t.sibling,'fresh')
                         }
-                        if ($t.case -ceq 'comparison growth') { [IO.File]::WriteAllText($t.file,('Y' * 17)) }
+                        if ($t.case -in 'comparison growth','C5 locked growth') { [IO.File]::WriteAllText($t.file,('Y' * 17)) }
                         elseif ($t.case -in 'skip','missing standing','fallback' -or ($t.case -eq 'retry' -and $t.n -lt 3) -or ($t.case -like 'later*' -and $t.n -eq 1)) {
                             [IO.File]::WriteAllText($t.file,('test' + $t.n))
                         } elseif ($t.case -like 'torn*' -and $t.n -eq 1) { [IO.File]::WriteAllText($t.file,'{}') }
                     }
                 }
                 $hooks += Set-PSBreakpoint -Script $backupScript -Line $stagedLine -Action {
-                    if ($Path -ceq $global:Ws3CaptureTest.path -and $global:Ws3CaptureTest.case -ceq 'stage growth') {
+                    if ($Path -ceq $global:Ws3CaptureTest.path -and $global:Ws3CaptureTest.case -in 'stage growth','C4 locked growth') {
                         [IO.File]::WriteAllText($target,('Z' * 17))
                     }
                 }
@@ -247,6 +247,20 @@ function Test-CaptureLimits {
                     $t.staged = if ([IO.File]::Exists($file)) { [IO.File]::ReadAllText($file) }
                     $t.committed = $capturedBytes
                     $t.stageCount = @(Get-ChildItem $payload -File -Recurse).Count
+                }
+                if ($case -like 'C? locked growth') {
+                    $condition = if ($case -eq 'C4 locked growth') { 'if ($staged.status' } else { 'if ($comparison.state -ceq' }
+                    $line = (Select-String -LiteralPath $backupScript -SimpleMatch $condition).LineNumber
+                    $hooks += Set-PSBreakpoint -Script $backupScript -Line $line -Action {
+                        $t = $global:Ws3CaptureTest
+                        if ($Path -ceq $t.path) {
+                            # An open read handle on Windows denies deletion of the staged file.
+                            $t.lock = [IO.File]::OpenRead($target)
+                        }
+                    }
+                    $hooks += Set-PSBreakpoint -Script $backupScript -Command Stop-Backup -Action {
+                        if ($global:Ws3CaptureTest.lock) { $global:Ws3CaptureTest.lock.Dispose() }
+                    }
                 }
                 $skipped = $case -in 'skip','missing standing','fallback'
                 $success = $skipped -or $case -in 'retry','torn JSON','torn UTF8'
@@ -258,6 +272,10 @@ function Test-CaptureLimits {
                 if ($case -eq 'all changing') { $step = 'W5' }
                 if ($case -eq 'fallback') { $opts += '-NowUtc','2026-11-02T00:00:00Z' }
                 $r = Invoke-Backup $expected $step $opts -FixturePath $caseRoot -Published ([int]$publish)
+                if ($case -like 'C? locked growth') {
+                    Assert-Case "$case exits 8 and reports capacity despite denied deletion" (
+                        $null -ne $probe.lock -and $r.exit -eq 8 -and $r.capExceeded -eq 1)
+                }
                 Assert-Case "$mode $case classification" ($r.capExceeded -eq [int]($expected -eq 8) -and
                     $r.admissionFailures -eq [int]($expected -eq 2) -and $r.approvalInputInvalid -eq 0)
                 if ($case -ne 'total') {
@@ -311,6 +329,7 @@ function Test-CaptureLimits {
                 }
             } finally {
                 foreach ($hook in $hooks) { Remove-PSBreakpoint -Breakpoint $hook }
+                if ($probe.lock) { $probe.lock.Dispose() }
                 Remove-Variable Ws3CaptureTest -Scope Global
                 if ([IO.Path]::GetDirectoryName($caseRoot) -ieq [IO.Path]::GetTempPath().TrimEnd('\') -and
                     [IO.Path]::GetFileName($caseRoot) -cmatch '\Aws3-backup-fixture-[a-f0-9]{32}\z') {

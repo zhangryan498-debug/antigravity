@@ -241,8 +241,8 @@ function Get-Capture([string]$Path, [string]$Payload) {
                     try { $staged = Read-Ws3BoundedStream $stream $maxBytes }
                     finally { $stream.Dispose() }
                     if ($staged.status -ceq 'capExceeded') {
-                        [IO.File]::Delete($target)
-                        Stop-BackupCapacity
+                        try { [IO.File]::Delete($target) }
+                        finally { Stop-BackupCapacity }
                     }
                     if (-not $staged.ok) { Stop-Backup 8 }
                     $stagedDigest = Get-Digest $staged.bytes
@@ -253,8 +253,8 @@ function Get-Capture([string]$Path, [string]$Payload) {
             }
             $comparison = Read-Source $Path $maxBytes
             if ($comparison.state -ceq 'capExceeded') {
-                if ($stage -and $Payload) { [IO.File]::Delete($target) }
-                Stop-BackupCapacity
+                try { if ($stage -and $Payload) { [IO.File]::Delete($target) } }
+                finally { Stop-BackupCapacity }
             }
             if ($comparison.state -eq 'vanished') {
                 if ($stage -and $Payload) { [IO.File]::Delete($target) }

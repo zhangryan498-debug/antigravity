@@ -1,5 +1,5 @@
 # Synthetic WS3 r8 gate checks for Windows PowerShell 5.1. The temporary tree uses no live inputs.
-param([switch]$SharedPolicyOnly)
+param([switch]$SharedPolicyOnly, [switch]$ReconciliationOnly)
 $ErrorActionPreference = 'Stop'
 $scriptPath = Join-Path $PSScriptRoot '..\WS3-Gates.ps1'
 $tokens = $null
@@ -217,8 +217,156 @@ public sealed class Ws3BoundedReadFixture : MemoryStream {
     Write-Output ('Slice 03 F53(b,c,d) and F25/F38/F44: {0} assertions passed' -f ($script:assertions - $before))
 }
 
+function Test-ReconciliationHelpers {
+    $before = $script:assertions
+    $temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
+    $root = Join-Path $temp ('ws3-reconcile-' + [guid]::NewGuid().ToString('N'))
+    Assert-Check ([IO.Path]::GetDirectoryName($root) -ceq $temp.TrimEnd('\') -and
+        -not (Test-Path -LiteralPath $root)) 'reconciliation fixture is new and under temp'
+    $pendingName = 'p-20261210T120000Z-0123456789abcdef'
+    $scratchName = 'd-20261210T120000Z-0123456789abcdef'
+    $staged = Join-Path $root "pending\$pendingName"
+    $scratch = Join-Path $root "restore-tests\$scratchName"
+    $payload = Join-Path $staged 'payload'
+    $claim = "claim $pendingName"
+    $scratchClaim = "claim $scratchName"
+    $required = @('workspaces') + @(foreach ($id in $ids) { "workspaces/$id"; "workspaces/$id/memory" })
+    $allDirs = $required + @(foreach ($id in $ids) { "workspaces/$id/memory/log" })
+    $notePath = "workspaces/$($ids[0])/memory/log/Note.md"
+    $stagedNote = Join-Path $payload $notePath
+    $stagedTeam = Join-Path $payload 'team-memory.json'
+    $extra = Join-Path $payload "workspaces/$($ids[0])/memory/extra.md"
+    $policy = @{limits=@{maxFiles=2; maxMarkdownFileBytes=3; maxTeamMemoryBytes=5; maxTotalBytes=8}}
+
+    function Assert-Reconciliation([string]$Reason, [string]$Case) {
+        $result = Test-PublishSet -Source $source -Skipped $skipped -Manifest $manifest -Staged $staged -Policy $policy
+        Assert-Check ($result -is [hashtable] -and $result.Count -eq 2 -and $result.reason -ceq $Reason -and
+            $result.ok -is [bool] -and $result.ok -eq ($Reason -ceq 'ok')) "$Case (returned $($result.reason))"
+    }
+
+    function Assert-WalkCap([bool]$Directories, [int]$Count) {
+        $walked = [Collections.Generic.List[string]]::new()
+        $fault = $null
+        try {
+            Get-Ws3TreeEntries ([IO.DirectoryInfo]::new($payload)) -Payload -MaxFiles 2 | ForEach-Object {
+                if (($_ -is [IO.DirectoryInfo]) -eq $Directories) { $walked.Add($_.Name) }
+            }
+        } catch { $fault = $_ }
+        Assert-Check ($null -ne $fault -and $fault.Exception.Data['Ws3Counter'] -ceq 'capExceeded' -and
+            $walked.Count -eq $Count) 'F53(c) walk stops before emitting the overflowing entry'
+    }
+
+    try {
+        foreach ($dir in $allDirs) { [void][IO.Directory]::CreateDirectory((Join-Path $payload $dir)) }
+        [void][IO.Directory]::CreateDirectory($scratch)
+        [IO.File]::WriteAllText((Join-Path $staged 'manifest.json'), '{}')
+        [IO.File]::WriteAllBytes($stagedNote, [byte[]]::new(3))
+        [IO.File]::WriteAllBytes($stagedTeam, [byte[]]::new(5))
+        $files = @(
+            @{path='team-memory.json'; bytes=5; sha256=(Get-FileHash -LiteralPath $stagedTeam).Hash}
+            @{path=$notePath; bytes=3; sha256=(Get-FileHash -LiteralPath $stagedNote).Hash}
+        )
+        $source = @{files=$files; dirs=$allDirs}
+        $records = @($files | ForEach-Object { @{path=$_.path; bytes=$_.bytes; sha256=$_.sha256.ToLowerInvariant()} })
+        $manifest = @{files=$records; dirs=$allDirs; skipped=@(); fileCount=2}
+        $skipped = @()
+        Assert-Reconciliation 'ok' 'F25/F53(c) exact file, dir, class and total limits with optional empty logs and SHA-256 case difference'
+        Assert-Check (Test-Owned $staged $root @($claim)) 'F53(c) exact-limit ownership includes manifest and payload wrappers'
+
+        $manifest.files = @($records[0])
+        $manifest.fileCount = 1
+        Assert-Reconciliation 'mismatch' 'F24 omitted log before walk'
+        $manifest.files = $records
+        $manifest.fileCount = 2
+        $records[1].sha256 = $records[1].sha256.Insert(8, [string][char]0x00AD)
+        Assert-Reconciliation 'mismatch' 'manifest SHA-256 rejects 65 characters with U+00AD'
+        $records[1].sha256 = $files[1].sha256
+        $skipped = @(@{path="workspaces/$($ids[0])/memory/skipped.md"})
+        Assert-Reconciliation 'capExceeded' 'F53(c) source files plus skipped entries over limit'
+        $manifest.skipped = $skipped
+        $skipped = @()
+        Assert-Reconciliation 'capExceeded' 'F53(c) manifest files plus skipped entries over limit'
+        $manifest.skipped = @()
+
+        $source.dirs = $required | Where-Object { $_ -cne "workspaces/$($ids[0])/memory" }
+        $manifest.dirs = $source.dirs
+        Assert-Reconciliation 'mismatch' 'F44 required directory omitted from both inputs'
+        $source.dirs = $allDirs
+        $manifest.dirs = $allDirs
+        $policy.limits.maxTotalBytes = 7
+        Assert-Reconciliation 'capExceeded' 'F53(c) cumulative staged bytes exceed limit by one'
+        $policy.limits.maxTotalBytes = 10
+        [IO.File]::WriteAllBytes($stagedNote, [byte[]]::new(4))
+        Assert-Reconciliation 'capExceeded' 'F53(c) Markdown bytes exceed class limit by one'
+        [IO.File]::WriteAllBytes($stagedNote, [byte[]]@(0, 0, 1))
+        Assert-Reconciliation 'mismatch' 'F53(c) same-size staged hash mismatch'
+        [IO.File]::WriteAllBytes($stagedNote, [byte[]]::new(2))
+        Assert-Reconciliation 'mismatch' 'F53(c) in-bound staged length mismatch'
+        [IO.File]::WriteAllBytes($stagedNote, [byte[]]::new(3))
+        [IO.File]::WriteAllBytes($stagedTeam, [byte[]]::new(6))
+        Assert-Reconciliation 'capExceeded' 'F53(c) team bytes exceed class limit by one'
+        [IO.File]::WriteAllBytes($stagedTeam, [byte[]]::new(5))
+
+        $boundedRead = (Get-Command Read-Ws3BoundedStream).ScriptBlock
+        & {
+            $growth = [Ws3BoundedReadFixture]::new([byte[]]::new(5), $false)
+            function Read-Ws3BoundedStream($Stream, $MaxBytes) {
+                if ($Stream.Name -ceq $stagedNote) { return (& $boundedRead -Stream $growth -MaxBytes $MaxBytes) }
+                return (& $boundedRead -Stream $Stream -MaxBytes $MaxBytes)
+            }
+            try {
+                Assert-Reconciliation 'capExceeded' 'F53(c) staged growth is a capacity result'
+                Assert-Check ($growth.BytesRead -eq 4) 'F53(c) staged growth stops at limit plus one'
+            } finally { $growth.Dispose() }
+        }
+
+        [IO.File]::WriteAllText($extra, 'x')
+        Assert-Reconciliation 'capExceeded' 'F53(c) physical file limit plus one'
+        Assert-WalkCap $false 2
+        Assert-Check (Test-Owned $staged $root @($claim)) 'F53(c) over-cap pending stays eligible for owned cleanup'
+        foreach ($name in 'one', 'two', 'three') { [IO.File]::WriteAllBytes((Join-Path $scratch $name), [byte[]]::new(9)) }
+        Assert-Check (Test-Owned $scratch $root @($scratchClaim)) 'F53(c) over-cap scratch stays eligible for owned cleanup'
+        $policy.limits.maxFiles = 3
+        Assert-Reconciliation 'mismatch' 'F53(c) same extra file is an in-bound mismatch at the higher limit'
+        [IO.File]::Delete($extra)
+
+        $lastDir = Get-Ws3TreeEntries ([IO.DirectoryInfo]::new($payload)) -Payload -MaxFiles 2 |
+            Where-Object { $_ -is [IO.DirectoryInfo] } | Select-Object -Last 1
+        $overflowDir = Join-Path $lastDir.FullName 'extra'
+        [void][IO.Directory]::CreateDirectory($overflowDir)
+        try {
+            Assert-Reconciliation 'capExceeded' 'F53(c) physical directory limit plus one'
+            Assert-WalkCap $true $ws3MaxAllowedDirs
+        } finally { [IO.Directory]::Delete($overflowDir) }
+
+        Set-Content -LiteralPath $stagedNote -Stream 'synthetic' -Value 'x'
+        Assert-Reconciliation 'mismatch' 'F53(c) staged ADS fails closed'
+        Remove-Item -LiteralPath $stagedNote -Stream 'synthetic'
+        foreach ($tree in $payload, $scratch) {
+            $junction = Join-Path $tree 'junction'
+            New-Item -ItemType Junction -Path $junction -Target (Split-Path -Parent $staged) | Out-Null
+            try {
+                if ($tree -ceq $payload) {
+                    Assert-Reconciliation 'mismatch' 'F53(c) staged reparse fails closed'
+                    Assert-Check (-not (Test-Owned $staged $root @($claim))) 'F53(c) pending reparse fails ownership'
+                } else {
+                    Assert-Check (-not (Test-Owned $scratch $root @($scratchClaim))) 'F53(c) scratch reparse fails ownership'
+                }
+            } finally { [IO.Directory]::Delete($junction) }
+        }
+        Assert-Check (-not (Test-Owned $staged $root @($claim, "release $pendingName"))) 'F53(c) balanced pending claim fails ownership'
+        Assert-Check (-not (Test-Owned $scratch $root @($scratchClaim, "release $scratchName"))) 'F53(c) balanced scratch claim fails ownership'
+    } finally {
+        if ([IO.Directory]::Exists($root)) { [IO.Directory]::Delete($root, $true) }
+    }
+    Assert-Check (-not (Test-Path -LiteralPath $root)) 'reconciliation fixture removed'
+    Write-Output ('Slice 04 F24/F25/F44/F53(c): {0} assertions passed' -f ($script:assertions - $before))
+}
+
 Test-SharedPolicyHelpers
 if ($SharedPolicyOnly) { return }
+Test-ReconciliationHelpers
+if ($ReconciliationOnly) { return }
 
 Assert-Check ($ws3GateProfile -ceq 'ws3-r8-10ws-4class-k1k7-s1s5-jsoncred-utf8-2000ms') 'ws3GateProfile'
 Assert-Check ($ws3MaxApprovalBytes -eq 1048576) 'ws3MaxApprovalBytes'
@@ -418,12 +566,6 @@ foreach ($extra in "$w/other", $unlisted, 'extra', "$w/memory/threads") {
     Assert-Check ($unlistedCount -eq 1) 'unlisted directory count'
     Assert-Check (-not (Test-DirSet $expanded $expanded)) 'F44 extra in both'
 }
-$file = @{path="$w/memory/x.md"; bytes=1; sha256=('0' * 64)}
-$logFile = @{path="$w/memory/log/y.md"; bytes=1; sha256=('1' * 64)}
-$source = @{files=@($file,$logFile); dirs=$withLog}
-$manifest = @{files=@($file); dirs=$withLog; skipped=@(); fileCount=1}
-Assert-Check (-not (Test-PublishSet -Source $source -Skipped @() -Manifest $manifest -Staged 'unused')) 'F24 omitted log before walk'
-
 $fixture = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot ('ws3-checks-' + [guid]::NewGuid().ToString('N'))))
 Assert-Check ([string]::Equals([IO.Path]::GetDirectoryName($fixture), $PSScriptRoot, [StringComparison]::OrdinalIgnoreCase)) 'fixture stays under tests'
 Assert-Check (-not (Test-Path -LiteralPath $fixture)) 'fixture is new'
@@ -474,20 +616,6 @@ try {
     Assert-Check (-not (Test-Owned $foreignLower $root @('claim p-20261210T120004Z-0123456789abcdef'))) 'wrong-case on-disk child'
     Assert-Check (-not (Test-Owned (Join-Path $wrongCaseRoot "pending\$pendingName") $wrongCaseRoot @($claim))) 'wrong-case on-disk parent'
 
-    $staged = Join-Path $fixture 'staged'
-    $payload = Join-Path $staged 'payload'
-    foreach ($dir in $required) {
-        [void][IO.Directory]::CreateDirectory((Join-Path $payload $dir))
-    }
-    $stagedFile = Join-Path $payload $file.path
-    [IO.File]::WriteAllText($stagedFile, 'x', [Text.Encoding]::ASCII)
-    $hash = (Get-FileHash -LiteralPath $stagedFile -Algorithm SHA256).Hash
-    $hashSource = @{files=@(@{path=$file.path; bytes=1; sha256=$hash}); dirs=$required}
-    $hashRecord = @{path=$file.path; bytes=1; sha256=$hash.ToLowerInvariant()}
-    $hashManifest = @{files=@($hashRecord); dirs=$required; skipped=@(); fileCount=1}
-    Assert-Check (Test-PublishSet -Source $hashSource -Skipped @() -Manifest $hashManifest -Staged $staged) 'manifest SHA-256 accepts ASCII case difference'
-    $hashRecord.sha256 = $hashRecord.sha256.Insert(8, [string]$softHyphen)
-    Assert-Check (-not (Test-PublishSet -Source $hashSource -Skipped @() -Manifest $hashManifest -Staged $staged)) 'manifest SHA-256 rejects 65 characters with U+00AD'
 } finally {
     [IO.Directory]::Delete($fixture, $true)
 }
@@ -499,7 +627,6 @@ Assert-Check (-not (Test-Path -LiteralPath $fixture)) 'temporary tree removed'
 'Top-level JSON, wrapped scalars, path roots, junction rejection, and exact ownership checks pass; temporary tree removed'
 'Round 4: K7 standalone, quoted-key, inline, and JSON closer checks and 65,536-space comment pass'
 'Round 3: MatchCollection timeout throws and the content gate reports an error'
-'Round 3: SHA-256 case control passes and 65-character U+00AD injection is rejected'
 
 # Approval snapshot checks use only a new OS temporary directory.
 $approvalFixture = Join-Path ([IO.Path]::GetTempPath()) ('ws3-approval-' + [guid]::NewGuid().ToString('N'))

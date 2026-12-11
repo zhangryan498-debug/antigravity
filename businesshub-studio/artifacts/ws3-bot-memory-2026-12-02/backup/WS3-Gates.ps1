@@ -722,88 +722,156 @@ public static class Ws3RestoreNative {
 
 # Sections 2, 4.2 W8 and 4.3. Enumerate one level at a time, checking before descent.
 function Get-Ws3TreeEntries {
-    param([IO.DirectoryInfo]$Root, [switch]$Payload)
+    param(
+        [IO.DirectoryInfo]$Root,
+        [switch]$Payload,
+        [int]$MaxFiles = $ws3HardMaxFiles
+    )
+
+    if ($Payload -and ($MaxFiles -le 0 -or $MaxFiles -gt $ws3HardMaxFiles)) { throw 'Invalid payload file limit.' }
+    if ($Root.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Invalid tree root.' }
 
     $prefix = $Root.FullName.TrimEnd('\') + '\'
-    $folders = [Collections.Generic.Stack[IO.DirectoryInfo]]::new()
-    $folders.Push($Root)
-    while ($folders.Count -gt 0) {
-        $folder = $folders.Pop()
-        foreach ($entry in (Get-ChildItem -LiteralPath $folder.FullName -Force -ErrorAction Stop)) {
+    $files = 0
+    $dirs = 0
+    $walk = [Collections.Generic.Stack[Collections.Generic.IEnumerator[IO.FileSystemInfo]]]::new()
+    $walk.Push($Root.EnumerateFileSystemInfos().GetEnumerator())
+    try {
+        while ($walk.Count -gt 0) {
+            $cursor = $walk.Peek()
+            if (-not $cursor.MoveNext()) {
+                $walk.Pop().Dispose()
+                continue
+            }
+            $entry = $cursor.Current
             if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Invalid tree entry.' }
+            $directory = $entry -is [IO.DirectoryInfo]
             if ($Payload) {
+                if ($directory) { $dirs++ } else { $files++ }
+                if ($files -gt $MaxFiles -or $dirs -gt $ws3MaxAllowedDirs -or
+                    ($files + $dirs) -gt ($MaxFiles + $ws3MaxAllowedDirs)) {
+                    $fault = [IO.InvalidDataException]::new('Payload tree exceeds capacity.')
+                    $fault.Data['Ws3Counter'] = 'capExceeded'
+                    throw $fault
+                }
                 $path = $entry.FullName.Substring($prefix.Length).Replace('\', '/')
-                $allow = if ($entry -is [IO.DirectoryInfo]) { $allowedDir } else { $allowedFile }
-                if (-not [regex]::IsMatch($path, $allow) -or [regex]::IsMatch($path, $deny)) { throw 'Invalid payload entry.' }
+                if (-not (Test-Ws3PathInFixedScope -Path $path -Directory:$directory)) { throw 'Invalid payload entry.' }
             }
             $entry
-            if ($entry -is [IO.DirectoryInfo]) { $folders.Push($entry) }
+            if ($directory) { $walk.Push($entry.EnumerateFileSystemInfos().GetEnumerator()) }
         }
+    } finally {
+        while ($walk.Count -gt 0) { $walk.Pop().Dispose() }
     }
 }
 
-# Section 4.2 W8. Source has files and dirs; Skipped has K records; Manifest is parsed.
-# Staged is the pending directory containing payload. This helper only reads and returns a Boolean.
+# Section 4.2 W8. Staged is the pending directory. Policy is the parsed approval policy.
 function Test-PublishSet {
-    param($Source, $Skipped, $Manifest, [string]$Staged)
+    param($Source, $Skipped, $Manifest, [string]$Staged, $Policy)
+
+    if ($null -eq $Policy) { throw 'Publish reconciliation requires an approval policy.' }
+    $ErrorActionPreference = 'Stop'
+    $mismatch = @{ ok = $false; reason = 'mismatch' }
+    $capacity = @{ ok = $false; reason = 'capExceeded' }
 
     try {
+        $maxFiles = $Policy.limits.maxFiles
+        if (($Source.files.Count + $Skipped.Count) -gt $maxFiles -or
+            ($Manifest.files.Count + $Manifest.skipped.Count) -gt $maxFiles -or
+            $Manifest.fileCount -gt $maxFiles -or
+            $Source.dirs.Count -gt $ws3MaxAllowedDirs -or $Manifest.dirs.Count -gt $ws3MaxAllowedDirs) {
+            return $capacity
+        }
+
         $expected = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
         $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
         foreach ($file in $Source.files) {
             $path = $file.path.Replace('\', '/')
-            if (-not $seen.Add($path) -or -not [regex]::IsMatch($path, $allowedFile) -or [regex]::IsMatch($path, $deny)) { return $false }
-            if ($file.bytes -lt 0 -or -not [regex]::IsMatch($file.sha256, '\A[0-9a-fA-F]{64}\z')) { return $false }
+            if (-not $seen.Add($path) -or -not (Test-Ws3PathInFixedScope $path)) { return $mismatch }
+            if ($file.bytes -lt 0 -or -not [regex]::IsMatch($file.sha256, '\A[0-9a-fA-F]{64}\z')) { return $mismatch }
             $expected.Add($path, $file)
         }
         $skips = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
         foreach ($record in $Skipped) {
             $path = $record.path.Replace('\', '/')
-            if (-not $seen.Add($path) -or -not [regex]::IsMatch($path, $allowedFile) -or [regex]::IsMatch($path, $deny)) { return $false }
+            if (-not $seen.Add($path) -or -not (Test-Ws3PathInFixedScope $path)) { return $mismatch }
             [void]$skips.Add($path)
         }
         foreach ($record in $Manifest.skipped) {
-            if (-not $skips.Remove($record.path.Replace('\', '/'))) { return $false }
+            if (-not $skips.Remove($record.path.Replace('\', '/'))) { return $mismatch }
         }
-        if ($skips.Count -ne 0 -or -not (Test-DirSet -Walked $Manifest.dirs -Expected $Source.dirs)) { return $false }
+        if ($skips.Count -ne 0 -or -not (Test-DirSet -Walked $Manifest.dirs -Expected $Source.dirs)) { return $mismatch }
 
         $seenManifest = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
         foreach ($file in $Manifest.files) {
             $path = $file.path.Replace('\', '/')
-            if (-not $seenManifest.Add($path) -or -not $expected.ContainsKey($path)) { return $false }
-            if ($file.bytes -ne $expected[$path].bytes -or -not [string]::Equals($file.sha256, $expected[$path].sha256, [StringComparison]::OrdinalIgnoreCase)) { return $false }
+            if (-not $seenManifest.Add($path) -or -not $expected.ContainsKey($path)) { return $mismatch }
+            if ($file.bytes -ne $expected[$path].bytes -or -not [string]::Equals($file.sha256, $expected[$path].sha256, [StringComparison]::OrdinalIgnoreCase)) { return $mismatch }
         }
-        if ($seenManifest.Count -ne $expected.Count -or $Manifest.fileCount -ne $expected.Count) { return $false }
+        if ($seenManifest.Count -ne $expected.Count -or $Manifest.fileCount -ne $expected.Count) { return $mismatch }
 
         $payload = [IO.DirectoryInfo]::new((Join-Path $Staged 'payload'))
         $boundary = [IO.DirectoryInfo]::new([IO.Path]::GetPathRoot($payload.FullName))
-        if (-not (Test-Ws3DirectoryChain $payload $boundary)) { return $false }
+        if (-not (Test-Ws3DirectoryChain $payload $boundary)) { return $mismatch }
         $prefix = $payload.FullName.TrimEnd('\') + '\'
         $dirs = [Collections.Generic.List[string]]::new()
-        $entries = @(Get-Ws3TreeEntries $payload -Payload)
-        foreach ($entry in $entries) {
-            $path = $entry.FullName.Substring($prefix.Length).Replace('\', '/')
-            if ($entry -is [IO.DirectoryInfo]) {
-                $dirs.Add($path)
-                continue
-            }
+        $remaining = [long]$Policy.limits.maxTotalBytes
+        $matches = $true
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try {
+            Get-Ws3TreeEntries $payload -Payload -MaxFiles $maxFiles | ForEach-Object {
+                $entry = $_
+                $path = $entry.FullName.Substring($prefix.Length).Replace('\', '/')
+                if ($entry -is [IO.DirectoryInfo]) {
+                    $dirs.Add($path)
+                    return
+                }
 
-            if (-not $expected.ContainsKey($path) -or $entry -isnot [IO.FileInfo]) { return $false }
-            $streams = @(Get-Item -LiteralPath $entry.FullName -Stream '*' -Force -ErrorAction Stop)
-            if ($streams.Count -ne 1 -or $streams[0].Stream -cne ':$DATA') { return $false }
-            $stream = [IO.File]::OpenRead($entry.FullName)
-            try {
-                if ($stream.Length -ne $expected[$path].bytes) { return $false }
-                $hash = (Get-FileHash -InputStream $stream -Algorithm SHA256 -ErrorAction Stop).Hash
-                if (-not [string]::Equals($hash, $expected[$path].sha256, [StringComparison]::OrdinalIgnoreCase)) { return $false }
-            } finally {
-                $stream.Dispose()
+                if ($entry -isnot [IO.FileInfo]) { throw 'Invalid staged file.' }
+                $streams = @(Get-Item -LiteralPath $entry.FullName -Stream '*' -Force -ErrorAction Stop)
+                if ($streams.Count -ne 1 -or $streams[0].Stream -cne ':$DATA') { throw 'Invalid staged file streams.' }
+
+                $classLimit = if ($path -ceq 'team-memory.json') {
+                    $Policy.limits.maxTeamMemoryBytes
+                } else {
+                    $Policy.limits.maxMarkdownFileBytes
+                }
+                $maxBytes = [Math]::Min($remaining, [long]$classLimit)
+                $stream = [IO.File]::OpenRead($entry.FullName)
+                try {
+                    $read = Read-Ws3BoundedStream -Stream $stream -MaxBytes $maxBytes
+                    if ($read.status -ceq 'capExceeded' -or $stream.Length -gt $maxBytes) {
+                        $fault = [IO.InvalidDataException]::new('Staged payload exceeds capacity.')
+                        $fault.Data['Ws3Counter'] = 'capExceeded'
+                        throw $fault
+                    }
+                    if (-not $read.ok) { throw 'Staged payload read failed.' }
+                    $remaining -= $read.bytes.LongLength
+                    # Continue after an in-bound mismatch so an overflow later in the walk wins.
+                    $record = $expected[$path]
+                    if ($null -eq $record -or $stream.Length -ne $record.bytes -or $read.bytes.LongLength -ne $record.bytes) {
+                        $matches = $false
+                        return
+                    }
+                    $hash = [BitConverter]::ToString($sha.ComputeHash($read.bytes)).Replace('-', '')
+                    if (-not [string]::Equals($hash, $record.sha256, [StringComparison]::OrdinalIgnoreCase)) {
+                        $matches = $false
+                    }
+                    [void]$expected.Remove($path)
+                } finally {
+                    $stream.Dispose()
+                }
             }
-            [void]$expected.Remove($path)
+        } finally {
+            $sha.Dispose()
         }
-        return ($expected.Count -eq 0 -and (Test-DirSet -Walked $dirs.ToArray() -Expected $Manifest.dirs))
+        if (-not $matches -or $expected.Count -ne 0 -or -not (Test-DirSet -Walked $dirs.ToArray() -Expected $Manifest.dirs)) {
+            return $mismatch
+        }
+        return @{ ok = $true; reason = 'ok' }
     } catch {
-        return $false
+        if ($_.Exception.Data['Ws3Counter'] -ceq 'capExceeded') { return $capacity }
+        return $mismatch
     }
 }
 

@@ -1,5 +1,5 @@
 # Synthetic checks for WS3 backup. Windows PowerShell 5.1.
-param([switch]$InventoryOnly)
+param([switch]$InventoryOnly, [switch]$AuthorityOnly)
 
 $ErrorActionPreference = 'Stop'
 $backupScript = Join-Path $PSScriptRoot '..\Backup-BotMemory.ps1'
@@ -76,13 +76,13 @@ function Invoke-Backup([int]$Expected, [string]$Step, [string[]]$Options = @('-D
     if ($lines.Count -ne 1) { throw "Expected one summary at $Step." }
     $summary = ConvertFrom-Json -InputObject $lines[0]
     $process = [Diagnostics.Process]::GetCurrentProcess()
+    if ($actual -ne $Expected -or $summary.exit -ne $actual -or $summary.step -cne $Step -or $summary.published -ne $Published) {
+        throw "Expected $Expected at $Step. Got $($lines[0])"
+    }
     Assert-Case 'R0 run identity and summary' ($summary.runId -ceq ('{0}-{1}' -f $PID, $process.StartTime.ToUniversalTime().Ticks) -and
         $summary.stamp -cmatch '\A\d{8}T\d{6}Z\z' -and $summary.phase -ceq $Step.Substring(0, 1) -and
         $summary.version -ceq $(if ($Published) { $summary.stamp } else { '' }) -and
         $null -eq $summary.PSObject.Properties['skipped'])
-    if ($actual -ne $Expected -or $summary.exit -ne $actual -or $summary.step -cne $Step -or $summary.published -ne $Published) {
-        throw "Expected $Expected at $Step. Got $($lines[0])"
-    }
     if ($Published) {
         $manifestPath = Join-Path $FixturePath "backup/versions/$($summary.version)/manifest.json"
         $publishedManifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
@@ -92,6 +92,168 @@ function Invoke-Backup([int]$Expected, [string]$Step, [string[]]$Options = @('-D
     return $summary
 }
 
+
+function Write-Policy([int]$MaxFiles = 16) {
+    $data = @{
+        schema = 2; policyRevision = 1; gateProfile = $ws3GateProfile
+        limits = @{ maxMarkdownFileBytes = 1024; maxTeamMemoryBytes = 1024; maxTotalBytes = 16384; maxFiles = $MaxFiles; maxManifestBytes = 65536 }
+        revocations = @{ blockedVersions = @(); blockedContentSha256 = @() }
+    }
+    [IO.File]::WriteAllText($approval, (ConvertTo-Json -InputObject $data -Depth 5), $utf8)
+}
+
+function Test-Authority {
+    $bin = Join-Path $fixture 'bin'
+    [void][IO.Directory]::CreateDirectory($bin)
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\WS3-Gates.ps1') -Destination $bin
+    # Bridge W8 only in the synthetic copy until slice 08 updates the production caller.
+    $code = [IO.File]::ReadAllText($backupScript)
+    $legacyW8 = '-Manifest $parsedManifest -Staged $stagePath))'
+    if ([regex]::Matches($code, [regex]::Escape($legacyW8)).Count -ne 1) {
+        throw 'Expected one W8 call to bridge in the synthetic backup.'
+    }
+    $backupScript = Join-Path $bin 'Backup-BotMemory.ps1'
+    [IO.File]::WriteAllText($backupScript, $code.Replace($legacyW8,
+        '-Manifest $parsedManifest -Staged $stagePath -Policy $policy).ok)'), $utf8)
+    $probe = @{ fault = ''; pin = ''; calls = [Collections.Generic.List[string]]::new() }
+    $global:Ws3AuthorityFixture = $probe
+    try {
+        $fake = @'
+param($RunLock, $Version, $FallbackVersions, [switch]$ValidateOnly, [switch]$ReadHistory,
+    [switch]$VerifyCapturedSubset, $ExpectedParentApprovalSha256, $EligibleFallbackNotePaths,
+    $FixtureRoot, $FixtureApprovalSha256)
+$probe = $global:Ws3AuthorityFixture
+$call = "$($result.step)|$ReadHistory|$ValidateOnly"
+$probe.calls.Add($call)
+if ($ExpectedParentApprovalSha256 -cne $probe.pin -or $FixtureRoot -cne $fixture) {
+    throw 'Synthetic drill did not receive the R2 digest and fixture root.'
+}
+$manifest = Get-Content -LiteralPath (Join-Path $Version 'manifest.json') -Raw | ConvertFrom-Json
+$child = @{ exit = 0; phase = 'W'; missingRequired = 0; fallbackSupplied = 0; verifiedHashes = $manifest.fileCount
+    approvalInputInvalid = 0; admissionFailures = 0; capExceeded = 0; manifest = $manifest }
+if ($result.step -ceq $probe.fault) {
+    $child.exit = 9
+    $child.phase = 'V'
+    $child.approvalInputInvalid = 1
+    $child.admissionFailures = 1
+    $child.approvalSha256 = 'c' * 64
+} elseif (($probe.fault -ceq 'cached' -and $result.step -ceq 'W5') -or
+          ($probe.fault -ceq 'fresh' -and $result.step -ceq 'P2' -and $ReadHistory)) {
+    $child.exit = 9
+    $child.capExceeded = 1
+
+} elseif ($probe.fault -ceq 'admission' -and $result.step -ceq 'W9') {
+    $child.exit = 9
+    $child.admissionFailures = 1
+}
+$child | ConvertTo-Json -Depth 12 -Compress
+exit $child.exit
+'@
+        [IO.File]::WriteAllText((Join-Path $bin 'Restore-Drill.ps1'), $fake, $utf8)
+        foreach ($id in $ids) {
+            [void][IO.Directory]::CreateDirectory((Join-Path $source "workspaces/$id/memory"))
+            Set-FixtureFile "workspaces/$id/MEMORY.md" 'Synthetic standing memory.'
+        }
+        Set-FixtureFile $team '{"fixture":true}'
+        Set-FixtureFile $note 'Synthetic note.'
+        $badName = "$workspace/memory/AKIAABCDEFGHIJKLMNOP.md"
+        Set-FixtureFile $badName 'Synthetic path gate case.'
+        Write-Policy
+        $pin = (Get-FileHash -LiteralPath $approval).Hash
+        $r = Invoke-Backup 8 R2 @('-Trigger', 'scheduled') -Pin ('0' * 64)
+        Assert-Case 'F51/F53(b) invalid pin precedes path gate' (
+            $r.approvalInputInvalid -eq 1 -and $r.admissionFailures -eq 1 -and $r.capExceeded -eq 0 -and
+            $r.gate.total -eq 0 -and $r.sourceBodyOpens -eq 0 -and $r.logWritten -eq 0 -and
+            $r.logMissing -eq 1 -and $r.trigger -ceq 'scheduled' -and $r.approvalSha256 -ceq $pin.ToLowerInvariant())
+        $r = Invoke-Backup 2 R2 @('-DryRun', '-NamesOnly')
+        Assert-Case 'F51 valid authority permits path-gate classification' (
+            $r.approvalInputInvalid -eq 0 -and $r.capExceeded -eq 0 -and $r.gate.K2 -eq 1 -and
+            $r.sourceBodyOpens -eq 0 -and $r.logWritten -eq 0)
+        [IO.File]::Delete((Join-Path $source $badName))
+        $requiredDir = Join-Path $source "workspaces/$($ids[-1])/memory"
+        [IO.Directory]::Delete($requiredDir, $false)
+        $r = Invoke-Backup 3 R3 @('-DryRun', '-NamesOnly')
+        Assert-Case 'R3 missing required directory under valid authority' (
+            $r.approvalSha256 -ceq $pin.ToLowerInvariant() -and $r.approvalInputInvalid -eq 0 -and
+            $r.admissionFailures -eq 0 -and $r.capExceeded -eq 0 -and
+            $r.sourceBodyOpens -eq 0 -and $r.logWritten -eq 0)
+        [void][IO.Directory]::CreateDirectory($requiredDir)
+        Write-Policy -MaxFiles 11
+        $r = Invoke-Backup 8 R2 @('-Trigger', 'manual')
+        Assert-Case 'F51 valid policy file-count overflow' (
+            $r.approvalInputInvalid -eq 0 -and $r.admissionFailures -eq 0 -and $r.capExceeded -eq 1 -and
+            $r.sourceBodyOpens -eq 0 -and $r.logWritten -eq 0 -and $r.trigger -ceq 'manual')
+        foreach ($invalid in 'schema1', 'unknown key', 'oversize', 'missing') {
+            switch ($invalid) {
+                'schema1' { [IO.File]::WriteAllText($approval, '{"schema":1,"dirs":[],"files":[]}', $utf8) }
+                'unknown key' { [IO.File]::WriteAllText($approval, '{"schema":2,"unexpected":true}', $utf8) }
+                'oversize' { [IO.File]::WriteAllBytes($approval, [byte[]]::new($ws3MaxApprovalBytes + 1)) }
+                'missing' { [IO.File]::Delete($approval) }
+            }
+            $r = Invoke-Backup 8 R2
+            Assert-Case "F53(b) $invalid R2 classification" (
+                $r.approvalInputInvalid -eq 1 -and $r.admissionFailures -eq 1 -and $r.capExceeded -eq 0 -and
+                $r.sourceBodyOpens -eq 0 -and $r.gate.total -eq 0 -and $r.logWritten -eq 0 -and
+                ($invalid -notin 'oversize','missing' -or -not $r.approvalSha256))
+        }
+        Assert-Case 'F51 R2 exits before backup root creation' ((Get-BackupSnapshot) -ceq 'absent')
+        Write-Policy
+        $probe.pin = (Get-FileHash -LiteralPath $approval).Hash.ToLowerInvariant()
+        $first = @('-Trigger','manual','-NowUtc','2026-11-01T00:00:00Z')
+        [void][IO.Directory]::CreateDirectory($backup)
+        $r = Invoke-Backup 0 P2 $first -Published 1
+        $original = Join-Path $backup "versions/$($r.stamp)"
+        $originalSnapshot = Get-BackupSnapshot $original
+        $runs = Join-Path $backup 'runs.log'
+        $freshOptions = @('-Trigger','scheduled','-NowUtc','2026-11-02T00:00:00Z')
+        $oldOptions = @('-Trigger','scheduled','-NowUtc','2026-12-02T00:00:00Z')
+        foreach ($case in 'W5', 'W9', 'P2', 'admission', 'cached', 'fresh') {
+            $probe.fault = $case
+            $probe.calls.Clear()
+            $options = $freshOptions
+            $auth = [int]($case -in 'W5','W9','P2')
+            $admission = [int]($auth -or $case -ceq 'admission')
+            $capacity = [int]($case -in 'cached','fresh')
+            $published = 0
+            $step = $case
+            $notes = 'Synthetic note.'
+            switch ($case) {
+                'W9' { $notes = 'Changed note.' }
+                'admission' { $notes = 'Changed note.'; $step = 'W9' }
+                'cached' { $options = $oldOptions; $step = 'P2'; $published = 1 }
+                'fresh' { $options = @('-Trigger','scheduled','-NowUtc','2026-12-03T00:00:00Z'); $step = 'P2' }
+            }
+            $previousRows = @(Get-Content -LiteralPath $runs).Count
+            Set-FixtureFile $note $notes
+            $r = Invoke-Backup 9 $step $options -Published $published
+            $rows = @(Get-Content -LiteralPath $runs)
+            $row = $rows[-1] | ConvertFrom-Json
+            Assert-Case "$case merges once and preserves R2 in stdout and P3" (
+                $rows.Count -eq ($previousRows + 1) -and $row.runId -ceq $r.runId -and $row.step -ceq $step -and
+                $row.trigger -ceq 'scheduled' -and $r.trigger -ceq 'scheduled' -and $row.exit -eq 9 -and
+                $row.logWritten -eq 1 -and $r.logWritten -eq 1 -and $row.published -eq $published -and
+                $row.approvalSha256 -ceq $probe.pin -and $r.approvalSha256 -ceq $probe.pin -and
+                $row.approvalInputInvalid -eq $auth -and $r.approvalInputInvalid -eq $auth -and
+                $row.admissionFailures -eq $admission -and $r.admissionFailures -eq $admission -and
+                $row.capExceeded -eq $capacity -and $r.capExceeded -eq $capacity)
+            Assert-Case "$case retains prior version and cleans pending" (
+                $r.pruned -eq 0 -and $row.pruned -eq 0 -and (Get-BackupSnapshot $original) -ceq $originalSnapshot -and
+                @(Get-ChildItem -LiteralPath (Join-Path $backup 'pending') -Force).Count -eq 0)
+            Assert-Case "$case final child call is fatal" ($probe.calls[-1].StartsWith("$step|") -or
+                ($case -ceq 'cached' -and $probe.calls[-1].StartsWith('W9|')))
+            if ($case -in 'W9','admission') {
+                Assert-Case "$case no second W9 call" (@($probe.calls -like 'W9|*').Count -eq 1)
+            }
+            if ($case -in 'cached','fresh') {
+                Assert-Case "$case expired receipt identifies cap and revalidation count" (
+                    $r.pruneInvalidStamp -ceq ([IO.Path]::GetFileName($original)) -and $r.pruneInvalidCheck -ceq 'capExceeded' -and
+                    @($probe.calls -like 'P2|True|*').Count -eq [int]($case -ceq 'fresh'))
+            }
+        }
+    } finally {
+        Remove-Variable -Name Ws3AuthorityFixture -Scope Global
+    }
+}
 
 function Test-InventoryCapacity {
     $lateInventory = Select-String -LiteralPath $backupScript -SimpleMatch '$late = Get-Inventory'
@@ -114,7 +276,7 @@ function Test-InventoryCapacity {
             Set-FixtureFile $note 'Synthetic approved note.'
             Set-FixtureFile $team '{"fixture":true}'
             $baseCandidates = $ids.Count + 2
-            Write-Approvals
+            Write-Policy
             $pin = (Get-FileHash -LiteralPath $approval).Hash
 
             [void][IO.Directory]::CreateDirectory($prepared)
@@ -184,14 +346,15 @@ try {
         [void][Management.Automation.Language.Parser]::ParseFile($script, [ref]$tokens, [ref]$errors)
         Assert-Case 'PS5.1 parser' ($errors.Count -eq 0)
     }
-    Test-InventoryCapacity
-    if ($InventoryOnly) {
+    if ($AuthorityOnly) { Test-Authority }
+    else { Test-InventoryCapacity }
+    if ($InventoryOnly -or $AuthorityOnly) {
         $total = 0
         foreach ($case in $passes.Keys) {
             Write-Output "$case $($passes[$case]) passed"
             $total += $passes[$case]
         }
-        Write-Output "Slice 05 inventory assertions: $total passed"
+        Write-Output "Focused backup assertions: $total passed"
         exit 0
     }
     Set-FixtureFile $team '{"fixture":true}'

@@ -152,52 +152,6 @@ function Add-GateCounts($Totals, $Counts) {
     if ($Counts.total) { Stop-Backup 2 }
 }
 
-function Get-ApprovedDigestKey([string]$Path, [string]$Digest) {
-    # Path spelling is ordinal. Only validated ASCII hex is case-normalized.
-    return "$Path|$($Digest.ToLowerInvariant())"
-}
-
-function Read-Approvals([byte[]]$Bytes) {
-    $inputData = Read-Json (Get-Text $Bytes)
-    if ($inputData -isnot [pscustomobject] -or
-        (@($inputData.PSObject.Properties.Name | Sort-Object) -join ',') -cne 'dirs,files,schema' -or
-        $inputData.schema -isnot [int] -or $inputData.schema -ne 1 -or
-        $inputData.dirs -isnot [array] -or $inputData.files -isnot [array]) { throw 'Invalid approval schema.' }
-    $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-
-    $digests = [Collections.Generic.Dictionary[string,long]]::new([StringComparer]::Ordinal)
-    $spellings = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::OrdinalIgnoreCase)
-    foreach ($path in $inputData.dirs) {
-        if ($path -isnot [string] -or -not [regex]::IsMatch($path, $allowedDir) -or
-            [regex]::IsMatch($path, $deny) -or -not $names.Add($path)) { throw 'Invalid directory approval.' }
-    }
-    foreach ($entry in $inputData.files) {
-        if ($entry -isnot [pscustomobject] -or
-            (@($entry.PSObject.Properties.Name | Sort-Object) -join ',') -cne 'bytes,path,sha256' -or
-            $entry.path -isnot [string] -or -not [regex]::IsMatch($entry.path, $allowedFile) -or
-            [regex]::IsMatch($entry.path, $deny) -or
-            ($entry.bytes -isnot [int] -and $entry.bytes -isnot [long]) -or $entry.bytes -lt 0 -or
-            $entry.sha256 -isnot [string] -or $entry.sha256 -cnotmatch '\A[0-9a-fA-F]{64}\z') {
-            throw 'Invalid file approval.'
-        }
-        $path = $entry.path
-        $digestKey = Get-ApprovedDigestKey $path $entry.sha256
-        if (($spellings.ContainsKey($path) -and
-             -not [string]::Equals($spellings[$path], $path, [StringComparison]::Ordinal)) -or
-            $digests.ContainsKey($digestKey)) {
-            throw 'Conflicting file approval.'
-        }
-        $spellings[$path] = $path
-        $digests[$digestKey] = $entry.bytes
-        [void]$names.Add($path)
-    }
-    foreach ($path in $names) {
-        $slash = $path.LastIndexOf('/')
-        if ($slash -ge 0 -and -not $names.Contains($path.Substring(0, $slash))) { throw 'Missing parent approval.' }
-    }
-    return @{ names = $names; digests = $digests }
-}
-
 function Get-RequiredMissing([string[]]$Paths, [string[]]$Dirs) {
     foreach ($id in $ids) {
         if ("workspaces/$id/MEMORY.md" -cnotin $Paths) { "workspaces/$id/MEMORY.md" }
@@ -263,13 +217,8 @@ function Get-Capture([string]$Path, [string]$Payload) {
                 }
             }
             if (-not $stableFailure) {
-                $digestKey = Get-ApprovedDigestKey $Path $first.sha
-                if ($approvals.digests.ContainsKey($digestKey) -and $approvals.digests[$digestKey] -eq $first.size) {
-                    $stage = $true
-                } else {
-                    $result.admissionFailures++
-                    $stableFailure = 2
-                }
+                Assert-ContentAllowed $first.sha
+                $stage = $true
             }
             if ($stage -and $Payload) {
                 try {
@@ -307,7 +256,7 @@ function Get-Capture([string]$Path, [string]$Payload) {
                         lastWriteUtc = $first.modified.ToString('o', [Globalization.CultureInfo]::InvariantCulture) } }
                 }
                 $changedAttempts++
-            } elseif ($stableFailure -eq 2) { Stop-Backup 2 }
+            }
             if ($stage -and $Payload) { [IO.File]::Delete($target) }
         }
         if ($attempt -lt 3) { Start-Sleep -Milliseconds (500 * $attempt) }
@@ -479,6 +428,25 @@ function Remove-Ws3OwnedTree([string]$Path) {
     [IO.Directory]::Delete($Path, $false)
 }
 
+function Assert-ContentAllowed([string]$Sha256) {
+    if (Test-Ws3DigestDenied $policy $Sha256) {
+        $result.admissionFailures++
+        Stop-Backup 2
+    }
+}
+
+function Merge-Ws3ChildFault($Receipt) {
+    if ($Receipt.parentMerged) { return }
+    $Receipt.parentMerged = $true
+    foreach ($counter in 'approvalInputInvalid', 'admissionFailures', 'capExceeded') {
+        $result[$counter] += [int]$Receipt.$counter
+    }
+    foreach ($counter in 'reparse', 'altStreams') {
+        if ($Receipt.$counter) { $result[$counter] += [int]$Receipt.$counter }
+    }
+}
+
+
 function Invoke-Ws3Drill([string]$VersionPath, [string[]]$Fallbacks, [switch]$ValidateOnly,
     [switch]$ReadHistory, [switch]$VerifyCapturedSubset, [switch]$PrePrune) {
     $scope = @{}
@@ -489,33 +457,30 @@ function Invoke-Ws3Drill([string]$VersionPath, [string[]]$Fallbacks, [switch]$Va
     }
     $receipt = & $drillScript -RunLock $runLease -Version $VersionPath `
         -FallbackVersions $Fallbacks -ValidateOnly:$ValidateOnly -ReadHistory:$ReadHistory `
-        -VerifyCapturedSubset:$VerifyCapturedSubset @scope
+        -VerifyCapturedSubset:$VerifyCapturedSubset -ExpectedParentApprovalSha256 $snapshot.Sha256 @scope
     $code = $LASTEXITCODE
     $parsed = Read-Json $receipt
     if ($null -eq $parsed -or $code -ne $parsed.exit) { Stop-Backup 9 }
-    $result.admissionFailures += $parsed.admissionFailures
+    Add-Member -InputObject $parsed -NotePropertyName parentMerged -NotePropertyValue $false -Force
+    if ($parsed.approvalInputInvalid -gt 0) {
+        Merge-Ws3ChildFault $parsed
+        Stop-Backup 9
+    }
     return $parsed
 }
 
 function Stop-InvalidVersion([string]$Stamp, $Receipt) {
+    Merge-Ws3ChildFault $Receipt
     $result.pruneInvalidStamp = $Stamp
     $result.pruneInvalidCheck = 'missingOrMismatch'
     foreach ($check in 'reparse', 'altStreams', 'unlisted', 'excludedPaths', 'offAllowlist',
-            'contentHits', 'contentErrors', 'admissionFailures') {
+            'contentHits', 'contentErrors', 'admissionFailures', 'capExceeded') {
         if ($Receipt.$check) {
             $result.pruneInvalidCheck = $check
             break
         }
     }
     Stop-Backup 9
-}
-
-function Assert-ApprovedTuple([string]$Path, [long]$Length, [string]$Hash) {
-    $key = Get-ApprovedDigestKey $Path $Hash
-    if (-not $approvals.digests.ContainsKey($key) -or $approvals.digests[$key] -ne $Length) {
-        $result.admissionFailures++
-        Stop-Backup 2
-    }
 }
 
 $drillScript = [IO.Path]::Combine($PSScriptRoot, 'Restore-Drill.ps1')
@@ -586,25 +551,33 @@ try {
     $result.candidateDirs = $inventory.dirs.Count
 
     $result.step = 'R2'
-    foreach ($path in ($inventory.files + $inventory.dirs)) {
-        Add-GateCounts $result.gate (Test-ContentGate -Text $path)
-    }
     $observedApprovalDigest = $null
     try {
         $snapshot = Read-Ws3ApprovalSnapshot -Path $approvalPath -ExpectedDigest $approvalPin -SourceRoot $source -BackupRoot $backup -ObservedDigest ([ref]$observedApprovalDigest)
-        $approvals = Read-Approvals $snapshot.Bytes
+        $policy = Read-Ws3ApprovalPolicy $snapshot.Bytes
     } catch {
+        $result.approvalInputInvalid = 1
         $result.admissionFailures++
         Stop-Backup 8
     } finally {
         if ($observedApprovalDigest) { $result.approvalSha256 = $observedApprovalDigest }
     }
     foreach ($path in ($inventory.files + $inventory.dirs)) {
-        if (-not $approvals.names.Contains($path)) {
+        Add-GateCounts $result.gate (Test-ContentGate -Text $path)
+    }
+    foreach ($path in $inventory.dirs) {
+        if (-not (Test-Ws3PathInFixedScope -Path $path -Directory)) {
             $result.admissionFailures++
             Stop-Backup 2
         }
     }
+    foreach ($path in $inventory.files) {
+        if (-not (Test-Ws3PathInFixedScope $path)) {
+            $result.admissionFailures++
+            Stop-Backup 2
+        }
+    }
+    if ($inventory.files.Count -gt $policy.limits.maxFiles) { Stop-InventoryCapacity }
 
     $result.step = 'R3'
     if (@(Get-RequiredMissing $inventory.files $inventory.dirs).Count) { Stop-Backup 3 }
@@ -718,7 +691,6 @@ try {
                     -not (Test-Path -LiteralPath (Join-Path $entry.FullName 'manifest.json'))) { continue }
                 if ($age.TotalDays -gt 30) { $result.overdue++ }
                 $verified = Invoke-Ws3Drill $entry.FullName -ValidateOnly -ReadHistory
-                if ($verified.approvalInputInvalid) { Stop-Backup 9 }
                 [pscustomobject]@{ stamp = $entry.Name; path = $entry.FullName; age = $age; validation = $verified }
             })
             $history = @(foreach ($version in $versions) {
@@ -767,12 +739,12 @@ try {
                 $perWorkspace = [ordered]@{}
                 foreach ($id in $ids) { $perWorkspace[$id] = [ordered]@{ standing = 0; notes = 0; logs = 0 } }
                 $manifestFiles = @(foreach ($file in $captured) {
-                    Assert-ApprovedTuple $file.path $file.bytes $file.sha256
+                    Assert-ContentAllowed $file.sha256
                     if ($file.workspace) { $perWorkspace[$file.workspace][$file.class]++ }
                     [ordered]@{ path = $file.path; bytes = $file.bytes; sha256 = $file.sha256; lastWriteUtc = $file.lastWriteUtc }
                 })
-                foreach ($path in @($manifestFiles.path) + @($skips | ForEach-Object path) + $inventory.dirs) {
-                    if (-not $approvals.names.Contains($path)) {
+                foreach ($path in @($manifestFiles.path) + @($skips | ForEach-Object path)) {
+                    if (-not (Test-Ws3PathInFixedScope $path)) {
                         $result.admissionFailures++
                         Stop-Backup 2
                     }
@@ -814,7 +786,7 @@ try {
                     $text = Get-Text $bytes
                     Add-GateCounts $result.gate (Test-ContentGate -Text $text)
                     if ($path -ceq 'team-memory.json') { Add-GateCounts $result.gate (Test-ContentGate -Json (Read-Json $text -TeamMemory)) }
-                    Assert-ApprovedTuple $path $bytes.LongLength (Get-Digest $bytes)
+                    Assert-ContentAllowed (Get-Digest $bytes)
                 }
                 if (-not (Test-PublishSet -Source @{files=$captured; dirs=$inventory.dirs} -Skipped $skips `
                             -Manifest $parsedManifest -Staged $stagePath)) { Stop-Backup 9 }
@@ -825,12 +797,18 @@ try {
                     $validation = Invoke-Ws3Drill $stagePath $fallbacks -ValidateOnly
                     if ($validation.exit -ne 9 -or $validation.phase -cne 'V' -or
                         $validation.missingRequired -ne $missing.Count -or
-                        ($validation.missingRequiredPaths -join "`n") -cne ($missing -join "`n")) { Stop-Backup 9 }
+                        ($validation.missingRequiredPaths -join "`n") -cne ($missing -join "`n")) {
+                        Merge-Ws3ChildFault $validation
+                        Stop-Backup 9
+                    }
                 }
                 $receipt = Invoke-Ws3Drill $stagePath $fallbacks -VerifyCapturedSubset:($missing.Count -gt 0)
                 if ($receipt.exit -ne 0 -or $receipt.phase -cne 'W' -or
                     $receipt.missingRequired -ne $missing.Count -or
-                    $receipt.verifiedHashes -ne ($captured.Count + $receipt.fallbackSupplied)) { Stop-Backup 9 }
+                    $receipt.verifiedHashes -ne ($captured.Count + $receipt.fallbackSupplied)) {
+                    Merge-Ws3ChildFault $receipt
+                    Stop-Backup 9
+                }
                 $result.drillVerifiedHashes = $receipt.verifiedHashes
                 $result.fallbackSupplied = $receipt.fallbackSupplied
                 try {
@@ -888,11 +866,16 @@ try {
 
             $validation = Invoke-Ws3Drill $newest.path $kept.ToArray() -ValidateOnly -PrePrune
             if ($validation.exit -ne 0) {
-                if (-not $validation.missingRequiredPaths) { Stop-Backup 9 }
+                if (-not $validation.missingRequiredPaths) {
+                    Merge-Ws3ChildFault $validation
+                    Stop-Backup 9
+                }
                 $allFallbacks = $kept.ToArray() + @($expired | ForEach-Object path)
                 $allCopies = if ($expired.Count) {
                     Invoke-Ws3Drill $newest.path $allFallbacks -ValidateOnly -PrePrune
                 } else { $validation }
+                Merge-Ws3ChildFault $validation
+                Merge-Ws3ChildFault $allCopies
                 if ($allCopies.exit -ne 0 -and -not $allCopies.missingRequiredPaths) { Stop-Backup 9 }
                 if ($allCopies.missingRequired -lt $validation.missingRequired) {
                     $result.pruneBlockedLastCopy = 1

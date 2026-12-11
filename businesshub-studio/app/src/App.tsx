@@ -9,6 +9,7 @@ import {
 import { CloudWorkbench } from "./cloudFeatures";
 import { EmptyState } from "./EmptyState";
 import { Icon, type IconName } from "./Icon";
+import { ToastFrame } from "./ToastFrame";
 import {
   clearCloudSession,
   loadSavedCloudSession,
@@ -1649,13 +1650,7 @@ const createTask = (input: TaskInput) => {
         </div>
       </main>
       {toast && (
-        <div
-          className={toastIsError ? "toast toast-error" : "toast"}
-          role={toastIsError ? "alert" : "status"}
-        >
-          <span className="toast-icon">
-            <Icon name={toastIsError ? "alert" : "check"} size={15} />
-          </span>
+        <ToastFrame isError={toastIsError}>
           {toast}
           {(taskUndo || catalogUndo) && (
             <button
@@ -1679,7 +1674,7 @@ const createTask = (input: TaskInput) => {
           >
             <Icon name="x" size={14} />
           </button>
-        </div>
+        </ToastFrame>
       )}
       {resetOpen && (
         <ConfirmDialog

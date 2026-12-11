@@ -3,10 +3,10 @@
 //
 // Spec: artifacts/rule-codification-2026-12-11/inventory.md
 //   (SHA-256 08DBB581DB2BC1E331E39FD9AE23C9909FAFED727D211457B3B6A1AE96DFDBC9),
-//   section 4 rows C2 and C3, exemption list X (L110), section 7 orders 1-2.
+//   section 4 rows C2-C4, exemption list X (L110), section 7 orders 1-3.
 //
 // Usage (from the businesshub-studio directory):
-//   node scripts/rule-checks/check-rule-docs.mjs <c2|c3> [--root <dir>]
+//   node scripts/rule-checks/check-rule-docs.mjs <c2|c3|c4> [--root <dir>]
 //
 // Exit codes: 0 = all checks agree, 1 = mismatch (file:line reported),
 //             2 = usage error or the canonical source could not be parsed.
@@ -280,7 +280,53 @@ function runC2(root) {
   return 0;
 }
 
-const CHECKS = { c2: runC2, c3: runC3 };
+const ADMISSIONS = 'knowledge-base/06-Operations/tool-admissions.md';
+const TA3 = '| 2026-12-10 | (none assessed in this run) | - | - | - | - | - |';
+const PIN = /\b(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64}|v\d+(?:\.\d+)*(?:[-+][\w.-]+)?)\b/;
+
+function admissionCells(line) {
+  return line.trim().replace(/^\||\|$/g, '').split(/(?<!\\)\|/).map(cell => cell.trim());
+}
+
+function runC4(root) {
+  let lines;
+  try {
+    lines = readFileSync(join(root, ADMISSIONS), 'utf8').split(/\r?\n/);
+  } catch {
+    console.error(`${ADMISSIONS}:1: cannot read admissions table`);
+    return 2;
+  }
+  const header = lines.findIndex(line => admissionCells(line)[0] === 'Date');
+  const headings = admissionCells(lines[header] ?? '');
+  const separator = admissionCells(lines[header + 1] ?? '');
+  if (header < 0 || headings.length !== 7 || headings[4] !== 'Decision' ||
+      separator.length !== 7 || !separator.every(cell => /^:?-{3,}:?$/.test(cell))) {
+    console.error(`${ADMISSIONS}:${Math.max(1, header + 1)}: expected seven-column admissions table`);
+    return 2;
+  }
+  let rows = 0;
+  for (let i = header + 2; i < lines.length && lines[i].trim(); i++) {
+    if (lines[i] === TA3) continue;
+    const cells = admissionCells(lines[i]);
+    const [date, source] = cells;
+    const parsed = new Date(date + 'T00:00:00Z');
+    let error;
+    if (cells.length !== 7) error = 'expected seven columns';
+    else if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || Number.isNaN(parsed.valueOf()) ||
+             parsed.toISOString().slice(0, 10) !== date) error = 'invalid ISO date';
+    else if (!cells[4]) error = 'empty Decision';
+    else if (!PIN.test(source)) error = 'missing source pin';
+    if (error) {
+      console.error(`${ADMISSIONS}:${i + 1}: ${error}`);
+      return 1;
+    }
+    rows++;
+  }
+  console.log(`C4 OK: ${rows} admission records checked in ${ADMISSIONS}`);
+  return 0;
+}
+
+const CHECKS = { c2: runC2, c3: runC3, c4: runC4 };
 
 function main(argv) {
   const [name, ...rest] = argv;

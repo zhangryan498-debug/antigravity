@@ -352,6 +352,7 @@ export const generateSuggestionInputSchema = z.object({
   provider: llmProviderIdSchema.default("auto"),
   model: z.unknown().optional(),
   target: suggestionTargetSchema,
+  draft: productSchema.pick({ name: true, category: true }).optional(),
   tone: z.string().trim().max(80).optional(),
   language: z.string().trim().max(20).optional(),
 });

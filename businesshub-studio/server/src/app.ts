@@ -34,6 +34,7 @@ import {
   VersionConflictError,
   MemberPasswordRequiredError,
   AiModelAcceptanceError,
+  beginAiModelGeneration,
   type Repository,
   type SessionContext,
   type StoredShopifyConnection,
@@ -777,6 +778,7 @@ export function createBusinessHubServer(options: ServerOptions) {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
     const path = url.pathname;
     const clientIp = req.socket.remoteAddress || "local";
+    let finishAiModelGeneration: (() => void) | undefined;
 
     if (method === "OPTIONS") {
       res.writeHead(204, resolveCorsHeaders(req));
@@ -1421,6 +1423,8 @@ export function createBusinessHubServer(options: ServerOptions) {
         }
 
         if (method === "POST" && subPath === "/suggestions/generate") {
+          const generation = beginAiModelGeneration(repo, tenantId);
+          finishAiModelGeneration = generation.finish;
           const { session, role } = await requireTenantAccess(
             req,
             tenantId,
@@ -1454,13 +1458,24 @@ export function createBusinessHubServer(options: ServerOptions) {
           }
 
           const ws = await repo.getWorkspace(tenantId);
-          const selected = await prepareAiGeneration(repo, tenantId, session.user.id, input, getProviderConfig(), options);
+          const selected = await prepareAiGeneration(repo, tenantId, session.user.id, generation.order, input, getProviderConfig(), options);
           buildSafePrompts({ target: input.target, state: ws.state, maxChars: 1 });
+          const { draft, target } = input;
+          const promptState = draft && target.kind === "product"
+            ? {
+                ...ws.state,
+                products: ws.state.products.map(product =>
+                  product.id === target.productId && product.status !== "archived"
+                    ? { ...product, ...draft }
+                    : product,
+                ),
+              }
+            : ws.state;
           try {
             const gen = await runValidatedSuggestionGeneration(
               selected.provider,
               input.target,
-              ws.state,
+              promptState,
               selected.config,
               {
                 tone: input.tone,
@@ -1546,6 +1561,8 @@ export function createBusinessHubServer(options: ServerOptions) {
         }
 
         if (method === "POST" && subPath === "/suggestions/batch-generate") {
+          const generation = beginAiModelGeneration(repo, tenantId);
+          finishAiModelGeneration = generation.finish;
           const { session, role } = await requireTenantAccess(
             req,
             tenantId,
@@ -1573,7 +1590,7 @@ export function createBusinessHubServer(options: ServerOptions) {
 
           const created: Suggestion[] = [];
           let skippedCount = 0;
-          const selected = await prepareAiGeneration(repo, tenantId, session.user.id, input, getProviderConfig(), options);
+          const selected = await prepareAiGeneration(repo, tenantId, session.user.id, generation.order, input, getProviderConfig(), options);
           if (selected.acceptance && await repo.getTodayAiSpendMicros(tenantId) >= tenant.dailyBudgetUsdMicros) {
             throw new HttpError(429, "BUDGET_EXCEEDED", "已达到租户今日 AI 成本上限");
           }
@@ -2563,6 +2580,8 @@ export function createBusinessHubServer(options: ServerOptions) {
       sendJson(req, res, 500, {
         error: { code: "INTERNAL_ERROR", message },
       }, traceId);
+    } finally {
+      finishAiModelGeneration?.();
     }
   });
 

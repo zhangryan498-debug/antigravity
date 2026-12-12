@@ -15,6 +15,7 @@ import {
   buildSitesIndexManifest,
   decodeListingSourceBytes,
   renameLocalSite,
+  saveSiteOrder,
   siteEditFormName,
   serializeSitesIndex,
   siteCommandErrorCopy,
@@ -5260,18 +5261,11 @@ export function SiteWorkspace({
 
   const saveOrder = (): boolean => {
     if (!pendingOrder || !activeSite) return true;
-    try {
-      const next = m2Store.updateSiteDraft(
-        state,
-        activeSite.id,
-        { ...activeSite.draft, productIds: pendingOrder },
-        now(),
-      );
-      if (!onCommit(next)) return false;
-    } catch {
-      setActionError(
-        siteCommandErrorCopy(activeSite.archived ? "SITE_ARCHIVED" : "VALIDATION_FAILED"),
-      );
+    // R1#3: onCommit is App's commitPersistFirst; on refusal studio and
+    // pendingOrder stay untouched, so the dirty order remains for a retry.
+    const result = saveSiteOrder(state, activeSite.id, pendingOrder, onCommit, now());
+    if (!result.ok) {
+      if (result.errorCode) setActionError(siteCommandErrorCopy(result.errorCode));
       return false;
     }
     setPendingOrder(null);

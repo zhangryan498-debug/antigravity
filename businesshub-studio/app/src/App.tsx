@@ -89,6 +89,7 @@ import {
   type StorageInspection,
 } from "./domain/backup";
 import { attemptSave } from "./domain/saveOutcome";
+import { persistThenApply } from "./SiteDirectoryPanel";
 import {
   defaultImageStorage,
   IMAGES_STAY_LOCAL_LABEL,
@@ -354,18 +355,19 @@ function App() {
   /**
    * U-11 site save: persist first, then update studio (the "saved version").
    * On failure studio is untouched, so the Builder draft stays unsaved and
-   * export/restore keep prompting. Other callers still use commit().
+   * export/restore keep prompting. SiteWorkspace uses it too (M2-S7 R1#3);
+   * other callers still use commit().
    */
-  const commitPersistFirst = (rawNext: StudioState): boolean => {
-    const next = stampOnboardingMeta(rawNext);
-    const outcome = attemptSave(() => saveState(next));
-    if (!outcome.ok) {
-      showErrorToast(outcome.error);
-      return false;
-    }
-    setStudio(next);
-    return true;
-  };
+  const commitPersistFirst = (rawNext: StudioState): boolean =>
+    persistThenApply(
+      stampOnboardingMeta(rawNext),
+      (next) => {
+        const outcome = attemptSave(() => saveState(next));
+        if (!outcome.ok) showErrorToast(outcome.error);
+        return outcome.ok;
+      },
+      setStudio,
+    );
   // O4 任务写入：先持久化成功再更新界面（AC-O4-14：存储失败时任务数不变、不静默丢失）。
   const commitTasks = (next: StudioState, message: string) => {
     try {
@@ -1617,7 +1619,7 @@ const createTask = (input: TaskInput) => {
             <SiteWorkspace
               state={studio}
               focus={siteFocus}
-              onCommit={commit}
+              onCommit={commitPersistFirst}
               onToast={showToast}
               onAddProducts={() => openProductsWithPreset({ status: "ready" })}
             />

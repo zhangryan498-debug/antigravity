@@ -17,6 +17,7 @@ import { EmptyState } from "./EmptyState";
 import { Icon, type IconName } from "./Icon";
 import {
   DEFAULT_SITE_ID,
+  RESERVED_SITE_SLUGS,
   findSite,
   findSiteMetadata,
   isValidSiteSlug,
@@ -31,6 +32,7 @@ import {
   readinessTaskSiteId,
   reconcileLocalSites,
   siteListingBlockers,
+  updateSiteDraft,
   type SiteCommandResult,
 } from "./domain/store";
 import { formatSiteError, type SiteErrorContext } from "./p14ErrorCopy";
@@ -1086,7 +1088,11 @@ export function renameLocalSite(
     return { ok: false, code: "VALIDATION_FAILED", state };
   if (site.id === DEFAULT_SITE_ID && slug !== site.slug)
     return { ok: false, code: "VALIDATION_FAILED", state };
-  if (listSites(state).some((s) => s.id !== site.id && s.slug === slug))
+  // R1#1: a sibling may claim neither reserved name (site-default's id or its
+  // implicit slug); stateSchema rejects both, so loadState would fall back to seed.
+  const reservedForSibling =
+    site.id !== DEFAULT_SITE_ID && RESERVED_SITE_SLUGS.includes(slug);
+  if (reservedForSibling || listSites(state).some((s) => s.id !== site.id && s.slug === slug))
     return { ok: false, code: "SITE_SLUG_TAKEN", state };
   const next = structuredClone(state);
   const entry = next.sites?.find((e) => e.id === site.id);
@@ -1103,6 +1109,55 @@ export function renameLocalSite(
     if (base !== undefined) meta.siteRevision = base + 1;
   }
   return { ok: true, state: reconciled };
+}
+
+/**
+ * R1#3 (A1 L43/L117): persist first, then apply. `apply` (setStudio) runs only
+ * after `save` accepted the write, so a refused replacement, re-list or order
+ * save never reaches the state the manifest export reads.
+ */
+export function persistThenApply<T>(
+  next: T,
+  save: (next: T) => boolean,
+  apply: (next: T) => void,
+): boolean {
+  if (!save(next)) return false;
+  apply(next);
+  return true;
+}
+
+export type SiteOrderSaveResult =
+  | { ok: true }
+  | {
+      ok: false;
+      /** The unsaved order, kept for a retry. */
+      pendingOrder: string[];
+      /** null: onCommit refused the write and has already reported it. */
+      errorCode: Extract<SiteCommandResult, { ok: false }>["code"] | null;
+    };
+
+/** R1#3: saves a pending assortment order; a refused write keeps it dirty. */
+export function saveSiteOrder(
+  state: StudioState,
+  siteId: string,
+  pendingOrder: readonly string[],
+  onCommit: (next: StudioState) => boolean,
+  now: string,
+): SiteOrderSaveResult {
+  const kept = [...pendingOrder];
+  const site = findSite(state, siteId);
+  if (!site) return { ok: false, pendingOrder: kept, errorCode: "VALIDATION_FAILED" };
+  try {
+    const next = updateSiteDraft(state, site.id, { ...site.draft, productIds: [...kept] }, now);
+    if (!onCommit(next)) return { ok: false, pendingOrder: kept, errorCode: null };
+  } catch {
+    return {
+      ok: false,
+      pendingOrder: kept,
+      errorCode: site.archived ? "SITE_ARCHIVED" : "VALIDATION_FAILED",
+    };
+  }
+  return { ok: true };
 }
 
 export type SiteSwitchDecision = "noop" | "switch" | "prompt";

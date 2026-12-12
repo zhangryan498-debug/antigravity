@@ -15,6 +15,10 @@ import {
 import { ASSORTMENT_COPY, SiteAssortmentPanel } from "../SiteAssortmentPanel";
 import { findSiteMetadata, type Release } from "./model";
 import { delistLocalSite } from "./store";
+import { isValidElement, type ReactElement, type ReactNode } from "react";
+import { persistThenApply, saveSiteOrder } from "../SiteDirectoryPanel";
+import { RESERVED_SITE_SLUGS, findSite, listSites } from "./model";
+import { loadState, saveState } from "./store";
 
 // SSR has no portal support; render SiteDialog's portal content in place.
 vi.mock("react-dom", async (importOriginal) => {
@@ -909,5 +913,268 @@ describe("M2-S7 r2 item 3: dialog focus trap, Esc, focus restore and dirty switc
     const busy = renderToStaticMarkup(createElement(SiteDirtySwitchDialog, { ...handlers, saving: true }));
     expect(busy).toContain('aria-busy="true"');
     expect(busy.match(/disabled=""/g)?.length).toBe(2);
+  });
+});
+// ---------------------------------------------------------------------------
+// M2-S7 Round 3 · Role 1 R1#1 / R1#3 / R1#5 regressions.
+
+const R3_NOW = "2026-12-12T00:00:00.000Z";
+
+function r3MemoryStorage(failing: () => boolean = () => false) {
+  const map = new Map<string, string>();
+  return {
+    map,
+    getItem: (key: string) => map.get(key) ?? null,
+    setItem: (key: string, value: string) => {
+      if (failing()) throw new Error("QuotaExceededError");
+      map.set(key, String(value));
+    },
+    removeItem: (key: string) => {
+      map.delete(key);
+    },
+  };
+}
+
+function r3WithEast(): S2State {
+  const seed = createSeed();
+  const created = createLocalSite(
+    seed,
+    {
+      id: "site-east",
+      slug: "east-shop",
+      name: "东区店",
+      draft: { ...structuredClone(seed.site), productIds: [], generated: false },
+    },
+    R3_NOW,
+  );
+  if (!created.ok) throw new Error("createLocalSite failed: " + created.code);
+  return created.state;
+}
+
+describe("M2-S7 R1#1 · reserved slugs on sibling rename", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("rejects both reserved names with SITE_SLUG_TAKEN and leaves state unchanged", () => {
+    const state = r3WithEast();
+    const snapshot = structuredClone(state);
+    expect([...RESERVED_SITE_SLUGS].sort()).toEqual(["default-site", "site-default"]);
+    for (const slug of RESERVED_SITE_SLUGS) {
+      const result = renameLocalSite(state, "site-east", { name: "东区店", slug }, R3_NOW);
+      expect(result).toEqual({ ok: false, code: "SITE_SLUG_TAKEN", state });
+      expect(result.state).toBe(state);
+    }
+    expect(state).toEqual(snapshot);
+    expect(findSite(state, "site-east")?.slug).toBe("east-shop");
+  });
+
+  it("keeps site-default on its fixed slug", () => {
+    const state = r3WithEast();
+    const fixed = findSite(state, S2_DEFAULT_ID)?.slug ?? "";
+    expect(renameLocalSite(state, S2_DEFAULT_ID, { name: "总店", slug: fixed }, R3_NOW).ok).toBe(true);
+    expect(
+      renameLocalSite(state, S2_DEFAULT_ID, { name: "总店", slug: "east-store" }, R3_NOW),
+    ).toMatchObject({ ok: false, code: "VALIDATION_FAILED" });
+  });
+
+  it("a valid sibling rename survives saveState/loadState with memory-only storage", () => {
+    vi.stubGlobal("window", { localStorage: r3MemoryStorage() });
+    const renamed = renameLocalSite(
+      r3WithEast(),
+      "site-east",
+      { name: "东区旗舰", slug: "east-store" },
+      R3_NOW,
+    );
+    expect(renamed.ok).toBe(true);
+    saveState(renamed.state, R3_NOW);
+    const east = listSites(loadState()).find((site) => site.id === "site-east");
+    expect(east?.slug).toBe("east-store");
+  });
+});
+
+describe("M2-S7 R1#3 · persist-first SiteWorkspace commits", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("persistThenApply applies only after a successful save", () => {
+    const calls: string[] = [];
+    const save = (ok: boolean) => () => {
+      calls.push("save");
+      return ok;
+    };
+    const apply = () => {
+      calls.push("apply");
+    };
+    expect(persistThenApply(1, save(false), apply)).toBe(false);
+    expect(calls).toEqual(["save"]);
+    expect(persistThenApply(2, save(true), apply)).toBe(true);
+    expect(calls).toEqual(["save", "save", "apply"]);
+  });
+
+  it("a throwing storage write keeps manifest, listing, active site and the dirty order; a retry applies once", () => {
+    let failing = true;
+    const storage = r3MemoryStorage(() => failing);
+    vi.stubGlobal("window", { localStorage: storage });
+    const before = r3WithEast();
+    let studio = before;
+    let applied = 0;
+    // Same shape as App's commitPersistFirst: attemptSave inside persistThenApply, then setStudio.
+    const onCommit = (next: S2State) =>
+      persistThenApply(
+        next,
+        (candidate) => {
+          try {
+            saveState(candidate, R3_NOW);
+            return true;
+          } catch {
+            return false;
+          }
+        },
+        (candidate) => {
+          studio = candidate;
+          applied += 1;
+        },
+      );
+    const activeId = S2_DEFAULT_ID;
+    const manifestBefore = serializeSitesIndex(buildSitesIndexManifest(before, R3_NOW));
+    const rowsBefore = buildSiteDirectoryRows(before, R3_NOW);
+    const activeBefore = structuredClone(findSite(before, activeId));
+    const order = before.products.slice(0, 3).map((product) => product.id).reverse();
+    expect(order.length).toBeGreaterThan(1);
+
+    // A refused run() command (re-slug) and a refused order save leave studio untouched.
+    const rename = renameLocalSite(studio, "site-east", { name: "东区旗舰", slug: "east-store" }, R3_NOW);
+    expect(rename.ok).toBe(true);
+    expect(onCommit(rename.state)).toBe(false);
+    const refused = saveSiteOrder(studio, activeId, order, onCommit, R3_NOW);
+    expect(refused).toEqual({ ok: false, pendingOrder: order, errorCode: null });
+    expect(studio).toBe(before);
+    expect(applied).toBe(0);
+    expect(storage.map.size).toBe(0);
+    expect(serializeSitesIndex(buildSitesIndexManifest(studio, R3_NOW))).toBe(manifestBefore);
+    expect(buildSiteDirectoryRows(studio, R3_NOW)).toEqual(rowsBefore);
+    expect(findSite(studio, activeId)).toEqual(activeBefore);
+
+    failing = false;
+    if (refused.ok) throw new Error("unreachable");
+    const retried = saveSiteOrder(studio, activeId, refused.pendingOrder, onCommit, R3_NOW);
+    expect(retried).toEqual({ ok: true });
+    expect(applied).toBe(1);
+    expect(findSite(studio, activeId)?.draft.productIds).toEqual(order);
+    expect(findSite(loadState(), activeId)?.draft.productIds).toEqual(order);
+  });
+
+  it("App passes commitPersistFirst (not commit) to SiteWorkspace via persistThenApply", async () => {
+    const NODE_FS = "node:fs";
+    const fs = (await import(/* @vite-ignore */ NODE_FS)) as {
+      readFileSync(path: URL, encoding: "utf8"): string;
+    };
+    const app = fs.readFileSync(new URL("../App.tsx", import.meta.url), "utf8");
+    const workspace = /<SiteWorkspace\b[\s\S]*?\/>/.exec(app)?.[0] ?? "";
+    expect(workspace).toMatch(/onCommit=\{commitPersistFirst\}/);
+    expect(workspace).not.toMatch(/onCommit=\{commit\}/);
+    const body = /const commitPersistFirst = [\s\S]*?\n {2}(?:const |\/\/)/.exec(app)?.[0] ?? "";
+    expect(body).toMatch(/persistThenApply\(/);
+    expect(body).not.toMatch(/setStudio\(/);
+  });
+});
+
+type R3KeyRow = {
+  type: unknown;
+  props: {
+    "data-product-id"?: string;
+    onKeyDown?: (event: unknown) => void;
+    children?: ReactNode;
+  };
+};
+
+/** SSR-renders the real panel (hooks run) and returns its rendered <li data-product-id> rows. */
+function r3AssortmentRows(patch: Partial<M2AssortmentProps>): Map<string, R3KeyRow> {
+  const trees: ReactNode[] = [];
+  const keep = (tree: ReactNode) => {
+    trees.push(tree);
+  };
+  const props: M2AssortmentProps = {
+    items: [],
+    status: "ready",
+    onReorder: m2Noop,
+    onFlagChange: m2Noop,
+    onAdd: m2Noop,
+    onSave: m2Noop,
+    ...patch,
+  };
+  function Capture(): ReactElement {
+    const tree = SiteAssortmentPanel(props);
+    keep(tree);
+    return tree;
+  }
+  renderToStaticMarkup(createElement(Capture));
+  const rows = new Map<string, R3KeyRow>();
+  const walk = (node: ReactNode): void => {
+    if (Array.isArray(node)) {
+      node.forEach(walk);
+      return;
+    }
+    if (!isValidElement(node)) return;
+    const el = node as unknown as R3KeyRow;
+    const id = el.props["data-product-id"];
+    if (el.type === "li" && typeof id === "string") rows.set(id, el);
+    walk(el.props.children);
+  };
+  trees.forEach(walk);
+  return rows;
+}
+
+describe("M2-S7 R1#5 · Alt+Arrow on the rendered assortment row", () => {
+  const items = ["a", "b", "c"].map(
+    (productId): AssortmentItem => ({
+      productId,
+      name: "商品" + productId,
+      ready: true,
+      flag: { productId, publicationState: "assigned", featured: false },
+    }),
+  );
+
+  const press = (
+    patch: Partial<M2AssortmentProps>,
+    productId: string,
+    key: string,
+    altKey = true,
+  ) => {
+    const onReorder = vi.fn();
+    const row = r3AssortmentRows({ items, onReorder, ...patch }).get(productId);
+    expect(row?.props.onKeyDown).toBeTypeOf("function");
+    const event = { key, altKey, preventDefault: vi.fn() };
+    row?.props.onKeyDown?.(event);
+    return { onReorder, event };
+  };
+
+  it("Alt+ArrowUp and Alt+ArrowDown emit the expected order exactly once", () => {
+    const up = press({}, "b", "ArrowUp");
+    expect(up.onReorder).toHaveBeenCalledTimes(1);
+    expect(up.onReorder).toHaveBeenCalledWith(["b", "a", "c"]);
+    expect(up.event.preventDefault).toHaveBeenCalledTimes(1);
+    const down = press({}, "b", "ArrowDown");
+    expect(down.onReorder).toHaveBeenCalledTimes(1);
+    expect(down.onReorder).toHaveBeenCalledWith(["a", "c", "b"]);
+  });
+
+  it("boundary moves and arrows without Alt preserve the order", () => {
+    expect(press({}, "a", "ArrowUp").onReorder).not.toHaveBeenCalled();
+    expect(press({}, "c", "ArrowDown").onReorder).not.toHaveBeenCalled();
+    expect(press({}, "b", "ArrowUp", false).onReorder).not.toHaveBeenCalled();
+  });
+
+  it("filtered and read-only rows ignore the shortcuts", () => {
+    const patches: Partial<M2AssortmentProps>[] = [{ readOnly: true }, { initialQuery: "商品b" }];
+    for (const patch of patches) {
+      for (const key of ["ArrowUp", "ArrowDown"]) {
+        const { onReorder, event } = press(patch, "b", key);
+        expect(onReorder).not.toHaveBeenCalled();
+        expect(event.preventDefault).not.toHaveBeenCalled();
+      }
+    }
   });
 });

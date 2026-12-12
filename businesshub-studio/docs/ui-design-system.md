@@ -496,15 +496,17 @@ z.tooltip    = 500
 
 ## 8. M2 多站点工作区扩展契约（增量）
 
-> **权威细则**：本节为 v1.0 设计系统的增量扩展，不修改既有第 1–7 节契约；完整文案表、状态映射与 3 段式错误文案以 `artifacts/next-phase/m2-framework/m2-ui-copy-spec.md` 为准（依据锁定框架 `m2-framework-converged.md` 与 `m2-oq-decisions-20261212.md`：`OQ-1 = B`、`OQ-3 = B1`、`OQ-4 = B`、`OQ-7 = A`、`OQ-9` 50 站点上限）。
+> **权威细则**：本节为 v1.0 设计系统的增量扩展，不修改既有第 1–7 节契约；完整文案表、状态映射、角色能力矩阵与 3 段式错误文案以 `artifacts/next-phase/m2-framework/m2-ui-copy-spec.md` 为准（依据锁定框架 `m2-framework-converged.md`、`m2-oq-decisions-20261212.md`、`m2-size-limit-decision-20261212.md`、`addendum-a1/a1-converged.md` 与 `addendum-a1/a1-q-decisions-20261212.md`：`OQ-1 = B`、`OQ-2 = B`、`OQ-3 = B1`、`OQ-4 = B`、`OQ-5 = B`、`OQ-6 = B`、`OQ-7 = A`、`OQ-8 = B`、`OQ-9` 50 非归档站点上限，以及 `Q1 = A`、`Q2 = B`、`Q3 = A`、`Q4 = A`、`Q5 = B`、`Q6 = A`、`Q7 = A`）。
 
-### 8.1 标准中文术语与范围边界
+### 8.1 标准中文术语、角色权限边界与范围护栏
 
-- **导航保持 6 个顶层路由不变**：`站点目录`、`当前站点切换器`、`单站选品` 与 `站点清单导出` 收纳于现有站点工作台内，`单站成员权限` 收纳于云端工作台内。
-- **核心实体与操作术语（全界面统一）**：`站点`、`默认站点`（`site-default`）、`站点标识（slug）`、`站点目录`、`当前站点切换器`、`单站选品`、`站点清单（sites-index.json）`、`单站成员权限`、`发布快照`；操作按钮使用具体动词：`新建站点`、`编辑站点信息`、`归档站点`、`恢复站点`、`确认重新收录`、`手动暂停收录`、`导出站点清单（sites-index.json）`、`切换站点`、`授予站点角色`、`移除站点角色`。
-- **生命周期状态（`OQ-7 = A` 仅可恢复归档，M2 无物理删除）**：`草稿`（`draft`）、`启用中`（`active`）、`已归档`（`archived`）。
-- **收录状态（`OQ-3 = B1` 发布快照驱动自动收录 + `OQ-4 = B` 移出后须人工确认重新收录）**：`已收录`（`listed`）、`未收录`（`unlisted`）、`已移出收录`（`delisted`，自动移出）、`已手动暂停收录`（`manual_hold`）。
-- **范围护栏**：本节仅覆盖框架 §2–§4 已定义状态，**不预设** `OQ-2 = B` 外部数据源对账/冲突状态（留待 Addendum A1 锁定后的后续文案切片补充），亦**不包含**物理删除状态与任何新增字节上限说明。
+- **导航保持 6 个顶层路由不变**：`站点目录`、`当前站点切换器`、`单站选品`、`商户收录数据源与对账` 与 `站点清单导出` 收纳于现有站点工作台内，`单站成员权限` 收纳于云端工作台内。
+- **核心实体与操作术语（全界面统一）**：`站点`、`默认站点`（`site-default`）、`站点标识（slug）`、`站点目录`、`当前站点切换器`、`单站选品`、`商户收录数据源与对账`、`站点清单（sites-index.json）`（`GET /sites/manifest`，`Q4 = A`）、`单站成员权限`、`发布快照`；操作按钮使用具体动词：`新建站点`、`编辑站点信息`、`归档站点`、`恢复站点`、`手动暂停收录`、`确认重新收录`、`上传并替换数据源`、`导出站点清单（sites-index.json）`、`切换站点`、`授予站点角色`、`移除站点角色`。
+- **生命周期状态（`Q5 = B`、`Q2 = B`、`Q3 = A`、`OQ-7 = A` 仅可恢复归档）**：`草稿`（`draft`）、`启用中`（`active`，自首个已保存发布快照起生效并在存在发布历史期间保持；收录仍同时要求已生成草稿与发布快照）、`已归档`（`archived`，不计入 50 站点上限，`默认站点` 同样可归档与恢复）。
+- **收录状态与恢复提示（`§2d`、`Q6 = A`、`Q7 = A`）**：3 项规范收录态为 `已收录`（`listed`）、`未收录`（`unlisted`）、`已移出收录`（`delisted`，自动移出），并通过图标与文案显式区分 `已手动暂停收录`（`delisted` + `MANUAL_HOLD`）与恢复后的 `待人工确认重新收录`（`RELIST_REQUIRED`）；6 项规范原因码为 `ARCHIVED`（`站点已归档`）、`DRAFT_NOT_GENERATED`（`尚未生成草稿`）、`NO_READY_PRODUCT`（`无有效已就绪选品`）、`NO_SAVED_RELEASE`（`尚无发布快照`）、`SOURCE_BLOCKED`（`商户数据源禁收`）、`MANUAL_HOLD`（`已手动暂停收录`）。
+- **单站选品标记（`OQ-8 = B`）**：`publicationState` 包括 `已分配`（`assigned`）、`已标注展示`（`published`，仅作运营展示标记，无 M3 线上托管效果）、`已排除`（`excluded`，永不计入有效选品）；`featured` 为 `主推`（仅强调有效项，不改排序且不覆盖 `已排除`）。
+- **单站权限与防锁定（`Q1 = A`）**：单站角色仅在 6 项非管理权限内授权（`workspace:read`、`site:write`、`site:list_manage`、`release:publish`、`ai:generate`、`ai:accept`），`只读访客`/`审核员`/`商品运营`（`merchandiser`）在站点维度均为只读（生成站点 AI 内容须同时具备 `site:write`）；非默认站点未显式授权前隐藏（`404 SITE_NOT_FOUND`），单站绑定替换租户角色投影，永不授予 `tenant:manage`，`owner`/`admin` 受防锁定保护。
+- **范围护栏**：M2 仅支持可恢复归档（`OQ-7 = A`）、**不包含**入站 HTTP 请求大小上限拒绝文案（已由 M2-R1 移除）、**不包含**默认站点归档拒绝文案（`Q3 = A`），亦**不宣布**任何新增字节上限。
 
 ### 8.2 状态徽标 WS1 Token 映射与非颜色识别规则
 
@@ -515,41 +517,58 @@ z.tooltip    = 500
 | 状态 / 提示 | 中文标签 | CSS 语义类 | 前景 / 背景 / 边框 Token（`app/src/styles.css`） | 非颜色图标（`Icon.tsx`） |
 |---|---|---|---|---|
 | 生命周期：`draft` | `草稿` | `.status-chip.status-neutral` | `var(--ink-600)` / `var(--ink-100)` / `1px solid var(--line-strong)` | `pen` |
-| 生命周期：`active` | `启用中` | `.status-chip.status-info` | `var(--blue-ink)` / `var(--blue-soft)` / `1px solid var(--blue-border)` | `globe` |
-| 生命周期：`archived` | `已归档` | `.status-chip.status-neutral` | `var(--ink-700)` / `var(--surface-soft)` / `1px dashed var(--line-strong)` | `layers` |
+| 生命周期：`active`（`Q5 = B`） | `启用中` | `.status-chip.status-info` | `var(--blue-ink)` / `var(--blue-soft)` / `1px solid var(--blue-border)` | `globe` |
+| 生命周期：`archived`（`Q3 = A`） | `已归档` | `.status-chip.status-neutral` | `var(--ink-700)` / `var(--surface-soft)` / `1px dashed var(--line-strong)` | `layers` |
 | 收录状态：`listed` | `已收录` | `.status-chip.status-success` | `var(--teal-ink)` / `var(--teal-soft)` / `1px solid var(--teal-border)` | `check` |
 | 收录状态：`unlisted` | `未收录` | `.status-chip.status-neutral` | `var(--ink-600)` / `var(--ink-100)` / `1px solid var(--line-strong)` | `circle` |
 | 收录状态：`delisted`（自动） | `已移出收录` | `.status-chip.status-danger` | `var(--red-ink)` / `var(--red-soft)` / `1px solid var(--red-border)` | `alert` |
-| 收录状态：`manual_hold` | `已手动暂停收录` | `.status-chip.status-warning` | `var(--amber-ink)` / `var(--amber-soft)` / `1px solid var(--amber-border)` | `pause` |
-| 选品排除：非 `ready` 商品 | `未就绪·已排除` | `.status-chip.status-warning` | `var(--amber-ink)` / `var(--amber-soft)` / `1px solid var(--amber-border)` | `clock` |
+| 收录状态：`delisted`（`MANUAL_HOLD`） | `已手动暂停收录` | `.status-chip.status-warning` | `var(--amber-ink)` / `var(--amber-soft)` / `1px solid var(--amber-border)` | `pause` |
+| 恢复待确认：`RELIST_REQUIRED` | `待人工确认重新收录` | `.status-chip.status-info` | `var(--blue-ink)` / `var(--blue-soft)` / `1px solid var(--blue-border)` | `repeat` |
+| 原因码：`ARCHIVED` | `站点已归档` | `.status-chip.status-neutral` | `var(--ink-700)` / `var(--surface-soft)` / `1px dashed var(--line-strong)` | `layers` |
+| 原因码：`DRAFT_NOT_GENERATED` | `尚未生成草稿` | `.status-chip.status-warning` | `var(--amber-ink)` / `var(--amber-soft)` / `1px solid var(--amber-border)` | `pen` |
+| 原因码：`NO_READY_PRODUCT` | `无有效已就绪选品` | `.status-chip.status-warning` | `var(--amber-ink)` / `var(--amber-soft)` / `1px solid var(--amber-border)` | `package` |
+| 原因码：`NO_SAVED_RELEASE` | `尚无发布快照` | `.status-chip.status-warning` | `var(--amber-ink)` / `var(--amber-soft)` / `1px solid var(--amber-border)` | `clock` |
+| 原因码：`SOURCE_BLOCKED` | `商户数据源禁收` | `.status-chip.status-danger` | `var(--red-ink)` / `var(--red-soft)` / `1px solid var(--red-border)` | `alert` |
+| 选品标记：`assigned` | `已分配` | `.status-chip.status-neutral` | `var(--ink-600)` / `var(--ink-100)` / `1px solid var(--line-strong)` | `package` |
+| 选品标记：`published` | `已标注展示` | `.status-chip.status-success` | `var(--teal-ink)` / `var(--teal-soft)` / `1px solid var(--teal-border)` | `check-square` |
+| 选品标记：`excluded` | `已排除` | `.status-chip.status-danger` | `var(--red-ink)` / `var(--red-soft)` / `1px solid var(--red-border)` | `x` |
+| 选品标记：`featured` | `主推` | `.status-chip.status-info` | `var(--purple-ink)` / `var(--purple-soft)` / `1px solid var(--purple-border)` | `sparkles` |
+| 选品降级：非 `ready` 商品 | `未就绪·已排除` | `.status-chip.status-warning` | `var(--amber-ink)` / `var(--amber-soft)` / `1px solid var(--amber-border)` | `clock` |
 | 默认站点标识 | `默认站点` | `.status-chip.status-info` | `var(--indigo)` / `var(--indigo-soft)` / `1px solid var(--indigo-border)` | `check-square` |
 | 只读权限标识 | `只读` | `.status-chip.status-neutral` | `var(--ink-600)` / `var(--ink-100)` / `1px solid var(--line-strong)` | `help` |
 
-### 8.3 状态反馈与防误操作规范（五大 M2 界面）
+### 8.3 状态反馈与防误操作规范（六大 M2 界面）
 
-- **空状态**：复用 `EmptyState` 组件骨架（`role="status"`、图标 + 标题 + 说明 + 单一具体动词按钮），区分“首次/无条目”与“筛选无结果”（完整示例见 `m2-ui-copy-spec.md` §3）。
+- **空状态**：复用 `EmptyState` 组件骨架（`role="status"`、图标 + 标题 + 说明 + 单一具体动词按钮），覆盖六大界面（`站点目录`、`当前站点切换器`、`单站选品`、`商户收录数据源与对账`、`站点清单导出`、`单站成员权限`），区分“首次/无条目”与“筛选无结果”（完整逐字表见 `m2-ui-copy-spec.md` §3）。
 - **加载态**：按钮复用 `BusyLabel` 固定宽度切换（`idle` / `active`），列表与预览区优先渲染 `SkeletonRegion`（`.async-pending` / `.skeleton-stack` / `.skeleton-bar`，`aria-busy="true"`），超过 3 秒补充阶段文案。
-- **拒绝与只读态（非泄露原则）**：对不可访问或不存在的目标站点一律展示统一中性文案（`无法访问所选站点` / `当前账号无法查看或操作该站点`），不得区分“不存在”与“无权限”，不得回显隐藏站点 ID。
-- **重试态**：说明中断原因、确认未保存的本地更改已保留，并提供单一明确重试动作（如 `重新加载` / `重试切换` / `重新保存` / `重新导出`）。
+- **拒绝与只读态（非泄露原则）**：对不可访问或不存在的目标站点一律展示统一中性文案（`无法访问所选站点` / `当前账号无法查看或操作该站点`），不得区分“不存在”与“无权限”，不得回显隐藏站点 ID；非管理员访问 `商户收录数据源与对账` 时展示 `tenant:manage` 权限提示且不得读取快照。
+- **重试态**：说明中断原因、确认未保存的本地更改或上一版已生效快照未受影响，并提供单一明确重试动作（如 `重新加载` / `重试切换` / `重新保存` / `重新导出`）。
 - **高风险与防丢失拦截**：
   - 切换站点时若存在未保存草稿，必须弹出拦截框（复用焦点锁定与顶层 `Esc` 关闭模式），提供 `保存并切换`、`放弃更改并切换`、`取消`。
-  - 归档确认必须说明可恢复性与发布历史/审计记录完整保留；自动移出收录后恢复收录必须经人工确认（`确认重新收录`）。
-  - 单站选品中降级为非 `ready` 的商品保留在草稿内，以 `未就绪·已排除` 徽标与 `.field-hint` 说明其`暂不参与当前站点发布`。
+  - 归档确认必须说明可恢复性、发布历史/审计保留与释放 1 个非归档配额（`Q2 = B`），归档 `默认站点` 时补充旧路由指向固定、允许共享保存但冻结草稿编辑说明（`Q3 = A`）；恢复确认必须提示 50 非归档上限与人工重新收录要求。
+  - 手动暂停收录（`POST /sites/:siteId/delist`）与人工确认重新收录（`POST /sites/:siteId/relist`，携带 `confirm: true` 与修订号，`Q7 = A`）均须经确认弹窗；仍存在阻塞项时展示实时 `Q6 = A` 原因。
+  - 商户数据源替换（`PUT /sites/listing-source`）须经管理员确认弹窗，明确仅读取 UTF-8 JSON 内容（不访问本地路径、URL 或后台文件），展示来源追溯（版本号、更新人、UTC 更新时间，相同重试保留原追溯）与每 15 分钟 UTC 自动对账（`system:scheduler`）说明，并说明 `sites: []` 清除外部禁收且稀疏禁收不隐藏草稿。
+  - 单站选品降级为非 `ready` 时保留草稿与标记但屏蔽预览/就绪巡检/新发布与导出；主目录移除商品时同步清除单站选品与标记并重算收录，历史发布快照不变。
+  - 静态清单导出（`GET /sites/manifest?download=1` -> `sites-index.json`）明确仅含已授权的 `已收录` 站点紧凑 JSON、不含草稿/成员/数据源/原因/凭据/隐藏总数、不部署不改收录，无合格站点时返回 `sites:[]`。
 
 ### 8.4 3 段式错误文案规则（`p14ErrorCopy` 契约）
 
-所有 M2 错误提示必须遵循 `app/src/p14ErrorCopy.ts` 的 3 段式结构（**发生了什么与数据保留状态 + 用户可读原因 + 明确下一步**），**严禁拼接原始 `err.message`、堆栈或隐藏站点 ID**（诊断 `traceId` 仅可置于次要“复制诊断信息”入口）。完整逐字文案定义见 `m2-ui-copy-spec.md` §4，覆盖全部 7 个必需错误码：
+所有 M2 错误提示必须遵循 `app/src/p14ErrorCopy.ts` 的 3 段式结构（**发生了什么与数据保留状态 + 用户可读原因 + 明确下一步**），**严禁拼接原始 `err.message`、堆栈或隐藏站点 ID**（诊断 `traceId` 仅可置于次要“复制诊断信息”入口）。完整逐字文案定义见 `m2-ui-copy-spec.md` §4，覆盖全部 9 个基础错误码与 2 个 `§2d` 收录错误码（共 11 项）：
 
 - `SLUG_DUPLICATE`：保留表单输入，提示租户内 `slug` 重复并引导更换唯一标识。
 - `SITE_NOT_FOUND`：统一非泄露文案，不区分不存在与无权访问。
-- `PERMISSION_DENIED`：说明当前账号缺少对应单站权限且本地内容未变，引导切换站点/账号或联系管理员。
+- `PERMISSION_DENIED`：说明当前账号缺少对应权限且本地内容未变，引导切换站点/账号或联系管理员。
 - `VERSION_CONFLICT`：明确告知未保存的本地编辑已完整保留，引导先重新加载最新版本核对差异后再重新应用保存。
 - `IDEMPOTENCY_KEY_CONFLICT`：说明相同提交标识与已有请求冲突且未重复创建或改动，引导刷新站点目录核对后重试。
-- `SITE_LIMIT_EXCEEDED`：完整 3 段式文案，明确当前租户已达 50 个站点数量上限（`OQ-9`），引导复用现有站点或调整规划（不引导物理删除）。
-- `STORAGE_BUDGET_EXCEEDED`：沿用现有已上线本地存储预算拒绝语义、说明不删除历史快照且保留页面编辑，**不宣布任何新的字节上限**（`tied to Ryan's open question on existing byte limits`）。
+- `STORAGE_BUDGET_EXCEEDED`：仅保留既有本地存储预算拒绝语义（`LOCAL_STORAGE_BUDGET_UNITS`），说明不删除历史快照且保留页面编辑，**不宣布任何新增字节上限**（亦无入站 HTTP 请求上限拒绝文案）。
+- `SITE_LIMIT_EXCEEDED`（`Q2 = B`）：明确当前租户非归档站点已达 50 个上限（适用于新建、复制、恢复与本地导入），引导归档闲置站点释放名额或复用现有站点（不引导销毁或不可恢复操作）。
+- `VALIDATION_FAILED`：说明表单字段、选品标记、数据源结构、`confirm: true` 确认项或角色授权参数不合规范且原有数据已保留，引导按页面提示修正后重试。
+- `REVOKE_CONFLICT`：说明站点 AI 建议已被处理或站点版本已更新且当前内容已保留，引导刷新站点详情核对最新状态后再试。
+- `SITE_ALREADY_LISTED`（`§2d`）：说明该站点已处于 `已收录` 状态且未重复改动，引导刷新目录核对，无需重复确认。
+- `SITE_NOT_ELIGIBLE_FOR_LISTING`（`§2d`）：说明该站点未处于待确认状态或仍有未解除阻塞项且草稿与历史已保留，引导按实时原因逐项处理后再确认重新收录。
 
 ### 8.5 M2 增量验收补充项
 
-- [ ] M2 全部状态徽标仅引用 `app/src/styles.css` 既有 token，同时具备 `Icon.tsx` 图标与中文标签，且对比度 `>= 4.5:1`。
-- [ ] 390px 窄屏下站点目录、切换器、选品列表与单站成员权限面板零横向溢出，多字状态徽标正常折行不遮挡操作按钮。
-- [ ] 桌面端命中区 `>= 32px`（图标）/ `>= 36px`（文本按钮），窄屏/粗指针 `>= 44×44px`；单站选品排序、弹窗焦点锁定与顶层 `Esc` 关闭均支持纯键盘操作并遵守 `prefers-reduced-motion`。
+- [ ] M2 全部状态徽标（生命周期、`§2d` 收录态、`MANUAL_HOLD`、`RELIST_REQUIRED`、`Q6 = A` 原因码与 `OQ-8 = B` 选品标记）仅引用 `app/src/styles.css` 既有 token，同时具备 `Icon.tsx` 图标与中文标签，且对比度 `>= 4.5:1`。
+- [ ] 390px 窄屏下站点目录、切换器、选品列表、商户数据源与对账、站点清单导出与单站成员权限面板零横向溢出，多字状态徽标正常折行不遮挡操作按钮。
+- [ ] 桌面端命中区 `>= 32px`（图标）/ `>= 36px`（文本按钮），窄屏/粗指针 `>= 44×44px`；单站选品排序与标记、全部确认弹窗焦点锁定与顶层 `Esc` 关闭均支持纯键盘操作并遵守 `prefers-reduced-motion`。

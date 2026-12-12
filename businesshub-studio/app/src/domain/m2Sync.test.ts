@@ -31,6 +31,40 @@ import {
   type StudioState,
 } from "./model";
 import { serializeSitesIndex } from "./staticExport";
+import { z } from "zod";
+import {
+  CloudApiError,
+  archiveSiteOnServer,
+  createSiteOnServer,
+  createSiteReleaseOnServer,
+  createSiteWithRetry,
+  deleteSiteMemberRoleOnServer,
+  delistSiteOnServer,
+  fetchAuthMe,
+  fetchListingSourceOnServer,
+  fetchSiteDetail,
+  fetchSiteManifestOnServer,
+  generateSuggestion,
+  getSiteMemberRoleOnServer,
+  listSiteMembersOnServer,
+  listSitesOnServer,
+  migrateLocalBackupToServer,
+  normalizeReadinessKey,
+  patchSiteOnServer,
+  patchSiteWithConflictRetention,
+  pushWorkspace,
+  putListingSourceOnServer,
+  putSiteMemberRoleOnServer,
+  readinessKeyForSite,
+  relistSiteOnServer,
+  restoreSiteOnServer,
+  restoreSiteReleaseOnServer,
+  suggestionTargetSiteId,
+  uploadLocalSiteToCloud,
+  type CloudSession,
+  type LocalSiteUploadConfirmation,
+} from "./cloudClient";
+import { CloudRequestGuard, SiteRequestFence, runFencedResult } from "./cloudRequestGuard";
 
 const NOW = "2026-12-12T10:00:00.000Z";
 const LATER = "2026-12-12T10:15:00.000Z";
@@ -672,5 +706,760 @@ describe("M2-S6b Slice 2b: store / backup / releaseHistory wiring", () => {
     for (const k of keys) expect(k in local).toBe(true);
     expect(stripped.site).toEqual(local.site);
     expect(stripped.products).toEqual(local.products);
+  });
+});
+
+// ===== M2-S6b Slice 3: cloud sync client =====
+// Request-body contracts pinned to server/src/contracts.ts and the route
+// handlers in server/src/app.ts at f60e191d (mirrored; server/ is read-only).
+const templateContract = z.enum(["atelier", "soft", "objects", "monochrome", "botanica"]);
+const revisionContract = z.number().int().safe().positive();
+const createSiteContract = z
+  .object({
+    name: z.string().trim().min(1).max(80),
+    slug: z.string().min(2).max(64).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/).optional(),
+    template: templateContract.optional(),
+    sourceSiteId: z.string().min(1).optional(),
+  })
+  .strict();
+const siteDraftContract = z
+  .object({
+    brand: z.string().trim().min(1).max(40),
+    template: templateContract,
+    kicker: z.string().max(100),
+    headline: z.string().trim().min(1).max(160),
+    description: z.string().max(600),
+    cta: z.string().trim().min(1).max(60),
+    generated: z.boolean(),
+    productIds: z.array(z.string()),
+    radiusStyle: z.enum(["sharp", "soft", "pill"]).optional(),
+    density: z.enum(["spacious", "balanced", "compact"]).optional(),
+    trustBadges: z.array(z.string().max(40)).max(4).optional(),
+    brandStory: z.string().max(1200).optional(),
+    faqItems: z
+      .array(z.object({ q: z.string().trim().min(1).max(120), a: z.string().trim().min(1).max(400) }).strict())
+      .max(6)
+      .optional(),
+    shippingPolicy: z.string().max(1200).optional(),
+    externalStoreUrl: z.string().max(300).optional(),
+  })
+  .strict();
+const patchSiteContract = z
+  .object({
+    name: z.string().trim().min(1).max(80).optional(),
+    slug: z.string().min(2).max(64).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/).optional(),
+    expectedRevision: revisionContract.optional(),
+    draft: siteDraftContract.optional(),
+    productFlags: z
+      .array(
+        z
+          .object({
+            productId: z.string().min(1),
+            publicationState: z.enum(["assigned", "published", "excluded"]),
+            featured: z.boolean(),
+          })
+          .strict(),
+      )
+      .optional(),
+  })
+  .strict();
+const revisionBodyContract = z.object({ expectedRevision: revisionContract.optional() }).strict();
+const relistBodyContract = z
+  .object({ expectedRevision: revisionContract.optional(), confirm: z.literal(true) })
+  .strict();
+const listingSourceContract = z
+  .object({
+    schemaVersion: z.literal(1),
+    revision: revisionContract,
+    sites: z.array(z.object({ siteId: z.string().min(1), allowListing: z.boolean() }).strict()),
+  })
+  .strict();
+const grantPutContract = z
+  .object({
+    role: z.enum(["owner", "admin", "merchandiser", "editor", "operator", "reviewer", "viewer"]),
+    expectedRevision: revisionContract.optional(),
+  })
+  .strict();
+const IF_MATCH_CONTRACT = /^"[0-9]+"$/;
+
+const SESSION: CloudSession = {
+  token: "tok-1",
+  user: { id: "u-1", email: "owner@example.test", displayName: "Owner" },
+  tenant: { id: "t 1", slug: "t1", name: "T1", dailyBudgetUsdMicros: 0, aiCircuitOpen: false },
+  role: "owner",
+  permissions: [],
+};
+const TENANT_PATH = "/api/v1/tenants/t%201";
+
+type FakeReply = { status?: number; body?: unknown; text?: string } | Error;
+type FakeCall = {
+  url: string;
+  method: string;
+  headers: Record<string, string>;
+  body: unknown;
+  rawBody?: string;
+};
+
+function fakeFetch(replies: FakeReply[]) {
+  const calls: FakeCall[] = [];
+  const queue = [...replies];
+  const impl = (async (input: string | URL | Request, init?: RequestInit) => {
+    const rawBody = typeof init?.body === "string" ? init.body : undefined;
+    calls.push({
+      url: String(input),
+      method: init?.method ?? "GET",
+      headers: { ...((init?.headers ?? {}) as Record<string, string>) },
+      body: rawBody === undefined ? undefined : JSON.parse(rawBody),
+      rawBody,
+    });
+    const next = queue.shift() ?? { body: {} };
+    if (next instanceof Error) throw next;
+    return new Response(next.text ?? JSON.stringify(next.body ?? {}), {
+      status: next.status ?? 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  }) as typeof fetch;
+  return { calls, impl };
+}
+
+const errorReply = (status: number, code: string): FakeReply => ({
+  status,
+  body: { error: { code, message: code, currentRevision: 7 } },
+});
+
+function legacyState(): StudioState {
+  return {
+    schemaVersion: 1,
+    products: [
+      {
+        id: "p-1",
+        name: "Alpha Tote",
+        sku: "ALP-001",
+        category: "Carry",
+        priceCents: 1000,
+        stock: 3,
+        description: "d",
+        seoTitle: "s",
+        status: "ready",
+        updatedAt: NOW,
+        palette: "sand",
+      },
+    ],
+    site: {
+      brand: "B",
+      template: "atelier",
+      kicker: "",
+      headline: "Default headline",
+      description: "",
+      cta: "Go",
+      generated: true,
+      productIds: ["p-1"],
+    },
+    workflows: [],
+    tasks: [],
+    runs: [],
+    releases: [],
+  } as unknown as StudioState;
+}
+
+function multiSiteState(): StudioState {
+  const base = legacyState();
+  return {
+    ...base,
+    sites: [
+      {
+        id: "s-local",
+        slug: "tea-room",
+        archived: false,
+        draft: { ...base.site, headline: "Sibling headline", productIds: ["p-1", "p-gone"] },
+      },
+      {
+        id: "s-other",
+        slug: "other-room",
+        archived: false,
+        draft: { ...base.site, headline: "Other sibling headline" },
+      },
+    ],
+    siteMetadata: [
+      {
+        siteId: "s-local",
+        name: "Tea",
+        slug: "tea-room",
+        lifecycleStatus: "draft",
+        siteRevision: 2,
+        listing: INITIAL_LISTING,
+        productFlags: [
+          { productId: "p-1", publicationState: "published", featured: true },
+          { productId: "p-gone", publicationState: "excluded", featured: false },
+        ],
+      },
+    ],
+    listingSource: { schemaVersion: 1, revision: 4, sites: [{ siteId: "s-local", allowListing: false }] },
+    restoreBackupsBySite: {},
+  } as unknown as StudioState;
+}
+
+const DRAFT = legacyState().site;
+
+type RouteCase = {
+  name: string;
+  call: (impl: typeof fetch) => Promise<unknown>;
+  method: string;
+  url: string;
+  body?: z.ZodTypeAny;
+  headers?: Record<string, string>;
+};
+
+const routeCases: RouteCase[] = [
+  {
+    name: "GET /auth/me",
+    call: (f) => fetchAuthMe(SESSION, { fetchImpl: f }),
+    method: "GET",
+    url: "/api/v1/auth/me",
+  },
+  {
+    name: "GET /sites with every query key",
+    call: (f) =>
+      listSitesOnServer(
+        SESSION,
+        { limit: 10, cursor: "abc", listingState: "listed", lifecycleStatus: "active", q: "tea" },
+        { fetchImpl: f },
+      ),
+    method: "GET",
+    url: `${TENANT_PATH}/sites?limit=10&cursor=abc&listingState=listed&lifecycleStatus=active&q=tea`,
+  },
+  {
+    name: "POST /sites",
+    call: (f) =>
+      createSiteOnServer(
+        SESSION,
+        { name: "Tea", slug: "tea-room", template: "soft", sourceSiteId: "site-default" },
+        "key-1",
+        { fetchImpl: f },
+      ),
+    method: "POST",
+    url: `${TENANT_PATH}/sites`,
+    body: createSiteContract,
+    headers: { "Idempotency-Key": "key-1" },
+  },
+  {
+    name: "GET /sites/:siteId",
+    call: (f) => fetchSiteDetail(SESSION, "s/1", { fetchImpl: f }),
+    method: "GET",
+    url: `${TENANT_PATH}/sites/s%2F1`,
+  },
+  {
+    name: "PATCH /sites/:siteId",
+    call: (f) =>
+      patchSiteOnServer(
+        SESSION,
+        "s-1",
+        {
+          name: "Tea",
+          slug: "tea",
+          draft: DRAFT,
+          productFlags: [{ productId: "p-1", publicationState: "published", featured: true }],
+          expectedRevision: 3,
+        },
+        { fetchImpl: f },
+      ),
+    method: "PATCH",
+    url: `${TENANT_PATH}/sites/s-1`,
+    body: patchSiteContract,
+  },
+  {
+    name: "POST /sites/:siteId/archive",
+    call: (f) => archiveSiteOnServer(SESSION, "s-1", 2, { fetchImpl: f }),
+    method: "POST",
+    url: `${TENANT_PATH}/sites/s-1/archive`,
+    body: revisionBodyContract,
+  },
+  {
+    name: "POST /sites/:siteId/restore",
+    call: (f) => restoreSiteOnServer(SESSION, "s-1", 2, { fetchImpl: f }),
+    method: "POST",
+    url: `${TENANT_PATH}/sites/s-1/restore`,
+    body: revisionBodyContract,
+  },
+  {
+    name: "POST /sites/:siteId/delist",
+    call: (f) => delistSiteOnServer(SESSION, "s-1", 2, { fetchImpl: f }),
+    method: "POST",
+    url: `${TENANT_PATH}/sites/s-1/delist`,
+    body: revisionBodyContract,
+  },
+  {
+    name: "POST /sites/:siteId/relist",
+    call: (f) => relistSiteOnServer(SESSION, "s-1", 2, { fetchImpl: f, confirm: true }),
+    method: "POST",
+    url: `${TENANT_PATH}/sites/s-1/relist`,
+    body: relistBodyContract,
+  },
+  {
+    name: "GET /sites/listing-source",
+    call: (f) => fetchListingSourceOnServer(SESSION, { fetchImpl: f }),
+    method: "GET",
+    url: `${TENANT_PATH}/sites/listing-source`,
+  },
+  {
+    name: "PUT /sites/listing-source",
+    call: (f) =>
+      putListingSourceOnServer(
+        SESSION,
+        { schemaVersion: 1, revision: 2, sites: [{ siteId: "site-default", allowListing: true }] } as ListingSource,
+        { fetchImpl: f },
+      ),
+    method: "PUT",
+    url: `${TENANT_PATH}/sites/listing-source`,
+    body: listingSourceContract,
+  },
+  {
+    name: "GET /sites/manifest",
+    call: (f) => fetchSiteManifestOnServer(SESSION, { fetchImpl: f }),
+    method: "GET",
+    url: `${TENANT_PATH}/sites/manifest`,
+  },
+  {
+    name: "GET /sites/manifest?download=1",
+    call: (f) => fetchSiteManifestOnServer(SESSION, { fetchImpl: f, download: true }),
+    method: "GET",
+    url: `${TENANT_PATH}/sites/manifest?download=1`,
+  },
+  {
+    name: "GET /sites/:siteId/members",
+    call: (f) => listSiteMembersOnServer(SESSION, "s-1", { fetchImpl: f }),
+    method: "GET",
+    url: `${TENANT_PATH}/sites/s-1/members`,
+  },
+  {
+    name: "GET /sites/:siteId/members/:memberId/role",
+    call: (f) => getSiteMemberRoleOnServer(SESSION, "s-1", "m 1", { fetchImpl: f }),
+    method: "GET",
+    url: `${TENANT_PATH}/sites/s-1/members/m%201/role`,
+  },
+  {
+    name: "PUT /sites/:siteId/members/:memberId/role",
+    call: (f) => putSiteMemberRoleOnServer(SESSION, "s-1", "m-1", "editor", 4, { fetchImpl: f }),
+    method: "PUT",
+    url: `${TENANT_PATH}/sites/s-1/members/m-1/role`,
+    body: grantPutContract,
+  },
+  {
+    name: "DELETE /sites/:siteId/members/:memberId/role (strong If-Match)",
+    call: (f) => deleteSiteMemberRoleOnServer(SESSION, "s-1", "m-1", 4, { fetchImpl: f }),
+    method: "DELETE",
+    url: `${TENANT_PATH}/sites/s-1/members/m-1/role`,
+    headers: { "If-Match": '"4"' },
+  },
+  {
+    name: "S5b POST /sites/:siteId/releases",
+    call: (f) => createSiteReleaseOnServer(SESSION, "s-1", 5, { fetchImpl: f }),
+    method: "POST",
+    url: `${TENANT_PATH}/sites/s-1/releases`,
+    body: revisionBodyContract,
+    headers: { "If-Match": '"5"' },
+  },
+  {
+    name: "S5b POST /sites/:siteId/releases/:releaseId/restore",
+    call: (f) => restoreSiteReleaseOnServer(SESSION, "s-1", "r-1", 5, { fetchImpl: f }),
+    method: "POST",
+    url: `${TENANT_PATH}/sites/s-1/releases/r-1/restore`,
+    body: revisionBodyContract,
+    headers: { "If-Match": '"5"' },
+  },
+];
+
+describe("M2-S6b Slice 3: route, header and body parity (f60e191d)", () => {
+  it.each(routeCases)("$name", async (c) => {
+    const { calls, impl } = fakeFetch([{ body: {} }]);
+    await c.call(impl);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].method).toBe(c.method);
+    expect(calls[0].url).toBe(c.url);
+    expect(calls[0].headers.Authorization).toBe("Bearer tok-1");
+    if (c.body) {
+      expect(c.body.safeParse(calls[0].body).success).toBe(true);
+    } else {
+      expect(calls[0].body).toBeUndefined();
+    }
+    for (const [key, value] of Object.entries(c.headers ?? {})) {
+      expect(calls[0].headers[key]).toBe(value);
+    }
+    const ifMatch = calls[0].headers["If-Match"];
+    if (ifMatch !== undefined) expect(ifMatch).toMatch(IF_MATCH_CONTRACT);
+  });
+
+  it.each([
+    { status: 409, code: "IDEMPOTENCY_KEY_CONFLICT" },
+    { status: 422, code: "SLUG_DUPLICATE" },
+    { status: 422, code: "SITE_LIMIT_EXCEEDED" },
+    { status: 404, code: "SITE_NOT_FOUND" },
+  ])("POST /sites surfaces $status $code as CloudApiError", async ({ status, code }) => {
+    const { impl } = fakeFetch([errorReply(status, code)]);
+    const err = await createSiteOnServer(SESSION, { name: "Tea" }, "k", { fetchImpl: impl }).catch(
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(CloudApiError);
+    expect(err).toMatchObject({ statusCode: status, code });
+  });
+
+  it.each([
+    { status: 409, code: "VERSION_CONFLICT" },
+    { status: 422, code: "VALIDATION_FAILED" },
+  ])("PATCH /sites/:siteId preserves $status $code as CloudApiError", async ({ status, code }) => {
+    const { impl } = fakeFetch([errorReply(status, code)]);
+    const err = await patchSiteOnServer(SESSION, "s-1", { name: "x", expectedRevision: 2 }, {
+      fetchImpl: impl,
+    }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(CloudApiError);
+    expect(err).toMatchObject({ statusCode: status, code, currentRevision: 7 });
+  });
+
+  it("refuses a blank Idempotency-Key, relist without confirm: true and a bad revision before any HTTP call", async () => {
+    const { calls, impl } = fakeFetch([]);
+    await expect(
+      createSiteOnServer(SESSION, { name: "Tea" }, "  ", { fetchImpl: impl }),
+    ).rejects.toMatchObject({ code: "MISSING_IDEMPOTENCY_KEY" });
+    await expect(
+      relistSiteOnServer(SESSION, "s-1", 2, { fetchImpl: impl, confirm: false as unknown as true }),
+    ).rejects.toMatchObject({ code: "RELIST_CONFIRMATION_REQUIRED" });
+    await expect(
+      patchSiteOnServer(SESSION, "s-1", { expectedRevision: 0 }, { fetchImpl: impl }),
+    ).rejects.toMatchObject({ code: "INVALID_REVISION" });
+    await expect(
+      deleteSiteMemberRoleOnServer(SESSION, "s-1", "m-1", 1.5, { fetchImpl: impl }),
+    ).rejects.toMatchObject({ code: "INVALID_REVISION" });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("returns the exact manifest bytes and the parsed manifest", async () => {
+    const bytes = '{"schemaVersion":1,"sites":[]}\n';
+    const { impl } = fakeFetch([{ text: bytes }]);
+    const out = await fetchSiteManifestOnServer(SESSION, { download: true, fetchImpl: impl });
+    expect(out.bytes).toBe(bytes);
+    expect(out.manifest).toEqual({ schemaVersion: 1, sites: [] });
+  });
+
+  it("accepts additive siteRoles from /auth/me and keeps legacy sessions valid", async () => {
+    const { impl } = fakeFetch([
+      {
+        body: {
+          user: SESSION.user,
+          tenant: SESSION.tenant,
+          role: "owner",
+          permissions: [],
+          siteRoles: [{ siteId: "site-default", permissions: ["workspace:read"] }],
+        },
+      },
+    ]);
+    const me = await fetchAuthMe(SESSION, { fetchImpl: impl });
+    expect(me.siteRoles?.[0]?.siteId).toBe("site-default");
+    expect(SESSION.siteRoles).toBeUndefined();
+  });
+});
+
+describe("M2-S6b Slice 3: S5b A1 L158 action contract", () => {
+  it("returns the updated siteRevision and release metadata", async () => {
+    const { impl } = fakeFetch([
+      { body: { siteRevision: 6, release: { id: "r-2", version: 2 } } },
+      { body: { siteRevision: 7, release: { id: "r-3", version: 3 } } },
+    ]);
+    const saved = await createSiteReleaseOnServer(SESSION, "s-1", 5, { fetchImpl: impl });
+    expect(saved.siteRevision).toBe(6);
+    expect(saved.release.id).toBe("r-2");
+    const restored = await restoreSiteReleaseOnServer(SESSION, "s-1", "r-1", 6, { fetchImpl: impl });
+    expect(restored.siteRevision).toBe(7);
+    expect(restored.release.version).toBe(3);
+  });
+
+  it("sends an explicit site AI target siteId and leaves legacy targets unchanged", async () => {
+    const { calls, impl } = fakeFetch([{ body: { suggestion: {} } }, { body: { suggestion: {} } }]);
+    await generateSuggestion(
+      SESSION,
+      { target: { kind: "site", field: "headline", siteId: "s-2" }, provider: "mock" },
+      "",
+      impl,
+    );
+    await generateSuggestion(SESSION, { target: { kind: "site", field: "headline" }, provider: "mock" }, "", impl);
+    expect((calls[0].body as { target: unknown }).target).toEqual({
+      kind: "site",
+      field: "headline",
+      siteId: "s-2",
+    });
+    expect((calls[1].body as { target: unknown }).target).toEqual({ kind: "site", field: "headline" });
+    expect(suggestionTargetSiteId({ kind: "site", field: "cta" })).toBe("site-default");
+    expect(suggestionTargetSiteId({ kind: "site", field: "cta", siteId: "s-2" })).toBe("s-2");
+    expect(suggestionTargetSiteId({ kind: "product", productId: "p-1", field: "seoTitle" })).toBeUndefined();
+  });
+
+  it("normalizes readiness aliases to readiness:site:site-default and keeps sibling keys", () => {
+    const fallback = { dedupeKey: "readiness:site:site-default", linkedSiteId: "site-default" };
+    expect(normalizeReadinessKey("readiness")).toEqual(fallback);
+    expect(normalizeReadinessKey("readiness:site")).toEqual(fallback);
+    expect(normalizeReadinessKey("readiness:site:site-default")).toEqual(fallback);
+    expect(normalizeReadinessKey("readiness:site:s-sib")).toEqual({
+      dedupeKey: "readiness:site:s-sib",
+      linkedSiteId: "s-sib",
+    });
+    expect(normalizeReadinessKey("readiness:site:")).toBeNull();
+    expect(normalizeReadinessKey("stock:p-1")).toBeNull();
+    expect(readinessKeyForSite()).toBe("readiness:site:site-default");
+    expect(readinessKeyForSite("s-sib")).toBe("readiness:site:s-sib");
+  });
+});
+
+describe("M2-S6b Slice 3: legacy PUT /workspace stripping (A1 L44)", () => {
+  it("strips local multi-site fields on the wire and keeps a pure legacy payload byte-identical", async () => {
+    const legacy = legacyState();
+    const local = multiSiteState();
+    const { calls, impl } = fakeFetch([
+      { status: 500, body: {} },
+      { status: 500, body: {} },
+      { status: 500, body: {} },
+    ]);
+    await pushWorkspace(SESSION, local, 3, undefined, "", impl).catch(() => undefined);
+    await pushWorkspace(SESSION, legacy, 3, undefined, "", impl).catch(() => undefined);
+    await migrateLocalBackupToServer(SESSION, local, "", impl).catch(() => undefined);
+    const keys = ["listingSource", "siteMetadata", "sites", "restoreBackupsBySite"];
+    const pushed = (calls[0].body as { state: Record<string, unknown> }).state;
+    const migrated = (calls[2].body as { state: Record<string, unknown> }).state;
+    for (const key of keys) {
+      expect(key in pushed).toBe(false);
+      expect(key in migrated).toBe(false);
+      expect(key in local).toBe(true);
+    }
+    expect(pushed.site).toEqual(local.site);
+    expect(calls[1].rawBody).toBe(
+      JSON.stringify({ state: legacy, expectedRevision: 3, action: "workspace.v1.synced_from_ui" }),
+    );
+    expect(calls[0].headers["Idempotency-Key"]).toBeTruthy();
+  });
+});
+
+describe("M2-S6b Slice 3: keyed create retries", () => {
+  it("reuses one Idempotency-Key across retries and returns the original site once", async () => {
+    const { calls, impl } = fakeFetch([
+      new TypeError("network down"),
+      errorReply(503, "UNAVAILABLE"),
+      { status: 201, body: { site: { id: "s-9", name: "Tea", slug: "tea" }, siteRevision: 1 } },
+    ]);
+    const out = await createSiteWithRetry(SESSION, { name: "Tea" }, {
+      fetchImpl: impl,
+      idempotencyKey: "fixed-key",
+    });
+    expect(calls).toHaveLength(3);
+    expect(calls.map((c) => c.headers["Idempotency-Key"])).toEqual(["fixed-key", "fixed-key", "fixed-key"]);
+    expect(out.result.site?.id).toBe("s-9");
+    expect(out.attempts).toBe(3);
+    expect(out.idempotencyKey).toBe("fixed-key");
+  });
+
+  it("surfaces 409 IDEMPOTENCY_KEY_CONFLICT on a conflicting retry without another attempt", async () => {
+    const { calls, impl } = fakeFetch([
+      { status: 500, body: {} },
+      errorReply(409, "IDEMPOTENCY_KEY_CONFLICT"),
+    ]);
+    await expect(createSiteWithRetry(SESSION, { name: "Tea" }, { fetchImpl: impl })).rejects.toMatchObject({
+      statusCode: 409,
+      code: "IDEMPOTENCY_KEY_CONFLICT",
+    });
+    expect(calls).toHaveLength(2);
+    expect(calls[0].headers["Idempotency-Key"]).toBeTruthy();
+    expect(calls[1].headers["Idempotency-Key"]).toBe(calls[0].headers["Idempotency-Key"]);
+  });
+});
+
+describe("M2-S6b Slice 3: explicit local-to-cloud upload (M2 row 8, A1 L93)", () => {
+  it.each([
+    { label: "unconfirmed", confirmation: { destinationSiteId: "s-cloud", expectedRevision: 3, confirmed: false } },
+    { label: "missing a destination", confirmation: { expectedRevision: 3, confirmed: true } },
+    { label: "aimed at a blank destination", confirmation: { destinationSiteId: "  ", expectedRevision: 3, confirmed: true } },
+    { label: "missing a revision", confirmation: { destinationSiteId: "s-cloud", confirmed: true } },
+    { label: "at revision 0", confirmation: { destinationSiteId: "s-cloud", expectedRevision: 0, confirmed: true } },
+    { label: "at a fractional revision", confirmation: { destinationSiteId: "s-cloud", expectedRevision: 1.5, confirmed: true } },
+  ])("refuses an upload $label with zero HTTP calls", async ({ confirmation }) => {
+    const { calls, impl } = fakeFetch([]);
+    await expect(
+      uploadLocalSiteToCloud(SESSION, multiSiteState(), confirmation as unknown as LocalSiteUploadConfirmation, {
+        fetchImpl: impl,
+      }),
+    ).rejects.toBeInstanceOf(CloudApiError);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("sends only the selected draft, pruned productFlags and expectedRevision", async () => {
+    const { calls, impl } = fakeFetch([{ body: { siteRevision: 4 } }]);
+    await uploadLocalSiteToCloud(
+      SESSION,
+      multiSiteState(),
+      { destinationSiteId: "s-cloud", expectedRevision: 3, confirmed: true, localSiteId: "s-local" },
+      { fetchImpl: impl },
+    );
+    expect(calls).toHaveLength(1);
+    expect(calls[0].method).toBe("PATCH");
+    expect(calls[0].url).toBe(`${TENANT_PATH}/sites/s-cloud`);
+    const body = calls[0].body as Record<string, unknown>;
+    expect(Object.keys(body).sort()).toEqual(["draft", "expectedRevision", "productFlags"]);
+    expect(body.expectedRevision).toBe(3);
+    expect((body.draft as { headline: string }).headline).toBe("Sibling headline");
+    expect(body.productFlags).toEqual([{ productId: "p-1", publicationState: "published", featured: true }]);
+    expect(patchSiteContract.safeParse(body).success).toBe(true);
+    for (const excluded of [
+      "listingSource",
+      "siteMetadata",
+      "sites",
+      "siteRoles",
+      "grants",
+      "listing",
+      "allowListing",
+      "restoreBackupsBySite",
+      "Default headline",
+      "Other sibling headline",
+    ]) {
+      expect(calls[0].rawBody).not.toContain(`"${excluded}"`);
+    }
+  });
+
+  it("uploads the default local site only when it is the selected one", async () => {
+    const { calls, impl } = fakeFetch([{ body: { siteRevision: 2 } }]);
+    await uploadLocalSiteToCloud(
+      SESSION,
+      multiSiteState(),
+      { destinationSiteId: "s-cloud", expectedRevision: 1, confirmed: true },
+      { fetchImpl: impl },
+    );
+    const body = calls[0].body as { draft: { headline: string }; productFlags?: unknown };
+    expect(body.draft.headline).toBe("Default headline");
+    expect(body.productFlags).toBeUndefined();
+  });
+});
+
+describe("M2-S6b Slice 3: 409 VERSION_CONFLICT reload-then-reapply", () => {
+  const reloaded = {
+    site: { id: "s-1", name: "Server", slug: "server" },
+    draft: DRAFT,
+    blockers: [],
+    canRelist: false,
+    siteRevision: 9,
+    effectiveProductIds: [],
+    capabilities: {},
+    releases: [],
+    productFlags: [],
+  };
+  const edits = () => ({ name: "Tea Room", draft: { ...DRAFT, headline: "Local edit" } });
+
+  it("retains the local edits, reloads the fresh siteRevision and reapplies them", async () => {
+    const pending = edits();
+    const snapshot = JSON.stringify(pending);
+    const { calls, impl } = fakeFetch([
+      errorReply(409, "VERSION_CONFLICT"),
+      { body: reloaded },
+      { body: { siteRevision: 10 } },
+    ]);
+    const out = await patchSiteWithConflictRetention(SESSION, "s-1", pending, 8, {
+      fetchImpl: impl,
+      reapply: true,
+    });
+    expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
+      `PATCH ${TENANT_PATH}/sites/s-1`,
+      `GET ${TENANT_PATH}/sites/s-1`,
+      `PATCH ${TENANT_PATH}/sites/s-1`,
+    ]);
+    expect((calls[0].body as { expectedRevision: number }).expectedRevision).toBe(8);
+    expect(calls[2].body).toEqual({ ...edits(), expectedRevision: 9 });
+    expect(JSON.stringify(pending)).toBe(snapshot);
+    expect(out.status).toBe("reapplied");
+    if (out.status !== "reapplied") return;
+    expect(out.retainedEdits).toEqual(edits());
+    expect(out.reloaded.siteRevision).toBe(9);
+    expect(out.result.siteRevision).toBe(10);
+  });
+
+  it("hands back the retained edits and the reloaded site when reapply is not confirmed", async () => {
+    const { calls, impl } = fakeFetch([errorReply(409, "VERSION_CONFLICT"), { body: reloaded }]);
+    const out = await patchSiteWithConflictRetention(SESSION, "s-1", edits(), 8, { fetchImpl: impl });
+    expect(calls).toHaveLength(2);
+    expect(out.status).toBe("conflict");
+    if (out.status !== "conflict") return;
+    expect(out.retainedEdits).toEqual(edits());
+    expect(out.reloaded.siteRevision).toBe(9);
+    expect(out.error.code).toBe("VERSION_CONFLICT");
+  });
+
+  it("does not reload on errors other than 409 VERSION_CONFLICT", async () => {
+    const { calls, impl } = fakeFetch([errorReply(422, "VALIDATION_FAILED")]);
+    await expect(
+      patchSiteWithConflictRetention(SESSION, "s-1", edits(), 8, { fetchImpl: impl, reapply: true }),
+    ).rejects.toMatchObject({ code: "VALIDATION_FAILED" });
+    expect(calls).toHaveLength(1);
+  });
+});
+
+describe("M2-S6b Slice 3: late responses are dropped (cloudRequestGuard)", () => {
+  const scope = { accountId: "u-1", tenantId: "t-1", siteId: "s-1" };
+  type SwitchCtx = { guard: CloudRequestGuard; fence: SiteRequestFence };
+  const switches: Array<{ switchName: string; act: (ctx: SwitchCtx) => void }> = [
+    { switchName: "an account change", act: ({ fence }) => fence.noteScope({ ...scope, accountId: "u-2" }) },
+    {
+      switchName: "a tenant change",
+      act: ({ guard, fence }) => {
+        guard.noteSession({ token: "tok-1", tenant: { id: "t-2" } });
+        fence.noteScope({ ...scope, tenantId: "t-2" });
+      },
+    },
+    { switchName: "a site switch", act: ({ fence }) => fence.noteScope({ ...scope, siteId: "s-2" }) },
+    {
+      switchName: "sign-out",
+      act: ({ guard, fence }) => {
+        guard.noteSession(null);
+        fence.noteScope(null);
+      },
+    },
+  ];
+  const requests: Array<{ requestName: string; run: (impl: typeof fetch) => Promise<unknown> }> = [
+    { requestName: "site detail", run: (impl) => fetchSiteDetail(SESSION, "s-1", { fetchImpl: impl }) },
+    {
+      requestName: "site save",
+      run: (impl) => patchSiteOnServer(SESSION, "s-1", { name: "x", expectedRevision: 2 }, { fetchImpl: impl }),
+    },
+    { requestName: "manifest", run: (impl) => fetchSiteManifestOnServer(SESSION, { fetchImpl: impl }) },
+  ];
+  const cases = switches.flatMap((s) => requests.map((r) => ({ ...s, ...r })));
+
+  it.each(cases)("drops a late success and a late error after $switchName ($requestName)", async ({ act, run }) => {
+    for (const reply of [{ body: { siteRevision: 3 } }, errorReply(500, "LATE_FAILURE")]) {
+      const guard = new CloudRequestGuard({ token: "tok-1", tenant: { id: "t-1" } });
+      const fence = new SiteRequestFence(guard, scope);
+      let release: () => void = () => undefined;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const { calls, impl } = fakeFetch([reply]);
+      const slow = (async (input: string | URL | Request, init?: RequestInit) => {
+        await gate;
+        return impl(input, init);
+      }) as typeof fetch;
+      const pending = runFencedResult(() => run(slow), fence);
+      act({ guard, fence });
+      release();
+      await expect(pending).resolves.toEqual({ status: "discarded" });
+      expect(calls).toHaveLength(1);
+    }
+  });
+
+  it("applies a current response and rethrows a current error", async () => {
+    const guard = new CloudRequestGuard({ token: "tok-1", tenant: { id: "t-1" } });
+    const fence = new SiteRequestFence(guard, scope);
+    const ok = fakeFetch([{ body: { siteRevision: 3 } }]);
+    await expect(
+      runFencedResult(() => fetchSiteDetail(SESSION, "s-1", { fetchImpl: ok.impl }), fence),
+    ).resolves.toEqual({ status: "applied", value: { siteRevision: 3 } });
+    const bad = fakeFetch([errorReply(409, "VERSION_CONFLICT")]);
+    await expect(
+      runFencedResult(
+        () => patchSiteOnServer(SESSION, "s-1", { expectedRevision: 2 }, { fetchImpl: bad.impl }),
+        fence,
+      ),
+    ).rejects.toMatchObject({ code: "VERSION_CONFLICT" });
   });
 });

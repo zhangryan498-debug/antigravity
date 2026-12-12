@@ -15,6 +15,7 @@ import {
   draftFromConfig,
   emptyDraft,
   fillTemplate,
+  isKeylessEligible,
   needsCredentialReentry,
   parseDailyCeiling,
   pricingCopy,
@@ -116,6 +117,69 @@ export function setOptedInState(s: CustomEndpointPanelState, optedIn: boolean): 
   return optedIn ? { ...s, optedIn } : { ...s, optedIn, editing: null, revokingId: null };
 }
 
+/** Opening Edit starts from the saved values with a blank write-only credential. */
+export function startEditState(s: CustomEndpointPanelState, config: StoredCustomConfig): CustomEndpointPanelState {
+  return { ...s, editing: { id: config.id, draft: draftFromConfig(config), errors: {}, submitted: false }, revokedId: null };
+}
+
+/**
+ * Applies a draft edit. When a base URL or protocol edit leaves validated opted-in loopback, a
+ * stale keyless choice is dropped, so it is never silently re-applied on return to loopback.
+ */
+export function editDraftState(
+  s: CustomEndpointPanelState,
+  change: Partial<CustomConfigDraft>,
+  allowLoopback: boolean,
+): CustomEndpointPanelState {
+  if (!s.editing) return s;
+  let draft = { ...s.editing.draft, ...change };
+  const destinationEdit = "baseUrl" in change || "protocol" in change;
+  if (draft.keyless && destinationEdit && !isKeylessEligible(draft.baseUrl, draft.protocol, allowLoopback)) {
+    draft = { ...draft, keyless: false };
+  }
+  let errors = s.editing.errors;
+  if (s.editing.submitted) {
+    const r = validateDraft(draft, { configs: s.configs, editingId: s.editing.id, allowLoopback });
+    errors = r.ok ? {} : r.errors;
+  }
+  return { ...s, editing: { ...s.editing, draft, errors } };
+}
+
+/**
+ * Saves the open form. A no-op once the form is gone (for example dropped by a confirmed revoke),
+ * so a stale submit cannot restore a credential. A successful save clears that config's revoke
+ * receipt and pending revoke, so a fresh save never coexists with the old receipt.
+ */
+export function saveState(s: CustomEndpointPanelState, allowLoopback: boolean, newId: () => string): CustomEndpointPanelState {
+  if (!s.editing) return s;
+  const result = validateDraft(s.editing.draft, { configs: s.configs, editingId: s.editing.id, allowLoopback });
+  const draft = clearCredential(s.editing.draft);
+  if (!result.ok) return { ...s, editing: { ...s.editing, draft, errors: result.errors, submitted: true } };
+  const configId = s.editing.id ?? newId();
+  return {
+    ...s,
+    configs: upsertConfig(s.configs, result.config, configId),
+    editing: null,
+    revokingId: s.revokingId === configId ? null : s.revokingId,
+    revokedId: s.revokedId === configId ? null : s.revokedId,
+  };
+}
+
+/**
+ * Confirmed revoke (§2.4): the config's credential becomes "none". If that config is open in the
+ * editor, the editor and any typed replacement key are discarded. Edits to another config or a
+ * new-config draft are kept.
+ */
+export function revokeConfirmState(s: CustomEndpointPanelState, configId: string): CustomEndpointPanelState {
+  return {
+    ...s,
+    configs: s.configs.map((c) => (c.id === configId ? { ...c, credential: "none" } : c)),
+    editing: s.editing?.id === configId ? null : s.editing,
+    revokingId: s.revokingId === configId ? null : s.revokingId,
+    revokedId: configId,
+  };
+}
+
 export function CustomEndpointSettings({
   session,
   optedIn = false,
@@ -145,42 +209,19 @@ export function CustomEndpointSettings({
 
   const patch = (next: Partial<CustomEndpointPanelState>) => setState((s) => ({ ...s, ...next }));
 
-  const editDraft = (change: Partial<CustomConfigDraft>) =>
-    setState((s) => {
-      if (!s.editing) return s;
-      const draft = { ...s.editing.draft, ...change };
-      const errors = s.editing.submitted
-        ? (() => {
-            const r = validateDraft(draft, { configs: s.configs, editingId: s.editing.id, allowLoopback });
-            return r.ok ? {} : r.errors;
-          })()
-        : s.editing.errors;
-      return { ...s, editing: { ...s.editing, draft, errors } };
-    });
+  const editDraft = (change: Partial<CustomConfigDraft>) => setState((s) => editDraftState(s, change, allowLoopback));
 
   const startAdd = () => patch({ editing: { draft: emptyDraft(), errors: {}, submitted: false }, revokedId: null });
-  const startEdit = (config: StoredCustomConfig) =>
-    patch({ editing: { id: config.id, draft: draftFromConfig(config), errors: {}, submitted: false }, revokedId: null });
+  const startEdit = (config: StoredCustomConfig) => setState((s) => startEditState(s, config));
   const cancelEdit = () => patch({ editing: null });
 
-  const save = () =>
-    setState((s) => {
-      if (!s.editing) return s;
-      const result = validateDraft(s.editing.draft, { configs: s.configs, editingId: s.editing.id, allowLoopback });
-      const draft = clearCredential(s.editing.draft);
-      if (!result.ok) return { ...s, editing: { ...s.editing, draft, errors: result.errors, submitted: true } };
-      nextId.current += 1;
-      const configId = s.editing.id ?? `${id}-config-${nextId.current}`;
-      return { ...s, configs: upsertConfig(s.configs, result.config, configId), editing: null };
-    });
+  const newConfigId = () => {
+    nextId.current += 1;
+    return `${id}-config-${nextId.current}`;
+  };
+  const save = () => setState((s) => saveState(s, allowLoopback, newConfigId));
 
-  const revoke = (configId: string) =>
-    setState((s) => ({
-      ...s,
-      configs: s.configs.map((c) => (c.id === configId ? { ...c, credential: "none" } : c)),
-      revokingId: null,
-      revokedId: configId,
-    }));
+  const revoke = (configId: string) => setState((s) => revokeConfirmState(s, configId));
 
   const saveCeiling = () => {
     const r = parseDailyCeiling(state.ceilingDraft);
@@ -378,6 +419,7 @@ function ConfigForm(props: {
 }) {
   const { idPrefix: p, editing, onChange } = props;
   const { draft, errors } = editing;
+  const keylessEligible = isKeylessEligible(draft.baseUrl, draft.protocol, props.allowLoopback);
   const f = copy.form;
   const errId = (field: DraftField) => `${p}-${field}-error`;
   const invalid = (field: DraftField) => (errors[field] ? true : undefined);
@@ -469,7 +511,7 @@ function ConfigForm(props: {
           autoComplete="new-password"
           spellCheck={false}
           value={draft.apiKey}
-          disabled={props.allowLoopback && draft.keyless}
+          disabled={keylessEligible && draft.keyless}
           aria-invalid={invalid("apiKey")}
           aria-describedby={describedBy(`${p}-api-key-helper`, errors.apiKey && errId("apiKey"))}
           onChange={(e) => onChange({ apiKey: e.target.value })}
@@ -477,7 +519,7 @@ function ConfigForm(props: {
         <p id={`${p}-api-key-helper`} className="custom-endpoints__helper">
           {f.apiKeyHelper} {copy.ownership.keyPrivacyHelper}
         </p>
-        {props.allowLoopback && (
+        {keylessEligible && (
           <label>
             <input type="checkbox" checked={draft.keyless} onChange={(e) => onChange({ keyless: e.target.checked, apiKey: "" })} />{" "}
             {f.keylessCheckbox}

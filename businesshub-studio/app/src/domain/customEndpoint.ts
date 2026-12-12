@@ -527,6 +527,17 @@ export function needsCredentialReentry(existing: StoredCustomConfig | undefined,
   return canonicalBaseUrl(draft.baseUrl) !== canonicalBaseUrl(existing.baseUrl) || draft.protocol !== existing.protocol;
 }
 
+/**
+ * 5d(ii) (C1 L104): keyless applies only when the server loopback flag is on AND the base URL
+ * validates as a loopback URL for the protocol. This one predicate drives the keyless checkbox,
+ * the disabled credential field and validateDraft.
+ */
+export function isKeylessEligible(baseUrl: string, protocol: Protocol, allowLoopback: boolean | undefined): boolean {
+  if (allowLoopback !== true) return false;
+  const url = validateBaseUrl(baseUrl, protocol, true);
+  return url.ok && isLoopbackBaseUrl(url.value);
+}
+
 export interface ValidationContext {
   configs: readonly StoredCustomConfig[];
   editingId?: string;
@@ -554,7 +565,7 @@ export function validateDraft(draft: CustomConfigDraft, ctx: ValidationContext):
   const url = validateBaseUrl(draft.baseUrl, protocol, allowLoopback);
   if (!url.ok) errors.baseUrl = url.error;
 
-  const keyless = allowLoopback && draft.keyless && url.ok && isLoopbackBaseUrl(url.value);
+  const keyless = draft.keyless && isKeylessEligible(draft.baseUrl, protocol, allowLoopback);
   const keyRequired = !keyless && (!existing || needsCredentialReentry(existing, draft) || existing.credential !== "configured");
   const key = keyless ? ({ ok: true, value: null } as const) : validateApiKey(draft.apiKey, keyRequired);
   if (!key.ok) errors.apiKey = key.error;

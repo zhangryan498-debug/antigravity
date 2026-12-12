@@ -6,7 +6,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   CustomEndpointSettings,
   deleteConfigState,
+  editDraftState,
+  revokeConfirmState,
+  saveState,
   setOptedInState,
+  startEditState,
   type CustomEndpointPanelState,
   type CustomEndpointSettingsProps,
 } from "../CustomEndpointSettings";
@@ -16,6 +20,7 @@ import {
   CUSTOM_ENDPOINT_COPY as copy,
   draftFromConfig,
   emptyDraft,
+  isKeylessEligible,
   validateDraft,
   type StoredCustomConfig,
 } from "./customEndpoint";
@@ -215,10 +220,167 @@ describe("configuration form (Q06(a), S-1, Q10, Q02(b), 4c(i))", () => {
     );
     expect(html).toContain(copy.form.credentialReentry);
   });
-  it("shows the loopback helper and keyless checkbox only when the server flag is on", () => {
+  it("shows the loopback helper when the server flag is on; keyless only for a validated loopback URL", () => {
     const html = decode(render({ allowLoopback: true, initialState: editing() }));
     expect(html).toContain(copy.form.loopbackHelper);
+    expect(html).not.toContain(copy.form.keylessCheckbox);
+    const loopback = { ...emptyDraft(), baseUrl: "http://127.0.0.1:11434/v1" };
+    expect(decode(render({ allowLoopback: true, initialState: editing({ draft: loopback }) }))).toContain(copy.form.keylessCheckbox);
+    const off = decode(render({ allowLoopback: false, initialState: editing({ draft: loopback }) }));
+    expect(off).not.toContain(copy.form.loopbackHelper);
+    expect(off).not.toContain(copy.form.keylessCheckbox);
+  });
+});
+
+describe("Round 3 remediation (Role 1 cross-review items 1-2)", () => {
+  const SECRET = "sk-dummy-replacement-0001";
+  const LOOPBACK = "http://127.0.0.1:11434/v1";
+  const other: StoredCustomConfig = { ...saved, id: "c2", configName: "Other" };
+  const keylessSaved: StoredCustomConfig = { ...saved, id: "k1", configName: "Local", baseUrl: LOOPBACK, credential: "keyless" };
+  const panel = (over: Partial<CustomEndpointPanelState> = {}): CustomEndpointPanelState => ({
+    optedIn: true,
+    configs: [],
+    editing: null,
+    revokingId: null,
+    revokedId: null,
+    ceilingDraft: "",
+    ceilingError: null,
+    ...over,
+  });
+  const cfg = (s: CustomEndpointPanelState, id: string): StoredCustomConfig => {
+    const found = s.configs.find((c) => c.id === id);
+    if (!found) throw new Error(`missing config ${id}`);
+    return found;
+  };
+  const passwordInput = (html: string) => html.match(/<input[^>]*type="password"[^>]*>/)?.[0] ?? "";
+  const keylessBox = (html: string) => {
+    const at = html.indexOf(copy.form.keylessCheckbox);
+    return at < 0 ? "" : html.slice(html.lastIndexOf("<input", at), at);
+  };
+  // Mirrors the card's onRevokeStart patch.
+  const startRevoke = (s: CustomEndpointPanelState, id: string) => ({ ...s, revokingId: id, revokedId: null });
+  let seq = 0;
+  const newId = () => `new-${++seq}`;
+
+  it("item 1: confirmed revoke during an edit drops that editor and typed key; other edits survive", () => {
+    let s = startEditState(panel({ configs: [saved, other] }), saved);
+    s = editDraftState(s, { apiKey: SECRET }, false);
+    expect(s.editing?.draft.apiKey).toBe(SECRET);
+    s = revokeConfirmState(startRevoke(s, "c1"), "c1");
+    expect(cfg(s, "c1").credential).toBe("none");
+    expect(s.editing).toBeNull();
+    expect(s.revokingId).toBeNull();
+    expect(s.revokedId).toBe("c1");
+    expect(JSON.stringify(s)).not.toContain(SECRET);
+    const html = decode(render({ initialState: s }));
+    expect(html).toContain(copy.revoke.receipt);
+    expect(html).toContain(copy.ownership.credentialNotConfigured);
+    expect(html).not.toContain('type="password"');
+    expect(html).not.toContain(SECRET);
+    expect(passwordInput(render({ initialState: startEditState(s, cfg(s, "c1")) }))).toContain('value=""');
+
+    const otherEdit = editDraftState(startEditState(panel({ configs: [saved, other] }), other), { apiKey: SECRET, configName: "Other 2" }, false);
+    const kept = revokeConfirmState(startRevoke(otherEdit, "c1"), "c1");
+    expect(kept.editing).toBe(otherEdit.editing);
+    expect(cfg(kept, "c2").credential).toBe("configured");
+    const fresh = editDraftState(panel({ configs: [saved], editing: { draft: emptyDraft(), errors: {}, submitted: false } }), { configName: "Fresh" }, false);
+    expect(revokeConfirmState(startRevoke(fresh, "c1"), "c1").editing).toBe(fresh.editing);
+  });
+
+  it("item 1: a stale Save after a confirmed revoke cannot restore configured", () => {
+    let s = editDraftState(startEditState(panel({ configs: [saved] }), saved), { apiKey: SECRET }, false);
+    s = revokeConfirmState(startRevoke(s, "c1"), "c1");
+    const after = saveState(s, false, newId);
+    expect(after).toBe(s);
+    expect(cfg(after, "c1").credential).toBe("none");
+    expect(after.revokedId).toBe("c1");
+    expect(decode(render({ initialState: after }))).not.toContain(copy.ownership.credentialConfigured);
+  });
+
+  it("item 1: a fresh save clears the old revoke receipt and never coexists with it", () => {
+    const revoked = revokeConfirmState(startRevoke(panel({ configs: [saved, other] }), "c1"), "c1");
+    const reopened = saveState(editDraftState(startEditState(revoked, cfg(revoked, "c1")), { apiKey: "sk-fresh-key-0002" }, false), false, newId);
+    expect(cfg(reopened, "c1").credential).toBe("configured");
+    expect(reopened.revokedId).toBeNull();
+    // Direct save transition while the receipt is still showing.
+    const open = { ...revoked, editing: { id: "c1", draft: { ...draftFromConfig(cfg(revoked, "c1")), apiKey: "sk-fresh-key-0003" }, errors: {}, submitted: false } };
+    const direct = saveState(open, false, newId);
+    expect(cfg(direct, "c1").credential).toBe("configured");
+    expect(direct.revokedId).toBeNull();
+    const html = decode(render({ initialState: direct }));
+    expect(html).not.toContain(copy.revoke.receipt);
+    expect(html).toContain(copy.ownership.credentialConfigured);
+    // Saving a different config leaves c1's receipt alone.
+    const otherSave = saveState({ ...revoked, editing: { id: "c2", draft: draftFromConfig(other), errors: {}, submitted: false } }, false, newId);
+    expect(otherSave.revokedId).toBe("c1");
+  });
+
+  it("item 2: flag-on empty, invalid or public URLs show the loopback helper but no keyless control", () => {
+    for (const baseUrl of ["", "not a url", "https://api.example.com"]) {
+      const html = decode(render({ allowLoopback: true, initialState: editing({ draft: { ...emptyDraft(), baseUrl, keyless: true } }) }));
+      expect(html).toContain(copy.form.loopbackHelper);
+      expect(html).not.toContain(copy.form.keylessCheckbox);
+      expect(passwordInput(html)).not.toBe("");
+      expect(passwordInput(html)).not.toContain("disabled");
+    }
+    const edit = { optedIn: true, configs: [saved], editing: { id: "c1", draft: { ...draftFromConfig(saved), keyless: true }, errors: {}, submitted: false } };
+    const html = decode(render({ allowLoopback: true, initialState: edit }));
+    expect(html).toContain(copy.form.loopbackHelper);
+    expect(html).not.toContain(copy.form.keylessCheckbox);
+    expect(passwordInput(html)).not.toContain("disabled");
+    expect(isKeylessEligible("https://api.example.com", "openai-compatible", true)).toBe(false);
+    expect(isKeylessEligible("", "openai-compatible", true)).toBe(false);
+    expect(isKeylessEligible(LOOPBACK, "openai-compatible", false)).toBe(false);
+    expect(isKeylessEligible(LOOPBACK, "openai-compatible", true)).toBe(true);
+    const r = validateDraft({ ...emptyDraft(), configName: "Pub", baseUrl: "https://api.example.com/v1", keyless: true }, { configs: [], allowLoopback: true });
+    expect(r.ok).toBe(false);
+    expect(r.ok ? undefined : r.errors.apiKey).toBeDefined();
+  });
+
+  it("item 2: leaving loopback clears a stale keyless choice; returning does not re-check it", () => {
+    let s = startEditState(panel({ configs: [keylessSaved] }), keylessSaved);
+    expect(s.editing?.draft.keyless).toBe(true);
+    expect(passwordInput(render({ allowLoopback: true, initialState: s }))).toContain("disabled");
+    s = editDraftState(s, { baseUrl: "https://api.example.com/v1" }, true);
+    expect(s.editing?.draft.keyless).toBe(false);
+    let html = decode(render({ allowLoopback: true, initialState: s }));
+    expect(html).not.toContain(copy.form.keylessCheckbox);
+    expect(passwordInput(html)).not.toContain("disabled");
+    expect(html).toContain(copy.form.credentialReentry);
+    const noKey = saveState(s, true, newId);
+    expect(noKey.editing?.errors.apiKey).toBeDefined();
+    expect(cfg(noKey, "k1").credential).toBe("keyless");
+    s = editDraftState(s, { baseUrl: LOOPBACK }, true);
+    expect(s.editing?.draft.keyless).toBe(false);
+    html = decode(render({ allowLoopback: true, initialState: s }));
     expect(html).toContain(copy.form.keylessCheckbox);
+    expect(keylessBox(html)).not.toContain("checked");
+    expect(passwordInput(html)).not.toContain("disabled");
+    const proto = editDraftState(startEditState(panel({ configs: [keylessSaved] }), keylessSaved), { protocol: "anthropic-messages" }, true);
+    const d = proto.editing?.draft;
+    expect(d && d.keyless).toBe(d ? isKeylessEligible(d.baseUrl, d.protocol, true) : false);
+  });
+
+  it("item 2: only a validated flag-on loopback URL offers keyless, locks the key field and saves keyless", () => {
+    let s = panel({ editing: { draft: { ...emptyDraft(), configName: "Local", baseUrl: LOOPBACK }, errors: {}, submitted: false } });
+    let html = decode(render({ allowLoopback: true, initialState: s }));
+    expect(html).toContain(copy.form.keylessCheckbox);
+    expect(passwordInput(html)).not.toContain("disabled");
+    s = editDraftState(s, { keyless: true, apiKey: "" }, true);
+    html = decode(render({ allowLoopback: true, initialState: s }));
+    expect(keylessBox(html)).toContain("checked");
+    expect(passwordInput(html)).toContain("disabled");
+    const done = saveState(s, true, () => "n1");
+    expect(done.editing).toBeNull();
+    expect(cfg(done, "n1").credential).toBe("keyless");
+  });
+
+  it("item 2: flag-off keyless edit keeps the key field editable and hides keyless", () => {
+    const s = startEditState(panel({ configs: [keylessSaved] }), keylessSaved);
+    const html = decode(render({ allowLoopback: false, initialState: s }));
+    expect(passwordInput(html)).not.toContain("disabled");
+    expect(html).not.toContain(copy.form.keylessCheckbox);
+    expect(html).not.toContain(copy.form.loopbackHelper);
   });
 });
 

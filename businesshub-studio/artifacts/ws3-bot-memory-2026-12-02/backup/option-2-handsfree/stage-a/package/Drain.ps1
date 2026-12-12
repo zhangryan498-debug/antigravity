@@ -19,7 +19,12 @@ function Assert-DrainReady($State) {
     Assert-DrainField $State 'brokerResult' 'ReadyForDrain'
     Assert-DrainField $State 'conflictingJobs' 0
     Assert-DrainField $State 'forceCloseRequested' $false
-    if ($State.runId -isnot [string] -or $State.runId -cnotmatch '\A\d{8}T\d{6}Z-[A-Za-z0-9_-]{1,128}\z') {
+    $utc = [datetime]::MinValue
+    if ($State.runId -isnot [string] -or
+        $State.runId -cnotmatch '\A[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9_-]{1,128}\z' -or
+        ![datetime]::TryParseExact($State.runId.Substring(0,16), "yyyyMMdd'T'HHmmss'Z'",
+            [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AssumeUniversal,AdjustToUniversal',
+            [ref]$utc)) {
         throw 'Invalid drain run'
     }
     Assert-DrainField $State 'loggedRunId' $State.runId
@@ -34,13 +39,16 @@ function Assert-DrainInventory($Inventory,$State) {
     if ($Inventory.processes -isnot [array]) { throw 'Missing inventory' }
     $seen = @{}
     $roles = @{}
+    $allowedRoles = [string[]]@('Root','Supervisor','Watcher','AppChild','Provider')
     foreach ($item in $Inventory.processes) {
         if ($item.processId -isnot [int] -or $item.processId -le 0 -or $seen.ContainsKey($item.processId) -or
             $item.creationTicks -isnot [long] -or $item.creationTicks -le 0) { throw 'Invalid process identity' }
         $seen[$item.processId] = $true
         Assert-DrainField $item 'authorized' $true
         Assert-DrainField $item 'session' 1
-        if ($item.role -cnotin 'Root','Supervisor','Watcher','AppChild','Provider') { throw 'Unknown process role' }
+        if ($item.role -isnot [string] -or [array]::IndexOf($allowedRoles,$item.role) -lt 0) {
+            throw 'Unknown process role'
+        }
         if ($item.role -cin 'Root','Supervisor','Watcher') {
             if ($roles.ContainsKey($item.role)) { throw 'Duplicate process role' }
             $roles[$item.role] = $item

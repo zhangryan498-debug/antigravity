@@ -33,6 +33,9 @@ $late = "$waited,ready"
 $full = "$late,inventory,close,exit"
 $cases = [ordered]@{
     ExpectedLiveApp=@($full,'')
+    NonAsciiDigit=@($initial,'Invalid drain run')
+    InvalidUtc=@($initial,'Invalid drain run')
+    EmbeddedNullRole=@($inventory,'Unknown process role')
     Timeout=@($waited,'Drain mismatch: timedOut')
     Deadline=@($waited,'Drain deadline expired')
     ActiveProvider=@("$late",'Drain mismatch: activeProviders')
@@ -63,6 +66,8 @@ foreach ($name in $cases.Keys) {
             param($request,$privateRoot)
             $trace = [Collections.Generic.List[string]]::new()
             $run = '20261212T210000Z-drain'
+            if ($name -eq 'NonAsciiDigit') { $run = [string][char]0x0662 + $run.Substring(1) }
+            if ($name -eq 'InvalidUtc') { $run = '20261332T250000Z-drain' }
             $ready = @{
                 runId=$run; loggedRunId=$run; loggedEvidencePath="D:\WS3-Evidence\$run\A"
                 activeStageATicket=$true; offlinePacketAccepted=$true; persistentReturnVerified=$true
@@ -96,6 +101,7 @@ foreach ($name in $cases.Keys) {
                 'ForceDuringQuit' { $closeReceipt.forceAttempted=$true }
                 'Busy' { $waitReceipt.activeTurns=1 }
                 'UnknownWriter' { $unknown=1 }
+                'EmbeddedNullRole' { $processes[3].role = 'App' + [char]0 + 'Child' }
                 'WrongSession' { $processes[0].session=2 }
                 'UnauthorizedHelper' { $processes[1].authorized=$false }
                 'WrongApp' { $processes[0].image='other.exe' }

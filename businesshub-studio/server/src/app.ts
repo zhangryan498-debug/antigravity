@@ -12,6 +12,7 @@ import { legacyRows, permitsSiteReferences, WorkspaceChangeError } from "./modul
 import { ShopifyCredentialError, validateCredentialKeys, type CredentialKeys } from "./modules/shopify/credentials.js";
 import {
   createSiteSchema,
+  listingSourceSchema,
   backupEnvelopeSchema,
   batchGenerateInputSchema,
   generateSuggestionInputSchema,
@@ -165,11 +166,11 @@ async function readRawBody(req: IncomingMessage): Promise<Buffer> {
 
 async function readJsonBody(
   req: IncomingMessage,
+  requireValue = false,
 ): Promise<unknown> {
   const rawBuf = await readRawBody(req);
-  if (rawBuf.length === 0) return {};
   const raw = rawBuf.toString("utf-8").trim();
-  if (!raw) return {};
+  if (!raw && !requireValue) return {};
   try {
     return JSON.parse(raw);
   } catch {
@@ -1140,6 +1141,14 @@ export function createBusinessHubServer(options: ServerOptions) {
           res.setHeader("Cache-Control", "private, no-store");
           if (url.searchParams.get("download") === "1") res.setHeader("Content-Disposition", 'attachment; filename="sites-index.json"');
           res.end(JSON.stringify(manifest) + "\n");
+          return;
+        }
+        if (subPath === "/sites/listing-source" && (method === "GET" || method === "PUT")) {
+          const {session} = await requireTenantAccess(req,tenantId,"tenant:manage");
+          const source = method === "PUT" ? listingSourceSchema.parse(await readJsonBody(req,true)) : undefined;
+          const result = await repo.siteRegistry({tenantId,actorId:session.user.id,traceId,action:{kind:"listingSource",source}});
+          res.setHeader("Cache-Control","private, no-store");
+          sendJson(req,res,200,{...result,traceId},traceId);
           return;
         }
         const lifecycle = /^\/sites\/([^/]+)\/(archive|restore)$/.exec(subPath);

@@ -297,3 +297,106 @@ it("exports exact manifest bytes with visibility, holds and highest same-site re
     expect(empty.status).toBe(200);
     expect(Buffer.from(await empty.arrayBuffer())).toEqual(Buffer.from('{"schemaVersion":1,"sites":[]}\n', "utf8"));
   }));
+
+it("listing source restricts reads and replacements to managers", () =>
+  registryFixture(async ({repo, tenant, server, owner}) => {
+    const viewer = await repo.upsertMemberRole({tenantId:tenant.id,email:"source-viewer@example.invalid",role:"viewer",password:"test-password"});
+    const token = await repo.createSession(viewer.userId,tenant.id);
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/v1/tenants/${tenant.id}/sites/listing-source`;
+    const call = (auth:string, method = "GET", body?:string) => fetch(url,{method,headers:{Authorization:`Bearer ${auth}`,"Content-Type":"application/json"},body});
+    const initial = await call(owner);
+    expect(initial.status).toBe(200);
+    expect(await initial.json()).toMatchObject({source:null});
+    expect((await call(token)).status).toBe(403);
+    expect((await call(token,"PUT",JSON.stringify({schemaVersion:1,revision:1,sites:[]}))).status).toBe(403);
+  }));
+
+it("listing source rejects malformed JSON, invalid schemas, duplicates and missing site IDs atomically", () =>
+  registryFixture(async ({repo, tenant, server, owner}) => {
+    const foreign = await repo.registerUserWithTenant({email:"foreign-source@example.invalid",password:"test-password",displayName:"Foreign",tenantName:"Foreign"});
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/v1/tenants/${tenant.id}/sites/listing-source`;
+    const put = (body:string) => fetch(url,{method:"PUT",headers:{Authorization:`Bearer ${owner}`,"Content-Type":"application/json"},body});
+    const source = (sites:unknown[], extra:object = {}) => JSON.stringify({schemaVersion:1,revision:1,sites,...extra});
+    for (const invalid of ["{","", "  "]) expect((await put(invalid)).status).toBe(400);
+    for (const body of [source([],{extra:true}),source([{siteId:"site-default",allowListing:"false"}]),source([{siteId:"site-default",allowListing:false,extra:true}]),source([{siteId:"site-default",allowListing:false},{siteId:"site-default",allowListing:true}]),source([],{revision:0})]) {
+      expect((await put(body)).status).toBe(422);
+    }
+    const missing = await put(source([{siteId:"missing-site",allowListing:false}]));
+    repo.db.prepare("INSERT INTO sites (tenant_id,id,slug,name,lifecycle_status,listing_state,draft_json,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)").run(foreign.tenant.id,"foreign-site","foreign-site","Foreign site","draft","unlisted","{}","2026-01-01","2026-01-01");
+    expect(missing.status).toBe(404);
+    expect((await put(source([{siteId:"foreign-site",allowListing:false}]))).status).toBe(404);
+    expect(repo.db.prepare("SELECT * FROM site_listing_sources WHERE tenant_id=?").get(tenant.id)).toBeUndefined();
+  }));
+
+function listingClient(ctx: Awaited<ReturnType<typeof setupRegistry>>) {
+  const url = `http://127.0.0.1:${(ctx.server.address() as AddressInfo).port}/api/v1/tenants/${ctx.tenant.id}/sites/listing-source`;
+  return async (revision?:number, sites:unknown[] = [], token = ctx.owner) => {
+    const response = await fetch(url,{method:revision === undefined ? "GET" : "PUT",
+      headers:{Authorization:"Bearer " + token,"Content-Type":"application/json"},
+      body:revision === undefined ? undefined : JSON.stringify({schemaVersion:1,revision,sites})});
+    return {status:response.status,data:await response.json()};
+  };
+}
+
+it("listing source enforces consecutive revisions and preserves canonical replay provenance", () =>
+  registryFixture(async ctx => {
+    const call = listingClient(ctx);
+    const created = await ctx.request("",{name:"Sibling"},"sibling");
+    const sibling = created.data.site.id;
+    const entries = [{siteId:"site-default",allowListing:true},{siteId:sibling,allowListing:false}];
+    expect((await call(2)).status).toBe(409);
+    expect((await call(1,entries)).status).toBe(200);
+    const first = (await call()).data;
+    expect(first).toMatchObject({source:{schemaVersion:1,revision:1},updatedBy:ctx.user.id,updatedAt:expect.any(String)});
+    expect(Object.keys(first.source).sort()).toEqual(["revision","schemaVersion","sites"]);
+    expect((await call(1,[{allowListing:false,siteId:sibling},{allowListing:true,siteId:"site-default"}],ctx.second)).data)
+      .toMatchObject({revision:1,changedSites:0});
+    expect((await call(1)).status).toBe(409);
+    expect((await call(3)).status).toBe(409);
+    expect((await call()).data).toMatchObject({source:first.source,updatedAt:first.updatedAt,updatedBy:first.updatedBy});
+    expect((await call(2)).status).toBe(200);
+    expect((await call(1)).status).toBe(409);
+    const logs = ctx.repo.db.prepare("SELECT metadata_json FROM audit_logs WHERE action='site.listing-source.replaced'").all();
+    expect(logs.map(row => JSON.parse(String(row.metadata_json)))).toEqual([1,2].map(revision =>
+      ({revision,changedSites:expect.any(Number),outcome:"accepted"})));
+  }));
+
+it("listing source rolls back the snapshot, site, tasks and events on late audit failure", () =>
+  registryFixture(async ctx => {
+    const {db} = ctx.repo;
+    const snapshot = () => ["site_listing_sources","sites","tenant_workspaces","outbox_events","audit_logs"].map(table =>
+      db.prepare("SELECT * FROM " + table + " WHERE tenant_id=?").all(ctx.tenant.id));
+    db.prepare("UPDATE sites SET listing_state='listed',auto_maintain_listing=1 WHERE tenant_id=?").run(ctx.tenant.id);
+    const before = snapshot();
+    db.exec("CREATE TRIGGER reject_source BEFORE INSERT ON audit_logs WHEN NEW.action='site.listing-source.replaced' BEGIN SELECT RAISE(ABORT,'test rollback'); END");
+    expect((await listingClient(ctx)(1)).status).toBe(500);
+    expect(snapshot()).toEqual(before);
+  }));
+
+it("listing source applies sparse veto immediately and keeps automatic and manual holds after clearing", () =>
+  registryFixture(async ctx => {
+    const {db} = ctx.repo;
+    const tenantId = ctx.tenant.id;
+    const {state} = await ctx.repo.getWorkspace(tenantId);
+    const draft = {...state.site,generated:true,productIds:["p-tote"]};
+    const insert = db.prepare("INSERT INTO sites (tenant_id,id,slug,name,lifecycle_status,listing_state,listing_delist_source,auto_maintain_listing,draft_json,releases_json,created_at,updated_at) VALUES (?,?,?,?,'active',?,?,?,?,?,'2026-01-01','2026-01-01')");
+    for (const id of ["veto","manual","allowed"]) {
+      insert.run(tenantId,id,id,id,id === "manual" ? "delisted" : "listed",id === "manual" ? "manual" : null,
+        id === "manual" ? 0 : 1,JSON.stringify(draft),JSON.stringify([{siteId:id,id:"r",version:1}]));
+    }
+    const call = listingClient(ctx);
+    const read = (id:string) => db.prepare("SELECT listing_state,listing_reason FROM sites WHERE tenant_id=? AND id=?").get(tenantId,id);
+    expect((await call(1,[{siteId:"veto",allowListing:false}])).status).toBe(200);
+    expect(read("veto")).toMatchObject({listing_state:"delisted",listing_reason:"SOURCE_BLOCKED"});
+    expect(read("allowed")?.listing_state).toBe("listed");
+    expect((await call(2)).status).toBe(200);
+    expect(read("manual")).toMatchObject({listing_state:"delisted",listing_reason:"MANUAL_HOLD"});
+    expect(read("veto")).toMatchObject({listing_state:"delisted",listing_reason:"RELIST_REQUIRED"});
+    const events = () => db.prepare("SELECT * FROM outbox_events WHERE tenant_id=? AND event_type='site.listing.changed'").all(tenantId);
+    const before = events();
+    expect((await call(3)).data).toMatchObject({revision:3,changedSites:0});
+    expect(events()).toEqual(before);
+    const tasks = (await ctx.repo.getWorkspace(tenantId)).state.tasks;
+    for (const id of ["manual","veto"]) expect(tasks.filter(t => t.dedupeKey === "listing:site:" + id))
+      .toEqual([expect.objectContaining({linkedSiteId:id,state:"todo"})]);
+  }));

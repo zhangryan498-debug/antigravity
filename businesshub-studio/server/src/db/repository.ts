@@ -1,4 +1,4 @@
-import { listingBlockers } from "../modules/workspace/siteReconciler.js";
+import { listingBlockers, reconcileListing } from "../modules/workspace/siteReconciler.js";
 import type { ModelPrice } from "../modules/ai/providers.js";
 import { createHash, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
 import { mkdirSync, readFileSync } from "node:fs";
@@ -13,6 +13,7 @@ import {
   memberPasswordSchema,
   stateSchema,
   type CreateSite,
+  type ListingSource,
   type ProductStatus,
   type Role,
   type SchedulerConfig,
@@ -296,6 +297,7 @@ function* grantOperation(input: GrantInput): Generator<Statement, Record<string,
 }
 type RegistryAction =
   | { kind: "create"; body: CreateSite; key: string; digest: string; path: string }
+  | { kind: "listingSource"; source?: ListingSource }
   | { kind: "manifest" }
   | { kind: "list"; limit: number; after?: [string,string]; q?: string; listing?: string; lifecycle?: string }
   | { kind: "detail"; siteId: string }
@@ -350,6 +352,77 @@ function* registryOperation(input: RegistryInput): Generator<Statement, Row, Row
     return {site,draft,siteRevision:revision,effectiveProductIds:ids,capabilities:site.capabilities,
       releases:releases.map(({id,version,createdAt}) => ({id,version,createdAt})),restoreBackup:backup ?? null,
       productFlags:(draft.productIds ?? []).map(productId => ({productId,publicationState:byProduct.get(productId)?.publication_state ?? "assigned",featured:Boolean(byProduct.get(productId)?.featured)}))};
+  }
+  if (action.kind === "listingSource") {
+    const [tenant] = yield ["SELECT status FROM tenants WHERE id=?",tenantId];
+    if (tenant?.status !== "active" || !hasPermission(actor.role as Role,"tenant:manage"))
+      throw new WorkspaceChangeError(403,"PERMISSION_DENIED","Active tenant manager required");
+    const [stored] = yield ["SELECT * FROM site_listing_sources WHERE tenant_id=?",tenantId];
+    const canonical = (sites: ListingSource["sites"]) => sites.map(({siteId,allowListing}) => ({siteId,allowListing}))
+      .sort((a,b) => a.siteId < b.siteId ? -1 : a.siteId > b.siteId ? 1 : 0);
+    const previous = stored && {schemaVersion:1,revision:Number(stored.revision),sites:canonical(fromJson<ListingSource["sites"]>(stored.sites_json))};
+    if (!action.source) return previous ? {source:previous,updatedAt:stored.updated_at,updatedBy:stored.updated_by} : {source:null};
+    const {revision} = action.source;
+    const entries = canonical(action.source.sites);
+    const rows = yield ["SELECT * FROM sites WHERE tenant_id=? ORDER BY id",tenantId];
+    const ids = new Set(rows.map(row => row.id));
+    if (entries.some(e => !ids.has(e.siteId))) throw new WorkspaceChangeError(404,"SITE_NOT_FOUND","Site unavailable");
+    const contents = JSON.stringify(entries);
+    if (previous?.revision === revision && JSON.stringify(previous.sites) === contents) return {revision,changedSites:0};
+    if (revision !== (previous?.revision ?? 0) + 1) throw new WorkspaceChangeError(409,"VERSION_CONFLICT","Expected next source revision");
+    yield [`INSERT INTO site_listing_sources (tenant_id,revision,sites_json,updated_at,updated_by) VALUES (?,?,?,?,?)
+      ON CONFLICT (tenant_id) DO UPDATE SET revision=excluded.revision,sites_json=excluded.sites_json,updated_at=excluded.updated_at,updated_by=excluded.updated_by`,
+      tenantId,revision,contents,now,actorId];
+    function* audit(event:string, resource:string, id:string, metadata:string): Generator<Statement,void,Row[]> {
+      yield [`INSERT INTO audit_logs (id,tenant_id,actor_id,actor_email,actor_role,action,resource_type,resource_id,trace_id,metadata_json,created_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?)`,randomBytes(16).toString("hex"),tenantId,actorId,String(actor.email),String(actor.role),event,resource,id,traceId,metadata,now];
+    }
+    const vetoed = new Set(entries.filter(e => !e.allowListing).map(e => e.siteId));
+    let changedSites = 0;
+    let workspaceChanged = false;
+    for (const row of rows) {
+      const id = String(row.id);
+      const {draft,releases} = siteData(row);
+      const site = yield* project(row,false);
+      const blockers = listingBlockers(site.lifecycleStatus === "archived",draft.generated === true,
+        Number(site.effectiveReadyProductCount),releases.length,vetoed.has(id));
+      const listedAt = row.listed_at instanceof Date ? row.listed_at.toISOString() : row.listed_at as string | null;
+      const next = reconcileListing(row.listing_state,row.listing_delist_source,row.auto_maintain_listing,listedAt,blockers,now);
+      if (next.state === "delisted") {
+        const dedupeKey = "listing:site:" + id;
+        const task = state.tasks.find(t => t.dedupeKey === dedupeKey);
+        const description = [next.reason,...blockers.filter(b => b !== next.reason)].join(", ");
+        if (!task) {
+          state.tasks.push({id:randomBytes(16).toString("hex"),title:"Review site listing",source:"listing",priority:"normal",
+            state:"todo",dedupeKey,linkedSiteId:id,description});
+          workspaceChanged = true;
+        } else if (task.description !== description || task.state === "done") {
+          task.description = description;
+          if (task.state === "done") task.state = "todo";
+          workspaceChanged = true;
+        }
+      }
+      if (row.listing_state === next.state && row.listing_reason === next.reason && row.listing_delist_source === next.source &&
+        row.lifecycle_status === site.lifecycleStatus && row.auto_maintain_listing != null &&
+        Boolean(row.auto_maintain_listing) === next.automatic && listedAt === next.listedAt) continue;
+      changedSites++;
+      workspaceChanged ||= id === "site-default";
+      const siteRevision = Number(site.siteRevision) + 1;
+      yield [`UPDATE sites SET listing_state=?,listing_reason=?,listing_delist_source=?,listed_at=?,auto_maintain_listing=?,
+        lifecycle_status=?,site_revision=?,updated_at=? WHERE tenant_id=? AND id=?`,next.state,next.reason,next.source,next.listedAt,
+        next.automatic ? "1" : "0",String(site.lifecycleStatus),siteRevision,now,tenantId,id];
+      const metadata = JSON.stringify({siteId:id,reason:next.reason,listingState:next.state});
+      yield* audit("site.listing.changed","site",id,metadata);
+      yield [`INSERT INTO outbox_events (event_id,tenant_id,event_type,version,actor_id,trace_id,payload_json,occurred_at)
+        VALUES (?,?,?,?,?,?,?,?)`,randomBytes(16).toString("hex"),tenantId,"site.listing.changed",siteRevision,actorId,traceId,metadata,now];
+    }
+    if (workspaceChanged) {
+      const workspaceRevision = Number(workspace.revision) + 1;
+      yield ["UPDATE tenant_workspaces SET state_json=?,revision=?,updated_by=?,updated_at=? WHERE tenant_id=?",JSON.stringify(state),workspaceRevision,actorId,now,tenantId];
+      yield ["UPDATE sites SET site_revision=?,updated_at=? WHERE tenant_id=? AND id='site-default'",workspaceRevision,now,tenantId];
+    }
+    yield* audit("site.listing-source.replaced","listing-source",tenantId,JSON.stringify({revision,changedSites,outcome:"accepted"}));
+    return {revision,changedSites};
   }
   if (action.kind === "manifest") {
     const [source] = yield ["SELECT sites_json FROM site_listing_sources WHERE tenant_id=?", tenantId];
@@ -1693,15 +1766,19 @@ export class PostgresRepository implements Repository {
   async listSiteRoles(tenantId: string,userId: string) {
     return visibleRoles((await this.pool.query(pgSql(visibleRolesSql),[tenantId,userId])).rows);
   }
-  async siteRegistry(input: RegistryInput) { return this.runSiteOperation(input,registryOperation(input),input.action.kind === "manifest"); }
+  async siteRegistry(input: RegistryInput) { return this.runSiteOperation(input,registryOperation(input),input.action.kind === "manifest",input.action.kind === "listingSource" ? input.actorId : undefined); }
 
   async siteGrant(input: GrantInput) { return this.runSiteOperation(input,grantOperation(input)); }
 
-  private async runSiteOperation(input: {tenantId:string}, operation: Generator<Statement,Row,Row[]>, snapshotRead = false) {
+  private async runSiteOperation(input: {tenantId:string}, operation: Generator<Statement,Row,Row[]>, snapshotRead = false, sourceActor?: string) {
     const client = await this.pool.connect();
     try {
       await client.query(snapshotRead ? "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" : "BEGIN");
       if (!snapshotRead) await client.query("SELECT id FROM tenants WHERE id=$1 FOR UPDATE",[input.tenantId]);
+      if (sourceActor) {
+        await client.query("SELECT role FROM memberships WHERE tenant_id=$1 AND user_id=$2 FOR UPDATE",[input.tenantId,sourceActor]);
+        await client.query("SELECT revision FROM tenant_workspaces WHERE tenant_id=$1 FOR UPDATE",[input.tenantId]);
+      }
       let step = operation.next();
       while (!step.done) {
         const [sql,...params] = step.value;

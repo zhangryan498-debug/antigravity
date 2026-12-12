@@ -457,6 +457,9 @@ export class SqliteRepository implements Repository {
           "INSERT INTO tenant_workspaces (tenant_id, revision, state_json, updated_by, updated_at) VALUES (?, 1, ?, ?, ?)",
         )
         .run(tenantId, JSON.stringify(seed), userId, now);
+      this.db.prepare(`INSERT INTO sites (tenant_id, id, slug, name, draft_json, releases_json, created_at, updated_at)
+        VALUES (?, 'site-default', 'default-site', ?, ?, ?, ?, ?)`)
+        .run(tenantId, seed.site.brand, JSON.stringify(seed.site), JSON.stringify(seed.releases), now, now);
       this.db.exec("COMMIT");
     } catch (e) {
       this.db.exec("ROLLBACK");
@@ -1505,6 +1508,11 @@ export class PostgresRepository implements Repository {
       await client.query(
         "INSERT INTO tenant_workspaces (tenant_id, revision, state_json, updated_by, updated_at) VALUES ($1, 1, $2::jsonb, $3, $4)",
         [tenantId, JSON.stringify(seed), userId, now],
+      );
+      await client.query(
+        `INSERT INTO sites (tenant_id, id, slug, name, draft_json, releases_json, created_at, updated_at)
+         VALUES ($1, 'site-default', 'default-site', $2, $3::jsonb, $4::jsonb, $5, $5)`,
+        [tenantId, seed.site.brand, JSON.stringify(seed.site), JSON.stringify(seed.releases), now],
       );
       await client.query("COMMIT");
     } catch (e) {

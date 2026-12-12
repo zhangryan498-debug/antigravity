@@ -213,3 +213,67 @@ CREATE TABLE IF NOT EXISTS tenant_ai_settings (
 
 -- Historical attempts have no captured price; leave them NULL.
 ALTER TABLE ai_attempts ADD COLUMN IF NOT EXISTS pricing_json JSONB;
+
+CREATE TABLE IF NOT EXISTS sites (
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  id TEXT NOT NULL,
+  slug TEXT NOT NULL,
+  name TEXT NOT NULL,
+  lifecycle_status TEXT NOT NULL DEFAULT 'draft',
+  listing_state TEXT,
+  listing_reason TEXT,
+  listing_delist_source TEXT,
+  listed_at TIMESTAMPTZ,
+  auto_maintain_listing BOOLEAN,
+  site_revision INTEGER NOT NULL DEFAULT 1,
+  current_release_id TEXT,
+  default_locale TEXT,
+  draft_json JSONB NOT NULL,
+  releases_json JSONB NOT NULL DEFAULT '[]',
+  restore_backup_json JSONB,
+  created_at TIMESTAMPTZ NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL,
+  archived_at TIMESTAMPTZ,
+  PRIMARY KEY (tenant_id, id),
+  UNIQUE (tenant_id, slug)
+);
+CREATE INDEX IF NOT EXISTS idx_sites_tenant_name ON sites(tenant_id, name, id);
+CREATE INDEX IF NOT EXISTS idx_sites_tenant_listing ON sites(tenant_id, listing_state, lifecycle_status, name, id);
+
+CREATE TABLE IF NOT EXISTS site_role_bindings (
+  tenant_id TEXT NOT NULL,
+  site_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  role TEXT NOT NULL,
+  created_by TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL,
+  PRIMARY KEY (tenant_id, site_id, user_id),
+  FOREIGN KEY (tenant_id, user_id) REFERENCES memberships(tenant_id, user_id) ON DELETE CASCADE,
+  FOREIGN KEY (tenant_id, site_id) REFERENCES sites(tenant_id, id) ON DELETE CASCADE
+);
+
+CREATE OR REPLACE FUNCTION clear_inactive_member_site_roles() RETURNS trigger AS $$
+BEGIN
+  DELETE FROM site_role_bindings WHERE tenant_id = NEW.tenant_id AND user_id = NEW.user_id;
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+DROP TRIGGER IF EXISTS clear_inactive_member_site_roles ON memberships;
+CREATE TRIGGER clear_inactive_member_site_roles AFTER UPDATE OF status ON memberships
+FOR EACH ROW WHEN (NEW.status <> 'active') EXECUTE FUNCTION clear_inactive_member_site_roles();
+
+ALTER TABLE suggestions ADD COLUMN IF NOT EXISTS target_site_id TEXT;
+ALTER TABLE idempotency_keys ADD COLUMN IF NOT EXISTS actor_id TEXT;
+ALTER TABLE idempotency_keys ADD COLUMN IF NOT EXISTS request_digest TEXT;
+ALTER TABLE idempotency_keys ADD COLUMN IF NOT EXISTS site_id TEXT;
+ALTER TABLE idempotency_keys ADD COLUMN IF NOT EXISTS source_site_id TEXT;
+
+INSERT INTO sites (tenant_id, id, slug, name, site_revision, draft_json, releases_json,
+                   restore_backup_json, created_at, updated_at)
+SELECT tenant_id, 'site-default', 'default-site',
+       COALESCE(NULLIF(state_json #>> '{site,brand}', ''), '默认站点'),
+       revision, state_json->'site', COALESCE(state_json->'releases', '[]'::jsonb),
+       NULLIF(state_json->'restoreBackup', 'null'::jsonb), updated_at, updated_at
+FROM tenant_workspaces
+ON CONFLICT (tenant_id, id) DO NOTHING;

@@ -132,7 +132,6 @@ async function readCustomJson(response: Response, action: "generation" | "discov
 }
 
 async function checkedCustomList(config: CustomConfig, client: OutboundClient) {
-  if (config.protocol === "gemini-generate-content") return reject();
   const response = await client.requestCustom({
     baseUrl: config.baseUrl, path: config.protocol === "anthropic-messages" ? "v1/models" : "models", protocol: config.protocol,
     action: "discovery", apiKey: config.apiKey ?? null,
@@ -141,8 +140,13 @@ async function checkedCustomList(config: CustomConfig, client: OutboundClient) {
 }
 
 function customUsage(value: unknown, config: CustomConfig, model: string) {
-  const input = field(value, config.protocol === "anthropic-messages" ? "input_tokens" : "prompt_tokens");
-  const output = field(value, config.protocol === "anthropic-messages" ? "output_tokens" : "completion_tokens");
+  const countFields = {
+    "openai-compatible": ["prompt_tokens", "completion_tokens"],
+    "anthropic-messages": ["input_tokens", "output_tokens"],
+    "gemini-generate-content": ["promptTokenCount", "candidatesTokenCount"],
+  }[config.protocol];
+  const input = field(value, countFields[0]);
+  const output = field(value, countFields[1]);
   if ((value === undefined || (value !== null && typeof value === "object" && !Array.isArray(value))) &&
       input === undefined && output === undefined) {
     return { usageStatus: "absent", usageReturned: false, spendCalculated: false };
@@ -170,7 +174,12 @@ export async function generateCustomAnthropic(configInput: unknown, generationIn
   return generateCustom("anthropic-messages", configInput, generationInput, context, client, policy);
 }
 
-async function generateCustom(protocol: "openai-compatible" | "anthropic-messages", configInput: unknown, generationInput: unknown,
+export async function generateCustomGemini(configInput: unknown, generationInput: unknown,
+  context: Omit<GenerationContext, "maxChars">, client: OutboundClient, policy: LocalPolicy = {}) {
+  return generateCustom("gemini-generate-content", configInput, generationInput, context, client, policy);
+}
+
+async function generateCustom(protocol: CustomProtocol, configInput: unknown, generationInput: unknown,
   context: Omit<GenerationContext, "maxChars">, client: OutboundClient, policy: LocalPolicy = {}) {
   const config = validateCustomConfig(configInput, policy);
   if (config.protocol !== protocol) return reject();
@@ -179,21 +188,37 @@ async function generateCustom(protocol: "openai-compatible" | "anthropic-message
   const { systemPrompt, userPrompt } = buildSafePrompts({ ...context, maxChars });
   const anthropic = protocol === "anthropic-messages";
   const userMessage = { role: "user", content: userPrompt };
+  const gemini = protocol === "gemini-generate-content";
   const fields = anthropic
     ? { system: systemPrompt, messages: [userMessage], ...(reasoningEffort && { output_config: { effort: reasoningEffort } }) }
     : { messages: [{ role: "system", content: systemPrompt }, userMessage], ...(reasoningEffort && { reasoning_effort: reasoningEffort }) };
+  const body = gemini ? {
+    systemInstruction: { parts: [{ text: systemPrompt }] },
+    contents: [{ role: "user", parts: [{ text: userPrompt }] }],
+    generationConfig: {
+      temperature: 0.4, maxOutputTokens: MAX_OUTPUT_TOKENS, responseMimeType: "application/json",
+      ...(reasoningEffort && { thinkingConfig: { thinkingLevel: reasoningEffort } }),
+    },
+  } : { model, max_tokens: MAX_OUTPUT_TOKENS, ...fields };
+  const path = gemini ? "models/" + encodeURIComponent(model) + ":generateContent"
+    : anthropic ? "v1/messages" : "chat/completions";
   const response = await client.requestCustom({
     baseUrl: config.baseUrl, protocol, apiKey: config.apiKey ?? null,
-    action: "generation", path: anthropic ? "v1/messages" : "chat/completions",
-    body: JSON.stringify({ model, max_tokens: MAX_OUTPUT_TOKENS, ...fields }),
+    action: "generation", path, body: JSON.stringify(body),
   });
   const data = await readCustomJson(response, "generation");
-  const returnedModel = field(data, "model");
+  const returnedModel = field(data, gemini ? "modelVersion" : "model");
   if (typeof returnedModel !== "string" || !returnedModel.trim()) throw new CustomInputError(502, "PROVIDER_IDENTITY_INVALID");
-  const blocks = field(data, anthropic ? "content" : "choices");
+  const blocks = field(data, gemini ? "candidates" : anthropic ? "content" : "choices");
   let content: unknown;
   if (Array.isArray(blocks)) {
-    if (anthropic) {
+    if (gemini) {
+      const parts = field(field(blocks[0], "content"), "parts");
+      if (Array.isArray(parts)) {
+        const texts = parts.filter(part => field(part, "thought") !== true).map(part => field(part, "text"));
+        if (texts.every(text => typeof text === "string")) content = texts.join("");
+      }
+    } else if (anthropic) {
       const texts = blocks.filter(block => field(block, "type") === "text").map(block => field(block, "text"));
       if (texts.every(text => typeof text === "string")) content = texts.join("");
     } else {
@@ -209,6 +234,6 @@ async function generateCustom(protocol: "openai-compatible" | "anthropic-message
   return { output, requestedModel: model, returnedModel,
     identityStatus: model === returnedModel ? "verified" : "unverified_model_identity",
     ...(model !== returnedModel && { identityNotice: "unverified model identity" }),
-    ...customUsage(field(data, "usage"), config, model),
+    ...customUsage(field(data, gemini ? "usageMetadata" : "usage"), config, model),
   };
 }

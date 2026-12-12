@@ -17,12 +17,17 @@ import {
   createListingSourceImport,
   LISTING_SOURCE_IDLE,
   renameLocalSite,
-  saveSiteOrder,
   siteEditFormName,
   serializeSitesIndex,
   siteCommandErrorCopy,
   siteOverviewTotals,
   siteSwitchDecision,
+  addReadyProductsToSite,
+  saveSiteEdits,
+  siteBuilderInitialSelection,
+  siteBuilderSource,
+  siteEditDirty,
+  unassignedReadyProductIds,
 } from "./SiteDirectoryPanel";
 import { BusyLabel, SkeletonRegion } from "./AsyncFeedback";
 import { EmptyState } from "./EmptyState";
@@ -2715,6 +2720,9 @@ function ImportPanel({
 
 export function Builder({
   state,
+  siteId = m2Model.DEFAULT_SITE_ID,
+  initialPending = null,
+  onPendingChange,
   mediaVersion = 0,
   onSave,
   onRelease,
@@ -2734,22 +2742,27 @@ export function Builder({
     | { ok: false; error: string };
   onRevertBackup?: () => void;
   onNavigateProducts?: (preset: { status?: string; query?: string }) => void;
+  /** R1#4: the active site Builder edits (default: the legacy state.site). */
+  siteId?: string;
+  /** R1#4: unsaved edits kept in App across a remount (e.g. an Overview jump). */
+  initialPending?: SiteDraft | null;
+  /** R1#4: reports edits against the clean baseline (null when clean). */
+  onPendingChange?: (pending: SiteDraft | null) => void;
 }) {
   const readyProducts = state.products.filter((p) => p.status === "ready");
   const pendingProducts = state.products.filter(
     (p) => p.status !== "ready" && p.status !== "archived",
   );
   const staleDraftProducts = findStaleDraftProducts(state);
-  const [draft, setDraft] = useState(state.site);
-  const [selection, setSelection] = useState<string[]>(() => {
-    if (state.site.generated && state.site.productIds.length) {
-      const kept = state.site.productIds.filter((id) =>
-        readyProducts.some((p) => p.id === id),
-      );
-      if (kept.length) return kept;
-    }
-    return readyProducts.map((p) => p.id);
-  });
+  const source = siteBuilderSource(state, siteId) ?? state.site;
+  const [draft, setDraft] = useState<SiteDraft>(() => initialPending ?? source);
+  const [selection, setSelection] = useState<string[]>(() =>
+    initialPending ? [...initialPending.productIds] : siteBuilderInitialSelection(state, siteId),
+  );
+  // R1#4: the clean baseline the shared dirty-switch guard compares against.
+  const [baselineJson, setBaselineJson] = useState(() =>
+    JSON.stringify({ ...source, productIds: siteBuilderInitialSelection(state, siteId) }),
+  );
   const [mobile, setMobile] = useState(false);
   const [check, setCheck] = useState(false);
   // WS1 P1-10：发布检查对话框打开时焦点移入，关闭时直接还给打开它的控件。
@@ -2777,22 +2790,32 @@ export function Builder({
   const [unsavedSaveError, setUnsavedSaveError] = useState<string | null>(null);
   const exportTriggerRef = useRef<HTMLButtonElement>(null);
   const exportModalRef = useRef<HTMLDivElement>(null);
-  const lastSiteJsonRef = useRef(JSON.stringify(state.site));
+  const lastSiteJsonRef = useRef(JSON.stringify(source));
   useEffect(() => {
-    const nextJson = JSON.stringify(state.site);
+    const nextJson = JSON.stringify(source);
     if (nextJson !== lastSiteJsonRef.current) {
       lastSiteJsonRef.current = nextJson;
-      setDraft(state.site);
-      const kept = state.site.productIds.filter((id) =>
+      setDraft(source);
+      const kept = source.productIds.filter((id) =>
         readyProducts.some((p) => p.id === id),
       );
-      setSelection(kept.length ? kept : readyProducts.map((p) => p.id));
+      // Default site: legacy fallback to every ready product; siblings keep their own list.
+      const nextSelection =
+        kept.length || siteId !== m2Model.DEFAULT_SITE_ID ? kept : readyProducts.map((p) => p.id);
+      setSelection(nextSelection);
+      setBaselineJson(JSON.stringify({ ...source, productIds: nextSelection }));
     }
-  }, [state.site, readyProducts]);
+  }, [source, readyProducts, siteId]);
 
   const pendingSite = { ...draft, productIds: selection };
   const hasUnsavedChanges =
-    JSON.stringify(pendingSite) !== JSON.stringify(state.site);
+    JSON.stringify(pendingSite) !== JSON.stringify(source);
+  // R1#4: Builder edits count toward the shared dirty guard even without a reorder.
+  const pendingJson = JSON.stringify(pendingSite);
+  useEffect(() => {
+    onPendingChange?.(pendingJson === baselineJson ? null : (JSON.parse(pendingJson) as SiteDraft));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingJson, baselineJson]);
 
   // O8（#43）：只读快照查看、版本对比选择、恢复前置拦截/未保存改动提示/确认浮层/存储错误重试。
   const [viewingReleaseId, setViewingReleaseId] = useState<string | null>(null);
@@ -3600,7 +3623,7 @@ export function Builder({
                 type="button"
                 className="button button-primary"
                 onClick={() => {
-                  if (state.site.generated && selectedProducts.length > 0) {
+                  if (siteId === m2Model.DEFAULT_SITE_ID && source.generated && selectedProducts.length > 0) {
                     setCheck(true);
                   } else if (selection.length > 0) {
                     submit();
@@ -3828,8 +3851,8 @@ export function Builder({
           onDiscardAndContinue={() => {
             const target = restoreUnsavedTarget;
             setRestoreUnsavedTarget(null);
-            setDraft(state.site);
-            setSelection(state.site.productIds);
+            setDraft(source);
+            setSelection(source.productIds);
             initiateRestore(target, state);
           }}
           onSaveAndContinue={() => {
@@ -5197,19 +5220,38 @@ export function SiteWorkspace({
   onCommit,
   onToast,
   onAddProducts,
+  activeSiteId,
+  onActiveSiteChange,
+  pendingOrder,
+  onPendingOrderChange: setPendingOrder,
+  builderPending,
+  onDiscardBuilder,
+  buildDefaultSite,
+  onFocusHandled,
 }: {
   state: StudioState;
   /** linkedSiteId jump; a new nonce re-targets the active site. */
   focus?: { id: string; nonce: number } | null;
   onCommit: (next: StudioState) => boolean;
   onToast: (message: string) => void;
+  /** Opens the ready-products catalog (fallback when nothing is left to add). */
   onAddProducts: () => void;
+  /** R1#4: the active site and its unsaved edits live in App, shared with Builder. */
+  activeSiteId: string;
+  onActiveSiteChange: (siteId: string) => void;
+  pendingOrder: string[] | null;
+  onPendingOrderChange: (order: string[] | null) => void;
+  builderPending: SiteDraft | null;
+  /** Drops only the active site's Builder edits (Builder remounts from storage). */
+  onDiscardBuilder: () => void;
+  /** Legacy default-site save: generateSite + runEventDrivenWorkflows. */
+  buildDefaultSite: (state: StudioState, draft: SiteDraft) => StudioState;
+  onFocusHandled?: () => void;
 }) {
   const copy = SITE_WORKSPACE_COPY;
-  const [activeSiteId, setActiveSiteId] = useState<string>(
-    focus?.id ?? m2Model.DEFAULT_SITE_ID,
-  );
-  const [pendingOrder, setPendingOrder] = useState<string[] | null>(null);
+  const [addOpen, setAddOpen] = useState(false);
+  const [addSelection, setAddSelection] = useState<string[]>([]);
+  const addFirstRef = useRef<HTMLInputElement>(null);
   const [switchTarget, setSwitchTarget] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [form, setForm] = useState<SiteFormState | null>(null);
@@ -5240,7 +5282,7 @@ export function SiteWorkspace({
     () => buildAssortmentItems(state, activeSiteId, pendingOrder ?? undefined),
     [state, activeSiteId, pendingOrder],
   );
-  const dirty = pendingOrder !== null;
+  const dirty = siteEditDirty({ builder: builderPending, order: pendingOrder });
   const now = () => new Date().toISOString();
   const revisionOf = (siteId: string) =>
     m2Model.findSiteMetadata(state, siteId)?.siteRevision ?? 0;
@@ -5256,8 +5298,10 @@ export function SiteWorkspace({
   };
 
   const switchTo = (siteId: string) => {
+    // Discard / clean switch: drop only the current site's unsaved edits.
     setPendingOrder(null);
-    setActiveSiteId(siteId);
+    onDiscardBuilder();
+    onActiveSiteChange(siteId);
   };
   const requestSwitch = (targetId: string) => {
     const decision = siteSwitchDecision(activeSiteId, targetId, dirty);
@@ -5270,6 +5314,7 @@ export function SiteWorkspace({
   useEffect(() => {
     if (!focus) return;
     requestSwitch(focus.id);
+    onFocusHandled?.();
     // The workspace renders below <Builder>, so bring a jump target into view
     // (optional-call guarded: jsdom has no scrollIntoView).
     sectionRef.current?.scrollIntoView?.({ block: "start" });
@@ -5278,15 +5323,24 @@ export function SiteWorkspace({
   }, [focusNonce]);
 
   const saveOrder = (): boolean => {
-    if (!pendingOrder || !activeSite) return true;
-    // R1#3: onCommit is App's commitPersistFirst; on refusal studio and
-    // pendingOrder stay untouched, so the dirty order remains for a retry.
-    const result = saveSiteOrder(state, activeSite.id, pendingOrder, onCommit, now());
+    if (!dirty || !activeSite) return true;
+    // R1#3/R1#4: onCommit is App's commitPersistFirst; Builder edits and the
+    // pending order go out in one commit. On refusal studio and both pending
+    // edits stay untouched for a retry, and the switch does not happen.
+    const result = saveSiteEdits(
+      state,
+      activeSite.id,
+      { builder: builderPending, order: pendingOrder },
+      onCommit,
+      now(),
+      buildDefaultSite,
+    );
     if (!result.ok) {
       if (result.errorCode) setActionError(siteCommandErrorCopy(result.errorCode));
       return false;
     }
     setPendingOrder(null);
+    onDiscardBuilder();
     setActionError(null);
     return true;
   };
@@ -5351,6 +5405,28 @@ export function SiteWorkspace({
         ? copy.exportManifestEmpty
         : copy.exportManifestSuccess(manifest.sites.length),
     );
+  };
+
+  const unassigned = activeSite
+    ? unassignedReadyProductIds(state, activeSite.id).flatMap((id) => {
+        const product = state.products.find((p) => p.id === id);
+        return product ? [product] : [];
+      })
+    : [];
+  // R1#4: Add binds to the active site; the filtered catalog is the fallback.
+  const openAdd = () => {
+    if (!unassigned.length) {
+      onAddProducts();
+      return;
+    }
+    setAddSelection([]);
+    setAddOpen(true);
+  };
+  const confirmAdd = () => {
+    if (!activeSite) return;
+    if (!run(addReadyProductsToSite(state, activeSite.id, addSelection, now()))) return;
+    setAddOpen(false);
+    setAddSelection([]);
   };
 
   const openEdit = (siteId: string) => {
@@ -5434,7 +5510,7 @@ export function SiteWorkspace({
               ),
             );
           }}
-          onAdd={onAddProducts}
+          onAdd={openAdd}
           onSave={() => void saveOrder()}
           onBackToDirectory={() => requestSwitch(m2Model.DEFAULT_SITE_ID)}
         />
@@ -5459,6 +5535,57 @@ export function SiteWorkspace({
           }}
           onCancel={() => setSwitchTarget(null)}
         />
+      )}
+      {addOpen && activeSite && (
+        <SiteDialog
+          title={copy.addProductsTitle}
+          body={copy.addProductsBody}
+          onCancel={() => setAddOpen(false)}
+          initialFocusRef={addFirstRef}
+          testId="site-add-products-dialog"
+          actions={
+            <>
+              <button
+                type="button"
+                className="button button-secondary m2-button-ghost"
+                onClick={() => {
+                  setAddOpen(false);
+                  onAddProducts();
+                }}
+              >
+                {copy.addProductsCatalog}
+              </button>
+              <button
+                type="button"
+                className="button button-primary"
+                disabled={!addSelection.length}
+                onClick={confirmAdd}
+              >
+                {copy.addProductsConfirm}
+              </button>
+            </>
+          }
+        >
+          <fieldset className="m2-site-add-list">
+            <legend className="sr-only">{copy.addProductsTitle}</legend>
+            {unassigned.map((product, index) => (
+              <label key={product.id}>
+                <input
+                  ref={index === 0 ? addFirstRef : undefined}
+                  type="checkbox"
+                  checked={addSelection.includes(product.id)}
+                  onChange={(event) => {
+                    const { checked } = event.target;
+                    setAddSelection((current) =>
+                      checked ? [...current, product.id] : current.filter((id) => id !== product.id),
+                    );
+                  }}
+                />
+                {product.name}
+              </label>
+            ))}
+          </fieldset>
+        </SiteDialog>
       )}
       {form && (
         <SiteDialog

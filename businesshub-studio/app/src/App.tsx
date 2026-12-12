@@ -89,7 +89,7 @@ import {
   type StorageInspection,
 } from "./domain/backup";
 import { attemptSave } from "./domain/saveOutcome";
-import { persistThenApply } from "./SiteDirectoryPanel";
+import { persistThenApply, saveSiteEdits, siteCommandErrorCopy } from "./SiteDirectoryPanel";
 import {
   defaultImageStorage,
   IMAGES_STAY_LOCAL_LABEL,
@@ -109,6 +109,7 @@ import {
   type TaskTransition,
   type View,
   type WorkflowConfig,
+  DEFAULT_SITE_ID,
 } from "./domain/model";
 
 
@@ -149,6 +150,13 @@ function App() {
   const [view, setView] = useState<View>("overview");
   // M2-S7: linkedSiteId / 站点概览 jump target; the nonce re-fires a repeat jump.
   const [siteFocus, setSiteFocus] = useState<{ id: string; nonce: number } | null>(null);
+  // M2-S7 R1#4: the active site and its unsaved edits (Builder draft +
+  // assortment order) live here, above the site view, so a directory switch
+  // and an Overview linkedSiteId jump share one dirty-switch guard.
+  const [siteActiveId, setSiteActiveId] = useState<string>(DEFAULT_SITE_ID);
+  const [sitePendingOrder, setSitePendingOrder] = useState<string[] | null>(null);
+  const [builderPending, setBuilderPending] = useState<SiteDraft | null>(null);
+  const [builderEpoch, setBuilderEpoch] = useState(0);
   const [cloudSession, setCloudSession] = useState<CloudSession | null>(() => {
     const saved = loadSavedCloudSession();
     cloudRequestGuard.noteSession(saved);
@@ -937,6 +945,32 @@ const createTask = (input: TaskInput) => {
     showToast("站点草稿已生成，已创建审核任务");
     return true;
   };
+  /** R1#4: the legacy default-site save path, shared with the dirty-switch Save. */
+  const buildDefaultSite = (state: StudioState, draft: SiteDraft): StudioState =>
+    runEventDrivenWorkflows(generateSite(state, draft));
+  /** R1#4: Builder's own Save, bound to the active site (default keeps the legacy path). */
+  const onSaveActiveSite = (draft: SiteDraft): boolean => {
+    if (siteActiveId === DEFAULT_SITE_ID) return onGenerateSite(draft);
+    const result = saveSiteEdits(
+      studio,
+      siteActiveId,
+      { builder: draft, order: null },
+      commitPersistFirst,
+      new Date().toISOString(),
+      buildDefaultSite,
+    );
+    if (!result.ok) {
+      if (result.errorCode) showErrorToast(siteCommandErrorCopy(result.errorCode));
+      return false;
+    }
+    showToast("站点草稿已保存");
+    return true;
+  };
+  /** R1#4: Discard drops only the active site's Builder edits (Builder remounts). */
+  const discardBuilderEdits = () => {
+    setBuilderPending(null);
+    setBuilderEpoch((epoch) => epoch + 1);
+  };
   const handleUpdateWorkflowConfig = (
     id: "stock" | "content" | "readiness",
     patch: Partial<WorkflowConfig>,
@@ -1608,9 +1642,13 @@ const createTask = (input: TaskInput) => {
                 site-directory/assortment controls in DOM and tab order
                 (site-selection.spec.ts:118 uses getByRole("checkbox").first()). */}
             <Builder
+              key={`${siteActiveId}:${builderEpoch}`}
               state={studio}
+              siteId={siteActiveId}
+              initialPending={builderPending}
+              onPendingChange={setBuilderPending}
               mediaVersion={mediaVersion}
-              onSave={onGenerateSite}
+              onSave={onSaveActiveSite}
               onRelease={onRelease}
               onRestoreRelease={onRestoreReleaseById}
               onRevertBackup={onRevertRestore}
@@ -1622,6 +1660,14 @@ const createTask = (input: TaskInput) => {
               onCommit={commitPersistFirst}
               onToast={showToast}
               onAddProducts={() => openProductsWithPreset({ status: "ready" })}
+              activeSiteId={siteActiveId}
+              onActiveSiteChange={setSiteActiveId}
+              pendingOrder={sitePendingOrder}
+              onPendingOrderChange={setSitePendingOrder}
+              builderPending={builderPending}
+              onDiscardBuilder={discardBuilderEdits}
+              buildDefaultSite={buildDefaultSite}
+              onFocusHandled={() => setSiteFocus(null)}
             />
             </>
           )}

@@ -994,6 +994,11 @@ export const SITE_WORKSPACE_COPY = {
   siteFormHint: "站点标识仅支持小写英文字母、数字与短横线，长度 2–64 个字符。",
   formSave: "保存",
   formCancel: "取消",
+  // R1#4 copy gap (not in the S1 spec): add ready products to the active site.
+  addProductsTitle: "加入就绪商品",
+  addProductsBody: "勾选要加入当前站点的就绪商品；只改动当前站点，其他站点不受影响。",
+  addProductsConfirm: "加入当前站点",
+  addProductsCatalog: "去商品库筛选",
 } as const;
 
 /** Local command codes that share an S1 §4 code. */
@@ -1171,6 +1176,123 @@ export function siteSwitchDecision(
 ): SiteSwitchDecision {
   if (currentId === targetId) return "noop";
   return dirty ? "prompt" : "switch";
+}
+
+// ===== R1#4 (A1 L153, framework L156): one site-edit session shared by
+// Builder and SiteWorkspace and held in App above the site view, so a
+// directory switch and an Overview linkedSiteId jump use the same guard. =====
+
+type SiteDraftValue = StudioState["site"];
+type SiteCommandErrorCode = Extract<SiteCommandResult, { ok: false }>["code"];
+
+/** Builder edits the legacy state.site for the default site and the site's own draft otherwise. */
+export function siteBuilderSource(state: StudioState, siteId: string): SiteDraftValue | null {
+  if (siteId === DEFAULT_SITE_ID) return state.site;
+  return findSite(state, siteId)?.draft ?? null;
+}
+
+/**
+ * Builder's first selection. The default site keeps the legacy start (its
+ * saved ready products once generated, otherwise every ready product); a
+ * sibling starts strictly from its own productIds, so a new site starts empty.
+ */
+export function siteBuilderInitialSelection(state: StudioState, siteId: string): string[] {
+  const ready = state.products.filter((p) => p.status === "ready").map((p) => p.id);
+  const source = siteBuilderSource(state, siteId);
+  const kept = (source?.productIds ?? []).filter((id) => ready.includes(id));
+  if (siteId !== DEFAULT_SITE_ID) return kept;
+  return source?.generated && kept.length ? kept : ready;
+}
+
+/** Unsaved edits of the active site: Builder's draft and the assortment order. */
+export type SiteEditSession = { builder: SiteDraftValue | null; order: string[] | null };
+
+export const SITE_EDIT_CLEAN: SiteEditSession = { builder: null, order: null };
+
+export function siteEditDirty(session: SiteEditSession): boolean {
+  return session.builder !== null || session.order !== null;
+}
+
+/** Keeps a pending order inside the (possibly re-selected) product set. */
+function orderWithin(productIds: readonly string[], order: readonly string[]): string[] {
+  const ordered = order.filter((id) => productIds.includes(id));
+  return [...ordered, ...productIds.filter((id) => !ordered.includes(id))];
+}
+
+export type SiteEditSaveResult =
+  | { ok: true }
+  | { ok: false; errorCode: SiteCommandErrorCode | null };
+
+/**
+ * Save (dialog or panel): Builder edits and the pending order of one site go
+ * out in a single persist-first commit. The default site keeps its legacy
+ * path (buildDefault = generateSite + runEventDrivenWorkflows); a sibling
+ * writes only its own draft. A refused write changes nothing.
+ */
+export function saveSiteEdits(
+  state: StudioState,
+  siteId: string,
+  session: SiteEditSession,
+  onCommit: (next: StudioState) => boolean,
+  now: string,
+  buildDefault: (state: StudioState, draft: SiteDraftValue) => StudioState,
+): SiteEditSaveResult {
+  if (!siteEditDirty(session)) return { ok: true };
+  const site = findSite(state, siteId);
+  if (!site) return { ok: false, errorCode: "VALIDATION_FAILED" };
+  let next = state;
+  try {
+    if (session.builder) {
+      next =
+        site.id === DEFAULT_SITE_ID
+          ? buildDefault(next, session.builder)
+          : updateSiteDraft(next, site.id, { ...session.builder, generated: true }, now);
+    }
+    if (session.order) {
+      const draft = siteBuilderSource(next, site.id);
+      if (!draft) return { ok: false, errorCode: "VALIDATION_FAILED" };
+      next = updateSiteDraft(
+        next,
+        site.id,
+        { ...draft, productIds: orderWithin(draft.productIds, session.order) },
+        now,
+      );
+    }
+  } catch {
+    return { ok: false, errorCode: site.archived ? "SITE_ARCHIVED" : "VALIDATION_FAILED" };
+  }
+  return onCommit(next) ? { ok: true } : { ok: false, errorCode: null };
+}
+
+/** Ready products not yet in the site's draft, in catalog order. */
+export function unassignedReadyProductIds(state: StudioState, siteId: string): string[] {
+  const assigned = siteBuilderSource(state, siteId)?.productIds ?? [];
+  return state.products
+    .filter((p) => p.status === "ready" && !assigned.includes(p.id))
+    .map((p) => p.id);
+}
+
+/** Add on the assortment panel: appends ready products to this site's draft only. */
+export function addReadyProductsToSite(
+  state: StudioState,
+  siteId: string,
+  productIds: readonly string[],
+  now: string,
+): SiteCommandResult {
+  const site = findSite(state, siteId);
+  if (!site) return { ok: false, code: "VALIDATION_FAILED", state };
+  const allowed = unassignedReadyProductIds(state, site.id);
+  const added = productIds.filter((id, index) => allowed.includes(id) && productIds.indexOf(id) === index);
+  if (!added.length) return { ok: false, code: "VALIDATION_FAILED", state };
+  const draft = siteBuilderSource(state, site.id) ?? site.draft;
+  try {
+    return {
+      ok: true,
+      state: updateSiteDraft(state, site.id, { ...draft, productIds: [...draft.productIds, ...added] }, now),
+    };
+  } catch {
+    return { ok: false, code: site.archived ? "SITE_ARCHIVED" : "VALIDATION_FAILED", state };
+  }
 }
 
 export type ListingSourceParse =

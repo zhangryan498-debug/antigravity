@@ -1376,3 +1376,162 @@ describe("M2-S7 R1#2 · listing-source staging and confirmation", () => {
     expect(workspace).toMatch(/listingImport\.unmount\(\)/);
   });
 });
+
+import {
+  SITE_EDIT_CLEAN,
+  addReadyProductsToSite,
+  saveSiteEdits,
+  siteBuilderInitialSelection,
+  siteBuilderSource,
+  siteEditDirty,
+  siteSwitchDecision as r4SwitchDecision,
+  unassignedReadyProductIds,
+} from "../SiteDirectoryPanel";
+import { createLocalSite as r4CreateLocalSite, updateSiteDraft as r4UpdateSiteDraft } from "./store";
+
+const R4_NOW = "2026-12-12T00:00:00.000Z";
+type R4Draft = S2State["site"];
+const r4Base = (): S2State => {
+  const base = createSeed();
+  return {
+    ...base,
+    products: base.products.map((p, i) => (i < 3 ? { ...p, status: "ready" as const } : p)),
+  };
+};
+const r4WithB = (): S2State => {
+  const base = r4Base();
+  const created = r4CreateLocalSite(
+    base,
+    {
+      id: "site-b",
+      slug: "b-store",
+      name: "B 店",
+      draft: { ...structuredClone(base.site), productIds: [], generated: false },
+    },
+    R4_NOW,
+  );
+  if (!created.ok) throw new Error(created.code);
+  return created.state;
+};
+const r4Committer = (accept: boolean) => {
+  const writes: S2State[] = [];
+  return {
+    writes,
+    onCommit: (next: S2State) => {
+      if (accept) writes.push(next);
+      return accept;
+    },
+  };
+};
+const r4BuildDefault = (state: S2State, draft: R4Draft) =>
+  r4UpdateSiteDraft(state, S2_DEFAULT_ID, { ...draft, generated: true }, R4_NOW);
+const r4Source = async (rel: string) => {
+  const NODE_FS = "node:fs";
+  const fs = (await import(/* @vite-ignore */ NODE_FS)) as {
+    readFileSync(path: URL, encoding: "utf8"): string;
+  };
+  return fs.readFileSync(new URL(rel, import.meta.url), "utf8").replace(/\r\n/g, "\n");
+};
+
+describe("M2-S7 R1#4 · shared active site and dirty draft (Builder + SiteWorkspace)", () => {
+  it("Builder reads the active site: legacy state.site for the default, a new sibling starts empty", () => {
+    const s = r4WithB();
+    expect(siteBuilderSource(s, S2_DEFAULT_ID)).toBe(s.site);
+    expect(siteBuilderSource(s, "site-b")).toEqual(findSite(s, "site-b")?.draft);
+    expect(siteBuilderInitialSelection(s, "site-b")).toEqual([]);
+    const ready = s.products.filter((p) => p.status === "ready").map((p) => p.id);
+    expect(ready.length).toBeGreaterThan(0);
+    if (!s.site.generated) expect(siteBuilderInitialSelection(s, S2_DEFAULT_ID)).toEqual(ready);
+  });
+
+  it("editing A's heading with no reorder is dirty, so switching to B prompts", () => {
+    const s = r4WithB();
+    const edited = { builder: { ...s.site, headline: `${s.site.headline}·A` }, order: null };
+    expect(siteEditDirty(SITE_EDIT_CLEAN)).toBe(false);
+    expect(r4SwitchDecision(S2_DEFAULT_ID, "site-b", siteEditDirty(SITE_EDIT_CLEAN))).toBe("switch");
+    expect(siteEditDirty(edited)).toBe(true);
+    expect(r4SwitchDecision(S2_DEFAULT_ID, "site-b", siteEditDirty(edited))).toBe("prompt");
+  });
+
+  it("Save persists A before switching: default via the legacy path, a sibling into its own draft", () => {
+    const s = r4WithB();
+    const headline = `${s.site.headline}·A`;
+    const a = r4Committer(true);
+    expect(
+      saveSiteEdits(s, S2_DEFAULT_ID, { builder: { ...s.site, headline }, order: null }, a.onCommit, R4_NOW, r4BuildDefault),
+    ).toEqual({ ok: true });
+    expect(a.writes).toHaveLength(1);
+    expect(a.writes[0].site.headline).toBe(headline);
+    expect(findSite(a.writes[0], "site-b")?.draft).toEqual(findSite(s, "site-b")?.draft);
+
+    const bDraft = findSite(s, "site-b")?.draft;
+    if (!bDraft) throw new Error("missing site-b");
+    const b = r4Committer(true);
+    const noDefault = () => {
+      throw new Error("the default-site path must not run for a sibling");
+    };
+    expect(
+      saveSiteEdits(s, "site-b", { builder: { ...bDraft, headline: "B 标题" }, order: null }, b.onCommit, R4_NOW, noDefault),
+    ).toEqual({ ok: true });
+    expect(findSite(b.writes[0], "site-b")?.draft.headline).toBe("B 标题");
+    expect(findSite(b.writes[0], "site-b")?.draft.generated).toBe(true);
+    expect(b.writes[0].site).toEqual(s.site);
+  });
+
+  it("a refused storage write keeps A's pending edits and reports no switch", () => {
+    const s = r4WithB();
+    const session = { builder: { ...s.site, headline: `${s.site.headline}·A` }, order: null };
+    const refused = r4Committer(false);
+    expect(saveSiteEdits(s, S2_DEFAULT_ID, session, refused.onCommit, R4_NOW, r4BuildDefault)).toEqual({
+      ok: false,
+      errorCode: null,
+    });
+    expect(refused.writes).toHaveLength(0);
+    expect(siteEditDirty(session)).toBe(true);
+  });
+
+  it("adding a ready product to newly created B updates B and leaves A unchanged", () => {
+    const s = r4WithB();
+    const candidates = unassignedReadyProductIds(s, "site-b");
+    expect(candidates.length).toBeGreaterThan(0);
+    const added = addReadyProductsToSite(s, "site-b", [candidates[0]], R4_NOW);
+    expect(added.ok).toBe(true);
+    if (!added.ok) return;
+    expect(findSite(added.state, "site-b")?.draft.productIds).toEqual([candidates[0]]);
+    expect(added.state.site).toEqual(s.site);
+    expect(unassignedReadyProductIds(added.state, "site-b")).not.toContain(candidates[0]);
+    expect(addReadyProductsToSite(s, "site-b", ["no-such-product"], R4_NOW).ok).toBe(false);
+  });
+
+  it("App holds the session above the site view; directory switch and Overview jump share one guard", async () => {
+    const app = await r4Source("../App.tsx");
+    const features = await r4Source("../features.tsx");
+    expect(app).toMatch(/const \[siteActiveId, setSiteActiveId\] = useState/);
+    expect(app).toMatch(/const \[sitePendingOrder, setSitePendingOrder\] = useState/);
+    expect(app).toMatch(/const \[builderPending, setBuilderPending\] = useState/);
+    expect(app).toMatch(
+      /<Builder\s+key=\{`\$\{siteActiveId\}:\$\{builderEpoch\}`\}[\s\S]*?siteId=\{siteActiveId\}[\s\S]*?initialPending=\{builderPending\}[\s\S]*?onPendingChange=\{setBuilderPending\}[\s\S]*?onSave=\{onSaveActiveSite\}/,
+    );
+    expect(app.indexOf("<Builder")).toBeLessThan(app.indexOf("<SiteWorkspace"));
+    expect(app).toMatch(
+      /<SiteWorkspace[\s\S]*?activeSiteId=\{siteActiveId\}[\s\S]*?pendingOrder=\{sitePendingOrder\}[\s\S]*?builderPending=\{builderPending\}[\s\S]*?onDiscardBuilder=\{discardBuilderEdits\}/,
+    );
+    const openSite = /onOpenSite=\{\(id\) => \{[\s\S]*?\}\}/.exec(app)?.[0] ?? "";
+    expect(openSite).toMatch(/setSiteFocus\(/);
+    expect(openSite).not.toMatch(/setBuilderPending|setSitePendingOrder|setSiteActiveId/);
+
+    const builder = /export function Builder\([\s\S]*?\n}\n/.exec(features)?.[0] ?? "";
+    expect(builder).toMatch(/useState<SiteDraft>\(\(\) => initialPending \?\? source\)/);
+    expect(builder).not.toMatch(/useState\(state\.site\)/);
+    expect(builder).toMatch(/onPendingChange\?\.\(/);
+    const workspace = /export function SiteWorkspace\([\s\S]*?\n}\n/.exec(features)?.[0] ?? "";
+    expect(workspace).toMatch(/const dirty = siteEditDirty\(\{ builder: builderPending, order: pendingOrder \}\)/);
+    expect(workspace).toMatch(/requestSwitch\(focus\.id\)/);
+    expect(workspace).toMatch(/onCancel=\{\(\) => setSwitchTarget\(null\)\}/);
+    const switchTo = /const switchTo = [\s\S]*?\n {2}};/.exec(workspace)?.[0] ?? "";
+    expect(switchTo).toMatch(/setPendingOrder\(null\)[\s\S]*onDiscardBuilder\(\)[\s\S]*onActiveSiteChange\(siteId\)/);
+    expect(workspace).toMatch(/saveSiteEdits\(/);
+    expect(workspace).not.toMatch(/onAdd=\{onAddProducts\}/);
+    expect(workspace).toMatch(/addReadyProductsToSite\(state, activeSite\.id/);
+  });
+});

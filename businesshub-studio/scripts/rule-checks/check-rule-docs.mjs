@@ -6,7 +6,7 @@
 //   section 4 rows C2-C4, exemption list X (L110), section 7 orders 1-3.
 //
 // Usage (from the businesshub-studio directory):
-//   node scripts/rule-checks/check-rule-docs.mjs <c2|c3|c4|c8> [--root <dir>]
+//   node scripts/rule-checks/check-rule-docs.mjs <c2|c3|c4|c8|c5> [--root <dir>]
 //
 // Exit codes: 0 = all checks agree, 1 = mismatch (file:line reported),
 //             2 = usage error or the canonical source could not be parsed.
@@ -424,7 +424,55 @@ function runC8(root) {
   }
 }
 
-const CHECKS = { c2: runC2, c3: runC3, c4: runC4, c8: runC8 };
+const SECRET_PATTERNS = [
+  ['Private key header', /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----/g],
+  ['GitHub token', /\b(?:gh[po]_([A-Za-z0-9]{36})|github_pat_([A-Za-z0-9_]{22,}))\b/g],
+  ['AWS access key', /\bAKIA([A-Z0-9]{16})\b/g],
+  ['Slack token', /\bxox[baprs]-([A-Za-z0-9-]{10,})/g],
+  ['OpenAI or Anthropic key', /\bsk-([A-Za-z0-9_-]{20,})/g],
+  ['Google API key', /\bAIza([A-Za-z0-9_-]{35})(?![A-Za-z0-9_-])/g],
+  ['Quoted credential', /\b(?:password|secret|token|api[_-]?key)\b["']?\s*[:=]\s*(?:"((?:\\.|[^"\\]){16,})"|'((?:\\.|[^'\\]){16,})')/gi],
+];
+
+function runC5(root) {
+  let found = false;
+  function scan(folder) {
+    for (const entry of readdirSync(join(root, folder), { withFileTypes: true })) {
+      const file = posix.join(folder, entry.name);
+      if (entry.isDirectory()) scan(file);
+      if (!entry.isFile()) continue;
+      const lines = readFileSync(join(root, file), 'utf8').split(/\r\n?|\n/);
+      lines.forEach((line, index) => {
+        for (const [name, pattern] of SECRET_PATTERNS) {
+          for (const match of line.matchAll(pattern)) {
+            const value = match[1] ?? match[2] ?? match[0];
+            // Provider patterns end at the token alphabet, before a template suffix.
+            const end = match.index + match[0].length;
+            if (match[0] !== value && match[0].endsWith(value) && /^(?:<|\$\{)/.test(line.slice(end))) continue;
+            if (/^\$[A-Za-z_][A-Za-z0-9_]*$/.test(value)) continue;
+            if (/<|\$\{|xxxx|example|redacted|changeme/i.test(value) || /^(.)\1*$/.test(value)) continue;
+            console.error(file + ':' + (index + 1) + ': ' + name);
+            found = true;
+            break;
+          }
+        }
+      });
+    }
+  }
+  try {
+    for (const folder of ['docs', 'docs/operations', 'knowledge-base']) {
+      if (!lstatSync(join(root, folder)).isDirectory()) throw new Error();
+    }
+    scan('docs/operations');
+    scan('knowledge-base');
+  } catch {
+    console.error('C5 ERROR: cannot read scan inputs');
+    return 2;
+  }
+  return found ? 1 : 0;
+}
+
+const CHECKS = { c2: runC2, c3: runC3, c4: runC4, c8: runC8, c5: runC5 };
 
 function main(argv) {
   const [name, ...rest] = argv;

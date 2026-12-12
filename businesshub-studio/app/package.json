@@ -15,7 +15,7 @@
     "build:check": "tsc -b && vite build --mode m1-check",
     "test:e2e:check": "playwright test --config playwright.check.config.ts",
     "check": "node ../scripts/check.mjs",
-    "check:rules": "node ../scripts/rule-checks/check-rule-docs.mjs c2 && node ../scripts/rule-checks/check-rule-docs.mjs c3 && node ../scripts/rule-checks/check-rule-docs.mjs c4 && node ../scripts/rule-checks/check-rule-docs.mjs c8",
+    "check:rules": "node ../scripts/rule-checks/check-rule-docs.mjs c2 && node ../scripts/rule-checks/check-rule-docs.mjs c3 && node ../scripts/rule-checks/check-rule-docs.mjs c4 && node ../scripts/rule-checks/check-rule-docs.mjs c8 && node ../scripts/rule-checks/check-rule-docs.mjs c5",
     "format": "prettier --write src"
   },
   "dependencies": {

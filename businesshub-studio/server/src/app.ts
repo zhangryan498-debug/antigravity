@@ -1151,24 +1151,27 @@ export function createBusinessHubServer(options: ServerOptions) {
           sendJson(req,res,200,{...result,traceId},traceId);
           return;
         }
-        const lifecycle = /^\/sites\/([^/]+)\/(archive|restore)$/.exec(subPath);
+        const siteCommand = /^\/sites\/([^/]+)\/(archive|restore|delist|relist)$/.exec(subPath);
         const detail = /^\/sites\/([^/]+)$/.exec(subPath);
         if ((subPath === "/sites" && ["GET","POST"].includes(method)) ||
-            (detail && method === "GET" && decodeURIComponent(detail[1]) !== "manifest") || (lifecycle && method === "POST")) {
-          const {session} = await requireTenantAccess(req,tenantId,method === "POST" && !lifecycle ? "site:create" : "workspace:read");
+            (detail && method === "GET" && decodeURIComponent(detail[1]) !== "manifest") || (siteCommand && method === "POST")) {
+          const {session} = await requireTenantAccess(req,tenantId,method === "POST" && !siteCommand ? "site:create" : "workspace:read");
           let action: Parameters<Repository["siteRegistry"]>[0]["action"];
-          if (method === "POST" && !lifecycle) {
+          if (method === "POST" && !siteCommand) {
             if (!idemKey) throw new HttpError(400,"MISSING_IDEMPOTENCY_KEY","Idempotency-Key required");
             const body = createSiteSchema.parse(await readJsonBody(req));
             action = {kind:"create",body,key:idemKey,digest:requestDigest(body),path};
-          } else if (lifecycle) {
-            const {expectedRevision} = z.object({expectedRevision:z.number().int().safe().positive().optional()}).strict().parse(await readJsonBody(req));
+          } else if (siteCommand) {
+            const kind = siteCommand[2] as "archive" | "restore" | "delist" | "relist";
+            const revisionBody = z.object({expectedRevision:z.number().int().safe().positive().optional()});
+            const schema = kind === "relist" ? revisionBody.extend({confirm:z.literal(true)}) : revisionBody;
+            const {expectedRevision} = schema.strict().parse(await readJsonBody(req));
             const header = req.headers["if-match"];
             if (header !== undefined && (typeof header !== "string" || !/^"[0-9]+"$/.test(header))) throw new HttpError(400,"INVALID_REVISION","Invalid If-Match");
             const revision = typeof header === "string" ? Number(header.slice(1,-1)) : expectedRevision;
             if (revision === undefined) throw new HttpError(400,"MISSING_REVISION","Revision required");
             if (!Number.isSafeInteger(revision) || revision < 1 || (expectedRevision !== undefined && revision !== expectedRevision)) throw new HttpError(400,"INVALID_REVISION","Invalid revision");
-            action = {kind:lifecycle[2] === "archive" ? "archive" : "restore",siteId:decodeURIComponent(lifecycle[1]),revision};
+            action = {kind,siteId:decodeURIComponent(siteCommand[1]),revision};
           } else if (detail) {
             action = {kind:"detail",siteId:decodeURIComponent(detail[1])};
           } else {
@@ -2678,6 +2681,7 @@ export function createBusinessHubServer(options: ServerOptions) {
       }
       if (err instanceof WorkspaceChangeError) {
         sendJson(req, res, err.statusCode, { error: { code: err.code, message: err.message,
+          ...(err.blockers ? {blockers:err.blockers} : {}),
           ...(err.deniedAreas ? { details: { deniedAreas: err.deniedAreas } } : {}) } }, traceId);
         return;
       }

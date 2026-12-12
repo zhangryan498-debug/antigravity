@@ -301,7 +301,8 @@ type RegistryAction =
   | { kind: "manifest" }
   | { kind: "list"; limit: number; after?: [string,string]; q?: string; listing?: string; lifecycle?: string }
   | { kind: "detail"; siteId: string }
-  | { kind: "archive" | "restore"; siteId: string; revision: number };
+  | { kind: "archive" | "restore"; siteId: string; revision: number }
+  | {kind:"delist" | "relist"; siteId: string; revision: number };
 type RegistryInput = { tenantId: string; actorId: string; traceId: string; action: RegistryAction };
 function fromJson<T>(value: unknown): T {
   return (typeof value === "string" ? JSON.parse(value) : value) as T;
@@ -310,9 +311,10 @@ function* checkCapacity(tenantId: string): Generator<Statement, void, Row[]> {
   const [count] = yield ["SELECT count(*) AS total FROM sites WHERE tenant_id=? AND lifecycle_status <> 'archived'",tenantId];
   if (Number(count.total) >= 50) throw new WorkspaceChangeError(422,"SITE_LIMIT_EXCEEDED","Tenant site limit reached");
 }
-function* registryOperation(input: RegistryInput): Generator<Statement, Row, Row[]> {
+function* registryOperation(input: Omit<RegistryInput,"action"> & {action: RegistryAction | {kind:"committedSave"; now:string; catalogChanged:boolean} | {kind:"initialize"}}): Generator<Statement, Row, Row[]> {
   const { tenantId, actorId, action, traceId } = input;
-  const [actor] = yield ["SELECT m.role,u.email FROM memberships m JOIN users u ON u.id=m.user_id WHERE m.tenant_id=? AND m.user_id=? AND m.status='active'",tenantId,actorId];
+  const [member] = yield ["SELECT m.role,u.email FROM memberships m JOIN users u ON u.id=m.user_id WHERE m.tenant_id=? AND m.user_id=? AND m.status='active'",tenantId,actorId];
+  const actor = member ?? (action.kind === "committedSave" ? {email:"",role:"system"} : undefined);
   if (!actor) throw new WorkspaceChangeError(403,"TENANT_ACCESS_DENIED","Active membership required");
   const roles = visibleRoles(yield [visibleRolesSql,tenantId,actorId]);
   const access = new Map(roles.map(role => [role.siteId,role.permissions]));
@@ -322,7 +324,7 @@ function* registryOperation(input: RegistryInput): Generator<Statement, Row, Row
   const [workspace] = yield ["SELECT state_json,revision FROM tenant_workspaces WHERE tenant_id=?",tenantId];
   const state = fromJson<StudioState>(workspace.state_json);
   const ready = new Set(state.products.filter(p => p.status === "ready").map(p => p.id));
-  const now = new Date().toISOString();
+  const now = action.kind === "committedSave" ? action.now : new Date().toISOString();
   const siteData = (row: Row) => {
     const isDefault = row.id === "site-default";
     const draft = isDefault ? state.site : fromJson<StudioState["site"]>(row.draft_json);
@@ -337,6 +339,11 @@ function* registryOperation(input: RegistryInput): Generator<Statement, Row, Row
     if (!row) throw new WorkspaceChangeError(404,"SITE_NOT_FOUND","Site unavailable");
     return row;
   }
+  function* listingVetoes(): Generator<Statement,Set<string>,Row[]> {
+    const [snapshot] = yield ["SELECT sites_json FROM site_listing_sources WHERE tenant_id=?",tenantId];
+    const entries = snapshot ? fromJson<ListingSource["sites"]>(snapshot.sites_json) : [];
+    return new Set(entries.filter(e => !e.allowListing).map(e => e.siteId));
+  }
   function* project(row: Row, detail: boolean): Generator<Statement,Row,Row[]> {
     const id = String(row.id);
     const {draft,releases,backup,revision} = siteData(row);
@@ -349,9 +356,91 @@ function* registryOperation(input: RegistryInput): Generator<Statement, Row, Row
       effectiveReadyProductCount:ids.length,latestReleaseVersion:releases.reduce((v,r) => Math.max(v,r.version),0) || null,
       updatedAt:row.updated_at,capabilities:access.get(id)};
     if (!detail) return site;
-    return {site,draft,siteRevision:revision,effectiveProductIds:ids,capabilities:site.capabilities,
+    const blockers = listingBlockers(site.lifecycleStatus === "archived",draft.generated === true,ids.length,releases.length,(yield* listingVetoes()).has(id));
+    const canRelist = row.listing_state === "delisted" && blockers.length === 0 && !!site.capabilities?.includes("site:list_manage");
+    return {site,draft,blockers,canRelist,siteRevision:revision,effectiveProductIds:ids,capabilities:site.capabilities,
       releases:releases.map(({id,version,createdAt}) => ({id,version,createdAt})),restoreBackup:backup ?? null,
       productFlags:(draft.productIds ?? []).map(productId => ({productId,publicationState:byProduct.get(productId)?.publication_state ?? "assigned",featured:Boolean(byProduct.get(productId)?.featured)}))};
+  }
+  function* audit(event:string, resource:string, id:string, metadata:string): Generator<Statement,void,Row[]> {
+      yield [`INSERT INTO audit_logs (id,tenant_id,actor_id,actor_email,actor_role,action,resource_type,resource_id,trace_id,metadata_json,created_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?)`,randomBytes(16).toString("hex"),tenantId,actorId,String(actor.email),String(actor.role),event,resource,id,traceId,metadata,now];
+    }
+  function* reconcileRows(rows: Row[], reservedId?: string, command?: "delist" | "relist"): Generator<Statement,number,Row[]> {
+    const vetoed = yield* listingVetoes();
+    let changedSites = 0;
+    let workspaceChanged = false;
+    for (const row of rows) {
+      const id = String(row.id);
+      const {draft,releases} = siteData(row);
+      const site = yield* project(row,false);
+      const blockers = listingBlockers(site.lifecycleStatus === "archived",draft.generated === true,
+        Number(site.effectiveReadyProductCount),releases.length,vetoed.has(id));
+      const listedAt = row.listed_at instanceof Date ? row.listed_at.toISOString() : row.listed_at as string | null;
+      let next = reconcileListing(row.listing_state,row.listing_delist_source,row.auto_maintain_listing,listedAt,blockers,now);
+      if (command === "relist") {
+        if (row.listing_state === "listed") throw new WorkspaceChangeError(409,"SITE_ALREADY_LISTED","Site already listed");
+        if (next.state !== "delisted" || blockers.length) throw new WorkspaceChangeError(422,"SITE_NOT_ELIGIBLE_FOR_LISTING","Site cannot be re-listed",undefined,blockers);
+        next = {state:"listed",source:null,reason:null,automatic:true,listedAt:now};
+        const task = state.tasks.find(t => t.dedupeKey === "listing:site:" + id);
+        if (task) { task.state = "done"; workspaceChanged = true; }
+      }
+      if (command === "delist") next = {state:"delisted",source:"manual",reason:"MANUAL_HOLD",automatic:false,listedAt:null};
+      if (next.state === "delisted") {
+        const dedupeKey = "listing:site:" + id;
+        const task = state.tasks.find(t => t.dedupeKey === dedupeKey);
+        const description = [next.reason,...blockers.filter(b => b !== next.reason)].join(", ");
+        if (!task) {
+          state.tasks.push({id:randomBytes(16).toString("hex"),title:"Review site listing",source:"listing",priority:"normal",
+            state:"todo",dedupeKey,linkedSiteId:id,description});
+          workspaceChanged = true;
+        } else if (task.description !== description || task.state === "done") {
+          task.description = description;
+          if (task.state === "done") task.state = "todo";
+          workspaceChanged = true;
+        }
+      }
+      if (row.listing_state === next.state && row.listing_reason === next.reason && row.listing_delist_source === next.source &&
+        row.lifecycle_status === site.lifecycleStatus && row.auto_maintain_listing != null &&
+        Boolean(row.auto_maintain_listing) === next.automatic && listedAt === next.listedAt) continue;
+      changedSites++;
+      workspaceChanged ||= id === "site-default";
+      const siteRevision = Number(site.siteRevision) + (id === reservedId ? 0 : 1);
+      yield [`UPDATE sites SET listing_state=?,listing_reason=?,listing_delist_source=?,listed_at=?,auto_maintain_listing=?,
+        lifecycle_status=?,site_revision=?,updated_at=? WHERE tenant_id=? AND id=?`,next.state,next.reason,next.source,next.listedAt,
+        next.automatic ? "1" : "0",String(site.lifecycleStatus),siteRevision,now,tenantId,id];
+      const metadata = JSON.stringify({siteId:id,reason:next.reason,listingState:next.state});
+      yield* audit("site.listing.changed","site",id,metadata);
+      yield [`INSERT INTO outbox_events (event_id,tenant_id,event_type,version,actor_id,trace_id,payload_json,occurred_at)
+        VALUES (?,?,?,?,?,?,?,?)`,randomBytes(16).toString("hex"),tenantId,"site.listing.changed",siteRevision,actorId,traceId,metadata,now];
+    }
+    if (workspaceChanged) {
+      const workspaceRevision = Number(workspace.revision) + (reservedId === "site-default" ? 0 : 1);
+      workspace.revision = workspaceRevision;
+      yield ["UPDATE tenant_workspaces SET state_json=?,revision=?,updated_by=?,updated_at=? WHERE tenant_id=?",JSON.stringify(state),workspaceRevision,actorId,now,tenantId];
+      yield ["UPDATE sites SET site_revision=?,updated_at=? WHERE tenant_id=? AND id='site-default'",workspaceRevision,now,tenantId];
+    }
+    return changedSites;
+  }
+  if (action.kind === "committedSave") {
+    const rows = action.catalogChanged ? yield ["SELECT * FROM sites WHERE tenant_id=? ORDER BY id",tenantId] :
+      yield ["SELECT * FROM sites WHERE tenant_id=? AND id='site-default'",tenantId];
+    yield* reconcileRows(rows,"site-default");
+    return {state};
+  }
+  if (action.kind === "initialize") {
+    const inert = yield ["SELECT * FROM sites WHERE tenant_id=? AND listing_state IS NULL ORDER BY id",tenantId];
+    yield* reconcileRows(inert.filter(row => access.get(String(row.id))?.includes("workspace:read")));
+    return {};
+  }
+  if (action.kind === "delist" || action.kind === "relist") {
+    const row = yield* readSite(action.siteId);
+    if (!access.get(action.siteId)?.includes("site:list_manage")) throw new WorkspaceChangeError(403,"PERMISSION_DENIED","Listing permission required");
+    if (action.kind === "delist" && row.lifecycle_status === "archived") throw new WorkspaceChangeError(403,"PERMISSION_DENIED","Archived site is read-only");
+    const {revision} = siteData(row);
+    if (revision !== action.revision) throw new VersionConflictError(revision);
+    yield* reconcileRows([row],undefined,action.kind);
+    return yield* project(yield* readSite(action.siteId),true);
   }
   if (action.kind === "listingSource") {
     const [tenant] = yield ["SELECT status FROM tenants WHERE id=?",tenantId];
@@ -373,54 +462,7 @@ function* registryOperation(input: RegistryInput): Generator<Statement, Row, Row
     yield [`INSERT INTO site_listing_sources (tenant_id,revision,sites_json,updated_at,updated_by) VALUES (?,?,?,?,?)
       ON CONFLICT (tenant_id) DO UPDATE SET revision=excluded.revision,sites_json=excluded.sites_json,updated_at=excluded.updated_at,updated_by=excluded.updated_by`,
       tenantId,revision,contents,now,actorId];
-    function* audit(event:string, resource:string, id:string, metadata:string): Generator<Statement,void,Row[]> {
-      yield [`INSERT INTO audit_logs (id,tenant_id,actor_id,actor_email,actor_role,action,resource_type,resource_id,trace_id,metadata_json,created_at)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?)`,randomBytes(16).toString("hex"),tenantId,actorId,String(actor.email),String(actor.role),event,resource,id,traceId,metadata,now];
-    }
-    const vetoed = new Set(entries.filter(e => !e.allowListing).map(e => e.siteId));
-    let changedSites = 0;
-    let workspaceChanged = false;
-    for (const row of rows) {
-      const id = String(row.id);
-      const {draft,releases} = siteData(row);
-      const site = yield* project(row,false);
-      const blockers = listingBlockers(site.lifecycleStatus === "archived",draft.generated === true,
-        Number(site.effectiveReadyProductCount),releases.length,vetoed.has(id));
-      const listedAt = row.listed_at instanceof Date ? row.listed_at.toISOString() : row.listed_at as string | null;
-      const next = reconcileListing(row.listing_state,row.listing_delist_source,row.auto_maintain_listing,listedAt,blockers,now);
-      if (next.state === "delisted") {
-        const dedupeKey = "listing:site:" + id;
-        const task = state.tasks.find(t => t.dedupeKey === dedupeKey);
-        const description = [next.reason,...blockers.filter(b => b !== next.reason)].join(", ");
-        if (!task) {
-          state.tasks.push({id:randomBytes(16).toString("hex"),title:"Review site listing",source:"listing",priority:"normal",
-            state:"todo",dedupeKey,linkedSiteId:id,description});
-          workspaceChanged = true;
-        } else if (task.description !== description || task.state === "done") {
-          task.description = description;
-          if (task.state === "done") task.state = "todo";
-          workspaceChanged = true;
-        }
-      }
-      if (row.listing_state === next.state && row.listing_reason === next.reason && row.listing_delist_source === next.source &&
-        row.lifecycle_status === site.lifecycleStatus && row.auto_maintain_listing != null &&
-        Boolean(row.auto_maintain_listing) === next.automatic && listedAt === next.listedAt) continue;
-      changedSites++;
-      workspaceChanged ||= id === "site-default";
-      const siteRevision = Number(site.siteRevision) + 1;
-      yield [`UPDATE sites SET listing_state=?,listing_reason=?,listing_delist_source=?,listed_at=?,auto_maintain_listing=?,
-        lifecycle_status=?,site_revision=?,updated_at=? WHERE tenant_id=? AND id=?`,next.state,next.reason,next.source,next.listedAt,
-        next.automatic ? "1" : "0",String(site.lifecycleStatus),siteRevision,now,tenantId,id];
-      const metadata = JSON.stringify({siteId:id,reason:next.reason,listingState:next.state});
-      yield* audit("site.listing.changed","site",id,metadata);
-      yield [`INSERT INTO outbox_events (event_id,tenant_id,event_type,version,actor_id,trace_id,payload_json,occurred_at)
-        VALUES (?,?,?,?,?,?,?,?)`,randomBytes(16).toString("hex"),tenantId,"site.listing.changed",siteRevision,actorId,traceId,metadata,now];
-    }
-    if (workspaceChanged) {
-      const workspaceRevision = Number(workspace.revision) + 1;
-      yield ["UPDATE tenant_workspaces SET state_json=?,revision=?,updated_by=?,updated_at=? WHERE tenant_id=?",JSON.stringify(state),workspaceRevision,actorId,now,tenantId];
-      yield ["UPDATE sites SET site_revision=?,updated_at=? WHERE tenant_id=? AND id='site-default'",workspaceRevision,now,tenantId];
-    }
+    const changedSites = yield* reconcileRows(rows);
     yield* audit("site.listing-source.replaced","listing-source",tenantId,JSON.stringify({revision,changedSites,outcome:"accepted"}));
     return {revision,changedSites};
   }
@@ -501,7 +543,11 @@ function* registryOperation(input: RegistryInput): Generator<Statement, Row, Row
     if (!archive) yield* checkCapacity(tenantId);
     revision = current.revision + 1;
     yield ["UPDATE sites SET lifecycle_status=?,archived_at=?,site_revision=?,updated_at=? WHERE tenant_id=? AND id=?",archive ? "archived" : current.releases.length ? "active" : "draft",archive ? now : null,revision,now,tenantId,siteId];
-    if (siteId === "site-default") yield ["UPDATE tenant_workspaces SET revision=?,updated_at=?,updated_by=? WHERE tenant_id=?",revision,now,actorId,tenantId];
+    if (siteId === "site-default") {
+      workspace.revision = revision;
+      yield ["UPDATE tenant_workspaces SET revision=?,updated_at=?,updated_by=? WHERE tenant_id=?",revision,now,actorId,tenantId];
+    }
+    yield* reconcileRows([yield* readSite(siteId)],siteId);
   }
   const event = {create:"site.created",archive:"site.archived",restore:"site.restored"}[action.kind];
   const meta = JSON.stringify({siteId});
@@ -511,6 +557,24 @@ function* registryOperation(input: RegistryInput): Generator<Statement, Row, Row
   const result = yield* project(yield* readSite(siteId),true);
   if (action.kind === "create") yield ["INSERT INTO idempotency_keys (tenant_id,idem_key,method,path,status_code,response_json,created_at,actor_id,request_digest,site_id,source_site_id) VALUES (?,?,'POST',?,201,?,?,?,?,?,?)",tenantId,action.key,action.path,JSON.stringify(result),now,actorId,action.digest,siteId,action.body.sourceSiteId ?? null];
   return result;
+}
+
+function applySqliteOperation(db: DatabaseSync, operation: Generator<Statement,Row,Row[]>) {
+  let step = operation.next();
+  while (!step.done) {
+    const [sql,...params] = step.value;
+    step = operation.next(db.prepare(sql).all(...params));
+  }
+  return step.value;
+}
+
+async function applyPostgresOperation(client: pg.PoolClient, operation: Generator<Statement,Row,Row[]>) {
+  let step = operation.next();
+  while (!step.done) {
+    const [sql,...params] = step.value;
+    step = operation.next((await client.query(pgSql(sql),params)).rows);
+  }
+  return step.value;
 }
 
 function pgSql(sql: string) { let index = 0; return sql.replace(/\?/g, () => "$" + ++index); }
@@ -672,20 +736,18 @@ export class SqliteRepository implements Repository {
   async listSiteRoles(tenantId: string,userId: string) {
     return visibleRoles(this.db.prepare(visibleRolesSql).all(tenantId,userId));
   }
-  async siteRegistry(input: RegistryInput) { return this.runSiteOperation(input,registryOperation(input)); }
+  async siteRegistry(input: RegistryInput) {
+    if (["list","detail","manifest"].includes(input.action.kind)) await this.runSiteOperation(input,registryOperation({...input,action:{kind:"initialize"}}));
+    return this.runSiteOperation(input,registryOperation(input)); }
 
   async siteGrant(input: GrantInput) { return this.runSiteOperation(input,grantOperation(input)); }
 
   private async runSiteOperation(input: {tenantId:string}, operation: Generator<Statement,Row,Row[]>) {
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      let step = operation.next();
-      while (!step.done) {
-        const [sql,...params] = step.value;
-        step = operation.next(this.db.prepare(sql).all(...params));
-      }
+      const result = applySqliteOperation(this.db,operation);
       this.db.exec("COMMIT");
-      return step.value;
+      return result;
     } catch (error) { this.db.exec("ROLLBACK"); throw error; }
   }
 
@@ -1128,6 +1190,8 @@ export class SqliteRepository implements Repository {
           JSON.stringify({ revision: nextRev, productCount: validated.products.length }),
           now,
         );
+      const reconciled = applySqliteOperation(this.db,registryOperation({...input,action:{kind:"committedSave",now,catalogChanged:JSON.stringify(fromJson<StudioState>(cur.state_json).products) !== JSON.stringify(validated.products)}}));
+      validated = reconciled.state as StudioState;
       this.db.exec("COMMIT");
       return {
         tenantId: input.tenantId,
@@ -1766,7 +1830,9 @@ export class PostgresRepository implements Repository {
   async listSiteRoles(tenantId: string,userId: string) {
     return visibleRoles((await this.pool.query(pgSql(visibleRolesSql),[tenantId,userId])).rows);
   }
-  async siteRegistry(input: RegistryInput) { return this.runSiteOperation(input,registryOperation(input),input.action.kind === "manifest",input.action.kind === "listingSource" ? input.actorId : undefined); }
+  async siteRegistry(input: RegistryInput) {
+    if (["list","detail","manifest"].includes(input.action.kind)) await this.runSiteOperation(input,registryOperation({...input,action:{kind:"initialize"}}));
+    return this.runSiteOperation(input,registryOperation(input),input.action.kind === "manifest",input.action.kind === "listingSource" ? input.actorId : undefined); }
 
   async siteGrant(input: GrantInput) { return this.runSiteOperation(input,grantOperation(input)); }
 
@@ -1779,13 +1845,9 @@ export class PostgresRepository implements Repository {
         await client.query("SELECT role FROM memberships WHERE tenant_id=$1 AND user_id=$2 FOR UPDATE",[input.tenantId,sourceActor]);
         await client.query("SELECT revision FROM tenant_workspaces WHERE tenant_id=$1 FOR UPDATE",[input.tenantId]);
       }
-      let step = operation.next();
-      while (!step.done) {
-        const [sql,...params] = step.value;
-        step = operation.next((await client.query(pgSql(sql),params)).rows);
-      }
+      const result = await applyPostgresOperation(client,operation);
       await client.query("COMMIT");
-      return step.value;
+      return result;
     } catch(error) { await client.query("ROLLBACK"); throw error; }
     finally { client.release(); }
   }
@@ -2207,6 +2269,8 @@ export class PostgresRepository implements Repository {
           now,
         ],
       );
+      const reconciled = await applyPostgresOperation(client,registryOperation({...input,action:{kind:"committedSave",now,catalogChanged:JSON.stringify(fromJson<StudioState>(cur.rows[0].state_json).products) !== JSON.stringify(validated.products)}}));
+      validated = reconciled.state as StudioState;
       await client.query("COMMIT");
       return {
         tenantId: input.tenantId,

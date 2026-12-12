@@ -400,3 +400,97 @@ it("listing source applies sparse veto immediately and keeps automatic and manua
     for (const id of ["manual","veto"]) expect(tasks.filter(t => t.dedupeKey === "listing:site:" + id))
       .toEqual([expect.objectContaining({linkedSiteId:id,state:"todo"})]);
   }));
+
+it("initializes a migrated default on first authorized read without a source", () =>
+  registryFixture(async ({repo,tenant,request}) => {
+    const ws = await repo.getWorkspace(tenant.id);
+    ws.state.site.generated = true;
+    ws.state.site.productIds = ["p-tote"];
+    ws.state.releases = [{id:"legacy",version:1,createdAt:"2026-01-01T00:00:00.000Z",site:{...ws.state.site},products:ws.state.products.filter(p => p.status === "ready")}];
+    repo.db.prepare("UPDATE tenant_workspaces SET state_json=? WHERE tenant_id=?").run(JSON.stringify(ws.state),tenant.id);
+    repo.db.prepare("UPDATE sites SET lifecycle_status='draft',listing_state=NULL,listing_reason=NULL,listing_delist_source=NULL,auto_maintain_listing=NULL,listed_at=NULL WHERE tenant_id=? AND id='site-default'").run(tenant.id);
+    expect(repo.db.prepare("SELECT * FROM site_listing_sources WHERE tenant_id=?").get(tenant.id)).toBeUndefined();
+    expect((await request("/site-default")).status).toBe(200);
+    const row = () => repo.db.prepare("SELECT lifecycle_status,listing_state,listed_at,updated_at FROM sites WHERE tenant_id=? AND id='site-default'").get(tenant.id);
+    expect(row()).toMatchObject({lifecycle_status:"active",listing_state:"listed",listed_at:expect.any(String)});
+    const before = row();
+    const counts = () => ["audit_logs","outbox_events"].map(table => repo.db.prepare("SELECT count(*) AS n FROM " + table + " WHERE tenant_id=?").get(tenant.id));
+    const previous = counts();
+    expect((await request("/site-default")).status).toBe(200);
+    expect((await request("/site-default")).status).toBe(200);
+    expect(row()).toEqual(before);
+    expect(counts()).toEqual(previous);
+  }));
+
+it("rolls back workspace and listing changes when listing audit fails", () =>
+  registryFixture(async ctx => {
+    const {repo,tenant,user} = ctx;
+    const ws = await repo.getWorkspace(tenant.id);
+    ws.state.site.generated = true;
+    ws.state.site.productIds = ["p-tote"];
+    ws.state.releases = [{id:"legacy",version:1,createdAt:"2026-01-01T00:00:00.000Z",site:{...ws.state.site},products:ws.state.products.filter(p => p.status === "ready")}];
+    await repo.saveWorkspace({tenantId:tenant.id,actorId:user.id,state:ws.state,eventType:"fixture",traceId:"fixture"});
+    expect((await listingClient(ctx)(1)).status).toBe(200);
+    expect(repo.db.prepare("SELECT listing_state FROM sites WHERE tenant_id=? AND id='site-default'").get(tenant.id)).toMatchObject({listing_state:"listed"});
+    const snapshot = () => ["tenant_workspaces","sites","audit_logs","outbox_events"].map(table =>
+      repo.db.prepare("SELECT * FROM " + table + " WHERE tenant_id=?").all(tenant.id));
+    const before = snapshot();
+    const changed = await repo.getWorkspace(tenant.id);
+    changed.state.site.generated = false;
+    repo.db.exec("CREATE TRIGGER reject_listing_audit BEFORE INSERT ON audit_logs WHEN NEW.action='site.listing.changed' BEGIN SELECT RAISE(ABORT,'test listing rollback'); END");
+    await expect(repo.saveWorkspace({tenantId:tenant.id,expectedRevision:changed.revision,actorId:user.id,state:changed.state,eventType:"fixture.mutation",traceId:"fixture"})).rejects.toThrow("test listing rollback");
+    expect(snapshot()).toEqual(before);
+  }));
+
+it("holds a listed default on committed draft mutation until a human confirms recovery", () =>
+  registryFixture(async ctx => {
+    const {repo,tenant,user,request} = ctx;
+    const ws = await repo.getWorkspace(tenant.id);
+    ws.state.site.generated = true;
+    ws.state.site.productIds = ["p-tote"];
+    ws.state.releases = [{id:"legacy",version:1,createdAt:"2026-01-01T00:00:00.000Z",site:{...ws.state.site},products:ws.state.products.filter(p => p.status === "ready")}];
+    await repo.saveWorkspace({tenantId:tenant.id,actorId:user.id,state:ws.state,eventType:"fixture",traceId:"fixture"});
+    expect((await listingClient(ctx)(1)).status).toBe(200);
+    const row = () => repo.db.prepare("SELECT listing_state,listing_reason,listing_delist_source,listed_at FROM sites WHERE tenant_id=? AND id='site-default'").get(tenant.id);
+    expect(row()).toMatchObject({listing_state:"listed"});
+    const changed = await repo.getWorkspace(tenant.id);
+    changed.state.site.generated = false;
+    await repo.saveWorkspace({tenantId:tenant.id,expectedRevision:changed.revision,actorId:user.id,state:changed.state,eventType:"fixture.mutation",traceId:"fixture"});
+    expect(row()).toMatchObject({listing_state:"delisted",listing_reason:"DRAFT_NOT_GENERATED",listing_delist_source:"auto",listed_at:null});
+    expect((await request("/site-default")).data).toMatchObject({blockers:["DRAFT_NOT_GENERATED"],canRelist:false});
+    const recovered = await repo.getWorkspace(tenant.id);
+    recovered.state.site.generated = true;
+    await repo.saveWorkspace({tenantId:tenant.id,expectedRevision:recovered.revision,actorId:user.id,state:recovered.state,eventType:"fixture.recovery",traceId:"fixture"});
+    expect(row()).toMatchObject({listing_state:"delisted",listing_reason:"RELIST_REQUIRED",listing_delist_source:"auto"});
+    const events = () => repo.db.prepare("SELECT * FROM outbox_events WHERE tenant_id=? AND event_type='site.listing.changed'").all(tenant.id);
+    const before = events();
+    expect((await listingClient(ctx)(2)).status).toBe(200);
+    expect((await listingClient(ctx)(3)).status).toBe(200);
+    expect(events()).toEqual(before);
+    const tasks = (await repo.getWorkspace(tenant.id)).state.tasks.filter(t => t.dedupeKey === "listing:site:site-default");
+    expect(tasks).toEqual([expect.objectContaining({linkedSiteId:"site-default",state:"todo"})]);
+    expect((await request("/site-default")).data).toMatchObject({blockers:[],canRelist:true});
+    const revision = (await repo.getWorkspace(tenant.id)).revision;
+    expect((await request("/site-default/relist",{expectedRevision:revision,confirm:false})).status).toBe(422);
+    expect(row()).toMatchObject({listing_state:"delisted"});
+    expect((await request("/site-default/relist",{expectedRevision:revision,confirm:true})).status).toBe(200);
+    expect(row()).toMatchObject({listing_state:"listed",listing_reason:null,listing_delist_source:null,listed_at:expect.any(String)});
+  }));
+
+it("denies explicit delist on an archived site without changing its hold or history", () =>
+  registryFixture(async ({repo,tenant,request}) => {
+    for (const listed of [false,true]) {
+      const created = await request("",{name:"Archive " + listed},"archive-" + listed);
+      const id = created.data.site.id;
+      if (listed) repo.db.prepare("UPDATE sites SET listing_state='listed' WHERE tenant_id=? AND id=?").run(tenant.id,id);
+      const archived = await request("/"+id+"/archive",{expectedRevision:1});
+      expect(archived.status).toBe(200);
+      const row = repo.db.prepare("SELECT listing_state,listing_delist_source FROM sites WHERE tenant_id=? AND id=?").get(tenant.id,id);
+      expect(row).toEqual({listing_state:listed ? "delisted" : "unlisted",listing_delist_source:listed ? "auto" : null});
+      const snapshot = () => ["sites","tenant_workspaces","audit_logs","outbox_events"].map(table =>
+        repo.db.prepare("SELECT * FROM " + table + " WHERE tenant_id=? ORDER BY rowid").all(tenant.id));
+      const before = snapshot();
+      expect((await request("/"+id+"/delist",{expectedRevision:archived.data.siteRevision})).status).toBe(403);
+      expect(snapshot()).toEqual(before);
+    }
+  }));

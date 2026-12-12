@@ -2296,6 +2296,49 @@ describe("M2-S6b Round 3a: Role 1 R2 items 2-4 (ownership fields, run taskIds, i
     expect(runById(out, "run-unproved")).not.toHaveProperty("dedupedCount");
   });
 
+  it("R5 edge: an imported untagged dedupedCount 2 run without scannedCount keeps no counts in the PUT", async () => {
+    const legacyRows = await serverLegacyRows();
+    const sibling2 = "site-r5-sib-2";
+    const sites = new Set([DEFAULT_SITE_ID, SIBLING_ID, sibling2]);
+    memoryWindow();
+    try {
+      const { m, state, unready } = await twoSiteReadiness(true, false);
+      const created = m.createLocalSite(state, { id: sibling2, slug: "s-r5", draft: unready }, NOW);
+      if (!created.ok) throw new Error(created.code);
+      const edge = {
+        id: "run-r5-edge", workflowId: "readiness", title: "Readiness", createdAt: NOW,
+        createdTasks: 0, dedupedCount: 2, taskIds: [],
+      };
+      const imported = withRows(created.state, { runs: [edge] });
+      expect(imported.sites?.length).toBe(2);
+      const parsed = m.parseBackup(JSON.stringify(imported));
+      if (!parsed.ok) throw new Error(parsed.reason);
+      const parsedRun = runById(parsed.state, edge.id);
+      expect(parsedRun).toMatchObject({ dedupedCount: 2, createdTasks: 0, taskIds: [] });
+      expect("scannedCount" in parsedRun).toBe(false);
+      expect("dedupeKey" in parsedRun).toBe(false);
+      const loaded = saveReload(m, parsed.state);
+      expect(runById(loaded, edge.id)).toEqual(parsedRun);
+
+      const put = await pushedState(loaded);
+      const sent = runById(put, edge.id);
+      expect("scannedCount" in sent).toBe(false);
+      expect("dedupedCount" in sent).toBe(false);
+      expect(sent).toMatchObject({ createdTasks: 0, taskIds: [] });
+      expect(refusal(() => legacyRows(legacyState(), sites, put))).toBeUndefined();
+
+      // The same run after the local sites were emptied.
+      const emptied = withRows(legacyState(), { runs: [edge] });
+      const emptiedPut = await pushedState(emptied);
+      const emptiedSent = runById(emptiedPut, edge.id);
+      expect("scannedCount" in emptiedSent).toBe(false);
+      expect("dedupedCount" in emptiedSent).toBe(false);
+      expect(refusal(() => legacyRows(legacyState(), sites, emptiedPut))).toBeUndefined();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("R3 item 3: a visible mixed run is omitted whole and the server legacyRows guard accepts the PUT", async () => {
     const legacyRows = await serverLegacyRows();
     const defTask = {

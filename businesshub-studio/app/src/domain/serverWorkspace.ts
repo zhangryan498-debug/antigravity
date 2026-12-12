@@ -300,21 +300,18 @@ function legacyReadinessRun(run: Run): Run {
       ...(deduped !== undefined ? { dedupedCount: 0 } : {}),
     };
   }
-  if ((deduped ?? 0) > 0 && (scanned ?? 0) > 1) {
-    if (run.dedupeKey === DEFAULT_READINESS_DEDUPE_KEY) return { ...run, scannedCount: 1, dedupedCount: 1 };
+  if ((deduped ?? 0) > 0 && hasMultiSiteReadinessCounts(run)) {
+    if (run.dedupeKey === DEFAULT_READINESS_DEDUPE_KEY) {
+      return { ...run, ...(scanned !== undefined ? { scannedCount: 1 } : {}), dedupedCount: 1 };
+    }
     const copy = { ...run };
     delete copy.scannedCount;
     delete copy.dedupedCount;
     return copy;
   }
-  const clampScanned = scanned !== undefined && scanned > 1;
-  const clampDeduped = deduped !== undefined && deduped > 1;
-  if (!clampScanned && !clampDeduped) return run;
-  return {
-    ...run,
-    ...(clampScanned ? { scannedCount: 1 } : {}),
-    ...(clampDeduped ? { dedupedCount: 1 } : {}),
-  };
+  // Every dedupedCount > 1 is handled above, so only scannedCount can still need a clamp.
+  if (scanned === undefined || scanned <= 1) return run;
+  return { ...run, scannedCount: 1 };
 }
 
 /**

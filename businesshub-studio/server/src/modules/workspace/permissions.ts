@@ -26,6 +26,10 @@ export function authorizeWorkspaceChange(role: Role, current: StudioState, next:
   const required = new Set<Permission>();
   const oldProducts = new Map(current.products.map(product => [product.id, product]));
   const newProducts = new Map(next.products.map(product => [product.id, product]));
+  const existingSiteProducts = new Set(current.site.productIds);
+  if (next.site.productIds.some(id => !existingSiteProducts.has(id) && !newProducts.has(id))) {
+    throw new WorkspaceChangeError(422, "VALIDATION_FAILED", "新增的站点商品必须属于当前工作区");
+  }
   if (current.products.some(product => !newProducts.has(product.id))) required.add("catalog:delete");
   for (const product of next.products) {
     const previous = oldProducts.get(product.id);

@@ -46,7 +46,13 @@ export const productSchema = z.object({
   externalUrl: z.string().max(300).optional(),
   media: z.array(mediaRefSchema).max(5).optional(),
   status: productStatusSchema,
-  updatedAt: z.string(),
+  updatedAt: z.string().datetime({ offset: true })
+    .regex(/(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/)
+    .transform(value => {
+      const utc = new Date(value).toISOString();
+      const fraction = value.match(/\.([0-9]+)/)?.[1];
+      return fraction && fraction.length > 3 ? utc.slice(0, -1) + fraction.slice(3) + "Z" : utc;
+    }),
   palette: z.enum(["sand", "sage", "clay", "stone"]),
 });
 export type Product = z.infer<typeof productSchema>;

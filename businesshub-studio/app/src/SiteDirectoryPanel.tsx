@@ -15,7 +15,26 @@ import { createPortal } from "react-dom";
 import { BusyLabel, SkeletonRegion } from "./AsyncFeedback";
 import { EmptyState } from "./EmptyState";
 import { Icon, type IconName } from "./Icon";
-import type { SiteLifecycleStatus } from "./domain/model";
+import {
+  DEFAULT_SITE_ID,
+  findSite,
+  findSiteMetadata,
+  isValidSiteSlug,
+  listSites,
+  productFlagFor,
+  siteLifecycleStatus,
+  type SiteLifecycleStatus,
+  type StudioState,
+  type Task,
+} from "./domain/model";
+import {
+  readinessTaskSiteId,
+  reconcileLocalSites,
+  siteListingBlockers,
+  type SiteCommandResult,
+} from "./domain/store";
+import { formatSiteError, type SiteErrorContext } from "./p14ErrorCopy";
+import type { AssortmentItem } from "./SiteAssortmentPanel";
 import type { ListingBlocker, ListingFields, ListingReason } from "./domain/siteReconciler";
 
 // ---------------------------------------------------------------------------
@@ -877,4 +896,227 @@ function SiteActionDialog({
       )}
     </SiteDialog>
   );
+}
+
+// ---------------------------------------------------------------------------
+// M2-S7 Slice 2 (a1-converged.md L153): pure wiring helpers over the M2-S6b
+// local site commands. Copy is verbatim from m2-ui-copy-spec.md @ 2ec53e58
+// (§1.1, §3.5) except the lines marked "copy gap".
+
+export const SITE_WORKSPACE_COPY = {
+  overviewHeading: "站点概览",
+  listedSites: "已收录站点",
+  totalSites: "站点总数",
+  activeSites: "启用中",
+  draftSites: "草稿",
+  archivedSites: "已归档",
+  exportManifest: "导出站点清单（sites-index.json）",
+  manifestScope:
+    "仅导出有权限的已收录站点紧凑 JSON，不含草稿、租户成员、数据源、原因、凭据或隐藏总数，且不部署也不改变收录。",
+  exportManifestEmpty:
+    "当前没有满足导出条件的已收录站点，已返回空清单（sites:[]）；请先确认站点启用、有发布快照且未被禁收或暂停。",
+  exportManifestSuccess: (count: number) =>
+    `已导出站点清单（sites-index.json），共包含 ${count} 个已收录站点。`,
+  // Copy gap (not in the S1 spec): overview readiness rows, the listing-source
+  // file control and the site form labels.
+  readinessOpen: "待处理就绪任务",
+  linkedTasks: "关联站点的待办",
+  openSite: "前往站点",
+  replaceSource: "替换收录来源文件（JSON）",
+  sourceProvenance: (name: string, at: string) => `收录来源文件：${name} · ${at}`,
+  siteNameLabel: "站点名称",
+  siteSlugLabel: "站点标识（slug）",
+  siteFormHint: "站点标识仅支持小写英文字母、数字与短横线，长度 2–64 个字符。",
+  formSave: "保存",
+  formCancel: "取消",
+} as const;
+
+/** Local command codes that share an S1 §4 code. */
+const SITE_CODE_ALIASES: Readonly<Record<string, string>> = {
+  SITE_SLUG_TAKEN: "SLUG_DUPLICATE",
+};
+
+/** Maps a local command code to S1 §4 copy; a raw message is never read. */
+export function siteCommandErrorCopy(code: string, context: SiteErrorContext = {}): string {
+  return formatSiteError(SITE_CODE_ALIASES[code] ?? code, context);
+}
+
+export function siteDisplayName(state: StudioState, siteId: string, slug: string): string {
+  const entryName = (state.sites ?? []).find((entry) => entry.id === siteId)?.name;
+  const name = (findSiteMetadata(state, siteId)?.name || entryName || "").trim();
+  if (name) return name;
+  return siteId === DEFAULT_SITE_ID ? DEFAULT_SITE_DISPLAY_NAME : slug;
+}
+
+/** Directory rows from the reconciled local state (site-default first). */
+export function buildSiteDirectoryRows(state: StudioState, now: string): SiteDirectoryRow[] {
+  const reconciled = reconcileLocalSites(state, now);
+  return listSites(reconciled).flatMap((site) => {
+    const meta = findSiteMetadata(reconciled, site.id);
+    if (!meta) return [];
+    return [
+      {
+        id: site.id,
+        name: siteDisplayName(reconciled, site.id, site.slug),
+        slug: site.slug,
+        isDefault: site.id === DEFAULT_SITE_ID,
+        lifecycle: siteLifecycleStatus(reconciled, site.id),
+        listing: meta.listing,
+        blockers: siteListingBlockers(reconciled, site.id),
+        readOnly: site.archived,
+      },
+    ];
+  });
+}
+
+/** Ordered per-site assortment; `order` previews an unsaved reorder. */
+export function buildAssortmentItems(
+  state: StudioState,
+  siteId: string,
+  order?: readonly string[],
+): AssortmentItem[] {
+  const site = findSite(state, siteId);
+  if (!site) return [];
+  const flags = findSiteMetadata(state, site.id)?.productFlags;
+  return (order ?? site.draft.productIds).flatMap((productId) => {
+    const product = state.products.find((p) => p.id === productId);
+    if (!product) return [];
+    return [
+      {
+        productId,
+        name: product.name,
+        ready: product.status === "ready",
+        flag: productFlagFor(flags, productId),
+      },
+    ];
+  });
+}
+
+/** Rename / re-slug (`编辑站点信息`); site-default keeps its fixed slug. */
+export function renameLocalSite(
+  state: StudioState,
+  siteId: string,
+  input: { name: string; slug: string },
+  now: string,
+): SiteCommandResult {
+  const site = findSite(state, siteId);
+  if (!site) return { ok: false, code: "SITE_NOT_FOUND", state };
+  if (site.archived) return { ok: false, code: "SITE_ARCHIVED", state };
+  const name = input.name.trim();
+  const slug = input.slug.trim();
+  if (name.length > 80 || !isValidSiteSlug(slug))
+    return { ok: false, code: "VALIDATION_FAILED", state };
+  if (site.id === DEFAULT_SITE_ID && slug !== site.slug)
+    return { ok: false, code: "VALIDATION_FAILED", state };
+  if (listSites(state).some((s) => s.id !== site.id && s.slug === slug))
+    return { ok: false, code: "SITE_SLUG_TAKEN", state };
+  const next = structuredClone(state);
+  const entry = next.sites?.find((e) => e.id === site.id);
+  if (entry) {
+    entry.slug = slug;
+    entry.name = name;
+  }
+  const reconciled = reconcileLocalSites(next, now);
+  const meta = reconciled.siteMetadata?.find((m) => m.siteId === site.id);
+  const base = findSiteMetadata(state, site.id)?.siteRevision;
+  if (meta) {
+    meta.name = name;
+    meta.slug = slug;
+    if (base !== undefined) meta.siteRevision = base + 1;
+  }
+  return { ok: true, state: reconciled };
+}
+
+export type SiteSwitchDecision = "noop" | "switch" | "prompt";
+
+/** §3.7 #1: a dirty site prompts Save / Discard / Cancel before switching. */
+export function siteSwitchDecision(
+  currentId: string,
+  targetId: string,
+  dirty: boolean,
+): SiteSwitchDecision {
+  if (currentId === targetId) return "noop";
+  return dirty ? "prompt" : "switch";
+}
+
+export type ListingSourceParse =
+  | { ok: true; value: unknown }
+  | { ok: false; code: "VALIDATION_FAILED" };
+
+/** Strict UTF-8 (BOM stripped) JSON decode of a merchant listing-source file. */
+export function decodeListingSourceBytes(bytes: Uint8Array): ListingSourceParse {
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    return { ok: false, code: "VALIDATION_FAILED" };
+  }
+  try {
+    return { ok: true, value: JSON.parse(text) as unknown };
+  } catch {
+    return { ok: false, code: "VALIDATION_FAILED" };
+  }
+}
+
+export const SITES_INDEX_FILENAME = "sites-index.json";
+
+export type SitesIndexManifest = {
+  schemaVersion: 1;
+  sites: Array<{ siteId: string; slug: string; name: string }>;
+};
+
+/** Q4=A: eligible `已收录` sites only, ascending siteId. */
+export function buildSitesIndexManifest(state: StudioState, now: string): SitesIndexManifest {
+  const sites = buildSiteDirectoryRows(state, now)
+    .filter((row) => row.lifecycle !== "archived" && row.listing.state === "listed")
+    .map((row) => ({ siteId: row.id, slug: row.slug, name: row.name }))
+    .sort((a, b) => (a.siteId < b.siteId ? -1 : a.siteId > b.siteId ? 1 : 0));
+  return { schemaVersion: 1, sites };
+}
+
+/** Compact JSON, as served by GET /sites/manifest. */
+export function serializeSitesIndex(manifest: SitesIndexManifest): string {
+  return JSON.stringify(manifest);
+}
+
+export type SiteOverviewTotals = {
+  total: number;
+  active: number;
+  draft: number;
+  archived: number;
+  listed: number;
+  readiness: Array<{ siteId: string; name: string; open: number }>;
+  linked: Array<{ taskId: string; title: string; siteId: string }>;
+};
+
+function readinessSiteOf(task: Task): string | undefined {
+  return task.dedupeKey ? readinessTaskSiteId(task.dedupeKey) : undefined;
+}
+
+/** `站点概览`: lifecycle / listing totals, per-site readiness and linkedSiteId jumps. */
+export function siteOverviewTotals(state: StudioState, now: string): SiteOverviewTotals {
+  const rows = buildSiteDirectoryRows(state, now);
+  const known = new Set(rows.map((row) => row.id));
+  const open = state.tasks.filter((task) => task.state !== "done");
+  const count = (lifecycle: SiteLifecycleStatus) =>
+    rows.filter((row) => row.lifecycle === lifecycle).length;
+  return {
+    total: rows.length,
+    active: count("active"),
+    draft: count("draft"),
+    archived: count("archived"),
+    listed: rows.filter((row) => row.listing.state === "listed").length,
+    readiness: rows
+      .filter((row) => row.lifecycle !== "archived")
+      .map((row) => ({
+        siteId: row.id,
+        name: row.name,
+        open: open.filter((task) => readinessSiteOf(task) === row.id).length,
+      })),
+    linked: open.flatMap((task) =>
+      task.linkedSiteId && known.has(task.linkedSiteId)
+        ? [{ taskId: task.id, title: task.title, siteId: task.linkedSiteId }]
+        : [],
+    ),
+  };
 }

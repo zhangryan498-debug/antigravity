@@ -1,4 +1,25 @@
-import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type ChangeEvent, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import * as m2Model from "./domain/model";
+import * as m2Store from "./domain/store";
+import type { SiteErrorContext } from "./p14ErrorCopy";
+import { SiteAssortmentPanel } from "./SiteAssortmentPanel";
+import {
+  SITE_DIRECTORY_COPY,
+  SITE_WORKSPACE_COPY,
+  SITES_INDEX_FILENAME,
+  SiteDialog,
+  SiteDirectoryPanel,
+  SiteDirtySwitchDialog,
+  buildAssortmentItems,
+  buildSiteDirectoryRows,
+  buildSitesIndexManifest,
+  decodeListingSourceBytes,
+  renameLocalSite,
+  serializeSitesIndex,
+  siteCommandErrorCopy,
+  siteOverviewTotals,
+  siteSwitchDecision,
+} from "./SiteDirectoryPanel";
 import { BusyLabel, SkeletonRegion } from "./AsyncFeedback";
 import { EmptyState } from "./EmptyState";
 import { Icon } from "./Icon";
@@ -5151,5 +5172,386 @@ function ReleaseRestoreConfirmDialog({
       </div>
     </div>,
     document.body,
+  );
+}
+
+// ===== M2-S7 Slice 2 (a1-converged.md L153): site directory, assortment,
+// listing-source, manifest export and 站点概览 wiring. =====
+
+type SiteFormState =
+  | { mode: "create"; name: string; slug: string }
+  | { mode: "edit"; siteId: string; name: string; slug: string };
+
+const newLocalSiteId = () =>
+  `site-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+
+export function SiteWorkspace({
+  state,
+  focus,
+  onCommit,
+  onToast,
+  onAddProducts,
+}: {
+  state: StudioState;
+  /** linkedSiteId jump; a new nonce re-targets the active site. */
+  focus?: { id: string; nonce: number } | null;
+  onCommit: (next: StudioState) => boolean;
+  onToast: (message: string) => void;
+  onAddProducts: () => void;
+}) {
+  const copy = SITE_WORKSPACE_COPY;
+  const [activeSiteId, setActiveSiteId] = useState<string>(
+    focus?.id ?? m2Model.DEFAULT_SITE_ID,
+  );
+  const [pendingOrder, setPendingOrder] = useState<string[] | null>(null);
+  const [switchTarget, setSwitchTarget] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [form, setForm] = useState<SiteFormState | null>(null);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [sourceInfo, setSourceInfo] = useState<{ name: string; at: string } | null>(null);
+  const sourceInputRef = useRef<HTMLInputElement>(null);
+  const formNameRef = useRef<HTMLInputElement>(null);
+  const formId = useId();
+  const nameId = useId();
+  const slugId = useId();
+  const rows = useMemo(() => buildSiteDirectoryRows(state, new Date().toISOString()), [state]);
+  const activeSite = m2Model.findSite(state, activeSiteId);
+  const items = useMemo(
+    () => buildAssortmentItems(state, activeSiteId, pendingOrder ?? undefined),
+    [state, activeSiteId, pendingOrder],
+  );
+  const dirty = pendingOrder !== null;
+  const now = () => new Date().toISOString();
+  const revisionOf = (siteId: string) =>
+    m2Model.findSiteMetadata(state, siteId)?.siteRevision ?? 0;
+
+  const run = (result: m2Store.SiteCommandResult, context: SiteErrorContext = {}): boolean => {
+    if (!result.ok) {
+      setActionError(siteCommandErrorCopy(result.code, context));
+      return false;
+    }
+    if (!onCommit(result.state)) return false;
+    setActionError(null);
+    return true;
+  };
+
+  const switchTo = (siteId: string) => {
+    setPendingOrder(null);
+    setActiveSiteId(siteId);
+  };
+  const requestSwitch = (targetId: string) => {
+    const decision = siteSwitchDecision(activeSiteId, targetId, dirty);
+    if (decision === "switch") switchTo(targetId);
+    else if (decision === "prompt") setSwitchTarget(targetId);
+  };
+
+  const focusNonce = focus?.nonce;
+  useEffect(() => {
+    if (focus) requestSwitch(focus.id);
+    // Only a new jump request (nonce) re-targets the active site.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusNonce]);
+
+  const saveOrder = (): boolean => {
+    if (!pendingOrder || !activeSite) return true;
+    try {
+      const next = m2Store.updateSiteDraft(
+        state,
+        activeSite.id,
+        { ...activeSite.draft, productIds: pendingOrder },
+        now(),
+      );
+      if (!onCommit(next)) return false;
+    } catch {
+      setActionError(
+        siteCommandErrorCopy(activeSite.archived ? "SITE_ARCHIVED" : "VALIDATION_FAILED"),
+      );
+      return false;
+    }
+    setPendingOrder(null);
+    setActionError(null);
+    return true;
+  };
+
+  const submitForm = (event: FormEvent) => {
+    event.preventDefault();
+    if (!form) return;
+    const result =
+      form.mode === "create"
+        ? m2Store.createLocalSite(
+            state,
+            {
+              id: newLocalSiteId(),
+              slug: form.slug.trim(),
+              name: form.name.trim(),
+              draft: { ...structuredClone(state.site), productIds: [], generated: false },
+            },
+            now(),
+          )
+        : renameLocalSite(state, form.siteId, { name: form.name, slug: form.slug }, now());
+    if (!result.ok) {
+      setFormError(siteCommandErrorCopy(result.code, { managerOnly: form.mode === "create" }));
+      return;
+    }
+    if (!onCommit(result.state)) return;
+    setForm(null);
+    setFormError(null);
+    setActionError(null);
+  };
+
+  const onSourceFile = async (event: ChangeEvent<HTMLInputElement>) => {
+    const input = event.currentTarget;
+    const file = input.files?.[0];
+    input.value = "";
+    if (!file) return;
+    const parsed = decodeListingSourceBytes(new Uint8Array(await file.arrayBuffer()));
+    const context = { listingSource: true, managerOnly: true };
+    if (!parsed.ok) {
+      setActionError(siteCommandErrorCopy(parsed.code, context));
+      return;
+    }
+    const at = now();
+    if (run(m2Store.replaceLocalListingSource(state, parsed.value, at), context))
+      setSourceInfo({ name: file.name, at: dateLabel(at) });
+  };
+
+  const exportManifest = () => {
+    const manifest = buildSitesIndexManifest(state, now());
+    const url = URL.createObjectURL(
+      new Blob([serializeSitesIndex(manifest)], { type: "application/json" }),
+    );
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = SITES_INDEX_FILENAME;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+    onToast(
+      manifest.sites.length === 0
+        ? copy.exportManifestEmpty
+        : copy.exportManifestSuccess(manifest.sites.length),
+    );
+  };
+
+  const openEdit = (siteId: string) => {
+    const row = rows.find((r) => r.id === siteId);
+    if (!row) return;
+    setFormError(null);
+    setForm({ mode: "edit", siteId, name: row.isDefault ? "" : row.name, slug: row.slug });
+  };
+
+  return (
+    <section className="m2-site-workspace" data-testid="site-workspace">
+      <div className="m2-site-toolbar">
+        <button type="button" className="button button-secondary" onClick={exportManifest}>
+          {copy.exportManifest}
+        </button>
+        <button
+          type="button"
+          className="button button-secondary"
+          onClick={() => sourceInputRef.current?.click()}
+        >
+          {copy.replaceSource}
+        </button>
+        <input
+          ref={sourceInputRef}
+          type="file"
+          accept="application/json,.json"
+          hidden
+          data-testid="listing-source-input"
+          onChange={(event) => void onSourceFile(event)}
+        />
+      </div>
+      <p className="m2-site-caption">{copy.manifestScope}</p>
+      {sourceInfo && (
+        <p className="m2-site-provenance" role="status">
+          {copy.sourceProvenance(sourceInfo.name, sourceInfo.at)}
+        </p>
+      )}
+      <SiteDirectoryPanel
+        rows={rows}
+        status="ready"
+        activeSiteId={activeSiteId}
+        permissions={{ canCreate: true, canManageLifecycle: true, canManageListing: true }}
+        actionError={actionError}
+        onRefresh={() => setActionError(null)}
+        onRetry={() => setActionError(null)}
+        onCreate={() => {
+          setFormError(null);
+          setForm({ mode: "create", name: "", slug: "" });
+        }}
+        onEdit={openEdit}
+        onSwitch={requestSwitch}
+        onArchive={(id) => run(m2Store.archiveLocalSite(state, id, now()), { managerOnly: true })}
+        onRestore={(id) => run(m2Store.restoreLocalSite(state, id, now()), { managerOnly: true })}
+        onDelist={(id) => run(m2Store.delistLocalSite(state, id, revisionOf(id), now()))}
+        onRelist={(id, body) =>
+          run(
+            m2Store.relistLocalSite(
+              state,
+              id,
+              { expectedRevision: revisionOf(id), confirm: body.confirm },
+              now(),
+            ),
+          )
+        }
+      />
+      {activeSite && (
+        <SiteAssortmentPanel
+          items={items}
+          status="ready"
+          readOnly={activeSite.archived}
+          dirty={dirty}
+          onReorder={(ids) => setPendingOrder(ids)}
+          onFlagChange={(productId, patch) => {
+            const flags = m2Model.findSiteMetadata(state, activeSite.id)?.productFlags;
+            run(
+              m2Store.setSiteProductFlag(
+                state,
+                activeSite.id,
+                { ...m2Model.productFlagFor(flags, productId), ...patch },
+                now(),
+              ),
+            );
+          }}
+          onAdd={onAddProducts}
+          onSave={() => void saveOrder()}
+          onBackToDirectory={() => requestSwitch(m2Model.DEFAULT_SITE_ID)}
+        />
+      )}
+      {switchTarget && (
+        <SiteDirtySwitchDialog
+          onSave={() => {
+            if (!saveOrder()) return;
+            switchTo(switchTarget);
+            setSwitchTarget(null);
+          }}
+          onDiscard={() => {
+            switchTo(switchTarget);
+            setSwitchTarget(null);
+          }}
+          onCancel={() => setSwitchTarget(null)}
+        />
+      )}
+      {form && (
+        <SiteDialog
+          title={form.mode === "create" ? SITE_DIRECTORY_COPY.create : SITE_DIRECTORY_COPY.edit}
+          body={copy.siteFormHint}
+          onCancel={() => setForm(null)}
+          initialFocusRef={formNameRef}
+          testId="site-form-dialog"
+          actions={
+            <>
+              <button
+                type="button"
+                className="button button-secondary m2-button-ghost"
+                onClick={() => setForm(null)}
+              >
+                {copy.formCancel}
+              </button>
+              <button type="submit" form={formId} className="button button-primary">
+                {copy.formSave}
+              </button>
+            </>
+          }
+        >
+          <form id={formId} className="m2-site-form" onSubmit={submitForm} noValidate>
+            <label htmlFor={nameId}>
+              {copy.siteNameLabel}
+              <input
+                id={nameId}
+                ref={formNameRef}
+                value={form.name}
+                maxLength={80}
+                onChange={(event) => setForm({ ...form, name: event.target.value })}
+              />
+            </label>
+            <label htmlFor={slugId}>
+              {copy.siteSlugLabel}
+              <input
+                id={slugId}
+                value={form.slug}
+                maxLength={64}
+                readOnly={form.mode === "edit" && form.siteId === m2Model.DEFAULT_SITE_ID}
+                onChange={(event) => setForm({ ...form, slug: event.target.value })}
+              />
+            </label>
+            {formError && (
+              <p className="field-error" role="alert">
+                {formError}
+              </p>
+            )}
+          </form>
+        </SiteDialog>
+      )}
+    </section>
+  );
+}
+
+export function SiteOverviewSummary({
+  state,
+  onOpenSite,
+}: {
+  state: StudioState;
+  onOpenSite: (siteId: string) => void;
+}) {
+  const copy = SITE_WORKSPACE_COPY;
+  const headingId = useId();
+  const totals = useMemo(() => siteOverviewTotals(state, new Date().toISOString()), [state]);
+  const stats: Array<[string, number]> = [
+    [copy.totalSites, totals.total],
+    [copy.activeSites, totals.active],
+    [copy.draftSites, totals.draft],
+    [copy.archivedSites, totals.archived],
+    [copy.listedSites, totals.listed],
+  ];
+  return (
+    <section className="card m2-site-overview" aria-labelledby={headingId} data-testid="site-overview">
+      <h2 id={headingId}>{copy.overviewHeading}</h2>
+      <dl className="m2-site-overview-stats">
+        {stats.map(([label, value]) => (
+          <div key={label}>
+            <dt>{label}</dt>
+            <dd>{value}</dd>
+          </div>
+        ))}
+      </dl>
+      <ul className="m2-site-overview-list" aria-label={copy.readinessOpen}>
+        {totals.readiness.map((row) => (
+          <li key={row.siteId}>
+            <span>{row.name}</span>
+            <span>
+              {copy.readinessOpen}：{row.open}
+            </span>
+            <button
+              type="button"
+              className="button button-secondary"
+              aria-label={`${copy.openSite}：${row.name}`}
+              onClick={() => onOpenSite(row.siteId)}
+            >
+              {copy.openSite}
+            </button>
+          </li>
+        ))}
+      </ul>
+      {totals.linked.length > 0 && (
+        <ul className="m2-site-overview-list" aria-label={copy.linkedTasks}>
+          {totals.linked.map((task) => (
+            <li key={task.taskId}>
+              <span>{task.title}</span>
+              <button
+                type="button"
+                className="button button-secondary"
+                aria-label={`${copy.openSite}：${task.title}`}
+                onClick={() => onOpenSite(task.siteId)}
+              >
+                {copy.openSite}
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
   );
 }

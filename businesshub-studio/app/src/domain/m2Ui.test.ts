@@ -32,6 +32,33 @@ import {
   moveProductId,
 } from "../SiteAssortmentPanel";
 import { INITIAL_LISTING, LISTING_BLOCKER_ORDER, type ListingFields } from "./siteReconciler";
+import {
+  SITE_WORKSPACE_COPY,
+  buildAssortmentItems,
+  buildSiteDirectoryRows,
+  buildSitesIndexManifest,
+  decodeListingSourceBytes,
+  renameLocalSite,
+  serializeSitesIndex,
+  siteCommandErrorCopy,
+  siteOverviewTotals,
+  siteSwitchDecision,
+  filterSiteRows as s2FilterSiteRows,
+  EMPTY_SITE_FILTERS as S2_EMPTY_FILTERS,
+} from "../SiteDirectoryPanel";
+import { assortmentBadgeKeys as s2AssortmentBadgeKeys } from "../SiteAssortmentPanel";
+import { SITE_FALLBACK_ERROR_COPY as S2_FALLBACK, formatSiteError as s2FormatSiteError } from "../p14ErrorCopy";
+import { DEFAULT_SITE_ID as S2_DEFAULT_ID, viewSchema, type StudioState as S2State } from "./model";
+import { createSeed } from "./seed";
+import {
+  archiveLocalSite,
+  createLocalSite,
+  readinessDedupeKeys,
+  relistLocalSite,
+  replaceLocalListingSource,
+  restoreLocalSite,
+  setSiteProductFlag,
+} from "./store";
 
 const listing = (patch: Partial<ListingFields>): ListingFields => ({ ...INITIAL_LISTING, ...patch });
 
@@ -247,5 +274,154 @@ describe("M2 per-site assortment", () => {
     expect(filterAssortment(items, "", "featured").map((i) => i.productId)).toEqual(["2"]);
     expect(filterAssortment(items, "", "demoted").map((i) => i.productId)).toEqual(["3"]);
     expect(filterAssortment(items, "", "all")).toHaveLength(3);
+  });
+});
+
+// ===========================================================================
+// M2-S7 Slice 2 wiring (a1-converged.md L153).
+
+const S2_NOW = "2026-12-12T00:00:00.000Z";
+
+function s2WithSite(productIds: string[] = [], slug = "east-shop", name = "华东旗舰店"): S2State {
+  const seed = createSeed();
+  const result = createLocalSite(
+    seed,
+    { id: "site-east", slug, name, draft: { ...structuredClone(seed.site), productIds, generated: false } },
+    S2_NOW,
+  );
+  if (!result.ok) throw new Error(result.code);
+  return result.state;
+}
+
+function s2Expect<T extends { ok: boolean }>(result: T): Extract<T, { ok: true }> {
+  expect(result.ok).toBe(true);
+  return result as Extract<T, { ok: true }>;
+}
+
+describe("M2-S7 slice 2: routes and directory rows", () => {
+  it("keeps exactly six top-level routes", () => {
+    expect(viewSchema.options).toEqual(["overview", "products", "site", "automations", "tasks", "cloud"]);
+  });
+
+  it("builds rows with site-default first and supports Chinese / NFKC search", () => {
+    const rows = buildSiteDirectoryRows(s2WithSite(), S2_NOW);
+    expect(rows.map((r) => r.id)).toEqual([S2_DEFAULT_ID, "site-east"]);
+    expect(rows[0].isDefault).toBe(true);
+    expect(rows[1]).toMatchObject({ name: "华东旗舰店", slug: "east-shop", lifecycle: "draft", readOnly: false });
+    expect(s2FilterSiteRows(rows, { ...S2_EMPTY_FILTERS, query: "华东" }).map((r) => r.id)).toEqual(["site-east"]);
+    expect(s2FilterSiteRows(rows, { ...S2_EMPTY_FILTERS, query: "ＥＡＳＴ" }).map((r) => r.id)).toEqual(["site-east"]);
+    expect(s2FilterSiteRows(rows, { ...S2_EMPTY_FILTERS, lifecycle: "draft" }).length).toBeGreaterThan(0);
+  });
+});
+
+describe("M2-S7 slice 2: create / rename / archive / restore / relist", () => {
+  it("renames a site and refuses a duplicate slug with S1 copy", () => {
+    const state = s2WithSite();
+    const renamed = s2Expect(renameLocalSite(state, "site-east", { name: "华南店", slug: "south-shop" }, S2_NOW));
+    const row = buildSiteDirectoryRows(renamed.state, S2_NOW).find((r) => r.id === "site-east");
+    expect(row).toMatchObject({ name: "华南店", slug: "south-shop" });
+    const second = s2Expect(createLocalSite(renamed.state, { id: "site-west", slug: "west-shop", draft: { ...structuredClone(renamed.state.site), productIds: [], generated: false } }, S2_NOW));
+    const dup = renameLocalSite(second.state, "site-east", { name: "华南店", slug: "west-shop" }, S2_NOW);
+    expect(dup).toMatchObject({ ok: false, code: "SITE_SLUG_TAKEN" });
+    expect(siteCommandErrorCopy("SITE_SLUG_TAKEN")).toBe(s2FormatSiteError("SLUG_DUPLICATE"));
+    expect(siteCommandErrorCopy("SITE_SLUG_TAKEN")).not.toBe(S2_FALLBACK);
+    expect(siteCommandErrorCopy("SOMETHING_RAW")).toBe(S2_FALLBACK);
+    expect(renameLocalSite(state, S2_DEFAULT_ID, { name: "主站", slug: "other-slug" }, S2_NOW)).toMatchObject({ ok: false, code: "VALIDATION_FAILED" });
+  });
+
+  it("archives (read-only) and restores a site", () => {
+    const archived = s2Expect(archiveLocalSite(s2WithSite(), "site-east", S2_NOW));
+    const row = buildSiteDirectoryRows(archived.state, S2_NOW).find((r) => r.id === "site-east");
+    expect(row).toMatchObject({ lifecycle: "archived", readOnly: true });
+    expect(renameLocalSite(archived.state, "site-east", { name: "x", slug: "east-shop" }, S2_NOW)).toMatchObject({ ok: false, code: "SITE_ARCHIVED" });
+    const restored = s2Expect(restoreLocalSite(archived.state, "site-east", S2_NOW));
+    expect(buildSiteDirectoryRows(restored.state, S2_NOW).find((r) => r.id === "site-east")?.readOnly).toBe(false);
+  });
+
+  it("re-list only accepts the literal confirm: true", () => {
+    const state = s2WithSite();
+    const rev = state.siteMetadata?.find((m) => m.siteId === "site-east")?.siteRevision ?? 0;
+    expect(relistLocalSite(state, "site-east", { expectedRevision: rev, confirm: false }, S2_NOW).ok).toBe(false);
+    expect(relistLocalSite(state, "site-east", { expectedRevision: rev, confirm: "true" }, S2_NOW).ok).toBe(false);
+  });
+});
+
+describe("M2-S7 slice 2: listing-source file and sites-index.json manifest", () => {
+  it("decodes strict UTF-8 JSON (BOM stripped) and rejects bad bytes / JSON", () => {
+    const body = new TextEncoder().encode('{"schemaVersion":1,"revision":1,"sites":[{"siteId":"site-east","allowListing":false}]}');
+    const withBom = new Uint8Array([0xef, 0xbb, 0xbf, ...body]);
+    const parsed = decodeListingSourceBytes(withBom);
+    expect(parsed.ok).toBe(true);
+    expect(decodeListingSourceBytes(new Uint8Array([0xff, 0xfe, 0x7b]))).toEqual({ ok: false, code: "VALIDATION_FAILED" });
+    expect(decodeListingSourceBytes(new TextEncoder().encode("{not json"))).toEqual({ ok: false, code: "VALIDATION_FAILED" });
+    if (!parsed.ok) return;
+    const replaced = s2Expect(replaceLocalListingSource(s2WithSite(), parsed.value, S2_NOW));
+    expect(replaced.state.listingSource?.sites).toEqual([{ siteId: "site-east", allowListing: false }]);
+    expect(replaceLocalListingSource(s2WithSite(), { schemaVersion: 1, revision: 1, sites: [{ siteId: "nope", allowListing: true }] }, S2_NOW).ok).toBe(false);
+  });
+
+  it("exports compact sites-index.json with listed, non-archived sites only, sorted", () => {
+    const state = s2WithSite();
+    const manifest = buildSitesIndexManifest(state, S2_NOW);
+    const listed = new Set(buildSiteDirectoryRows(state, S2_NOW).filter((r) => r.listing.state === "listed" && r.lifecycle !== "archived").map((r) => r.id));
+    expect(manifest.schemaVersion).toBe(1);
+    expect(manifest.sites.every((s) => listed.has(s.siteId))).toBe(true);
+    expect(manifest.sites.length).toBe(listed.size);
+    expect([...manifest.sites].map((s) => s.siteId)).toEqual([...manifest.sites.map((s) => s.siteId)].sort());
+    const text = serializeSitesIndex(manifest);
+    expect(text).not.toMatch(/\n|": /);
+    expect(JSON.parse(text)).toEqual(manifest);
+    expect(SITE_WORKSPACE_COPY.exportManifestSuccess(3)).toBe("已导出站点清单（sites-index.json），共包含 3 个已收录站点。");
+  });
+});
+
+describe("M2-S7 slice 2: overview totals, readiness counts and linkedSiteId", () => {
+  it("counts lifecycle totals, open readiness tasks per site and linked jumps", () => {
+    const base = s2WithSite();
+    const before = siteOverviewTotals(base, S2_NOW);
+    expect(before.total).toBe(2);
+    expect(before.active + before.draft + before.archived).toBe(2);
+    const key = readinessDedupeKeys("site-east")[0];
+    const state: S2State = {
+      ...base,
+      tasks: [
+        ...base.tasks,
+        { id: "t-s2-r", title: "补齐华东选品", source: "readiness", state: "todo", priority: "normal", dedupeKey: key, linkedSiteId: "site-east" },
+        { id: "t-s2-done", title: "已完成", source: "readiness", state: "done", priority: "normal", dedupeKey: key, linkedSiteId: "site-east" },
+        { id: "t-s2-ghost", title: "无效站点", source: "manual", state: "todo", priority: "normal", linkedSiteId: "site-missing" },
+      ],
+    };
+    const totals = siteOverviewTotals(state, S2_NOW);
+    const east = (t: typeof totals) => t.readiness.find((r) => r.siteId === "site-east")?.open ?? 0;
+    expect(east(totals)).toBe(east(before) + 1);
+    expect(totals.linked.filter((l) => l.taskId.startsWith("t-s2"))).toEqual([{ taskId: "t-s2-r", title: "补齐华东选品", siteId: "site-east" }]);
+    const archived = s2Expect(archiveLocalSite(state, "site-east", S2_NOW));
+    const after = siteOverviewTotals(archived.state, S2_NOW);
+    expect(after.archived).toBe(1);
+    expect(after.readiness.some((r) => r.siteId === "site-east")).toBe(false);
+  });
+});
+
+describe("M2-S7 slice 2: dirty-switch decision and assortment wiring", () => {
+  it("prompts Save / Discard / Cancel only when switching away from a dirty site", () => {
+    expect(siteSwitchDecision("a", "a", true)).toBe("noop");
+    expect(siteSwitchDecision("a", "b", false)).toBe("switch");
+    expect(siteSwitchDecision("a", "b", true)).toBe("prompt");
+  });
+
+  it("builds ordered items, previews a reorder and reflects featured / excluded flags", () => {
+    const seed = createSeed();
+    const ids = seed.products.slice(0, 2).map((p) => p.id);
+    expect(ids.length).toBe(2);
+    const state = s2WithSite(ids);
+    expect(buildAssortmentItems(state, "site-east").map((i) => i.productId)).toEqual(ids);
+    expect(buildAssortmentItems(state, "site-east", [...ids].reverse()).map((i) => i.productId)).toEqual([...ids].reverse());
+    const featured = s2Expect(setSiteProductFlag(state, "site-east", { productId: ids[1], publicationState: "assigned", featured: true }, S2_NOW));
+    const excluded = s2Expect(setSiteProductFlag(featured.state, "site-east", { productId: ids[0], publicationState: "excluded", featured: false }, S2_NOW));
+    const items = buildAssortmentItems(excluded.state, "site-east");
+    expect(items[1].flag.featured).toBe(true);
+    expect(items[0].flag.publicationState).toBe("excluded");
+    expect(s2AssortmentBadgeKeys(items[0]).length).toBeGreaterThan(0);
+    expect(buildAssortmentItems(excluded.state, "site-missing")).toEqual([]);
   });
 });

@@ -7,6 +7,8 @@ import {
   Flows,
   Board,
   InteractiveStorefrontCanvas,
+  SiteOverviewSummary,
+  SiteWorkspace,
 } from "./features";
 import { CloudWorkbench } from "./cloudFeatures";
 import { ApiSettingsSection } from "./DefaultModelSettings";
@@ -144,6 +146,8 @@ const navItems: Array<{
 
 function App() {
   const [view, setView] = useState<View>("overview");
+  // M2-S7: linkedSiteId / 站点概览 jump target; the nonce re-fires a repeat jump.
+  const [siteFocus, setSiteFocus] = useState<{ id: string; nonce: number } | null>(null);
   const [cloudSession, setCloudSession] = useState<CloudSession | null>(() => {
     const saved = loadSavedCloudSession();
     cloudRequestGuard.noteSession(saved);
@@ -1482,6 +1486,7 @@ const createTask = (input: TaskInput) => {
             </div>
           )}
           {view === "overview" && (
+            <>
             <Overview
               studio={studio}
               cloudSession={cloudSession}
@@ -1493,6 +1498,14 @@ const createTask = (input: TaskInput) => {
               onRestartOnboarding={onRestartOnboarding}
               onExpandSeen={onMarkOnboardingSeen}
             />
+            <SiteOverviewSummary
+              state={studio}
+              onOpenSite={(id) => {
+                setSiteFocus({ id, nonce: Date.now() });
+                setView("site");
+              }}
+            />
+            </>
           )}
           {view === "products" && (
             <Catalog
@@ -1588,6 +1601,14 @@ const createTask = (input: TaskInput) => {
             />
           )}
           {view === "site" && (
+            <>
+            <SiteWorkspace
+              state={studio}
+              focus={siteFocus}
+              onCommit={commit}
+              onToast={showToast}
+              onAddProducts={() => openProductsWithPreset({ status: "ready" })}
+            />
             <Builder
               state={studio}
               mediaVersion={mediaVersion}
@@ -1597,6 +1618,7 @@ const createTask = (input: TaskInput) => {
               onRevertBackup={onRevertRestore}
               onNavigateProducts={openProductsWithPreset}
             />
+            </>
           )}
           {view === "automations" && (
             <Flows

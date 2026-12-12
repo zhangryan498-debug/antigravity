@@ -85,11 +85,21 @@ export function loadState(): StudioState {
  * writing. Over budget it throws LOCAL_BUDGET_REFUSED_ERROR without writing, so
  * attemptSave callers keep the stored copy and the in-memory edit.
  */
-export function saveState(state: StudioState): void {
+export function saveState(
+  state: StudioState,
+  now: string = new Date().toISOString(),
+): void {
   if (typeof window === "undefined") return;
   // M2-S6b: drop flags orphaned by a draft or catalog edit so the stored file
-  // always passes stateSchema reference validation on the next load.
-  const serialized = JSON.stringify(pruneSiteMetadataReferences(state));
+  // always passes stateSchema reference validation on the next load. A state
+  // carrying siteMetadata or listingSource is reconciled first (A1 L103-109),
+  // so the committed copy always holds its listing transition; a pure legacy
+  // state keeps its exact bytes.
+  const committed =
+    state.siteMetadata === undefined && state.listingSource === undefined
+      ? pruneSiteMetadataReferences(state)
+      : reconcileLocalSites(state, now);
+  const serialized = JSON.stringify(committed);
   if (serialized.length > LOCAL_STORAGE_BUDGET_UNITS)
     throw new Error(LOCAL_BUDGET_REFUSED_ERROR);
   window.localStorage.setItem(STORAGE_KEY, serialized);
@@ -721,11 +731,17 @@ export function readinessTaskSiteId(dedupeKey: string): string | undefined {
   return undefined;
 }
 
-/** Replace one site's draft; a sibling write never touches `state.site`. */
+/**
+ * Replace one site's draft; a sibling write never touches `state.site`.
+ * M2-S6b A1 L44/L103-109: a metadata-bearing state reconciles immediately, so
+ * an eligibility loss takes the OQ-4=B hold before anything can persist it.
+ * A legacy state without siteMetadata/listingSource gains no metadata.
+ */
 export function updateSiteDraft(
   state: StudioState,
   siteId: string,
   draft: SiteDraft,
+  now: string = new Date().toISOString(),
 ): StudioState {
   const id = resolveSiteId(siteId);
   // M2-S6b Q3=A: an archived site's draft is read-only (state stays unchanged).
@@ -740,7 +756,9 @@ export function updateSiteDraft(
     entry.draft = parsed;
   }
   // OQ-8=B: deselecting prunes the product's flag, so re-adding starts fresh.
-  return pruneSiteMetadataReferences(next);
+  const pruned = pruneSiteMetadataReferences(next);
+  if (pruned.siteMetadata === undefined && pruned.listingSource === undefined) return pruned;
+  return reconcileLocalSites(pruned, now);
 }
 
 // ===== M2-S6b local site metadata, listing reconciliation and lifecycle =====

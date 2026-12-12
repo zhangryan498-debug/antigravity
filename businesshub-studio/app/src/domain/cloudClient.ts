@@ -13,6 +13,7 @@ import {
   parseServerWorkspaceWrite,
   stripLocalMultiSiteFields,
   type ServerWorkspaceWrite,
+  hasLocalMultiSiteData,
 } from "./serverWorkspace";
 import type { ListingSource } from "./siteReconciler";
 
@@ -527,12 +528,43 @@ export async function approveProductOnServer(
   return parseServerWorkspaceWrite(raw, session.tenant.id);
 }
 
+/**
+ * Local data to the cloud. With a confirmation (M2 row 8, A1 L93) this is one
+ * scoped PATCH /sites/:destinationSiteId through uploadLocalSiteToCloud.
+ * Without one it refuses before any HTTP call whenever the state holds
+ * multi-site or sibling data; only a pure legacy v1 single-site state still
+ * takes POST /migrate/import-backup (the existing UI caller until M2-S8).
+ */
+export function migrateLocalBackupToServer(
+  session: CloudSession,
+  state: StudioState,
+  baseUrl?: string,
+  fetchImpl?: typeof fetch,
+): Promise<ServerWorkspaceWrite>;
+export function migrateLocalBackupToServer(
+  session: CloudSession,
+  state: StudioState,
+  baseUrl: string | undefined,
+  fetchImpl: typeof fetch | undefined,
+  confirmation: LocalSiteUploadConfirmation,
+): Promise<SiteWriteResponse>;
 export async function migrateLocalBackupToServer(
   session: CloudSession,
   state: StudioState,
   baseUrl = "",
   fetchImpl?: typeof fetch,
-): Promise<ServerWorkspaceWrite> {
+  confirmation?: LocalSiteUploadConfirmation,
+): Promise<ServerWorkspaceWrite | SiteWriteResponse> {
+  if (confirmation !== undefined) {
+    const confirmed = assertUploadConfirmation(confirmation);
+    return uploadLocalSiteToCloud(session, state, confirmed, { baseUrl, fetchImpl });
+  }
+  if (hasLocalMultiSiteData(state)) {
+    throw localRefusal(
+      "UPLOAD_NOT_CONFIRMED",
+      "本地数据包含多站点内容，上传到云端前需要明确确认目标站点与版本",
+    );
+  }
   const raw = await requestJson<unknown>(
     `/api/v1/tenants/${encodeURIComponent(session.tenant.id)}/migrate/import-backup`,
     {

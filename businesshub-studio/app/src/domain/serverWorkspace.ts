@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { stateSchema, type StudioState } from "./model";
+import { stateSchema, type StudioState, DEFAULT_SITE_ID } from "./model";
 
 /**
  * U-13: every server workspace payload is validated here BEFORE it may replace
@@ -198,14 +198,71 @@ const LOCAL_MULTI_SITE_KEYS = [
   "restoreBackupsBySite",
 ] as const;
 
+const SITE_SCOPED_KEY_PREFIXES = ["readiness:site:", "listing:site:"] as const;
+
+/** A site id that names a sibling (anything but the legacy default site). */
+function isSiblingSiteId(siteId: unknown): boolean {
+  return siteId !== undefined && siteId !== DEFAULT_SITE_ID;
+}
+
+/** A task or run tied to a sibling site by link, site id or site-scoped dedupe key. */
+function isSiblingScopedRow(row: object): boolean {
+  const r = row as { linkedSiteId?: unknown; siteId?: unknown; dedupeKey?: unknown };
+  if (isSiblingSiteId(r.linkedSiteId) || isSiblingSiteId(r.siteId)) return true;
+  if (typeof r.dedupeKey !== "string") return false;
+  const key = r.dedupeKey;
+  return SITE_SCOPED_KEY_PREFIXES.some(
+    (prefix) => key.startsWith(prefix) && key.slice(prefix.length) !== DEFAULT_SITE_ID,
+  );
+}
+
+/** A release or restore snapshot that is sibling-scoped or carries local flags. */
+function isSiteScopedSnapshot(row: { siteId?: unknown; productFlags?: unknown }): boolean {
+  return isSiblingSiteId(row.siteId) || row.productFlags !== undefined;
+}
+
+function withoutProductFlags<T extends { productFlags?: unknown }>(row: T): T {
+  if (row.productFlags === undefined) return row;
+  const copy = { ...row };
+  delete copy.productFlags;
+  return copy;
+}
+
 /**
- * A1 L44: local multi-site fields never go into the legacy cloud PUT /workspace.
- * A state without any of them is returned as is (same object, same bytes).
+ * M2-S6b (A1 L44, L93): true when the local state carries anything beyond a
+ * pure legacy v1 single site: the four multi-site keys, sibling or flagged
+ * release/restore snapshots, or sibling-scoped tasks and runs.
+ */
+export function hasLocalMultiSiteData(state: StudioState): boolean {
+  if (LOCAL_MULTI_SITE_KEYS.some((key) => state[key] !== undefined)) return true;
+  if (state.releases.some((release) => isSiteScopedSnapshot(release))) return true;
+  if (state.restoreBackup !== undefined && isSiteScopedSnapshot(state.restoreBackup))
+    return true;
+  return (
+    state.tasks.some((task) => isSiblingScopedRow(task)) ||
+    state.runs.some((run) => isSiblingScopedRow(run))
+  );
+}
+
+/**
+ * A1 L44: local multi-site data never goes into the legacy cloud PUT /workspace.
+ * A pure legacy state is returned as is (same object, same bytes). Otherwise
+ * the four local keys, sibling releases/tasks/runs and every snapshot's
+ * productFlags are removed; site-default and tenant-shared rows stay.
  */
 export function stripLocalMultiSiteFields(state: StudioState): StudioState {
-  if (!LOCAL_MULTI_SITE_KEYS.some((key) => key in state)) return state;
+  if (!hasLocalMultiSiteData(state)) return state;
   const legacy: Partial<StudioState> = { ...state };
   for (const key of LOCAL_MULTI_SITE_KEYS) delete legacy[key];
+  legacy.releases = state.releases
+    .filter((release) => !isSiblingSiteId(release.siteId))
+    .map((release) => withoutProductFlags(release));
+  legacy.tasks = state.tasks.filter((task) => !isSiblingScopedRow(task));
+  legacy.runs = state.runs.filter((run) => !isSiblingScopedRow(run));
+  if (state.restoreBackup !== undefined) {
+    if (isSiblingSiteId(state.restoreBackup.siteId)) delete legacy.restoreBackup;
+    else legacy.restoreBackup = withoutProductFlags(state.restoreBackup);
+  }
   return legacy as StudioState;
 }
 

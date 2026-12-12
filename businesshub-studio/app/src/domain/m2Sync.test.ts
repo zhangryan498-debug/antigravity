@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   INITIAL_LISTING,
   LISTING_TICK_MS,
@@ -65,6 +65,7 @@ import {
   type LocalSiteUploadConfirmation,
 } from "./cloudClient";
 import { CloudRequestGuard, SiteRequestFence, runFencedResult } from "./cloudRequestGuard";
+import { hasLocalMultiSiteData, stripLocalMultiSiteFields } from "./serverWorkspace";
 
 const NOW = "2026-12-12T10:00:00.000Z";
 const LATER = "2026-12-12T10:15:00.000Z";
@@ -478,6 +479,119 @@ describe("M2-S6b Slice 2b: store / backup / releaseHistory wiring", () => {
     expect(m.importBackupForSites(JSON.stringify(reserved), NOW)).toMatchObject({ ok: false, code: "DUPLICATE_SITE_ID" });
   });
 
+  const memoryWindow = () => {
+    const mem = new Map<string, string>();
+    vi.stubGlobal("window", {
+      localStorage: {
+        getItem: (k: string) => mem.get(k) ?? null,
+        setItem: (k: string, v: string) => void mem.set(k, v),
+        removeItem: (k: string) => void mem.delete(k),
+      },
+    });
+    return mem;
+  };
+  const openListingTasks = (s: StudioState) =>
+    s.tasks.filter((t) => t.dedupeKey === TASK_KEY && t.state !== "done");
+  async function listedDefault(): Promise<StudioState> {
+    const m = await mods();
+    const s0 = m.reconcileLocalSites(await legacyBase(), NOW);
+    return m.reconcileLocalSites(m.createSiteRelease(s0, DEFAULT_SITE_ID).state, NOW);
+  }
+
+  it("Blocker 2: parseBackup enforces raw identity and the 50-site cap before normalization", async () => {
+    const m = await mods();
+    const base = await legacyBase();
+    const sibs = (n: number) =>
+      Array.from({ length: n }, (_, i) => ({ id: "site-" + String(i), slug: "s-" + String(i), draft: base.site }));
+    expect(m.parseBackup(JSON.stringify({ ...base, sites: sibs(SITE_LIMIT - 1) })).ok).toBe(true);
+    const over = { ...base, sites: sibs(SITE_LIMIT) };
+    expect(m.parseBackup(JSON.stringify(over))).toMatchObject({ ok: false, code: "SITE_LIMIT_EXCEEDED" });
+    const withArchived = [...sibs(SITE_LIMIT - 1), { id: "site-arch", slug: "s-arch", archived: true, draft: base.site }];
+    expect(m.parseBackup(JSON.stringify({ ...base, sites: withArchived })).ok).toBe(true);
+    const dup = { ...base, sites: [{ id: "site-a", slug: "s-a", draft: base.site }, { id: "site-a", slug: "s-b", draft: base.site }] };
+    expect(m.parseBackup(JSON.stringify(dup))).toMatchObject({ ok: false, code: "DUPLICATE_SITE_ID" });
+    const reserved = { ...base, sites: [{ id: DEFAULT_SITE_ID, slug: "s-a", draft: base.site }] };
+    expect(m.parseBackup(JSON.stringify(reserved))).toMatchObject({ ok: false, code: "DUPLICATE_SITE_ID" });
+    const legacyText = JSON.stringify(base);
+    const legacy = m.parseBackup(legacyText);
+    if (!legacy.ok) throw new Error(legacy.reason);
+    expect(JSON.stringify(legacy.state)).toBe(legacyText);
+    expect("siteMetadata" in legacy.state).toBe(false);
+    const mem = memoryWindow();
+    try {
+      m.saveState(base);
+      const before = mem.get(m.STORAGE_KEY);
+      expect(before).toBe(legacyText);
+      expect(m.parseBackup(JSON.stringify(over)).ok).toBe(false);
+      expect(m.parseBackup(JSON.stringify(dup)).ok).toBe(false);
+      expect(m.importBackupForSites(JSON.stringify(over), NOW).ok).toBe(false);
+      expect(mem.get(m.STORAGE_KEY)).toBe(before);
+      expect(m.loadState()).toEqual(base);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("Blocker 3: a listed draft losing generation holds immediately and through save/load before a tick", async () => {
+    const m = await mods();
+    const listed = await listedDefault();
+    expect(req(m.findSiteMetadata(listed)).listing.state).toBe("listed");
+    const lost = m.updateSiteDraft(listed, DEFAULT_SITE_ID, { ...listed.site, generated: false }, LATER);
+    expect(req(m.findSiteMetadata(lost)).listing).toMatchObject({ state: "delisted", source: "auto", reason: "DRAFT_NOT_GENERATED" });
+    expect(openListingTasks(lost)).toHaveLength(1);
+    const stale = { ...listed, site: { ...listed.site, generated: false } };
+    const viaBackup = m.parseBackup(JSON.stringify(stale), LATER);
+    if (!viaBackup.ok) throw new Error(viaBackup.reason);
+    expect(req(m.findSiteMetadata(viaBackup.state)).listing).toMatchObject({ state: "delisted", reason: "DRAFT_NOT_GENERATED" });
+    memoryWindow();
+    try {
+      m.saveState(lost, LATER);
+      const reopened = m.loadState();
+      expect(req(m.findSiteMetadata(reopened)).listing).toMatchObject({ state: "delisted", source: "auto" });
+      expect(openListingTasks(reopened)).toHaveLength(1);
+      const recovered = m.updateSiteDraft(reopened, DEFAULT_SITE_ID, { ...reopened.site, generated: true }, LATER);
+      expect(req(m.findSiteMetadata(recovered)).listing).toMatchObject({ state: "delisted", source: "auto", reason: "RELIST_REQUIRED" });
+      expect(openListingTasks(recovered)).toHaveLength(1);
+      expect(recovered.tasks.filter((t) => t.dedupeKey === TASK_KEY)).toHaveLength(1);
+      const relisted = m.relistLocalSite(
+        recovered,
+        DEFAULT_SITE_ID,
+        { expectedRevision: req(m.findSiteMetadata(recovered)).siteRevision, confirm: true },
+        LATER,
+      );
+      if (!relisted.ok) throw new Error(relisted.code);
+      expect(req(m.findSiteMetadata(relisted.state)).listing.state).toBe("listed");
+      expect(openListingTasks(relisted.state)).toHaveLength(0);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("Blocker 3: saveState reconciles a demoted product, is idempotent, and leaves pure legacy bytes alone", async () => {
+    const m = await mods();
+    const listed = await listedDefault();
+    const demoted = { ...listed, products: listed.products.map((p) => ({ ...p, status: "review" as const })) };
+    const mem = memoryWindow();
+    try {
+      m.saveState(demoted, LATER);
+      const reopened = m.loadState();
+      const meta = req(m.findSiteMetadata(reopened));
+      expect(meta.listing).toMatchObject({ state: "delisted", source: "auto", reason: "NO_READY_PRODUCT" });
+      expect(openListingTasks(reopened)).toHaveLength(1);
+      m.saveState(reopened, LATER);
+      const again = m.loadState();
+      expect(req(m.findSiteMetadata(again)).siteRevision).toBe(meta.siteRevision);
+      expect(again.tasks.filter((t) => t.dedupeKey === TASK_KEY)).toHaveLength(1);
+      expect(again).toEqual(reopened);
+      const legacy = await legacyBase();
+      m.saveState(legacy, LATER);
+      expect(mem.get(m.STORAGE_KEY)).toBe(JSON.stringify(legacy));
+      expect(mem.get(m.STORAGE_KEY)).not.toContain("siteMetadata");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("Q3=A: site-default can be archived, its draft is read-only, restore returns it to draft", async () => {
     const m = await mods();
     const base = m.reconcileLocalSites(await legacyBase(), NOW);
@@ -493,8 +607,7 @@ describe("M2-S6b Slice 2b: store / backup / releaseHistory wiring", () => {
 
   it("Q5=B / Q6=A / OQ-8=B listing, task and flags survive backup round-trip and restart", async () => {
     const m = await mods();
-    const { vi } = await import("vitest");
-    const s0 = m.reconcileLocalSites(await legacyBase(), NOW);
+        const s0 = m.reconcileLocalSites(await legacyBase(), NOW);
     expect(req(m.findSiteMetadata(s0)).lifecycleStatus).toBe("draft");
     const rel = m.createSiteRelease(s0, DEFAULT_SITE_ID);
     expect(rel.state.releases[0]?.productFlags).toEqual([]);
@@ -1208,27 +1321,136 @@ describe("M2-S6b Slice 3: S5b A1 L158 action contract", () => {
   });
 });
 
-describe("M2-S6b Slice 3: legacy PUT /workspace stripping (A1 L44)", () => {
-  it("strips local multi-site fields on the wire and keeps a pure legacy payload byte-identical", async () => {
+const SIBLING_ID = "site-0";
+
+function snapshot(id: string, extra: Record<string, unknown> = {}) {
+  return { id, version: 1, createdAt: NOW, site: DRAFT, products: [], ...extra };
+}
+
+const defaultTask = {
+  id: "t-default", title: "Default listing", source: "listing", state: "todo", priority: "high",
+  dedupeKey: "listing:site:site-default", linkedSiteId: DEFAULT_SITE_ID,
+};
+const sharedTask = {
+  id: "t-shared", title: "Stock", source: "stock", state: "todo", priority: "normal",
+  dedupeKey: "stock-p-1", linkedProductId: "p-1",
+};
+const siblingTask = {
+  id: "t-sib", title: "Sibling readiness", source: "readiness", state: "todo", priority: "high",
+  dedupeKey: "readiness:site:" + SIBLING_ID,
+};
+const sharedRun = { id: "run-shared", workflowId: "stock", title: "Stock run", createdAt: NOW, createdTasks: 0 };
+const siblingRun = {
+  id: "run-sib", workflowId: "readiness", title: "Sibling run", createdAt: NOW, createdTasks: 0, siteId: SIBLING_ID,
+};
+
+function withRows(
+  state: StudioState,
+  rows: { releases?: unknown[]; tasks?: unknown[]; runs?: unknown[] },
+): StudioState {
+  return { ...state, ...rows } as unknown as StudioState;
+}
+
+function siblingHeavyState(): StudioState {
+  return withRows(multiSiteState(), {
+    releases: [
+      snapshot("r-default", { siteId: DEFAULT_SITE_ID, productFlags: [] }),
+      snapshot("r-sib", { siteId: SIBLING_ID }),
+    ],
+    tasks: [defaultTask, sharedTask, siblingTask],
+    runs: [sharedRun, siblingRun],
+  });
+}
+
+describe("M2-S6b Slice 3: unconfirmed upload refusal and legacy stripping (A1 L44, L93)", () => {
+  const siblingCases: [string, () => StudioState][] = [
+    ["multi-site fields", () => multiSiteState()],
+    ["a sibling release on site-0", () => withRows(legacyState(), { releases: [snapshot("r-sib", { siteId: SIBLING_ID })] })],
+    ["a sibling task", () => withRows(legacyState(), { tasks: [siblingTask] })],
+    ["a sibling run", () => withRows(legacyState(), { runs: [siblingRun] })],
+  ];
+
+  it.each(siblingCases)("refuses an unconfirmed migration with %s before any HTTP call", async (_label, make) => {
+    const state = make();
+    expect(hasLocalMultiSiteData(state)).toBe(true);
+    const { calls, impl } = fakeFetch([]);
+    await expect(migrateLocalBackupToServer(SESSION, state, "", impl)).rejects.toMatchObject({
+      code: "UPLOAD_NOT_CONFIRMED",
+    });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("routes a confirmed migration through exactly one scoped PATCH with no sibling data", async () => {
+    const { calls, impl } = fakeFetch([{ body: { siteRevision: 4 } }]);
+    await migrateLocalBackupToServer(SESSION, siblingHeavyState(), "", impl, {
+      destinationSiteId: "s-cloud",
+      expectedRevision: 3,
+      confirmed: true,
+      localSiteId: "s-local",
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0].method).toBe("PATCH");
+    expect(calls[0].url).toBe(TENANT_PATH + "/sites/s-cloud");
+    const body = calls[0].body as Record<string, unknown>;
+    expect("draft" in body).toBe(true);
+    for (const key of Object.keys(body)) expect(["draft", "expectedRevision", "productFlags"]).toContain(key);
+    const raw = calls[0].rawBody ?? "";
+    for (const leak of [
+      SIBLING_ID, "r-sib", "r-default", "t-sib", "t-shared", "run-sib", "run-shared",
+      "s-other", "Other sibling headline", "listingSource", "siteMetadata", "siteRevision",
+      "lifecycleStatus", "releases", "restoreBackup",
+    ])
+      expect(raw).not.toContain(leak);
+    expect(calls.some((c) => c.url.includes("/migrate/import-backup"))).toBe(false);
+  });
+
+  it("refuses an invalid confirmation before any HTTP call", async () => {
+    const { calls, impl } = fakeFetch([]);
+    await expect(
+      migrateLocalBackupToServer(SESSION, legacyState(), "", impl, {
+        destinationSiteId: "s-cloud",
+        expectedRevision: 0,
+        confirmed: true,
+      }),
+    ).rejects.toBeInstanceOf(CloudApiError);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("keeps the pure legacy v1 single-site migration for the existing E2E callers", async () => {
     const legacy = legacyState();
-    const local = multiSiteState();
-    const { calls, impl } = fakeFetch([
-      { status: 500, body: {} },
-      { status: 500, body: {} },
-      { status: 500, body: {} },
-    ]);
+    expect(hasLocalMultiSiteData(legacy)).toBe(false);
+    expect(stripLocalMultiSiteFields(legacy)).toBe(legacy);
+    const defaultScoped = withRows(legacy, {
+      releases: [snapshot("r-default", { siteId: DEFAULT_SITE_ID })],
+      tasks: [defaultTask, sharedTask],
+      runs: [sharedRun],
+    });
+    expect(hasLocalMultiSiteData(defaultScoped)).toBe(false);
+    expect(stripLocalMultiSiteFields(defaultScoped)).toBe(defaultScoped);
+    const { calls, impl } = fakeFetch([{ status: 500, body: {} }]);
+    await migrateLocalBackupToServer(SESSION, legacy, "", impl).catch(() => undefined);
+    expect(calls.length).toBeGreaterThanOrEqual(1);
+    expect(calls[0].method).toBe("POST");
+    expect(calls[0].url).toBe(TENANT_PATH + "/migrate/import-backup");
+    expect(JSON.stringify((calls[0].body as { state: unknown }).state)).toBe(JSON.stringify(legacy));
+  });
+
+  it("pushWorkspace strips the four keys and sibling rows and keeps a pure legacy payload byte-identical", async () => {
+    const legacy = legacyState();
+    const local = siblingHeavyState();
+    const { calls, impl } = fakeFetch([{ status: 500, body: {} }, { status: 500, body: {} }]);
     await pushWorkspace(SESSION, local, 3, undefined, "", impl).catch(() => undefined);
     await pushWorkspace(SESSION, legacy, 3, undefined, "", impl).catch(() => undefined);
-    await migrateLocalBackupToServer(SESSION, local, "", impl).catch(() => undefined);
-    const keys = ["listingSource", "siteMetadata", "sites", "restoreBackupsBySite"];
-    const pushed = (calls[0].body as { state: Record<string, unknown> }).state;
-    const migrated = (calls[2].body as { state: Record<string, unknown> }).state;
-    for (const key of keys) {
+    const pushed = (calls[0].body as { state: StudioState }).state;
+    for (const key of ["listingSource", "siteMetadata", "sites", "restoreBackupsBySite"]) {
       expect(key in pushed).toBe(false);
-      expect(key in migrated).toBe(false);
       expect(key in local).toBe(true);
     }
     expect(pushed.site).toEqual(local.site);
+    expect(pushed.releases.map((r) => r.id)).toEqual(["r-default"]);
+    expect(pushed.releases[0]).not.toHaveProperty("productFlags");
+    expect(pushed.tasks.map((t) => t.id)).toEqual(["t-default", "t-shared"]);
+    expect(pushed.runs.map((r) => r.id)).toEqual(["run-shared"]);
     expect(calls[1].rawBody).toBe(
       JSON.stringify({ state: legacy, expectedRevision: 3, action: "workspace.v1.synced_from_ui" }),
     );

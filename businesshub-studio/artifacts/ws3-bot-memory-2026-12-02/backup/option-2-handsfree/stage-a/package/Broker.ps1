@@ -18,11 +18,24 @@ function Test-StageABroker {
     Confirm-BrokerField $context 'interactiveDesktop' 'WinSta0\Default'
     Confirm-BrokerField $context 'broker' 'Explorer Shell.Application'
     if ($context.sid -isnot [string] -or $context.sid -cnotmatch '\AS-1-5-21-(?:[0-9]+-){3}[0-9]+\z' -or
-        $context.nonce -isnot [string] -or [string]::IsNullOrWhiteSpace($context.nonce)) {
+        $context.nonce -isnot [string] -or $context.nonce -cnotmatch '\A[A-Za-z0-9_-]{1,128}\z') {
         throw 'Missing run identity'
     }
     if ($context.appProcessId -isnot [int] -or $context.appProcessId -le 0) {
         throw 'Expected live app unavailable'
+    }
+    $segment = '[A-Za-z0-9_-](?:[A-Za-z0-9 _-]*[A-Za-z0-9_-])?'
+    $pathPattern = "\A[A-Za-z]:\\(?:$segment\\)+$segment\.ps1\z"
+    $entries = @{}
+    foreach ($role in 'Supervisor','Watcher') {
+        $entry = $context[$role]
+        if ($entry -isnot [string] -or $entry -cnotmatch $pathPattern) {
+            throw 'Invalid protected entry path'
+        }
+        $entries[$role] = $entry
+    }
+    if ([string]::Equals($entries.Supervisor, $entries.Watcher, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Invalid protected entry path'
     }
     foreach ($role in 'Supervisor','Watcher') {
         $null = Request-StageABrokerLaunch $role
@@ -31,11 +44,7 @@ function Test-StageABroker {
     $logs = @()
     foreach ($role in 'Supervisor','Watcher') {
         $helper = Read-StageABrokerHelper $role
-        $entry = $context[$role]
-        # Expected paths come from the protected ticket-bound package inventory.
-        if ($entry -isnot [string] -or $entry -cnotmatch '\A[A-Za-z]:\\(?:[\w -]+\\)+[\w -]+\.ps1\z') {
-            throw 'Invalid protected entry path'
-        }
+        $entry = $entries[$role]
         $fields = @{
             role = $role
             broker = 'Explorer Shell.Application'
@@ -56,7 +65,8 @@ function Test-StageABroker {
         if ($helper.processId -isnot [int] -or $helper.processId -le 0 -or
             $helper.processId -in $identities) { throw 'Invalid helper identity' }
         if ($helper.logIdentity -isnot [string] -or [string]::IsNullOrWhiteSpace($helper.logIdentity) -or
-            $helper.logIdentity -in $logs) { throw 'Invalid helper log' }
+            $helper.logIdentity.Length -ne $helper.logIdentity.Trim().Length -or
+            $helper.logIdentity -match '\p{Cc}' -or $helper.logIdentity -in $logs) { throw 'Invalid helper log' }
         $identities += $helper.processId
         $logs += $helper.logIdentity
         if ($role -eq 'Watcher') { Confirm-BrokerField $helper 'recoveryWithoutSupervisor' $true }

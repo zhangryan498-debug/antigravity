@@ -30,12 +30,36 @@ $cases = [ordered]@{
     WrongBroker = @('Supervisor','broker','unknown','broker')
     WrongExecutable = @('Watcher','executable','powershell.exe','executable')
 }
+$pathError = 'Invalid protected entry path'
+$preflight = [ordered]@{
+    InactiveTicket = @('activeStageATicket',$false,'Broker mismatch: activeStageATicket')
+    NoLiveApp = @('appProcessId',0,'Expected live app unavailable')
+    RelativeEntry = @('Supervisor','package\Supervisor.ps1',$pathError)
+    UncEntry = @('Watcher','\\host\package\Watcher.ps1',$pathError)
+    NullEntry = @('Supervisor',$null,$pathError)
+    MissingEntry = @('Watcher',$null,$pathError)
+    TraversalEntry = @('Supervisor','D:\Protected\..\Supervisor.ps1',$pathError)
+    DuplicateEntry = @('Watcher','D:\Protected Package\Supervisor.ps1',$pathError)
+    CaseOnlyEntry = @('Watcher','d:\protected package\supervisor.ps1',$pathError)
+    BlankSegment = @('Watcher','D:\ \Watcher.ps1',$pathError)
+    PaddedSegment = @('Watcher','D:\Protected \Watcher.ps1',$pathError)
+    PaddedLeaf = @('Supervisor','D:\Protected\ Supervisor.ps1',$pathError)
+    UnicodeEntry = @('Watcher',("D:\Pack{0}ge\Watcher.ps1" -f [char]0xe1),$pathError)
+    EmptyNonce = @('nonce','','Missing run identity')
+    NewlineNonce = @('nonce',('abc' + [char]10),'Missing run identity')
+    ControlNonce = @('nonce',('a' + [char]0 + 'b'),'Missing run identity')
+    OversizedNonce = @('nonce',('a' * 129),'Missing run identity')
+}
+$cases.Add('PaddedLog', @('Watcher','logIdentity',' Supervisor.log ','Invalid helper log'))
+$cases.Add('ControlLog', @('Watcher','logIdentity',('log' + [char]10 + 'id'),'Invalid helper log'))
+$cases.Add('NulLog', @('Supervisor','logIdentity',('log' + [char]0 + 'id'),'Invalid helper log'))
+$cases.Add('CaseOnlyLog', @('Watcher','logIdentity','SUPERVISOR.LOG','Invalid helper log'))
 foreach ($field in 'limited','outsideAppTree','outsideAppJob','outsideAppConsole','noInheritedPipes',
          'protectedPaths','privateLocalIpc','independentLog','freshHeartbeat') {
     $cases.Add("Refuse-$field", @('Watcher',$field,'true',$field))
 }
 
-foreach ($name in $cases.Keys) {
+foreach ($name in (@($cases.Keys) + @($preflight.Keys))) {
     $boundary = $null
     Invoke-BoundaryCase {
         param($request, $root)
@@ -83,12 +107,24 @@ foreach ($name in $cases.Keys) {
             }
         }
         $mutation = $cases[$name]
-        if ($mutation.Count) { $script:helpers[$mutation[0]][$mutation[1]] = $mutation[2] }
+        $expectedError = ''
+        if ($preflight.Contains($name)) {
+            $field, $value, $expectedError = $preflight[$name]
+            if ($name -eq 'MissingEntry') { $script:ticket.Remove($field) }
+            else { $script:ticket[$field] = $value }
+        } elseif ($mutation.Count) {
+            $expectedError = $mutation[3]
+            if ($expectedError -ceq $mutation[1]) { $expectedError = 'Broker mismatch: ' + $expectedError }
+            $script:helpers[$mutation[0]][$mutation[1]] = $mutation[2]
+        }
         $failure = ''
         $result = @()
         try { $result = @(Test-StageABroker) } catch { $failure = $_.Exception.Message }
-        if ($mutation.Count) {
-            if ($failure -notin @($mutation[3], ('Broker mismatch: ' + $mutation[3])) -or $result.Count) {
+        if ($expectedError) {
+            if ($preflight.Contains($name) -and ($script:launches.Count -or $script:reads.Count)) {
+                throw "Preflight dispatched a helper for $name"
+            }
+            if ($failure -cne $expectedError -or $result.Count) {
                 throw "Wrong denial for $name ($failure)"
             }
         } elseif ($failure -or $result.Count -ne 1 -or $result[0] -cne 'ReadyForDrain' -or
@@ -99,4 +135,4 @@ foreach ($name in $cases.Keys) {
     if ($boundary.created.Count -ne 1) { throw 'Missing private evidence' }
     Write-Output "PASS $name outsideWrites=0 privilegedCalls=0"
 }
-Write-Output "PASS $($cases.Count) synthetic cases"
+Write-Output "PASS $($cases.Count + $preflight.Count) synthetic cases ($($preflight.Count) preflight denials)"

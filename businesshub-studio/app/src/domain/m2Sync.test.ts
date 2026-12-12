@@ -1362,6 +1362,9 @@ function siblingHeavyState(): StudioState {
   });
 }
 
+/** A caller that skips the required confirmation (runtime refusal check). */
+const NO_CONFIRMATION = undefined as unknown as LocalSiteUploadConfirmation;
+
 describe("M2-S6b Slice 3: unconfirmed upload refusal and legacy stripping (A1 L44, L93)", () => {
   const siblingCases: [string, () => StudioState][] = [
     ["multi-site fields", () => multiSiteState()],
@@ -1374,7 +1377,7 @@ describe("M2-S6b Slice 3: unconfirmed upload refusal and legacy stripping (A1 L4
     const state = make();
     expect(hasLocalMultiSiteData(state)).toBe(true);
     const { calls, impl } = fakeFetch([]);
-    await expect(migrateLocalBackupToServer(SESSION, state, "", impl)).rejects.toMatchObject({
+    await expect(migrateLocalBackupToServer(SESSION, state, "", impl, NO_CONFIRMATION)).rejects.toMatchObject({
       code: "UPLOAD_NOT_CONFIRMED",
     });
     expect(calls).toHaveLength(0);
@@ -1416,23 +1419,66 @@ describe("M2-S6b Slice 3: unconfirmed upload refusal and legacy stripping (A1 L4
     expect(calls).toHaveLength(0);
   });
 
-  it("keeps the pure legacy v1 single-site migration for the existing E2E callers", async () => {
-    const legacy = legacyState();
-    expect(hasLocalMultiSiteData(legacy)).toBe(false);
-    expect(stripLocalMultiSiteFields(legacy)).toBe(legacy);
-    const defaultScoped = withRows(legacy, {
-      releases: [snapshot("r-default", { siteId: DEFAULT_SITE_ID })],
-      tasks: [defaultTask, sharedTask],
-      runs: [sharedRun],
+  // He Option B (framework L145/L179, A1 L93/L152): no v1 exemption.
+  const uploadShapes: [string, () => StudioState, boolean][] = [
+    ["pure v1 single-site", () => legacyState(), false],
+    ["multi-site", () => siblingHeavyState(), true],
+  ];
+  const invalidConfirmations: [string, unknown][] = [
+    ["a missing confirmation", undefined],
+    ["a null confirmation", null],
+    ["confirmed !== true", { destinationSiteId: DEFAULT_SITE_ID, expectedRevision: 1, confirmed: false }],
+    ["a missing destinationSiteId", { expectedRevision: 1, confirmed: true }],
+    ["a blank destinationSiteId", { destinationSiteId: "  ", expectedRevision: 1, confirmed: true }],
+    ["a missing expectedRevision", { destinationSiteId: DEFAULT_SITE_ID, confirmed: true }],
+    ["a zero expectedRevision", { destinationSiteId: DEFAULT_SITE_ID, expectedRevision: 0, confirmed: true }],
+    ["a fractional expectedRevision", { destinationSiteId: DEFAULT_SITE_ID, expectedRevision: 1.5, confirmed: true }],
+    ["a string expectedRevision", { destinationSiteId: DEFAULT_SITE_ID, expectedRevision: "1", confirmed: true }],
+  ];
+
+  describe.each(uploadShapes)("a %s state", (_shape, make, multi) => {
+    it("is the expected shape", () => {
+      const state = make();
+      expect(hasLocalMultiSiteData(state)).toBe(multi);
+      if (!multi) expect(stripLocalMultiSiteFields(state)).toBe(state);
     });
-    expect(hasLocalMultiSiteData(defaultScoped)).toBe(false);
-    expect(stripLocalMultiSiteFields(defaultScoped)).toBe(defaultScoped);
-    const { calls, impl } = fakeFetch([{ status: 500, body: {} }]);
-    await migrateLocalBackupToServer(SESSION, legacy, "", impl).catch(() => undefined);
-    expect(calls.length).toBeGreaterThanOrEqual(1);
-    expect(calls[0].method).toBe("POST");
-    expect(calls[0].url).toBe(TENANT_PATH + "/migrate/import-backup");
-    expect(JSON.stringify((calls[0].body as { state: unknown }).state)).toBe(JSON.stringify(legacy));
+
+    it.each(invalidConfirmations)("refuses %s with zero HTTP fetches", async (_label, confirmation) => {
+      const { calls, impl } = fakeFetch([]);
+      await expect(
+        migrateLocalBackupToServer(SESSION, make(), "", impl, confirmation as LocalSiteUploadConfirmation),
+      ).rejects.toBeInstanceOf(CloudApiError);
+      expect(calls).toHaveLength(0);
+    });
+
+    it("sends a valid confirmed upload as exactly one scoped PATCH with expectedRevision", async () => {
+      const { calls, impl } = fakeFetch([{ body: { siteRevision: 4 } }]);
+      await migrateLocalBackupToServer(SESSION, make(), "", impl, {
+        destinationSiteId: DEFAULT_SITE_ID,
+        expectedRevision: 3,
+        confirmed: true,
+      });
+      expect(calls).toHaveLength(1);
+      expect(calls[0].method).toBe("PATCH");
+      expect(calls[0].url).toBe(`${TENANT_PATH}/sites/${DEFAULT_SITE_ID}`);
+      expect((calls[0].body as { expectedRevision?: unknown }).expectedRevision).toBe(3);
+      expect(calls.some((c) => c.method === "POST" || c.url.includes("/migrate/import-backup"))).toBe(false);
+    });
+
+    it("surfaces a stale-revision 409 VERSION_CONFLICT on a confirmed upload", async () => {
+      const { calls, impl } = fakeFetch([errorReply(409, "VERSION_CONFLICT")]);
+      const failure = migrateLocalBackupToServer(SESSION, make(), "", impl, {
+        destinationSiteId: DEFAULT_SITE_ID,
+        expectedRevision: 1,
+        confirmed: true,
+      });
+      await expect(failure).rejects.toBeInstanceOf(CloudApiError);
+      await expect(failure).rejects.toMatchObject({ statusCode: 409, code: "VERSION_CONFLICT" });
+      expect(calls).toHaveLength(1);
+      expect(calls[0].method).toBe("PATCH");
+      expect(calls[0].url).toBe(`${TENANT_PATH}/sites/${DEFAULT_SITE_ID}`);
+      expect(calls.some((c) => c.url.includes("/migrate/import-backup"))).toBe(false);
+    });
   });
 
   it("pushWorkspace strips the four keys and sibling rows and keeps a pure legacy payload byte-identical", async () => {
@@ -1750,7 +1796,7 @@ describe("M2-S6b Round 3a: Role 1 R2 items 2-4 (ownership fields, run taskIds, i
       vi.unstubAllGlobals();
     }
     const { calls, impl } = fakeFetch([]);
-    await expect(migrateLocalBackupToServer(SESSION, parsed.state, "", impl)).rejects.toMatchObject({
+    await expect(migrateLocalBackupToServer(SESSION, parsed.state, "", impl, NO_CONFIRMATION)).rejects.toMatchObject({
       code: "UPLOAD_NOT_CONFIRMED",
     });
     expect(calls).toHaveLength(0);

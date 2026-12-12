@@ -426,7 +426,9 @@ test.describe("A1r2 F1-S2: tenant Default model setting", () => {
     test.setTimeout(180_000);
     const stub = await setup(page);
     const emailA = await register(page, "userA");
-    await page.getByRole("button", { name: "将当前本地数据迁入服务端" }).click();
+    // Seed the catalog with an optimistic-concurrency workspace push (r1 -> r2).
+    await expect(badge(page)).toHaveText("r1");
+    await page.getByRole("button", { name: "同步当前改动到服务端" }).click();
     await expect(badge(page)).toHaveText("r2");
     const emailB = await addEditor(page, "userB");
     const emailC = await addEditor(page, "userC");

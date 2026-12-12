@@ -13,7 +13,6 @@ import {
   parseServerWorkspaceWrite,
   stripLocalMultiSiteFields,
   type ServerWorkspaceWrite,
-  hasLocalMultiSiteData,
 } from "./serverWorkspace";
 import type { ListingSource } from "./siteReconciler";
 
@@ -529,58 +528,21 @@ export async function approveProductOnServer(
 }
 
 /**
- * Local data to the cloud. With a confirmation (M2 row 8, A1 L93) this is one
- * scoped PATCH /sites/:destinationSiteId through uploadLocalSiteToCloud.
- * Without one it refuses before any HTTP call whenever the state holds
- * multi-site or sibling data; only a pure legacy v1 single-site state still
- * takes POST /migrate/import-backup (the existing UI caller until M2-S8).
+ * Local data to the cloud (M2 row 8, framework L145/L179, A1 L93/L152).
+ * Every upload, a pure legacy v1 single-site state included, needs an explicit
+ * confirmation naming the destination site and its expected revision; without
+ * a valid one it refuses before any HTTP call. A confirmed upload is exactly
+ * one scoped PATCH /sites/:destinationSiteId through uploadLocalSiteToCloud.
  */
-export function migrateLocalBackupToServer(
-  session: CloudSession,
-  state: StudioState,
-  baseUrl?: string,
-  fetchImpl?: typeof fetch,
-): Promise<ServerWorkspaceWrite>;
-export function migrateLocalBackupToServer(
+export async function migrateLocalBackupToServer(
   session: CloudSession,
   state: StudioState,
   baseUrl: string | undefined,
   fetchImpl: typeof fetch | undefined,
   confirmation: LocalSiteUploadConfirmation,
-): Promise<SiteWriteResponse>;
-export async function migrateLocalBackupToServer(
-  session: CloudSession,
-  state: StudioState,
-  baseUrl = "",
-  fetchImpl?: typeof fetch,
-  confirmation?: LocalSiteUploadConfirmation,
-): Promise<ServerWorkspaceWrite | SiteWriteResponse> {
-  if (confirmation !== undefined) {
-    const confirmed = assertUploadConfirmation(confirmation);
-    return uploadLocalSiteToCloud(session, state, confirmed, { baseUrl, fetchImpl });
-  }
-  if (hasLocalMultiSiteData(state)) {
-    throw localRefusal(
-      "UPLOAD_NOT_CONFIRMED",
-      "本地数据包含多站点内容，上传到云端前需要明确确认目标站点与版本",
-    );
-  }
-  const raw = await requestJson<unknown>(
-    `/api/v1/tenants/${encodeURIComponent(session.tenant.id)}/migrate/import-backup`,
-    {
-      method: "POST",
-      token: session.token,
-      idempotent: true,
-      body: {
-        format: "businesshub-backup-v1",
-        exportedAt: new Date().toISOString(),
-        state: stripLocalMultiSiteFields(state),
-      },
-      baseUrl,
-      fetchImpl,
-    },
-  );
-  return parseServerWorkspaceWrite(raw, session.tenant.id);
+): Promise<SiteWriteResponse> {
+  const confirmed = assertUploadConfirmation(confirmation);
+  return uploadLocalSiteToCloud(session, state, confirmed, { baseUrl: baseUrl ?? "", fetchImpl });
 }
 
 export async function fetchAiBudget(

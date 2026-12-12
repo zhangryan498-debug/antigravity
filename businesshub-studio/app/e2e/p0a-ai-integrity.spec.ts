@@ -20,9 +20,11 @@ test.describe("P0-A 发布门禁：AI 建议采纳与撤销逐字节可逆及 re
     await page.getByRole("button", { name: "创建租户并登录" }).click();
     await expect(page.getByTestId("cloud-revision-badge")).toBeVisible();
 
-    // 将当前本地种子迁入云端（含 p-tote: ready，p-shirt: 空描述草稿）
-    await page.getByRole("button", { name: "将当前本地数据迁入服务端" }).click();
-    await expect(page.getByText(/已将本地工作区迁入服务端/)).toBeVisible();
+    // 将当前本地种子同步到云端（r1 -> r2，含 p-tote: ready，p-shirt: 空描述草稿）
+    await expect(page.getByTestId("cloud-revision-badge")).toHaveText("r1");
+    await page.getByRole("button", { name: "同步当前改动到服务端" }).click();
+    await expect(page.getByTestId("cloud-revision-badge")).toHaveText("r2");
+    await expect(page.getByText(/已同步到服务端版本 r2/)).toBeVisible();
 
     // 记录采纳前本地快照字节
     const snapshotBefore = await page.evaluate(() => {

@@ -69,7 +69,7 @@ async function setup(page: Page, readReply: () => Fulfil): Promise<Stubs> {
   await page.getByLabel("新商家租户名称").fill("F2-S2 Tenant");
   await page.getByRole("button", { name: "创建租户并登录" }).click();
   await expect(page.getByTestId("cloud-revision-badge")).toHaveText("r1");
-  await page.getByRole("button", { name: "将当前本地数据迁入服务端" }).click();
+  await page.getByRole("button", { name: "同步当前改动到服务端" }).click();
   await expect(page.getByTestId("cloud-revision-badge")).toHaveText("r2");
   await page.getByLabel("目标商品").selectOption("p-shirt");
   await page.getByLabel("商品目标字段").selectOption("description");
@@ -586,7 +586,7 @@ test("a late model-list reply for a signed-out tenant never overwrites the next 
     await page.getByLabel("新商家租户名称").fill(`F2-S2 ${tenant}`);
     await page.getByRole("button", { name: "创建租户并登录" }).click();
     await expect(page.getByTestId("cloud-revision-badge")).toHaveText("r1");
-    await page.getByRole("button", { name: "将当前本地数据迁入服务端" }).click();
+    await page.getByRole("button", { name: "同步当前改动到服务端" }).click();
     await expect(page.getByTestId("cloud-revision-badge")).toHaveText("r2");
   };
 

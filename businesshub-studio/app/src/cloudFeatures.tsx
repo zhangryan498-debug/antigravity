@@ -10,9 +10,11 @@ import {
   fetchHealth,
   fetchSchedulerConfigApi,
   fetchShopifyState,
+  fetchSiteDetail,
   fetchWorkspace,
   formatUsdFromMicros,
   generateSuggestion,
+  isVersionConflict,
   listAuditLogs,
   listSuggestions,
   loginTenant,
@@ -52,7 +54,7 @@ import {
   buildMemberUpsertInput,
   memberPasswordErrorFromApi,
 } from "./domain/memberForm";
-import { dateLabel, money, type StudioState } from "./domain/model";
+import { DEFAULT_SITE_ID, dateLabel, money, type StudioState } from "./domain/model";
 import { WorkspaceRejectedError } from "./domain/serverWorkspace";
 import {
   cloudRequestGuard,
@@ -501,7 +503,24 @@ export function CloudWorkbench({
     setConflictState(null);
     const ticket = beginRequest();
     try {
-      const res = await migrateLocalBackupToServer(session, localState);
+      // He Option B (A1 L93/L152): every local upload names its destination
+      // site and the live revision the operator confirmed. Declining sends no
+      // write; a stale revision comes back as 409 VERSION_CONFLICT.
+      const detail = await fetchSiteDetail(session, DEFAULT_SITE_ID);
+      ensureLive(ticket);
+      const expectedRevision = detail.siteRevision;
+      const approved = window.confirm(
+        `确认将当前本地站点数据上传到云端站点 ${DEFAULT_SITE_ID}（预期站点版本 r${expectedRevision}）？`,
+      );
+      ensureLive(ticket);
+      if (!approved) return;
+      await migrateLocalBackupToServer(session, localState, undefined, undefined, {
+        destinationSiteId: DEFAULT_SITE_ID,
+        expectedRevision,
+        confirmed: true,
+      });
+      ensureLive(ticket);
+      const res = await fetchWorkspace(session);
       ensureLive(ticket);
       const nextSession = { ...session, revision: res.revision };
       onSessionChange(nextSession);
@@ -514,7 +533,13 @@ export function CloudWorkbench({
       await refreshTenantResources(nextSession);
     } catch (err) {
       if (!isLive(ticket)) return;
-      setErrorBanner(err instanceof Error ? err.message : "本地数据迁入失败");
+      if (isVersionConflict(err)) {
+        setErrorBanner(
+          `云端站点 ${DEFAULT_SITE_ID} 的版本已变化，本次未上传任何内容；请重新确认最新版本后再上传`,
+        );
+      } else {
+        setErrorBanner(err instanceof Error ? err.message : "本地数据迁入失败");
+      }
     } finally {
       releaseBusy(busyLock);
     }

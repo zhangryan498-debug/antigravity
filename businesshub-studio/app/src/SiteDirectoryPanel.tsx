@@ -1264,9 +1264,16 @@ export function saveSiteEdits(
   return onCommit(next) ? { ok: true } : { ok: false, errorCode: null };
 }
 
-/** Ready products not yet in the site's draft, in catalog order. */
-export function unassignedReadyProductIds(state: StudioState, siteId: string): string[] {
-  const assigned = siteBuilderSource(state, siteId)?.productIds ?? [];
+/**
+ * Ready products not yet in the site's draft, in catalog order. `pending`
+ * (Builder's unsaved selection) replaces the stored list when given.
+ */
+export function unassignedReadyProductIds(
+  state: StudioState,
+  siteId: string,
+  pending?: readonly string[] | null,
+): string[] {
+  const assigned = pending ?? siteBuilderSource(state, siteId)?.productIds ?? [];
   return state.products
     .filter((p) => p.status === "ready" && !assigned.includes(p.id))
     .map((p) => p.id);
@@ -1293,6 +1300,105 @@ export function addReadyProductsToSite(
   } catch {
     return { ok: false, code: site.archived ? "SITE_ARCHIVED" : "VALIDATION_FAILED", state };
   }
+}
+
+/**
+ * R1#4 r3: Add while Builder has unsaved edits merges the products into the
+ * pending session instead of committing, so the stored-source reset in
+ * Builder cannot discard a pending heading. Nothing is written until Save.
+ */
+export function addReadyProductsToSession(
+  state: StudioState,
+  siteId: string,
+  session: SiteEditSession,
+  productIds: readonly string[],
+): { ok: true; session: SiteEditSession } | { ok: false; code: SiteCommandErrorCode } {
+  const site = findSite(state, siteId);
+  const base = session.builder ?? siteBuilderSource(state, siteId);
+  if (!site || !base) return { ok: false, code: "VALIDATION_FAILED" };
+  if (site.archived) return { ok: false, code: "SITE_ARCHIVED" };
+  const allowed = unassignedReadyProductIds(state, site.id, base.productIds);
+  const added = productIds.filter((id, index) => allowed.includes(id) && productIds.indexOf(id) === index);
+  if (!added.length) return { ok: false, code: "VALIDATION_FAILED" };
+  return {
+    ok: true,
+    session: {
+      builder: { ...base, productIds: [...base.productIds, ...added] },
+      order: session.order ? [...session.order, ...added] : null,
+    },
+  };
+}
+
+/** R1#4 r3: export, snapshots, history, restore and backup target the default site only. */
+export const SITE_DEFAULT_ONLY_NOTE = "导出、本地快照与版本恢复目前仅适用于默认站点。";
+
+export function siteHasDefaultOnlyActions(siteId: string): boolean {
+  return siteId === DEFAULT_SITE_ID;
+}
+
+/** Wraps a default-site-only callback so a sibling active site can never run it. */
+export function guardDefaultSiteAction<A extends unknown[], R>(
+  activeSiteId: string,
+  action: (...args: A) => R,
+  refused: R,
+): (...args: A) => R {
+  return (...args: A) => (siteHasDefaultOnlyActions(activeSiteId) ? action(...args) : refused);
+}
+
+/** Where a dirty-switch request came from: the directory, or an Overview control. */
+export type SiteSwitchOrigin = { kind: "directory" } | { kind: "overview"; opener: string };
+export const SITE_SWITCH_FROM_DIRECTORY: SiteSwitchOrigin = { kind: "directory" };
+export type SiteSwitchPrompt = { target: string; origin: SiteSwitchOrigin };
+export type SiteSwitchChoice = "save" | "discard" | "cancel";
+export type SiteSwitchResolution =
+  | { ok: true; activeSiteId: string; session: SiteEditSession; returnToOverview: string | null }
+  | { ok: false; errorCode: SiteCommandErrorCode | null };
+
+/**
+ * R1#4 r3: the dirty-switch prompt's three outcomes. Cancel keeps the active
+ * site and its edits (an Overview jump returns to its opener); Discard drops
+ * only the active site's edits; Save persists them first and stays on refusal.
+ */
+export function resolveSiteSwitch(
+  choice: SiteSwitchChoice,
+  ctx: {
+    state: StudioState;
+    activeSiteId: string;
+    session: SiteEditSession;
+    prompt: SiteSwitchPrompt;
+    onCommit: (next: StudioState) => boolean;
+    now: string;
+    buildDefault: (state: StudioState, draft: SiteDraftValue) => StudioState;
+  },
+): SiteSwitchResolution {
+  if (choice === "cancel") {
+    const { origin } = ctx.prompt;
+    return {
+      ok: true,
+      activeSiteId: ctx.activeSiteId,
+      session: ctx.session,
+      returnToOverview: origin.kind === "overview" ? origin.opener : null,
+    };
+  }
+  if (choice === "save") {
+    const saved = saveSiteEdits(ctx.state, ctx.activeSiteId, ctx.session, ctx.onCommit, ctx.now, ctx.buildDefault);
+    if (!saved.ok) return saved;
+  }
+  return { ok: true, activeSiteId: ctx.prompt.target, session: SITE_EDIT_CLEAN, returnToOverview: null };
+}
+
+/** Identity of an Overview "open site" control, stable across remounts. */
+export const SITE_OVERVIEW_OPENER_ATTR = "data-site-overview-opener";
+
+/** Focuses the (remounted) Overview control that started a cancelled jump. */
+export function focusSiteOverviewOpener(doc: Pick<Document, "querySelectorAll">, opener: string): boolean {
+  for (const el of Array.from(doc.querySelectorAll<HTMLElement>(`[${SITE_OVERVIEW_OPENER_ATTR}]`))) {
+    if (el.getAttribute(SITE_OVERVIEW_OPENER_ATTR) === opener) {
+      el.focus();
+      return true;
+    }
+  }
+  return false;
 }
 
 export type ListingSourceParse =

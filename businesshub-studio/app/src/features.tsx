@@ -28,6 +28,13 @@ import {
   siteBuilderSource,
   siteEditDirty,
   unassignedReadyProductIds,
+  SITE_DEFAULT_ONLY_NOTE,
+  SITE_SWITCH_FROM_DIRECTORY,
+  addReadyProductsToSession,
+  resolveSiteSwitch,
+  siteHasDefaultOnlyActions,
+  type SiteSwitchChoice,
+  type SiteSwitchPrompt,
 } from "./SiteDirectoryPanel";
 import { BusyLabel, SkeletonRegion } from "./AsyncFeedback";
 import { EmptyState } from "./EmptyState";
@@ -2755,6 +2762,8 @@ export function Builder({
   );
   const staleDraftProducts = findStaleDraftProducts(state);
   const source = siteBuilderSource(state, siteId) ?? state.site;
+  // R1#4 r3: export, snapshots, history, restore and backup target the default site only.
+  const defaultOnly = siteHasDefaultOnlyActions(siteId);
   const [draft, setDraft] = useState<SiteDraft>(() => initialPending ?? source);
   const [selection, setSelection] = useState<string[]>(() =>
     initialPending ? [...initialPending.productIds] : siteBuilderInitialSelection(state, siteId),
@@ -2933,6 +2942,7 @@ export function Builder({
     }
   };
   const startExport = () => {
+    if (!defaultOnly) return;
     setExportSuccess(null);
     // 先校验已保存草稿的领域资格（未生成/0件/引用非 ready），再查未保存改动。
     try {
@@ -3116,7 +3126,7 @@ export function Builder({
             已自动保留恢复至版本 #{state.restoreBackup.targetVersion}{" "}
             前的站点草稿保护副本（品牌：{state.restoreBackup.site.brand}，不占用版本配额）。
           </span>
-          {onRevertBackup && (
+          {onRevertBackup && defaultOnly && (
             <button
               type="button"
               className="button button-secondary"
@@ -3322,21 +3332,27 @@ export function Builder({
             mobile={mobile}
           />
           <div className="builder-footer">
-            <span>本地快照：{state.releases.length} 个版本</span>
-            <button
-              className="button button-primary"
-              onClick={() => setCheck(true)}
-            >
-              发布前检查
-            </button>
-            <button
-              className="button button-secondary"
-              data-testid="export-static-site"
-              ref={exportTriggerRef}
-              onClick={startExport}
-            >
-              导出静态站点
-            </button>
+            {defaultOnly ? (
+              <>
+                <span>本地快照：{state.releases.length} 个版本</span>
+                <button
+                  className="button button-primary"
+                  onClick={() => setCheck(true)}
+                >
+                  发布前检查
+                </button>
+                <button
+                  className="button button-secondary"
+                  data-testid="export-static-site"
+                  ref={exportTriggerRef}
+                  onClick={startExport}
+                >
+                  导出静态站点
+                </button>
+              </>
+            ) : (
+              <span data-testid="builder-default-only-note">{SITE_DEFAULT_ONLY_NOTE}</span>
+            )}
           </div>
         </div>
         <aside className="builder-inspector">
@@ -3595,6 +3611,7 @@ export function Builder({
         </aside>
       </div>
 
+      {defaultOnly && (
       <section
         className="card release-history-card"
         aria-labelledby="release-history-heading"
@@ -3844,6 +3861,7 @@ export function Builder({
           </div>
         )}
       </section>
+      )}
 
       {restoreUnsavedTarget && (
         <ReleaseUnsavedModal
@@ -3936,9 +3954,9 @@ export function Builder({
               </button>
               <button
                 className="button button-primary"
-                disabled={!state.site.generated || !selectedProducts.length || staleDraftProducts.length > 0}
+                disabled={!defaultOnly || !state.site.generated || !selectedProducts.length || staleDraftProducts.length > 0}
                 onClick={() => {
-                  onRelease();
+                  if (defaultOnly) onRelease();
                   setCheck(false);
                 }}
               >
@@ -5228,10 +5246,12 @@ export function SiteWorkspace({
   onDiscardBuilder,
   buildDefaultSite,
   onFocusHandled,
+  onReplaceBuilderPending,
+  onReturnToOverview,
 }: {
   state: StudioState;
   /** linkedSiteId jump; a new nonce re-targets the active site. */
-  focus?: { id: string; nonce: number } | null;
+  focus?: { id: string; nonce: number; opener?: string } | null;
   onCommit: (next: StudioState) => boolean;
   onToast: (message: string) => void;
   /** Opens the ready-products catalog (fallback when nothing is left to add). */
@@ -5247,12 +5267,16 @@ export function SiteWorkspace({
   /** Legacy default-site save: generateSite + runEventDrivenWorkflows. */
   buildDefaultSite: (state: StudioState, draft: SiteDraft) => StudioState;
   onFocusHandled?: () => void;
+  /** R1#4 r3: Add while Builder is dirty remounts Builder with the merged pending draft. */
+  onReplaceBuilderPending: (next: SiteDraft) => void;
+  /** R1#4 r3: a cancelled Overview jump returns to Overview and refocuses its opener. */
+  onReturnToOverview?: (opener: string) => void;
 }) {
   const copy = SITE_WORKSPACE_COPY;
   const [addOpen, setAddOpen] = useState(false);
   const [addSelection, setAddSelection] = useState<string[]>([]);
   const addFirstRef = useRef<HTMLInputElement>(null);
-  const [switchTarget, setSwitchTarget] = useState<string | null>(null);
+  const [switchPrompt, setSwitchPrompt] = useState<SiteSwitchPrompt | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [form, setForm] = useState<SiteFormState | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
@@ -5303,17 +5327,20 @@ export function SiteWorkspace({
     onDiscardBuilder();
     onActiveSiteChange(siteId);
   };
-  const requestSwitch = (targetId: string) => {
+  const requestSwitch = (targetId: string, origin = SITE_SWITCH_FROM_DIRECTORY) => {
     const decision = siteSwitchDecision(activeSiteId, targetId, dirty);
     if (decision === "switch") switchTo(targetId);
-    else if (decision === "prompt") setSwitchTarget(targetId);
+    else if (decision === "prompt") setSwitchPrompt({ target: targetId, origin });
   };
 
   const sectionRef = useRef<HTMLElement>(null);
   const focusNonce = focus?.nonce;
   useEffect(() => {
     if (!focus) return;
-    requestSwitch(focus.id);
+    requestSwitch(
+      focus.id,
+      focus.opener ? { kind: "overview", opener: focus.opener } : SITE_SWITCH_FROM_DIRECTORY,
+    );
     onFocusHandled?.();
     // The workspace renders below <Builder>, so bring a jump target into view
     // (optional-call guarded: jsdom has no scrollIntoView).
@@ -5343,6 +5370,30 @@ export function SiteWorkspace({
     onDiscardBuilder();
     setActionError(null);
     return true;
+  };
+
+  // R1#4 r3: Save / Discard / Cancel of the dirty-switch prompt (directory or Overview).
+  const resolvePrompt = (choice: SiteSwitchChoice) => {
+    if (!switchPrompt) return;
+    const result = resolveSiteSwitch(choice, {
+      state,
+      activeSiteId,
+      session: { builder: builderPending, order: pendingOrder },
+      prompt: switchPrompt,
+      onCommit,
+      now: now(),
+      buildDefault: buildDefaultSite,
+    });
+    if (!result.ok) {
+      if (result.errorCode) setActionError(siteCommandErrorCopy(result.errorCode));
+      return;
+    }
+    setSwitchPrompt(null);
+    if (result.activeSiteId !== activeSiteId) {
+      switchTo(result.activeSiteId);
+      setActionError(null);
+    }
+    if (result.returnToOverview) onReturnToOverview?.(result.returnToOverview);
   };
 
   const submitForm = (event: FormEvent) => {
@@ -5408,7 +5459,7 @@ export function SiteWorkspace({
   };
 
   const unassigned = activeSite
-    ? unassignedReadyProductIds(state, activeSite.id).flatMap((id) => {
+    ? unassignedReadyProductIds(state, activeSite.id, builderPending?.productIds).flatMap((id) => {
         const product = state.products.find((p) => p.id === id);
         return product ? [product] : [];
       })
@@ -5424,7 +5475,22 @@ export function SiteWorkspace({
   };
   const confirmAdd = () => {
     if (!activeSite) return;
-    if (!run(addReadyProductsToSite(state, activeSite.id, addSelection, now()))) return;
+    if (builderPending) {
+      // R1#4 r3: keep the unsaved heading/selection; Add joins the pending session.
+      const merged = addReadyProductsToSession(
+        state,
+        activeSite.id,
+        { builder: builderPending, order: pendingOrder },
+        addSelection,
+      );
+      if (!merged.ok) {
+        setActionError(siteCommandErrorCopy(merged.code));
+        return;
+      }
+      if (merged.session.builder) onReplaceBuilderPending(merged.session.builder);
+      setPendingOrder(merged.session.order);
+      setActionError(null);
+    } else if (!run(addReadyProductsToSite(state, activeSite.id, addSelection, now()))) return;
     setAddOpen(false);
     setAddSelection([]);
   };
@@ -5477,7 +5543,7 @@ export function SiteWorkspace({
           setForm({ mode: "create", name: "", slug: "" });
         }}
         onEdit={openEdit}
-        onSwitch={requestSwitch}
+        onSwitch={(id) => requestSwitch(id)}
         onArchive={(id) => run(m2Store.archiveLocalSite(state, id, now()), { managerOnly: true })}
         onRestore={(id) => run(m2Store.restoreLocalSite(state, id, now()), { managerOnly: true })}
         onDelist={(id) => run(m2Store.delistLocalSite(state, id, revisionOf(id), now()))}
@@ -5522,18 +5588,11 @@ export function SiteWorkspace({
           onCancel={() => listingImport.cancel()}
         />
       )}
-      {switchTarget && (
+      {switchPrompt && (
         <SiteDirtySwitchDialog
-          onSave={() => {
-            if (!saveOrder()) return;
-            switchTo(switchTarget);
-            setSwitchTarget(null);
-          }}
-          onDiscard={() => {
-            switchTo(switchTarget);
-            setSwitchTarget(null);
-          }}
-          onCancel={() => setSwitchTarget(null)}
+          onSave={() => resolvePrompt("save")}
+          onDiscard={() => resolvePrompt("discard")}
+          onCancel={() => resolvePrompt("cancel")}
         />
       )}
       {addOpen && activeSite && (
@@ -5647,7 +5706,8 @@ export function SiteOverviewSummary({
   onOpenSite,
 }: {
   state: StudioState;
-  onOpenSite: (siteId: string) => void;
+  /** opener: the control's stable identity, refocused if the jump is cancelled. */
+  onOpenSite: (siteId: string, opener: string) => void;
 }) {
   const copy = SITE_WORKSPACE_COPY;
   const headingId = useId();
@@ -5681,7 +5741,8 @@ export function SiteOverviewSummary({
               type="button"
               className="button button-secondary"
               aria-label={`${copy.openSite}：${row.name}`}
-              onClick={() => onOpenSite(row.siteId)}
+              data-site-overview-opener={`readiness:${row.siteId}`}
+              onClick={() => onOpenSite(row.siteId, `readiness:${row.siteId}`)}
             >
               {copy.openSite}
             </button>
@@ -5697,7 +5758,8 @@ export function SiteOverviewSummary({
                 type="button"
                 className="button button-secondary"
                 aria-label={`${copy.openSite}：${task.title}`}
-                onClick={() => onOpenSite(task.siteId)}
+                data-site-overview-opener={`linked:${task.taskId}`}
+                onClick={() => onOpenSite(task.siteId, `linked:${task.taskId}`)}
               >
                 {copy.openSite}
               </button>

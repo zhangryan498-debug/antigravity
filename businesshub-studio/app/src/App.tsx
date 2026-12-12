@@ -89,7 +89,14 @@ import {
   type StorageInspection,
 } from "./domain/backup";
 import { attemptSave } from "./domain/saveOutcome";
-import { persistThenApply, saveSiteEdits, siteCommandErrorCopy } from "./SiteDirectoryPanel";
+import {
+  SITE_DEFAULT_ONLY_NOTE,
+  focusSiteOverviewOpener,
+  guardDefaultSiteAction,
+  persistThenApply,
+  saveSiteEdits,
+  siteCommandErrorCopy,
+} from "./SiteDirectoryPanel";
 import {
   defaultImageStorage,
   IMAGES_STAY_LOCAL_LABEL,
@@ -149,7 +156,7 @@ const navItems: Array<{
 function App() {
   const [view, setView] = useState<View>("overview");
   // M2-S7: linkedSiteId / 站点概览 jump target; the nonce re-fires a repeat jump.
-  const [siteFocus, setSiteFocus] = useState<{ id: string; nonce: number } | null>(null);
+  const [siteFocus, setSiteFocus] = useState<{ id: string; nonce: number; opener?: string } | null>(null);
   // M2-S7 R1#4: the active site and its unsaved edits (Builder draft +
   // assortment order) live here, above the site view, so a directory switch
   // and an Overview linkedSiteId jump share one dirty-switch guard.
@@ -157,6 +164,14 @@ function App() {
   const [sitePendingOrder, setSitePendingOrder] = useState<string[] | null>(null);
   const [builderPending, setBuilderPending] = useState<SiteDraft | null>(null);
   const [builderEpoch, setBuilderEpoch] = useState(0);
+  // R1#4 r3: the Overview control that started a jump; refocused (after it
+  // remounts) when the jump's unsaved-changes prompt is cancelled.
+  const overviewOpenerRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (view !== "overview" || !overviewOpenerRef.current) return;
+    focusSiteOverviewOpener(document, overviewOpenerRef.current);
+    overviewOpenerRef.current = null;
+  }, [view]);
   const [cloudSession, setCloudSession] = useState<CloudSession | null>(() => {
     const saved = loadSavedCloudSession();
     cloudRequestGuard.noteSession(saved);
@@ -1536,8 +1551,8 @@ const createTask = (input: TaskInput) => {
             />
             <SiteOverviewSummary
               state={studio}
-              onOpenSite={(id) => {
-                setSiteFocus({ id, nonce: Date.now() });
+              onOpenSite={(id, opener) => {
+                setSiteFocus({ id, nonce: Date.now(), opener });
                 setView("site");
               }}
             />
@@ -1649,9 +1664,12 @@ const createTask = (input: TaskInput) => {
               onPendingChange={setBuilderPending}
               mediaVersion={mediaVersion}
               onSave={onSaveActiveSite}
-              onRelease={onRelease}
-              onRestoreRelease={onRestoreReleaseById}
-              onRevertBackup={onRevertRestore}
+              onRelease={guardDefaultSiteAction(siteActiveId, onRelease, undefined)}
+              onRestoreRelease={guardDefaultSiteAction(siteActiveId, onRestoreReleaseById, {
+                ok: false as const,
+                error: SITE_DEFAULT_ONLY_NOTE,
+              })}
+              onRevertBackup={guardDefaultSiteAction(siteActiveId, onRevertRestore, undefined)}
               onNavigateProducts={openProductsWithPreset}
             />
             <SiteWorkspace
@@ -1668,6 +1686,14 @@ const createTask = (input: TaskInput) => {
               onDiscardBuilder={discardBuilderEdits}
               buildDefaultSite={buildDefaultSite}
               onFocusHandled={() => setSiteFocus(null)}
+              onReplaceBuilderPending={(next) => {
+                setBuilderPending(next);
+                setBuilderEpoch((epoch) => epoch + 1);
+              }}
+              onReturnToOverview={(opener) => {
+                overviewOpenerRef.current = opener;
+                setView("overview");
+              }}
             />
             </>
           )}

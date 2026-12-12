@@ -1516,7 +1516,8 @@ describe("M2-S7 R1#4 · shared active site and dirty draft (Builder + SiteWorksp
     expect(app).toMatch(
       /<SiteWorkspace[\s\S]*?activeSiteId=\{siteActiveId\}[\s\S]*?pendingOrder=\{sitePendingOrder\}[\s\S]*?builderPending=\{builderPending\}[\s\S]*?onDiscardBuilder=\{discardBuilderEdits\}/,
     );
-    const openSite = /onOpenSite=\{\(id\) => \{[\s\S]*?\}\}/.exec(app)?.[0] ?? "";
+    const openSite = /onOpenSite=\{\(id, opener\) => \{[\s\S]*?\}\}/.exec(app)?.[0] ?? "";
+    expect(openSite).toMatch(/setSiteFocus\(\{ id, nonce: Date\.now\(\), opener \}\)/);
     expect(openSite).toMatch(/setSiteFocus\(/);
     expect(openSite).not.toMatch(/setBuilderPending|setSitePendingOrder|setSiteActiveId/);
 
@@ -1526,12 +1527,224 @@ describe("M2-S7 R1#4 · shared active site and dirty draft (Builder + SiteWorksp
     expect(builder).toMatch(/onPendingChange\?\.\(/);
     const workspace = /export function SiteWorkspace\([\s\S]*?\n}\n/.exec(features)?.[0] ?? "";
     expect(workspace).toMatch(/const dirty = siteEditDirty\(\{ builder: builderPending, order: pendingOrder \}\)/);
-    expect(workspace).toMatch(/requestSwitch\(focus\.id\)/);
-    expect(workspace).toMatch(/onCancel=\{\(\) => setSwitchTarget\(null\)\}/);
+    expect(workspace).toMatch(/requestSwitch\(\s*focus\.id,/);
+    expect(workspace).toMatch(/onCancel=\{\(\) => resolvePrompt\("cancel"\)\}/);
     const switchTo = /const switchTo = [\s\S]*?\n {2}};/.exec(workspace)?.[0] ?? "";
     expect(switchTo).toMatch(/setPendingOrder\(null\)[\s\S]*onDiscardBuilder\(\)[\s\S]*onActiveSiteChange\(siteId\)/);
     expect(workspace).toMatch(/saveSiteEdits\(/);
     expect(workspace).not.toMatch(/onAdd=\{onAddProducts\}/);
     expect(workspace).toMatch(/addReadyProductsToSite\(state, activeSite\.id/);
+  });
+});
+
+import { Builder, SiteOverviewSummary } from "../features";
+import {
+  SITE_DEFAULT_ONLY_NOTE,
+  SITE_EDIT_CLEAN as R5_CLEAN,
+  SITE_SWITCH_FROM_DIRECTORY,
+  addReadyProductsToSession,
+  focusSiteOverviewOpener,
+  guardDefaultSiteAction,
+  resolveSiteSwitch,
+  siteHasDefaultOnlyActions,
+  siteEditDirty as r5Dirty,
+  type SiteEditSession,
+  type SiteSwitchOrigin,
+} from "../SiteDirectoryPanel";
+
+const R5_HEADING = "B 未保存标题";
+const r5Opener = (attr: string) => ({
+  focus: vi.fn(),
+  getAttribute: (name: string) => (name === "data-site-overview-opener" ? attr : null),
+});
+const r5Doc = (els: Array<ReturnType<typeof r5Opener>>) =>
+  ({ querySelectorAll: () => els }) as unknown as Pick<Document, "querySelectorAll">;
+const r5Builder = (state: S2State, siteId: string, initialPending: R4Draft | null = null) =>
+  renderToStaticMarkup(
+    createElement(Builder, {
+      state,
+      siteId,
+      initialPending,
+      onSave: () => true,
+      onRelease: vi.fn(),
+      onRestoreRelease: vi.fn(),
+      onRevertBackup: vi.fn(),
+    }),
+  );
+
+describe("M2-S7 R1 r3 #4.1/#4.3 · Add keeps B's pending heading; cancel returns to its origin", () => {
+  const origins: SiteSwitchOrigin[] = [
+    SITE_SWITCH_FROM_DIRECTORY,
+    { kind: "overview", opener: "linked:task-linked-a" },
+  ];
+
+  it.each(origins)("B dirty → Add ready product → switch to A ($kind): Escape keeps B, Discard clears B only, Save persists both", (origin) => {
+    const s = r4WithB();
+    const bDraft = findSite(s, "site-b")?.draft;
+    if (!bDraft) throw new Error("missing site-b");
+    const dirty: SiteEditSession = { builder: { ...bDraft, headline: R5_HEADING }, order: null };
+    const product = unassignedReadyProductIds(s, "site-b", dirty.builder?.productIds)[0];
+    expect(product).toBeTruthy();
+
+    // Add joins the pending session: no write, the heading survives, B stays dirty.
+    const added = addReadyProductsToSession(s, "site-b", dirty, [product]);
+    expect(added.ok).toBe(true);
+    if (!added.ok) return;
+    const pending = added.session;
+    expect(pending.builder?.headline).toBe(R5_HEADING);
+    expect(pending.builder?.productIds).toEqual([product]);
+    expect(r5Dirty(pending)).toBe(true);
+    expect(unassignedReadyProductIds(s, "site-b", pending.builder?.productIds)).not.toContain(product);
+    expect(addReadyProductsToSession(s, "site-b", pending, [product]).ok).toBe(false);
+    // Builder remounted from the merged session still shows the unsaved heading.
+    expect(r5Builder(s, "site-b", pending.builder)).toContain(R5_HEADING);
+
+    // The switch (directory row or Overview linkedSiteId jump) prompts.
+    expect(siteSwitchDecision("site-b", S2_DEFAULT_ID, r5Dirty(pending))).toBe("prompt");
+    const prompt = { target: S2_DEFAULT_ID, origin };
+    const ctx = (onCommit: (next: S2State) => boolean) => ({
+      state: s,
+      activeSiteId: "site-b",
+      session: pending,
+      prompt,
+      onCommit,
+      now: R4_NOW,
+      buildDefault: r4BuildDefault,
+    });
+
+    // Escape → onCancel → B stays active with its heading and added product.
+    const onCancel = vi.fn();
+    const esc = { key: "Escape", shiftKey: false, preventDefault: vi.fn(), stopPropagation: vi.fn() };
+    handleSiteDialogKeyDown(esc, null, onCancel);
+    expect(onCancel).toHaveBeenCalledTimes(1);
+    const none = r4Committer(true);
+    const kept = resolveSiteSwitch("cancel", ctx(none.onCommit));
+    expect(kept).toEqual({
+      ok: true,
+      activeSiteId: "site-b",
+      session: pending,
+      returnToOverview: origin.kind === "overview" ? origin.opener : null,
+    });
+    expect(none.writes).toHaveLength(0);
+
+    if (origin.kind === "directory") {
+      // Directory cancel stays local: the dialog's cleanup refocuses the still-mounted row opener.
+      const rowOpener = { focus: vi.fn() };
+      const doc = {
+        activeElement: rowOpener,
+        querySelector: () => null,
+        body: { style: { overflow: "" } },
+      } as unknown as Parameters<typeof enterModalFocus>[0];
+      const leave = enterModalFocus(doc, { focus: vi.fn() } as unknown as HTMLElement);
+      leave();
+      expect(rowOpener.focus).toHaveBeenCalledTimes(1);
+    } else {
+      // Overview cancel: App returns to Overview and focuses the remounted opener, not a stale one.
+      const stale = r5Opener(origin.opener);
+      const other = r5Opener("readiness:site-b");
+      const remounted = r5Opener(origin.opener);
+      expect(focusSiteOverviewOpener(r5Doc([other, remounted]), kept.ok ? kept.returnToOverview ?? "" : "")).toBe(true);
+      expect(remounted.focus).toHaveBeenCalledTimes(1);
+      expect(other.focus).not.toHaveBeenCalled();
+      expect(stale.focus).not.toHaveBeenCalled();
+    }
+
+    // Discard: switch to A, B's edits dropped, nothing written, A untouched.
+    expect(resolveSiteSwitch("discard", ctx(none.onCommit))).toEqual({
+      ok: true,
+      activeSiteId: S2_DEFAULT_ID,
+      session: R5_CLEAN,
+      returnToOverview: null,
+    });
+    expect(none.writes).toHaveLength(0);
+    expect(findSite(s, "site-b")?.draft).toEqual(bDraft);
+
+    // Save: one write carries both the heading and the added product; A unchanged.
+    const saver = r4Committer(true);
+    expect(resolveSiteSwitch("save", ctx(saver.onCommit))).toEqual({
+      ok: true,
+      activeSiteId: S2_DEFAULT_ID,
+      session: R5_CLEAN,
+      returnToOverview: null,
+    });
+    expect(saver.writes).toHaveLength(1);
+    const savedB = findSite(saver.writes[0], "site-b")?.draft;
+    expect(savedB?.headline).toBe(R5_HEADING);
+    expect(savedB?.productIds).toEqual([product]);
+    expect(saver.writes[0].site).toEqual(s.site);
+
+    // A refused save keeps B active (no switch, edits retained by the caller).
+    expect(resolveSiteSwitch("save", ctx(r4Committer(false).onCommit))).toEqual({ ok: false, errorCode: null });
+  });
+
+  it("Overview renders a stable opener identity on every open-site control", () => {
+    const s = r4WithB();
+    const html = renderToStaticMarkup(createElement(SiteOverviewSummary, { state: s, onOpenSite: vi.fn() }));
+    const totals = siteOverviewTotals(s, new Date().toISOString());
+    for (const row of totals.readiness) expect(html).toContain(`data-site-overview-opener="readiness:${row.siteId}"`);
+    for (const task of totals.linked) expect(html).toContain(`data-site-overview-opener="linked:${task.taskId}"`);
+    expect(focusSiteOverviewOpener(r5Doc([]), "readiness:site-b")).toBe(false);
+  });
+});
+
+describe("M2-S7 R1 r3 #4.2 · default-only export, snapshot, history, restore and backup", () => {
+  const r5TwoSites = (): S2State => {
+    const base = r4WithB();
+    const ready = base.products.filter((p) => p.status === "ready").map((p) => p.id);
+    const bDraft = findSite(base, "site-b")?.draft;
+    if (!bDraft) throw new Error("missing site-b");
+    const withB = r4UpdateSiteDraft(
+      base,
+      "site-b",
+      { ...bDraft, headline: "B 专属标题", productIds: [ready[1]], generated: true },
+      R4_NOW,
+    );
+    return { ...withB, site: { ...withB.site, headline: "A 专属标题", productIds: [ready[0]], generated: true } };
+  };
+
+  it("B's Builder shows B and exposes no export, snapshot, history or restore for A; A keeps them", () => {
+    const s = r5TwoSites();
+    const a = r5Builder(s, S2_DEFAULT_ID);
+    const b = r5Builder(s, "site-b");
+    expect(a).toContain("A 专属标题");
+    expect(a).toContain('data-testid="export-static-site"');
+    expect(a).toContain('data-testid="release-history-panel"');
+    expect(a).toContain("发布前检查");
+    expect(a).not.toContain(SITE_DEFAULT_ONLY_NOTE);
+    expect(b).toContain("B 专属标题");
+    expect(b).not.toContain("A 专属标题");
+    expect(b).not.toContain('data-testid="export-static-site"');
+    expect(b).not.toContain('data-testid="release-history-panel"');
+    expect(b).not.toContain("发布前检查");
+    expect(b).not.toContain("确认保存本地快照");
+    expect(b).toContain('data-testid="builder-default-only-note"');
+    expect(b).toContain(SITE_DEFAULT_ONLY_NOTE);
+    expect(siteHasDefaultOnlyActions(S2_DEFAULT_ID)).toBe(true);
+    expect(siteHasDefaultOnlyActions("site-b")).toBe(false);
+  });
+
+  it("guarded callbacks never snapshot, restore or revert A while B is active; A still runs them", async () => {
+    const snapshot = vi.fn();
+    const restore = vi.fn((id: string) => ({ ok: true as const, version: 2, trimmedTotal: 0, nearQuota: false, id }));
+    const revert = vi.fn();
+    const refusal = { ok: false as const, error: SITE_DEFAULT_ONLY_NOTE };
+    guardDefaultSiteAction("site-b", snapshot, undefined)();
+    expect(guardDefaultSiteAction<[string], unknown>("site-b", restore, refusal)("rel-a")).toEqual(refusal);
+    guardDefaultSiteAction("site-b", revert, undefined)();
+    expect(snapshot).not.toHaveBeenCalled();
+    expect(restore).not.toHaveBeenCalled();
+    expect(revert).not.toHaveBeenCalled();
+
+    guardDefaultSiteAction(S2_DEFAULT_ID, snapshot, undefined)();
+    expect(guardDefaultSiteAction<[string], unknown>(S2_DEFAULT_ID, restore, refusal)("rel-a")).toMatchObject({ ok: true, id: "rel-a" });
+    guardDefaultSiteAction(S2_DEFAULT_ID, revert, undefined)();
+    expect(snapshot).toHaveBeenCalledTimes(1);
+    expect(restore).toHaveBeenCalledTimes(1);
+    expect(revert).toHaveBeenCalledTimes(1);
+
+    const app = await r4Source("../App.tsx");
+    expect(app).toMatch(/onRelease=\{guardDefaultSiteAction\(siteActiveId, onRelease,/);
+    expect(app).toMatch(/onRestoreRelease=\{guardDefaultSiteAction\(siteActiveId, onRestoreReleaseById,/);
+    expect(app).toMatch(/onRevertBackup=\{guardDefaultSiteAction\(siteActiveId, onRevertRestore,/);
   });
 });

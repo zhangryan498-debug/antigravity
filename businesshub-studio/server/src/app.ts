@@ -12,6 +12,7 @@ import { legacyRows, permitsSiteReferences, WorkspaceChangeError } from "./modul
 import { ShopifyCredentialError, validateCredentialKeys, type CredentialKeys } from "./modules/shopify/credentials.js";
 import {
   createSiteSchema,
+  patchSiteSchema,
   listingSourceSchema,
   backupEnvelopeSchema,
   batchGenerateInputSchema,
@@ -1154,24 +1155,27 @@ export function createBusinessHubServer(options: ServerOptions) {
         const siteCommand = /^\/sites\/([^/]+)\/(archive|restore|delist|relist)$/.exec(subPath);
         const detail = /^\/sites\/([^/]+)$/.exec(subPath);
         if ((subPath === "/sites" && ["GET","POST"].includes(method)) ||
-            (detail && method === "GET" && decodeURIComponent(detail[1]) !== "manifest") || (siteCommand && method === "POST")) {
+            (detail && ["GET","PATCH"].includes(method) && decodeURIComponent(detail[1]) !== "manifest") || (siteCommand && method === "POST")) {
           const {session} = await requireTenantAccess(req,tenantId,method === "POST" && !siteCommand ? "site:create" : "workspace:read");
           let action: Parameters<Repository["siteRegistry"]>[0]["action"];
           if (method === "POST" && !siteCommand) {
             if (!idemKey) throw new HttpError(400,"MISSING_IDEMPOTENCY_KEY","Idempotency-Key required");
             const body = createSiteSchema.parse(await readJsonBody(req));
             action = {kind:"create",body,key:idemKey,digest:requestDigest(body),path};
-          } else if (siteCommand) {
-            const kind = siteCommand[2] as "archive" | "restore" | "delist" | "relist";
+          } else if (siteCommand || (detail && method === "PATCH")) {
+            const kind = siteCommand?.[2] as "archive" | "restore" | "delist" | "relist";
             const revisionBody = z.object({expectedRevision:z.number().int().safe().positive().optional()});
             const schema = kind === "relist" ? revisionBody.extend({confirm:z.literal(true)}) : revisionBody;
-            const {expectedRevision} = schema.strict().parse(await readJsonBody(req));
+            const raw = await readJsonBody(req);
+            const patch = siteCommand ? undefined : patchSiteSchema.parse(raw);
+            const {expectedRevision} = patch ?? schema.strict().parse(raw);
             const header = req.headers["if-match"];
             if (header !== undefined && (typeof header !== "string" || !/^"[0-9]+"$/.test(header))) throw new HttpError(400,"INVALID_REVISION","Invalid If-Match");
             const revision = typeof header === "string" ? Number(header.slice(1,-1)) : expectedRevision;
             if (revision === undefined) throw new HttpError(400,"MISSING_REVISION","Revision required");
             if (!Number.isSafeInteger(revision) || revision < 1 || (expectedRevision !== undefined && revision !== expectedRevision)) throw new HttpError(400,"INVALID_REVISION","Invalid revision");
-            action = {kind,siteId:decodeURIComponent(siteCommand[1]),revision};
+            action = patch ? {kind:"patch",siteId:decodeURIComponent(detail![1]),revision,body:patch} :
+              {kind,siteId:decodeURIComponent(siteCommand![1]),revision};
           } else if (detail) {
             action = {kind:"detail",siteId:decodeURIComponent(detail[1])};
           } else {

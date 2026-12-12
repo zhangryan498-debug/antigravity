@@ -13,6 +13,7 @@ import {
   memberPasswordSchema,
   stateSchema,
   type CreateSite,
+  type PatchSite,
   type ListingSource,
   type ProductStatus,
   type Role,
@@ -300,6 +301,7 @@ type RegistryAction =
   | { kind: "listingSource"; source?: ListingSource }
   | { kind: "manifest" }
   | { kind: "list"; limit: number; after?: [string,string]; q?: string; listing?: string; lifecycle?: string }
+  | { kind: "patch"; siteId:string; revision:number; body:PatchSite }
   | { kind: "detail"; siteId: string }
   | { kind: "archive" | "restore"; siteId: string; revision: number }
   | {kind:"delist" | "relist"; siteId: string; revision: number };
@@ -311,7 +313,7 @@ function* checkCapacity(tenantId: string): Generator<Statement, void, Row[]> {
   const [count] = yield ["SELECT count(*) AS total FROM sites WHERE tenant_id=? AND lifecycle_status <> 'archived'",tenantId];
   if (Number(count.total) >= 50) throw new WorkspaceChangeError(422,"SITE_LIMIT_EXCEEDED","Tenant site limit reached");
 }
-function* registryOperation(input: Omit<RegistryInput,"action"> & {action: RegistryAction | {kind:"committedSave"; now:string; catalogChanged:boolean} | {kind:"initialize"} | {kind:"scheduled"}}): Generator<Statement, Row, Row[]> {
+function* registryOperation(input: Omit<RegistryInput,"action"> & {action: RegistryAction | {kind:"committedSave"; now:string; previous:StudioState} | {kind:"initialize"} | {kind:"scheduled"}}): Generator<Statement, Row, Row[]> {
   const { tenantId, actorId, action, traceId } = input;
   const [member] = yield ["SELECT m.role,u.email FROM memberships m JOIN users u ON u.id=m.user_id WHERE m.tenant_id=? AND m.user_id=? AND m.status='active'",tenantId,actorId];
   const actor = member ?? ((action.kind === "committedSave" || action.kind === "scheduled") ? {email:"",role:"system"} : undefined);
@@ -366,7 +368,7 @@ function* registryOperation(input: Omit<RegistryInput,"action"> & {action: Regis
       yield [`INSERT INTO audit_logs (id,tenant_id,actor_id,actor_email,actor_role,action,resource_type,resource_id,trace_id,metadata_json,created_at)
         VALUES (?,?,?,?,?,?,?,?,?,?,?)`,randomBytes(16).toString("hex"),tenantId,actorId,String(actor.email),String(actor.role),event,resource,id,traceId,metadata,now];
     }
-  function* reconcileRows(rows: Row[], reservedId?: string, command?: "delist" | "relist"): Generator<Statement,number,Row[]> {
+  function* reconcileRows(rows: Row[], reservedId?: string, command?: "delist" | "relist", bumped = new Set<string>()): Generator<Statement,number,Row[]> {
     const vetoed = yield* listingVetoes();
     let changedSites = 0;
     let workspaceChanged = false;
@@ -405,7 +407,7 @@ function* registryOperation(input: Omit<RegistryInput,"action"> & {action: Regis
         Boolean(row.auto_maintain_listing) === next.automatic && listedAt === next.listedAt) continue;
       changedSites++;
       workspaceChanged ||= id === "site-default";
-      const siteRevision = Number(site.siteRevision) + (id === reservedId ? 0 : 1);
+      const siteRevision = Number(site.siteRevision) + (id === reservedId || bumped.has(id) ? 0 : 1);
       yield [`UPDATE sites SET listing_state=?,listing_reason=?,listing_delist_source=?,listed_at=?,auto_maintain_listing=?,
         lifecycle_status=?,site_revision=?,updated_at=? WHERE tenant_id=? AND id=?`,next.state,next.reason,next.source,next.listedAt,
         next.automatic ? "1" : "0",String(site.lifecycleStatus),siteRevision,now,tenantId,id];
@@ -428,9 +430,36 @@ function* registryOperation(input: Omit<RegistryInput,"action"> & {action: Regis
     return {};
   }
   if (action.kind === "committedSave") {
-    const rows = action.catalogChanged ? yield ["SELECT * FROM sites WHERE tenant_id=? ORDER BY id",tenantId] :
+    const currentIds = new Set(state.products.map(p => p.id));
+    const deleted = new Set(action.previous.products.map(p => p.id).filter(id => !currentIds.has(id)));
+    const catalogChanged = JSON.stringify(action.previous.products) !== JSON.stringify(state.products);
+    const rows = catalogChanged ? yield ["SELECT * FROM sites WHERE tenant_id=? ORDER BY id",tenantId] :
       yield ["SELECT * FROM sites WHERE tenant_id=? AND id='site-default'",tenantId];
-    yield* reconcileRows(rows,"site-default");
+    const bumped = new Set<string>();
+    for (const row of rows) {
+      const id = String(row.id);
+      const {draft} = siteData(row);
+      const selected = draft.productIds ?? [];
+      const surviving = selected.filter(pid => !deleted.has(pid));
+      if (surviving.length !== selected.length) {
+        draft.productIds = surviving;
+        row.draft_json = JSON.stringify(draft);
+        if (id === "site-default") {
+          yield ["UPDATE tenant_workspaces SET state_json=? WHERE tenant_id=?",JSON.stringify(state),tenantId];
+        } else {
+          bumped.add(id);
+          row.site_revision = Number(row.site_revision) + 1;
+        }
+        yield ["UPDATE sites SET draft_json=?,site_revision=?,updated_at=? WHERE tenant_id=? AND id=?",
+          String(row.draft_json),Number(row.site_revision),now,tenantId,id];
+      }
+      const previous = id === "site-default" ? action.previous.site.productIds : selected;
+      const retained = new Set(surviving);
+      for (const pid of previous.filter(pid => !retained.has(pid))) {
+        yield ["DELETE FROM site_product_flags WHERE tenant_id=? AND site_id=? AND product_id=?",tenantId,id,pid];
+      }
+    }
+    yield* reconcileRows(rows,"site-default",undefined,bumped);
     return {state};
   }
   if (action.kind === "initialize") {
@@ -539,6 +568,45 @@ function* registryOperation(input: Omit<RegistryInput,"action"> & {action: Regis
     yield ["INSERT INTO sites (tenant_id,id,slug,name,listing_state,listing_reason,auto_maintain_listing,draft_json,created_at,updated_at) VALUES (?,?,?,?,'unlisted',?,TRUE,?,?,?)",tenantId,siteId,slug,body.name,reason,JSON.stringify({...draft,template:body.template ?? draft.template}),now,now];
     if (source) yield ["INSERT INTO site_product_flags (tenant_id,site_id,product_id,publication_state,featured) SELECT tenant_id,?,product_id,publication_state,featured FROM site_product_flags WHERE tenant_id=? AND site_id=?",siteId,tenantId,String(source.id)];
     revision = 1;
+  } else if (action.kind === "patch") {
+    siteId = action.siteId;
+    const row = yield* readSite(siteId);
+    if (row.lifecycle_status === "archived" || !access.get(siteId)?.includes("site:write"))
+      throw new WorkspaceChangeError(403,"PERMISSION_DENIED","Site write denied");
+    const current = siteData(row);
+    if (current.revision !== action.revision) throw new VersionConflictError(current.revision);
+    const {name,slug,productFlags = []} = action.body;
+    if (slug && slug !== row.slug) {
+      const duplicate = yield ["SELECT id FROM sites WHERE tenant_id=? AND slug=?",tenantId,slug];
+      if (duplicate.length || ["default-site","site-default"].includes(slug))
+        throw new WorkspaceChangeError(422,"SLUG_DUPLICATE","Slug unavailable");
+    }
+    const draft = action.body.draft ?? current.draft;
+    const previous = new Set(current.draft.productIds ?? []);
+    const ids = draft.productIds ?? [];
+    const selected = new Set(ids);
+    if (ids.length !== selected.size || ids.some(id => !previous.has(id) && !ready.has(id)) ||
+        new Set(productFlags.map(f => f.productId)).size !== productFlags.length ||
+        productFlags.some(f => !selected.has(f.productId)))
+      throw new WorkspaceChangeError(422,"VALIDATION_FAILED","Invalid site assortment or flags");
+    revision = current.revision + 1;
+    for (const pid of previous) {
+      if (!selected.has(pid)) yield ["DELETE FROM site_product_flags WHERE tenant_id=? AND site_id=? AND product_id=?",tenantId,siteId,pid];
+    }
+    for (const flag of productFlags) {
+      yield [`INSERT INTO site_product_flags (tenant_id,site_id,product_id,publication_state,featured) VALUES (?,?,?,?,?)
+        ON CONFLICT (tenant_id,site_id,product_id) DO UPDATE SET publication_state=excluded.publication_state,featured=excluded.featured`,
+        tenantId,siteId,flag.productId,flag.publicationState,flag.featured ? 1 : 0];
+    }
+    yield ["UPDATE sites SET name=?,slug=?,draft_json=?,site_revision=?,updated_at=? WHERE tenant_id=? AND id=?",
+      name ?? String(row.name),slug ?? String(row.slug),JSON.stringify(draft),revision,now,tenantId,siteId];
+    if (siteId === "site-default") {
+      workspace.revision = revision;
+      state.site = draft;
+      yield ["UPDATE tenant_workspaces SET state_json=?,revision=?,updated_by=?,updated_at=? WHERE tenant_id=?",
+        JSON.stringify(state),revision,actorId,now,tenantId];
+    }
+    yield* reconcileRows([yield* readSite(siteId)],siteId);
   } else {
     siteId = action.siteId;
     const row = yield* readSite(siteId);
@@ -556,7 +624,7 @@ function* registryOperation(input: Omit<RegistryInput,"action"> & {action: Regis
     }
     yield* reconcileRows([yield* readSite(siteId)],siteId);
   }
-  const event = {create:"site.created",archive:"site.archived",restore:"site.restored"}[action.kind];
+  const event = {patch:"site.updated",create:"site.created",archive:"site.archived",restore:"site.restored"}[action.kind];
   const meta = JSON.stringify({siteId});
   yield ["INSERT INTO audit_logs (id,tenant_id,actor_id,actor_email,actor_role,action,resource_type,resource_id,trace_id,metadata_json,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",randomBytes(16).toString("hex"),tenantId,actorId,String(actor.email),String(actor.role),event,"site",siteId,traceId,meta,now];
   yield ["INSERT INTO outbox_events (event_id,tenant_id,event_type,version,actor_id,trace_id,payload_json,occurred_at) VALUES (?,?,?,?,?,?,?,?)",randomBytes(16).toString("hex"),tenantId,event,revision,actorId,traceId,meta,now];
@@ -1209,7 +1277,7 @@ export class SqliteRepository implements Repository {
           JSON.stringify({ revision: nextRev, productCount: validated.products.length }),
           now,
         );
-      const reconciled = applySqliteOperation(this.db,registryOperation({...input,action:{kind:"committedSave",now,catalogChanged:JSON.stringify(fromJson<StudioState>(cur.state_json).products) !== JSON.stringify(validated.products)}}));
+      const reconciled = applySqliteOperation(this.db,registryOperation({...input,action:{kind:"committedSave",now,previous:fromJson<StudioState>(cur.state_json)}}));
       validated = reconciled.state as StudioState;
       this.db.exec("COMMIT");
       return {
@@ -2300,7 +2368,7 @@ export class PostgresRepository implements Repository {
           now,
         ],
       );
-      const reconciled = await applyPostgresOperation(client,registryOperation({...input,action:{kind:"committedSave",now,catalogChanged:JSON.stringify(fromJson<StudioState>(cur.rows[0].state_json).products) !== JSON.stringify(validated.products)}}));
+      const reconciled = await applyPostgresOperation(client,registryOperation({...input,action:{kind:"committedSave",now,previous:fromJson<StudioState>(cur.rows[0].state_json)}}));
       validated = reconciled.state as StudioState;
       await client.query("COMMIT");
       return {

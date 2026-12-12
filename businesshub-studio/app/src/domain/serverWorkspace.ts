@@ -231,7 +231,8 @@ function withoutProductFlags<T extends { productFlags?: unknown }>(row: T): T {
 /**
  * M2-S6b (A1 L44, L93): true when the local state carries anything beyond a
  * pure legacy v1 single site: the four multi-site keys, sibling or flagged
- * release/restore snapshots, or sibling-scoped / listing:site:* tasks and runs.
+ * release/restore snapshots, sibling-scoped / listing:site:* tasks and runs,
+ * or readiness runs whose counts cover more than one site.
  */
 export function hasLocalMultiSiteData(state: StudioState): boolean {
   if (LOCAL_MULTI_SITE_KEYS.some((key) => state[key] !== undefined)) return true;
@@ -239,7 +240,8 @@ export function hasLocalMultiSiteData(state: StudioState): boolean {
   if (state.restoreBackup !== undefined && isSiteScopedSnapshot(state.restoreBackup))
     return true;
   const protectedIds = legacyProtectedTaskIds(state);
-  return protectedIds.size > 0 || state.runs.some((run) => isLegacyProtectedRun(run, protectedIds));
+  if (protectedIds.size > 0 || state.runs.some((run) => isLegacyProtectedRun(run, protectedIds))) return true;
+  return state.runs.some((run) => hasMultiSiteReadinessCounts(run));
 }
 
 /**
@@ -270,24 +272,25 @@ function isLegacyProtectedRun(run: Run, protectedIds: ReadonlySet<string>): bool
   return isLegacyProtectedRow(run) || (run.taskIds ?? []).some((id) => protectedIds.has(id));
 }
 
-const DEFAULT_READINESS_KEYS = new Set(["readiness", "readiness:site", `readiness:site:${DEFAULT_SITE_ID}`]);
+/** Scan-time proof, written by runWorkflow, that site-default itself deduped in a multi-site run. */
+const DEFAULT_READINESS_DEDUPE_KEY = `readiness:site:${DEFAULT_SITE_ID}`;
 
-function hasOpenDefaultReadinessTask(state: StudioState): boolean {
-  return state.tasks.some(
-    (task) => task.state !== "done" && task.dedupeKey !== undefined && DEFAULT_READINESS_KEYS.has(task.dedupeKey),
-  );
+/** A readiness run whose counts cover more than one site (a pure v1 run counts one at most). */
+function hasMultiSiteReadinessCounts(run: Run): boolean {
+  return run.workflowId === "readiness" && ((run.scannedCount ?? 0) > 1 || (run.dedupedCount ?? 0) > 1);
 }
 
 /**
- * M2-S6b Role 1 R3 item 2: readiness counts in a legacy upload cover
- * site-default only and never credit it with a sibling's deduplication.
+ * M2-S6b Role 1 R3 item 2 / R4 item 2: readiness counts in a legacy upload
+ * cover site-default only and never credit it with a sibling's deduplication.
+ * Each run is projected from that run alone, never from current task state.
  * A kept run that created a task created the default's (sibling runs are
  * omitted), so site-default could not also have deduped in that inspection.
- * A run with no new task and a dedupe over several sites but no open default
- * readiness task has no default provenance: its counts are left out.
- * Otherwise counts clamp to one site, keeping a genuine default dedupe.
+ * A run with no new task and a dedupe over several sites keeps one default
+ * dedupe only when it carries the scan-time default dedupeKey; without that
+ * proof its counts are left out. Otherwise counts clamp to one site.
  */
-function legacyReadinessRun(run: Run, defaultTaskOpen: boolean): Run {
+function legacyReadinessRun(run: Run): Run {
   const scanned = run.scannedCount;
   const deduped = run.dedupedCount;
   if ((run.createdTasks ?? 0) >= 1) {
@@ -297,7 +300,8 @@ function legacyReadinessRun(run: Run, defaultTaskOpen: boolean): Run {
       ...(deduped !== undefined ? { dedupedCount: 0 } : {}),
     };
   }
-  if ((deduped ?? 0) > 0 && (scanned ?? 0) > 1 && !defaultTaskOpen) {
+  if ((deduped ?? 0) > 0 && (scanned ?? 0) > 1) {
+    if (run.dedupeKey === DEFAULT_READINESS_DEDUPE_KEY) return { ...run, scannedCount: 1, dedupedCount: 1 };
     const copy = { ...run };
     delete copy.scannedCount;
     delete copy.dedupedCount;
@@ -317,16 +321,17 @@ function legacyReadinessRun(run: Run, defaultTaskOpen: boolean): Run {
  * M2-S6b Role 1 R3 item 3: a run protected on the server (sibling or
  * listing:site:* owned, or referencing such a task, mixed runs included) is
  * omitted whole and never rewritten. Multi-site readiness counts are
- * normalized to site-default.
+ * normalized to site-default, also after the local sites were emptied.
  */
 function legacyRuns(state: StudioState): Run[] {
   const protectedIds = legacyProtectedTaskIds(state);
   const multiSite = (state.sites?.length ?? 0) > 0;
-  const defaultTaskOpen = hasOpenDefaultReadinessTask(state);
   return state.runs
     .filter((run) => !isLegacyProtectedRun(run, protectedIds))
     .map((run) =>
-      multiSite && run.workflowId === "readiness" ? legacyReadinessRun(run, defaultTaskOpen) : run,
+      (multiSite && run.workflowId === "readiness") || hasMultiSiteReadinessCounts(run)
+        ? legacyReadinessRun(run)
+        : run,
     );
 }
 

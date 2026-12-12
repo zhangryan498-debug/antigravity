@@ -2051,7 +2051,7 @@ describe("M2-S6b Round 3a: Role 1 R2 items 2-4 (ownership fields, run taskIds, i
     }) as StudioState;
     const created = m.createLocalSite(base, { id: SIBLING_ID, slug: "s-0", draft: siblingReady ? ready : unready }, NOW);
     if (!created.ok) throw new Error(created.code);
-    return { m, state: created.state, unready };
+    return { m, state: created.state, unready, base };
   }
 
   /** Replays handleMigratePush (cloudFeatures.tsx) step for step with spied callbacks. */
@@ -2187,6 +2187,113 @@ describe("M2-S6b Round 3a: Role 1 R2 items 2-4 (ownership fields, run taskIds, i
     expect(out.runs.map((r) => r.id)).toEqual([run2.id, run1.id]);
     expect(out.runs[0]).toMatchObject({ scannedCount: 1, dedupedCount: 1, createdTasks: 0 });
     expect(out.runs[1]).toMatchObject({ scannedCount: 1, dedupedCount: 0, createdTasks: 1 });
+  });
+
+  const DEFAULT_READINESS_KEY = `readiness:site:${DEFAULT_SITE_ID}`;
+  const runById = (s: StudioState, id: string) => must(s.runs.find((r) => r.id === id));
+  const saveReload = (m: Awaited<ReturnType<typeof mods>>, s: StudioState): StudioState => {
+    m.saveState(s, LATER);
+    return m.loadState();
+  };
+
+  it("R4 item 2 case 1: a historical untagged sibling dedupe keeps no counts after a later default task", async () => {
+    const legacyRows = await serverLegacyRows();
+    const sites = new Set([DEFAULT_SITE_ID, SIBLING_ID]);
+    memoryWindow();
+    try {
+      const { m, state, unready } = await twoSiteReadiness(true, false);
+      const scanned = m.runWorkflow(m.runWorkflow(state, "readiness"), "readiness");
+      const historicalId = must(scanned.runs[0]).id;
+      // The base workflow saved this sibling-only dedupe untagged and without scan-time evidence.
+      const untagged = {
+        ...scanned,
+        runs: scanned.runs.map((r) => (r.id === historicalId ? { ...r, linkedSiteId: undefined } : r)),
+      };
+      const loaded = saveReload(m, untagged);
+      const historical = runById(loaded, historicalId);
+      expect(historical).toMatchObject({ scannedCount: 2, createdTasks: 0, dedupedCount: 1, taskIds: [] });
+      expect(historical.linkedSiteId).toBeUndefined();
+      expect(historical.dedupeKey).toBeUndefined();
+      const put1 = await pushedState(loaded);
+      expect(runById(put1, historicalId)).not.toHaveProperty("scannedCount");
+      expect(runById(put1, historicalId)).not.toHaveProperty("dedupedCount");
+      expect(refusal(() => legacyRows(legacyState(), sites, put1))).toBeUndefined();
+      const server1 = legacyRows(legacyState(), sites, put1);
+
+      // Later the default becomes ungenerated and a new scan opens the default task.
+      const rescanned = m.runWorkflow({ ...loaded, site: unready }, "readiness");
+      const defaultTask = must(
+        rescanned.tasks.find((t) => t.dedupeKey === DEFAULT_READINESS_KEY && t.state !== "done"),
+      );
+      expect(must(rescanned.runs[0]).taskIds).toEqual([defaultTask.id]);
+      const reloaded = saveReload(m, rescanned);
+      expect(runById(reloaded, historicalId)).toEqual(historical);
+      const put2 = await pushedState(reloaded);
+      const after = runById(put2, historicalId);
+      expect(after).not.toHaveProperty("scannedCount");
+      expect(after).not.toHaveProperty("dedupedCount");
+      expect(after).toMatchObject({ createdTasks: 0, taskIds: [] });
+      expect(refusal(() => legacyRows(server1, sites, put2))).toBeUndefined();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("R4 item 2 case 2: a genuine default dedupe keeps scannedCount 1 and dedupedCount 1 after the task closes", async () => {
+    const legacyRows = await serverLegacyRows();
+    const sites = new Set([DEFAULT_SITE_ID, SIBLING_ID]);
+    memoryWindow();
+    try {
+      const { m, state } = await twoSiteReadiness(false, true);
+      const scanned = m.runWorkflow(m.runWorkflow(state, "readiness"), "readiness");
+      const run2Id = must(scanned.runs[0]).id;
+      expect(must(scanned.runs[0])).toMatchObject({
+        createdTasks: 0, scannedCount: 2, dedupedCount: 1, taskIds: [], dedupeKey: DEFAULT_READINESS_KEY,
+      });
+      expect(must(scanned.runs[0]).linkedSiteId).toBeUndefined();
+      expect(must(scanned.runs[1]).dedupeKey).toBeUndefined();
+      const loaded = saveReload(m, scanned);
+      expect(runById(loaded, run2Id).dedupeKey).toBe(DEFAULT_READINESS_KEY);
+      const expected = { scannedCount: 1, dedupedCount: 1, createdTasks: 0, dedupeKey: DEFAULT_READINESS_KEY };
+      const put1 = await pushedState(loaded);
+      expect(runById(put1, run2Id)).toMatchObject(expected);
+      expect(refusal(() => legacyRows(legacyState(), sites, put1))).toBeUndefined();
+      const server1 = legacyRows(legacyState(), sites, put1);
+
+      // Closing the default task (todo -> doing -> done) must not change run 2's projection.
+      const defaultTask = must(loaded.tasks.find((t) => t.dedupeKey === DEFAULT_READINESS_KEY));
+      const closed = m.transitionTask(m.transitionTask(loaded, defaultTask.id, "advance"), defaultTask.id, "advance");
+      expect(must(closed.tasks.find((t) => t.id === defaultTask.id)).state).toBe("done");
+      expect(closed.runs).toEqual(loaded.runs);
+      const reloaded = saveReload(m, closed);
+      const put2 = await pushedState(reloaded);
+      expect(runById(put2, run2Id)).toMatchObject(expected);
+      expect(refusal(() => legacyRows(server1, sites, put2))).toBeUndefined();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("R4 item 2: pure v1 readiness runs get no dedupeKey and keep their bytes; emptied sites still normalize", async () => {
+    const { m, base, state } = await twoSiteReadiness(false, true);
+    expect(base.sites).toBeUndefined();
+    const v1 = m.runWorkflow(m.runWorkflow(base, "readiness"), "readiness");
+    expect(v1.sites).toBeUndefined();
+    expect(must(v1.runs[0])).toMatchObject({ createdTasks: 0, scannedCount: 1, dedupedCount: 1 });
+    expect(v1.runs.every((r) => !("dedupeKey" in r))).toBe(true);
+    expect(hasLocalMultiSiteData(v1)).toBe(false);
+    const putV1 = await pushedState(v1);
+    expect(JSON.stringify(putV1.runs)).toBe(JSON.stringify(v1.runs));
+
+    const multi = m.runWorkflow(m.runWorkflow(state, "readiness"), "readiness");
+    const proved = must(multi.runs[0]);
+    const unproved = { ...proved, id: "run-unproved", dedupeKey: undefined };
+    const emptied = withRows(legacyState(), { runs: [proved, unproved] });
+    expect(hasLocalMultiSiteData(emptied)).toBe(true);
+    const out = await pushedState(emptied);
+    expect(runById(out, proved.id)).toMatchObject({ scannedCount: 1, dedupedCount: 1 });
+    expect(runById(out, "run-unproved")).not.toHaveProperty("scannedCount");
+    expect(runById(out, "run-unproved")).not.toHaveProperty("dedupedCount");
   });
 
   it("R3 item 3: a visible mixed run is omitted whole and the server legacyRows guard accepts the PUT", async () => {

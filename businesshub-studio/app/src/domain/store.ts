@@ -537,6 +537,12 @@ export function runWorkflow(
   const readinessSiblingTag = siblingOnlyReadiness
     ? ([...siblingOutcomeSiteIds][0] ?? readinessSites.find((site) => site.id !== DEFAULT_SITE_ID)?.id)
     : undefined;
+  // M2-S6b Role 1 R4 item 2: when site-default itself deduped in a multi-site
+  // run that created nothing, that scan-time fact is kept on the run, so the
+  // legacy upload never infers it from later task state. Pure v1 runs (no
+  // sites) never get the key and keep their bytes.
+  const defaultDedupeEvidence =
+    id === "readiness" && next.sites !== undefined && defaultDeduped && !defaultCreated && taskIds.length === 0;
   next.runs.unshift({
     id: newRunId(),
     workflowId: id,
@@ -551,6 +557,7 @@ export function runWorkflow(
     taskIds,
     ...(triggerSource ? { triggerSource } : {}),
     ...(readinessSiblingTag !== undefined ? { linkedSiteId: readinessSiblingTag } : {}),
+    ...(defaultDedupeEvidence ? { dedupeKey: readinessSiteKey(DEFAULT_SITE_ID) } : {}),
   });
   next.runs = next.runs.slice(0, RUNS_STORAGE_LIMIT);
   return next;

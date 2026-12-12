@@ -6,7 +6,7 @@
 //   section 4 rows C2-C4, exemption list X (L110), section 7 orders 1-3.
 //
 // Usage (from the businesshub-studio directory):
-//   node scripts/rule-checks/check-rule-docs.mjs <c2|c3|c4> [--root <dir>]
+//   node scripts/rule-checks/check-rule-docs.mjs <c2|c3|c4|c8> [--root <dir>]
 //
 // Exit codes: 0 = all checks agree, 1 = mismatch (file:line reported),
 //             2 = usage error or the canonical source could not be parsed.
@@ -14,7 +14,7 @@
 // The scan never follows symbolic links (files or directories).
 
 import { lstatSync, readFileSync, readdirSync } from 'node:fs';
-import { dirname, join, relative, resolve, sep } from 'node:path';
+import { dirname, join, posix, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const DEFAULT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -329,7 +329,102 @@ function runC4(root) {
   return 0;
 }
 
-const CHECKS = { c2: runC2, c3: runC3, c4: runC4 };
+function proseLines(markdown) {
+  const lines = markdown.split(/\r?\n/);
+  let fence = '';
+  let start = 0;
+
+  // A code span may cross soft line breaks. Only an equal backtick run closes it.
+  function maskSpans(end) {
+    if (start === end) return;
+    const paragraph = lines.slice(start, end).join('\n');
+    const masked = paragraph.replace(/(\\\\|\\`)|(?<!`)(`+)(?!`)([\s\S]*?)(?<!`)\2(?!`)/g,
+      (span, escape) => escape ?? span.replace(/[^\n]/g, ' '));
+    const result = masked.split('\n');
+    for (let i = start; i < end; i++) lines[i] = result[i - start];
+  }
+
+  for (let i = 0; i < lines.length; i++) {
+    const content = lines[i].replace(/^(?: {0,3}>[ \t]?)+/, '');
+    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(content);
+    const opens = marker && (marker[1][0] === '~' || !marker[2].includes('`'));
+    if (!fence && !opens && content.trim()) {
+      if (/^ {0,3}#{1,6}(?:[ \t]|$)/.test(content)) {
+        maskSpans(i);
+        start = i;
+        maskSpans(i + 1);
+        start = i + 1;
+      }
+      continue;
+    }
+    maskSpans(i);
+    if (fence) {
+      if (marker && marker[1].startsWith(fence) && !marker[2].trim()) fence = '';
+    } else if (opens) {
+      fence = marker[1];
+    }
+    lines[i] = '';
+    start = i + 1;
+  }
+  maskSpans(lines.length);
+  return lines;
+}
+
+function runC8(root) {
+  const vault = join(root, 'knowledge-base');
+  const files = [];
+  function walk(folder) {
+    for (const entry of readdirSync(join(vault, folder), { withFileTypes: true })) {
+      const path = posix.join(folder, entry.name);
+      if (entry.isDirectory()) walk(path);
+      else if (entry.isFile()) files.push(path);
+    }
+  }
+
+  try {
+    if (!lstatSync(vault).isDirectory()) throw new Error('expected a knowledge-base directory');
+    walk('');
+    const paths = new Set(files.map(file => file.toLowerCase()));
+    const counts = new Map();
+    for (const file of files) {
+      const name = posix.basename(file).toLowerCase();
+      counts.set(name, (counts.get(name) ?? 0) + 1);
+    }
+
+    let checked = 0;
+    let broken = 0;
+    const ambiguous = new Set();
+    for (const file of files.filter(path => /\.md$/i.test(path)).sort()) {
+      const lines = proseLines(readFileSync(join(vault, file), 'utf8'));
+      lines.forEach((line, index) => {
+        for (const [link, embed, body] of line.matchAll(/(!?)\[\[([^[\]]*)\]\]/g)) {
+          checked++;
+          const target = body.split(/[|#^]/, 1)[0].trim().toLowerCase();
+          if (!target && /^[#^]/.test(body.trim())) continue;
+          const path = /^\.\.?\//.test(target)
+            ? posix.join(posix.dirname(file.toLowerCase()), target)
+            : target;
+          const count = key => target.includes('/') ? Number(paths.has(key)) : counts.get(key) ?? 0;
+          const note = path.endsWith('.md') ? path : path + '.md';
+          const matches = count(note) + (embed && path !== note ? count(path) : 0);
+          if (matches > 1) ambiguous.add(target);
+          if (!matches) {
+            broken++;
+            console.error('knowledge-base/' + file + ':' + (index + 1) + ': unresolved ' + link);
+          }
+        }
+      });
+    }
+    for (const target of [...ambiguous].sort()) console.log('C8 ambiguous: ' + target);
+    console.log('C8 ' + (broken ? 'FAIL' : 'OK') + ': ' + checked + ' links checked, ' + broken + ' unresolved');
+    return broken ? 1 : 0;
+  } catch (error) {
+    console.error('C8 ERROR: ' + error.message);
+    return 2;
+  }
+}
+
+const CHECKS = { c2: runC2, c3: runC3, c4: runC4, c8: runC8 };
 
 function main(argv) {
   const [name, ...rest] = argv;

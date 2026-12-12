@@ -311,10 +311,10 @@ function* checkCapacity(tenantId: string): Generator<Statement, void, Row[]> {
   const [count] = yield ["SELECT count(*) AS total FROM sites WHERE tenant_id=? AND lifecycle_status <> 'archived'",tenantId];
   if (Number(count.total) >= 50) throw new WorkspaceChangeError(422,"SITE_LIMIT_EXCEEDED","Tenant site limit reached");
 }
-function* registryOperation(input: Omit<RegistryInput,"action"> & {action: RegistryAction | {kind:"committedSave"; now:string; catalogChanged:boolean} | {kind:"initialize"}}): Generator<Statement, Row, Row[]> {
+function* registryOperation(input: Omit<RegistryInput,"action"> & {action: RegistryAction | {kind:"committedSave"; now:string; catalogChanged:boolean} | {kind:"initialize"} | {kind:"scheduled"}}): Generator<Statement, Row, Row[]> {
   const { tenantId, actorId, action, traceId } = input;
   const [member] = yield ["SELECT m.role,u.email FROM memberships m JOIN users u ON u.id=m.user_id WHERE m.tenant_id=? AND m.user_id=? AND m.status='active'",tenantId,actorId];
-  const actor = member ?? (action.kind === "committedSave" ? {email:"",role:"system"} : undefined);
+  const actor = member ?? ((action.kind === "committedSave" || action.kind === "scheduled") ? {email:"",role:"system"} : undefined);
   if (!actor) throw new WorkspaceChangeError(403,"TENANT_ACCESS_DENIED","Active membership required");
   const roles = visibleRoles(yield [visibleRolesSql,tenantId,actorId]);
   const access = new Map(roles.map(role => [role.siteId,role.permissions]));
@@ -421,6 +421,11 @@ function* registryOperation(input: Omit<RegistryInput,"action"> & {action: Regis
       yield ["UPDATE sites SET site_revision=?,updated_at=? WHERE tenant_id=? AND id='site-default'",workspaceRevision,now,tenantId];
     }
     return changedSites;
+  }
+  if (action.kind === "scheduled") {
+    const [source] = yield ["SELECT revision FROM site_listing_sources WHERE tenant_id=?", tenantId];
+    if (source) yield* reconcileRows(yield ["SELECT * FROM sites WHERE tenant_id=? ORDER BY id", tenantId]);
+    return {};
   }
   if (action.kind === "committedSave") {
     const rows = action.catalogChanged ? yield ["SELECT * FROM sites WHERE tenant_id=? ORDER BY id",tenantId] :
@@ -725,6 +730,8 @@ export interface Repository {
     tenantId: string,
     config: SchedulerConfig,
   ): Promise<SchedulerConfig>;
+  listListingSourceTenants(): Promise<string[]>;
+  reconcileStoredListing(tenantId: string): Promise<void>;
   listEnabledScheduledTenants(): Promise<string[]>;
 }
 
@@ -736,6 +743,16 @@ export class SqliteRepository implements Repository {
   async listSiteRoles(tenantId: string,userId: string) {
     return visibleRoles(this.db.prepare(visibleRolesSql).all(tenantId,userId));
   }
+  async listListingSourceTenants() {
+    const rows = this.db.prepare("SELECT tenant_id FROM site_listing_sources ORDER BY tenant_id").all();
+    return rows.map(row => String(row.tenant_id));
+  }
+
+  async reconcileStoredListing(tenantId: string) {
+    const operation = registryOperation({tenantId, actorId:"system:scheduler", traceId:randomBytes(16).toString("hex"), action:{kind:"scheduled"}});
+    await this.runSiteOperation({tenantId}, operation);
+  }
+
   async siteRegistry(input: RegistryInput) {
     if (["list","detail","manifest"].includes(input.action.kind)) await this.runSiteOperation(input,registryOperation({...input,action:{kind:"initialize"}}));
     return this.runSiteOperation(input,registryOperation(input)); }
@@ -1830,19 +1847,31 @@ export class PostgresRepository implements Repository {
   async listSiteRoles(tenantId: string,userId: string) {
     return visibleRoles((await this.pool.query(pgSql(visibleRolesSql),[tenantId,userId])).rows);
   }
+  async listListingSourceTenants() {
+    const rows = (await this.pool.query("SELECT tenant_id FROM site_listing_sources ORDER BY tenant_id")).rows;
+    return rows.map(row => String(row.tenant_id));
+  }
+
+  async reconcileStoredListing(tenantId: string) {
+    const operation = registryOperation({tenantId, actorId:"system:scheduler", traceId:randomBytes(16).toString("hex"), action:{kind:"scheduled"}});
+    await this.runSiteOperation({tenantId}, operation, false, undefined, true);
+  }
+
   async siteRegistry(input: RegistryInput) {
     if (["list","detail","manifest"].includes(input.action.kind)) await this.runSiteOperation(input,registryOperation({...input,action:{kind:"initialize"}}));
     return this.runSiteOperation(input,registryOperation(input),input.action.kind === "manifest",input.action.kind === "listingSource" ? input.actorId : undefined); }
 
   async siteGrant(input: GrantInput) { return this.runSiteOperation(input,grantOperation(input)); }
 
-  private async runSiteOperation(input: {tenantId:string}, operation: Generator<Statement,Row,Row[]>, snapshotRead = false, sourceActor?: string) {
+  private async runSiteOperation(input: {tenantId:string}, operation: Generator<Statement,Row,Row[]>, snapshotRead = false, sourceActor?: string, lockWorkspace = false) {
     const client = await this.pool.connect();
     try {
       await client.query(snapshotRead ? "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" : "BEGIN");
       if (!snapshotRead) await client.query("SELECT id FROM tenants WHERE id=$1 FOR UPDATE",[input.tenantId]);
       if (sourceActor) {
         await client.query("SELECT role FROM memberships WHERE tenant_id=$1 AND user_id=$2 FOR UPDATE",[input.tenantId,sourceActor]);
+      }
+      if (sourceActor || lockWorkspace) {
         await client.query("SELECT revision FROM tenant_workspaces WHERE tenant_id=$1 FOR UPDATE",[input.tenantId]);
       }
       const result = await applyPostgresOperation(client,operation);

@@ -1,3 +1,4 @@
+import { createListingTick } from "../src/modules/workspace/listingScheduler.js";
 import type { AddressInfo } from "node:net";
 import * as permissions from "../src/modules/workspace/permissions.js";
 import { expect, it, vi } from "vitest";
@@ -494,3 +495,55 @@ it("denies explicit delist on an archived site without changing its hold or hist
       expect(snapshot()).toEqual(before);
     }
   }));
+
+it("scans stored sources on startup, restart and UTC quarter boundaries with readiness disabled", () =>
+  registryFixture(async ctx => {
+    const {repo,tenant} = ctx;
+    const other = await repo.registerUserWithTenant({email:"other@example.invalid", password:"test-password", displayName:"Other", tenantName:"Other"});
+    expect((await listingClient(ctx)(1)).status).toBe(200);
+    expect(await repo.listEnabledScheduledTenants()).toEqual([]);
+    expect(await repo.listListingSourceTenants()).toEqual([tenant.id]);
+    const scan = vi.spyOn(repo, "listListingSourceTenants");
+    const apply = vi.spyOn(repo, "reconcileStoredListing");
+    const tick = createListingTick(repo);
+    const start = Date.parse("2026-12-12T12:14:00Z");
+    const minute = 60_000;
+    await tick(start);
+    await tick(start);
+    expect(scan).toHaveBeenCalledTimes(1);
+    expect(apply.mock.calls).toEqual([[tenant.id]]);
+
+    // Simulate a newer durable snapshot and stale projection between ticks.
+    const {state} = await repo.getWorkspace(tenant.id);
+    state.site.generated = true;
+    state.site.productIds = ["p-tote"];
+    state.releases = [{id:"r", version:1, createdAt:new Date(start).toISOString(), site:state.site, products:state.products}];
+    repo.db.prepare("UPDATE tenant_workspaces SET state_json=? WHERE tenant_id=?").run(JSON.stringify(state),tenant.id);
+    repo.db.prepare("UPDATE sites SET listing_state='listed' WHERE tenant_id=?").run(tenant.id);
+    repo.db.prepare("UPDATE site_listing_sources SET revision=2,sites_json=? WHERE tenant_id=?")
+      .run(JSON.stringify([{siteId:"site-default",allowListing:false}]),tenant.id);
+    await tick(start + minute);
+    expect(repo.db.prepare("SELECT listing_reason FROM sites WHERE tenant_id=?").get(tenant.id)?.listing_reason).toBe("SOURCE_BLOCKED");
+    const events = () => repo.db.prepare("SELECT * FROM outbox_events WHERE tenant_id=? AND actor_id='system:scheduler' ORDER BY rowid").all(tenant.id);
+    const before = events();
+    expect(before.length).toBeGreaterThan(0);
+    await tick(start + 61 * minute);
+    await tick(start + 62 * minute);
+    await createListingTick(repo)(start + 63 * minute);
+    expect(scan).toHaveBeenCalledTimes(4);
+    expect(apply.mock.calls).toEqual(Array.from({length:4}, () => [tenant.id]));
+    expect(events()).toEqual(before);
+    expect(await repo.listListingSourceTenants()).not.toContain(other.tenant.id);
+  }));
+
+it("isolates a failed tenant and retries only that tenant on the next minute tick", async () => {
+  const apply = vi.fn(async (_id:string) => {}).mockRejectedValueOnce(new Error("fixture"));
+  const scan = vi.fn(async () => ["failed","healthy"]);
+  const tick = createListingTick({listListingSourceTenants:scan,reconcileStoredListing:apply});
+  await tick(0);
+  expect(apply.mock.calls).toEqual([["failed"],["healthy"]]);
+  await tick(60_000);
+  await tick(120_000);
+  expect(scan).toHaveBeenCalledTimes(1);
+  expect(apply.mock.calls).toEqual([["failed"],["healthy"],["failed"]]);
+});

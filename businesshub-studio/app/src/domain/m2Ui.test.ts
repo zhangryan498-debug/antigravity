@@ -360,18 +360,39 @@ describe("M2-S7 slice 2: listing-source file and sites-index.json manifest", () 
     expect(replaceLocalListingSource(s2WithSite(), { schemaVersion: 1, revision: 1, sites: [{ siteId: "nope", allowListing: true }] }, S2_NOW).ok).toBe(false);
   });
 
-  it("exports compact sites-index.json with listed, non-archived sites only, sorted", () => {
+  it("exports sites-index.json in the GET /sites/manifest shape: eligible sites, release fields, LF", () => {
     const state = s2WithSite();
     const manifest = buildSitesIndexManifest(state, S2_NOW);
-    const listed = new Set(buildSiteDirectoryRows(state, S2_NOW).filter((r) => r.listing.state === "listed" && r.lifecycle !== "archived").map((r) => r.id));
+    const eligible = new Set(
+      buildSiteDirectoryRows(state, S2_NOW)
+        .filter((r) => r.listing.state === "listed" && r.lifecycle !== "archived" && r.blockers.length === 0)
+        .map((r) => r.id),
+    );
     expect(manifest.schemaVersion).toBe(1);
-    expect(manifest.sites.every((s) => listed.has(s.siteId))).toBe(true);
-    expect(manifest.sites.length).toBe(listed.size);
-    expect([...manifest.sites].map((s) => s.siteId)).toEqual([...manifest.sites.map((s) => s.siteId)].sort());
+    expect(manifest.sites.every((s) => eligible.has(s.siteId))).toBe(true);
+    for (const s of manifest.sites) expect(Object.keys(s)).toEqual(["siteId", "slug", "name", "releaseId", "releaseVersion"]);
     const text = serializeSitesIndex(manifest);
-    expect(text).not.toMatch(/\n|": /);
+    expect(text.endsWith("}\n") && !text.endsWith("\n\n")).toBe(true);
+    expect(text.slice(0, -1)).not.toMatch(/\n|": /);
     expect(JSON.parse(text)).toEqual(manifest);
     expect(SITE_WORKSPACE_COPY.exportManifestSuccess(3)).toBe("已导出站点清单（sites-index.json），共包含 3 个已收录站点。");
+  });
+
+  it("serializes exactly like GET /sites/manifest: key order, slug then siteId, compact, one LF", () => {
+    const text = serializeSitesIndex({
+      schemaVersion: 1,
+      sites: [
+        { siteId: "s2", slug: "b-shop", name: "B", releaseId: "r2", releaseVersion: 2 },
+        { siteId: "s9", slug: "a-shop", name: "Ä", releaseId: "r9", releaseVersion: 1 },
+        { siteId: "s1", slug: "a-shop", name: "A", releaseId: "r1", releaseVersion: 3 },
+      ],
+    });
+    expect(text).toBe(
+      '{"schemaVersion":1,"sites":[' +
+        '{"siteId":"s1","slug":"a-shop","name":"A","releaseId":"r1","releaseVersion":3},' +
+        '{"siteId":"s9","slug":"a-shop","name":"Ä","releaseId":"r9","releaseVersion":1},' +
+        '{"siteId":"s2","slug":"b-shop","name":"B","releaseId":"r2","releaseVersion":2}]}\n',
+    );
   });
 });
 

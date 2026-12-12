@@ -35,7 +35,13 @@ import {
 } from "./domain/store";
 import { formatSiteError, type SiteErrorContext } from "./p14ErrorCopy";
 import type { AssortmentItem } from "./SiteAssortmentPanel";
-import type { ListingBlocker, ListingFields, ListingReason } from "./domain/siteReconciler";
+import { releasesForSite } from "./domain/releaseHistory";
+import { selectManifestEntries, type ListingBlocker, type ListingFields, type ListingReason } from "./domain/siteReconciler";
+import {
+  SITES_INDEX_FILENAME as SITES_INDEX_FILE,
+  serializeSitesIndex as serializeSitesIndexEntries,
+  type SitesIndexEntry,
+} from "./domain/staticExport";
 
 // ---------------------------------------------------------------------------
 // Status badges (§2.3): icon + canonical label, WS1 tokens only.
@@ -1058,25 +1064,41 @@ export function decodeListingSourceBytes(bytes: Uint8Array): ListingSourceParse 
   }
 }
 
-export const SITES_INDEX_FILENAME = "sites-index.json";
+export const SITES_INDEX_FILENAME = SITES_INDEX_FILE;
 
+/** Same shape and bytes as GET /sites/manifest (server repository.ts siteRegistry "manifest"). */
 export type SitesIndexManifest = {
   schemaVersion: 1;
-  sites: Array<{ siteId: string; slug: string; name: string }>;
+  sites: SitesIndexEntry[];
 };
 
-/** Q4=A: eligible `已收录` sites only, ascending siteId. */
+/**
+ * OQ-1=B / Q4=A, mirroring the server: listed, automatically maintained,
+ * unblocked, non-archived sites with at least one saved release, each carrying
+ * its highest release; ordered slug ASC then siteId ASC by code unit.
+ */
 export function buildSitesIndexManifest(state: StudioState, now: string): SitesIndexManifest {
-  const sites = buildSiteDirectoryRows(state, now)
-    .filter((row) => row.lifecycle !== "archived" && row.listing.state === "listed")
-    .map((row) => ({ siteId: row.id, slug: row.slug, name: row.name }))
-    .sort((a, b) => (a.siteId < b.siteId ? -1 : a.siteId > b.siteId ? 1 : 0));
+  const reconciled = reconcileLocalSites(state, now);
+  const sites = selectManifestEntries(
+    buildSiteDirectoryRows(state, now)
+      .filter((row) => row.lifecycle !== "archived")
+      .map((row) => ({
+        siteId: row.id,
+        slug: row.slug,
+        name: row.name,
+        listing: row.listing,
+        blockers: row.blockers,
+        releases: releasesForSite(reconciled, row.id),
+      })),
+  );
+  const ascii = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+  sites.sort((a, b) => ascii(a.slug, b.slug) || ascii(a.siteId, b.siteId));
   return { schemaVersion: 1, sites };
 }
 
-/** Compact JSON, as served by GET /sites/manifest. */
+/** Exact GET /sites/manifest bytes: compact JSON, fixed key order, one trailing LF. */
 export function serializeSitesIndex(manifest: SitesIndexManifest): string {
-  return JSON.stringify(manifest);
+  return serializeSitesIndexEntries(manifest.sites);
 }
 
 export type SiteOverviewTotals = {

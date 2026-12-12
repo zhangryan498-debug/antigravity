@@ -2610,7 +2610,7 @@ textarea {
 
 /* M2-S7 (a1-converged.md L153): site directory + per-site assortment.
    WS1 :root tokens only (ui-design-system.md 8.2); every chip pairs an icon with its label. */
-.m2-chip { min-height: 24px; max-width: 100%; border: 1px solid transparent; font-size: 11px; white-space: normal; }
+.m2-chip { min-height: 24px; max-width: 100%; border: 1px solid transparent; font-size: var(--text-sm); white-space: normal; }
 .m2-chip svg { flex: none; }
 .m2-chip--neutral { color: var(--ink-600); background: var(--ink-100); border: 1px solid var(--line-strong); }
 .m2-chip--archived { color: var(--ink-700); background: var(--surface-soft); border: 1px dashed var(--line-strong); }

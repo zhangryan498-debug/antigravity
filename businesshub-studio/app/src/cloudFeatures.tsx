@@ -514,7 +514,7 @@ export function CloudWorkbench({
       );
       ensureLive(ticket);
       if (!approved) return;
-      await migrateLocalBackupToServer(session, localState, undefined, undefined, {
+      const uploaded = await migrateLocalBackupToServer(session, localState, undefined, undefined, {
         destinationSiteId: DEFAULT_SITE_ID,
         expectedRevision,
         confirmed: true,
@@ -525,12 +525,15 @@ export function CloudWorkbench({
       const nextSession = { ...session, revision: res.revision };
       onSessionChange(nextSession);
       onServerSnapshot(res.state);
-      onApplyServerState(
-        res.state,
-        res.revision,
-        `已将本地工作区迁入服务端（最新服务端版本 r${res.revision}）`,
-      );
+      // Role 1 R3 item 1: the confirmed upload only wrote site-default's draft,
+      // so local sibling drafts, siteMetadata and catalog edits stay untouched;
+      // only the session revision and the server snapshot follow the server.
       await refreshTenantResources(nextSession);
+      ensureLive(ticket);
+      onToast(
+        `已将本地站点数据上传到云端站点 ${DEFAULT_SITE_ID}` +
+          (uploaded.siteRevision !== undefined ? `（站点版本 r${uploaded.siteRevision}）` : ""),
+      );
     } catch (err) {
       if (!isLive(ticket)) return;
       if (isVersionConflict(err)) {

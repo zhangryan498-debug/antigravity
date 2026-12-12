@@ -411,7 +411,12 @@ export function runWorkflow(
   let createdTasks = 0;
   let dedupedCount = 0;
   const taskIds: string[] = [];
-  const readinessSiteIds = new Set<string>();
+  // M2-S6b Role 1 R3 item 2: default and sibling readiness outcomes are kept
+  // apart so a sibling-only run is never credited to site-default.
+  let defaultScanned = false;
+  let defaultCreated = false;
+  let defaultDeduped = false;
+  const siblingOutcomeSiteIds = new Set<string>();
   const pushTask = (task: Task) => {
     next.tasks.unshift(task);
     taskIds.push(task.id);
@@ -480,6 +485,7 @@ export function runWorkflow(
       // key; legacy "readiness" / "readiness:site" tasks still dedupe and
       // auto-resolve as aliases of site-default.
       const multiSite = next.sites !== undefined;
+      defaultScanned = readinessSites.some((site) => site.id === DEFAULT_SITE_ID);
       readinessSites
         .filter((site) => !isSiteReady(site.draft))
         .forEach((site) => {
@@ -493,10 +499,13 @@ export function runWorkflow(
             )
           ) {
             dedupedCount += 1;
+            if (site.id === DEFAULT_SITE_ID) defaultDeduped = true;
+            else siblingOutcomeSiteIds.add(site.id);
             return;
           }
           const singleSiteTitle = !multiSite && site.id === DEFAULT_SITE_ID;
-          readinessSiteIds.add(site.id);
+          if (site.id === DEFAULT_SITE_ID) defaultCreated = true;
+          else siblingOutcomeSiteIds.add(site.id);
           pushTask({
             id: crypto.randomUUID(),
             title: singleSiteTitle
@@ -518,6 +527,16 @@ export function runWorkflow(
       "规则执行出现意外异常，本次未写入任何任务，请重试",
     );
   }
+  // M2-S6b Role 1 R3 item 2: on a multi-site state, a readiness run whose only
+  // outcomes (created or deduped) were siblings', or that never scanned
+  // site-default, names a sibling so the legacy upload drops it.
+  const siblingOnlyReadiness =
+    id === "readiness" &&
+    next.sites !== undefined &&
+    ((!defaultCreated && !defaultDeduped && siblingOutcomeSiteIds.size > 0) || !defaultScanned);
+  const readinessSiblingTag = siblingOnlyReadiness
+    ? ([...siblingOutcomeSiteIds][0] ?? readinessSites.find((site) => site.id !== DEFAULT_SITE_ID)?.id)
+    : undefined;
   next.runs.unshift({
     id: newRunId(),
     workflowId: id,
@@ -531,11 +550,7 @@ export function runWorkflow(
     failedCount: 0,
     taskIds,
     ...(triggerSource ? { triggerSource } : {}),
-    // M2-S6b: a multi-site readiness run whose only new task is a sibling's
-    // names that sibling, so the legacy upload drops it with the task.
-    ...(next.sites !== undefined && readinessSiteIds.size === 1 && !readinessSiteIds.has(DEFAULT_SITE_ID)
-      ? { linkedSiteId: [...readinessSiteIds][0] }
-      : {}),
+    ...(readinessSiblingTag !== undefined ? { linkedSiteId: readinessSiblingTag } : {}),
   });
   next.runs = next.runs.slice(0, RUNS_STORAGE_LIMIT);
   return next;

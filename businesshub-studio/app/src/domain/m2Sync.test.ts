@@ -1495,7 +1495,8 @@ describe("M2-S6b Slice 3: unconfirmed upload refusal and legacy stripping (A1 L4
     expect(pushed.site).toEqual(local.site);
     expect(pushed.releases.map((r) => r.id)).toEqual(["r-default"]);
     expect(pushed.releases[0]).not.toHaveProperty("productFlags");
-    expect(pushed.tasks.map((t) => t.id)).toEqual(["t-default", "t-shared"]);
+    // Role 1 R3 item 4: listing:site:site-default is server-protected and stays local.
+    expect(pushed.tasks.map((t) => t.id)).toEqual(["t-shared"]);
     expect(pushed.runs.map((r) => r.id)).toEqual(["run-shared"]);
     expect(calls[1].rawBody).toBe(
       JSON.stringify({ state: legacy, expectedRevision: 3, action: "workspace.v1.synced_from_ui" }),
@@ -1859,7 +1860,7 @@ describe("M2-S6b Round 3a: Role 1 R2 items 2-4 (ownership fields, run taskIds, i
     }
   });
 
-  it("item 3: a mixed readiness run keeps only the default task id and count", async () => {
+  it("item 3 (R3): a mixed readiness run is omitted whole while its default task stays", async () => {
     const { ran, run } = await readinessRun(false, false);
     expect(run.taskIds).toHaveLength(2);
     expect(run.scannedCount).toBe(2);
@@ -1867,10 +1868,8 @@ describe("M2-S6b Round 3a: Role 1 R2 items 2-4 (ownership fields, run taskIds, i
     const defaultTask = must(ran.tasks.find((t) => t.dedupeKey === `readiness:site:${DEFAULT_SITE_ID}`));
     const out = await pushedState(ran);
     expect(readinessTasks(out).map((t) => t.id)).toEqual([defaultTask.id]);
-    expect(out.runs).toHaveLength(1);
-    expect(out.runs[0]).toMatchObject({ id: run.id, taskIds: [defaultTask.id], createdTasks: 1 });
-    expect(must(out.runs[0].scannedCount)).toBeLessThanOrEqual(1);
-    expect(JSON.stringify(out.runs)).not.toContain(SIBLING_ID);
+    expect(out.runs).toEqual([]);
+    expect(JSON.stringify(out)).not.toContain(SIBLING_ID);
   });
 
   it("item 3: a default-only readiness run keeps its task with no sibling count", async () => {
@@ -1949,6 +1948,315 @@ describe("M2-S6b Round 3a: Role 1 R2 items 2-4 (ownership fields, run taskIds, i
       expect(s.siteMetadata).toBeUndefined();
       expect(s.listingSource).toBeUndefined();
       expect(JSON.stringify(s)).not.toContain("siteMetadata");
+    }
+  });
+
+  // ---- Round 4: Role 1 Round 3 items 1-4 ----
+
+  const DENIED = { statusCode: 403, code: "PERMISSION_DENIED" };
+  type ServerRows = { tasks: { id: string }[]; runs: { id: string }[] };
+  type LegacyRowsFn = (current: unknown, visible: Set<string>, next?: unknown) => ServerRows;
+  // Vite's fs.allow keeps server/src out of the app test root, and tsc -b keeps
+  // app/src as its root, so the server guard (permissions.ts:90-121, legacyRows)
+  // is mirrored line for line below and GUARD_LINES pins it to the live source.
+  const SERVER_PERMISSIONS = "../../../server/src/modules/workspace/permissions.ts";
+  const GUARD_LINES = [
+    'const keySite = /^(?:readiness|listing):site:(.+)$/.exec(row.dedupeKey ?? "")?.[1];',
+    "return [row.siteId,row.linkedSiteId, keySite, ...(row.taskIds ?? []).flatMap(id => tasks.get(id) ?? [])]",
+    '.filter((id): id is string => !!id && id !== "site-default");',
+    "const tasks = new Map(current.tasks.map(t => [t.id, scopeOf(t, new Map())]));",
+    'const protectedRow = (row: T) => scopeOf(row, tasks).length > 0 || row.dedupeKey?.startsWith("listing:site:");',
+    "const protectedRows = new Map(stored.filter(protectedRow).map(row => [row.id, row]));",
+    "const readable = (row: T) => scopeOf(row, tasks).every(id => visible.has(id));",
+    "if (!supplied) return stored.filter(readable);",
+    "if (seen.has(row.id) || (original ? !readable(original) || !isDeepStrictEqual(original, row) : protectedRow(row))) refuse();",
+    "const editable = supplied.filter(row => !protectedRows.has(row.id));",
+    "return stored.flatMap(row => protectedRows.has(row.id) ? [row] : i < editable.length ? [editable[i++]] : [])",
+    ".concat(editable.slice(i));",
+    'if (next && [...next.releases, ...(next.restoreBackup ? [next.restoreBackup] : [])].some(r => r.siteId && r.siteId !== "site-default")) refuse();',
+    "return { ...state, tasks: rows(current.tasks, next?.tasks), runs: rows(current.runs, next?.runs) };",
+  ];
+  type LinkedRow = { id: string; linkedSiteId?: string; siteId?: string; dedupeKey?: string; taskIds?: string[] };
+  type GuardState = { tasks: LinkedRow[]; runs: LinkedRow[]; releases: { siteId?: string }[]; restoreBackup?: { siteId?: string } };
+  const serverLegacyRows = async (): Promise<LegacyRowsFn> => {
+    const source = await readSource(SERVER_PERMISSIONS);
+    for (const line of GUARD_LINES) expect(source).toContain(line);
+    const NODE_UTIL = "node:util";
+    const { isDeepStrictEqual } = (await import(/* @vite-ignore */ NODE_UTIL)) as {
+      isDeepStrictEqual(a: unknown, b: unknown): boolean;
+    };
+    const refuse = () => {
+      throw Object.assign(new Error("Scoped records are read-only"), DENIED);
+    };
+    function scopeOf(row: LinkedRow, tasks: Map<string, string[]>): string[] {
+      const keySite = /^(?:readiness|listing):site:(.+)$/.exec(row.dedupeKey ?? "")?.[1];
+      return [row.siteId,row.linkedSiteId, keySite, ...(row.taskIds ?? []).flatMap(id => tasks.get(id) ?? [])]
+        .filter((id): id is string => !!id && id !== "site-default");
+    }
+    return (currentIn, visible, nextIn) => {
+      const current = currentIn as GuardState;
+      const next = nextIn as GuardState | undefined;
+      const tasks = new Map(current.tasks.map(t => [t.id, scopeOf(t, new Map())]));
+      function rows<T extends LinkedRow>(stored: T[], supplied?: T[]): T[] {
+        const protectedRow = (row: T) => scopeOf(row, tasks).length > 0 || row.dedupeKey?.startsWith("listing:site:");
+        const protectedRows = new Map(stored.filter(protectedRow).map(row => [row.id, row]));
+        const readable = (row: T) => scopeOf(row, tasks).every(id => visible.has(id));
+        if (!supplied) return stored.filter(readable);
+        const seen = new Set<string>();
+        for (const row of supplied) {
+          const original = protectedRows.get(row.id);
+          if (seen.has(row.id) || (original ? !readable(original) || !isDeepStrictEqual(original, row) : protectedRow(row))) refuse();
+          seen.add(row.id);
+        }
+        const editable = supplied.filter(row => !protectedRows.has(row.id));
+        let i = 0;
+        return stored.flatMap(row => protectedRows.has(row.id) ? [row] : i < editable.length ? [editable[i++]] : [])
+          .concat(editable.slice(i));
+      }
+      const state = next ?? current;
+      if (next && [...next.releases, ...(next.restoreBackup ? [next.restoreBackup] : [])].some(r => r.siteId && r.siteId !== "site-default")) refuse();
+      return { ...state, tasks: rows(current.tasks, next?.tasks), runs: rows(current.runs, next?.runs) };
+    };
+  };
+  const NODE_FS = "node:fs";
+  const readSource = async (rel: string) =>
+    ((await import(/* @vite-ignore */ NODE_FS)) as { readFileSync(path: URL, encoding: "utf8"): string }).readFileSync(
+      new URL(rel, import.meta.url),
+      "utf8",
+    );
+  const refusal = (fn: () => unknown): unknown => {
+    try {
+      fn();
+    } catch (err) {
+      return err;
+    }
+    return undefined;
+  };
+
+  async function twoSiteReadiness(defaultReady: boolean, siblingReady: boolean) {
+    const m = await mods();
+    const seed = m.createSeed();
+    const products = seed.products.map((p) => ({ ...p, status: "ready" as const }));
+    const ready = { ...seed.site, generated: true, productIds: products.slice(0, 2).map((p) => p.id) };
+    const unready = { ...ready, generated: false };
+    const base = stateSchema.parse({
+      ...seed,
+      products,
+      releases: [],
+      restoreBackup: undefined,
+      tasks: [],
+      runs: [],
+      site: defaultReady ? ready : unready,
+      workflows: seed.workflows.map((w) => (w.id === "readiness" ? { ...w, enabled: true } : w)),
+    }) as StudioState;
+    const created = m.createLocalSite(base, { id: SIBLING_ID, slug: "s-0", draft: siblingReady ? ready : unready }, NOW);
+    if (!created.ok) throw new Error(created.code);
+    return { m, state: created.state, unready };
+  }
+
+  /** Replays handleMigratePush (cloudFeatures.tsx) step for step with spied callbacks. */
+  async function replayMigratePush(local: StudioState, replies: Parameters<typeof fakeFetch>[0], approve: boolean, server: StudioState) {
+    const { calls, impl } = fakeFetch(replies);
+    const spy = {
+      onSessionChange: vi.fn(),
+      onServerSnapshot: vi.fn(),
+      onApplyServerState: vi.fn(),
+      onToast: vi.fn(),
+      setErrorBanner: vi.fn(),
+      refreshTenantResources: vi.fn(),
+      fetchWorkspace: vi.fn(async () => ({ state: server, revision: 9 })),
+    };
+    try {
+      const detail = await fetchSiteDetail(SESSION, DEFAULT_SITE_ID, { fetchImpl: impl });
+      if (!approve) return { calls, spy };
+      const uploaded = await migrateLocalBackupToServer(SESSION, local, undefined, impl, {
+        destinationSiteId: DEFAULT_SITE_ID,
+        expectedRevision: detail.siteRevision,
+        confirmed: true,
+      });
+      const res = await spy.fetchWorkspace();
+      const nextSession = { ...SESSION, revision: res.revision };
+      spy.onSessionChange(nextSession);
+      spy.onServerSnapshot(res.state);
+      await spy.refreshTenantResources(nextSession);
+      spy.onToast(`已将本地站点数据上传到云端站点 ${DEFAULT_SITE_ID}（站点版本 r${uploaded.siteRevision}）`);
+    } catch (err) {
+      spy.setErrorBanner(err instanceof CloudApiError && err.code === "VERSION_CONFLICT" ? "VERSION_CONFLICT" : "other");
+    }
+    return { calls, spy };
+  }
+
+  it("R3 item 1: a confirmed site upload refreshes session and snapshot but never overwrites local data", async () => {
+    const source = await readSource("../cloudFeatures.tsx");
+    const start = source.indexOf("const handleMigratePush");
+    const handler = source.slice(start, source.indexOf("const handlePullFromServer", start));
+    expect(start).toBeGreaterThan(0);
+    expect(handler).not.toContain("onApplyServerState");
+    expect(handler).toContain("const uploaded = await migrateLocalBackupToServer(");
+    expect(handler).toMatch(/onSessionChange\(nextSession\);\s*onServerSnapshot\(res\.state\);/);
+    expect(handler).toContain("r${uploaded.siteRevision}");
+    expect(handler).toContain("if (!approved) return;");
+    expect(handler).toContain("isVersionConflict(err)");
+
+    const m = await mods();
+    const mem = memoryWindow();
+    try {
+      const { state } = await twoSiteReadiness(true, true);
+      const local = m.reconcileLocalSites(
+        { ...state, products: state.products.map((p, i) => (i === 0 ? { ...p, description: "local-only catalog edit" } : p)) },
+        NOW,
+      );
+      m.saveState(local, LATER);
+      const storedBefore = JSON.stringify([...mem.entries()]);
+      const loadedBefore = m.loadState();
+      expect(loadedBefore.siteMetadata).toBeDefined();
+      expect(JSON.stringify(loadedBefore.sites)).toContain(SIBLING_ID);
+      const server = legacyState();
+      expect(server.products).not.toEqual(loadedBefore.products);
+
+      const ok = await replayMigratePush(loadedBefore, [{ body: { siteRevision: 4 } }, { body: { siteRevision: 5 } }], true, server);
+      expect(ok.calls.filter((c) => c.method === "PATCH")).toHaveLength(1);
+      expect(ok.spy.onSessionChange).toHaveBeenCalledWith({ ...SESSION, revision: 9 });
+      expect(ok.spy.onServerSnapshot).toHaveBeenCalledWith(server);
+      expect(ok.spy.onApplyServerState).not.toHaveBeenCalled();
+      expect(ok.spy.onToast).toHaveBeenCalledTimes(1);
+      expect(ok.spy.onToast.mock.calls[0][0]).toContain(`${DEFAULT_SITE_ID}（站点版本 r5）`);
+      expect(JSON.stringify([...mem.entries()])).toBe(storedBefore);
+      expect(m.loadState()).toEqual(loadedBefore);
+
+      const declined = await replayMigratePush(loadedBefore, [{ body: { siteRevision: 4 } }], false, server);
+      expect(declined.calls).toHaveLength(1);
+      expect(declined.calls.filter((c) => c.method === "PATCH")).toHaveLength(0);
+      expect(declined.spy.onSessionChange).not.toHaveBeenCalled();
+
+      const conflict = await replayMigratePush(
+        loadedBefore,
+        [{ body: { siteRevision: 4 } }, errorReply(409, "VERSION_CONFLICT")],
+        true,
+        server,
+      );
+      expect(conflict.calls.filter((c) => c.method === "PATCH")).toHaveLength(1);
+      expect(conflict.spy.setErrorBanner).toHaveBeenCalledWith("VERSION_CONFLICT");
+      for (const fn of [conflict.spy.onSessionChange, conflict.spy.onServerSnapshot, conflict.spy.onApplyServerState, conflict.spy.onToast]) {
+        expect(fn).not.toHaveBeenCalled();
+      }
+      expect(JSON.stringify([...mem.entries()])).toBe(storedBefore);
+      expect(m.loadState()).toEqual(loadedBefore);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("R3 item 2a: a repeated sibling-only dedupe is tagged and never pushed as a default dedupe", async () => {
+    const { m, state } = await twoSiteReadiness(true, false);
+    const second = m.runWorkflow(m.runWorkflow(state, "readiness"), "readiness");
+    const run2 = must(second.runs[0]);
+    expect(run2).toMatchObject({ createdTasks: 0, dedupedCount: 1, scannedCount: 2, linkedSiteId: SIBLING_ID });
+    const out = await pushedState(second);
+    expect(out.runs).toEqual([]);
+    // A legacy untagged copy has no default provenance: its counts are left out.
+    const untagged = { ...second, runs: second.runs.map((r) => (r.id === run2.id ? { ...r, linkedSiteId: undefined } : r)) };
+    const outUntagged = await pushedState(untagged);
+    expect(outUntagged.runs.map((r) => r.id)).toEqual([run2.id]);
+    expect(outUntagged.runs[0]).not.toHaveProperty("dedupedCount");
+    expect(outUntagged.runs[0]).not.toHaveProperty("scannedCount");
+    for (const o of [out, outUntagged]) expect(JSON.stringify(o.runs)).not.toContain('"dedupedCount":1');
+  });
+
+  it("R3 item 2b: a default create plus a sibling dedupe pushes scannedCount 1, createdTasks 1, dedupedCount 0", async () => {
+    const { m, state, unready } = await twoSiteReadiness(true, false);
+    const first = m.runWorkflow(state, "readiness");
+    const second = m.runWorkflow({ ...first, site: unready }, "readiness");
+    const run2 = must(second.runs[0]);
+    expect(run2).toMatchObject({ createdTasks: 1, dedupedCount: 1, scannedCount: 2 });
+    expect(run2.linkedSiteId).toBeUndefined();
+    const out = await pushedState(second);
+    expect(out.runs).toHaveLength(1);
+    expect(out.runs[0]).toMatchObject({ id: run2.id, scannedCount: 1, createdTasks: 1, dedupedCount: 0 });
+    expect(JSON.stringify(out.runs)).not.toContain('"dedupedCount":1');
+  });
+
+  it("R3 item 2c: a genuine default dedupe keeps scannedCount 1 and dedupedCount 1", async () => {
+    const { m, state } = await twoSiteReadiness(false, true);
+    const second = m.runWorkflow(m.runWorkflow(state, "readiness"), "readiness");
+    const run2 = must(second.runs[0]);
+    const run1 = must(second.runs[1]);
+    expect(run2).toMatchObject({ createdTasks: 0, dedupedCount: 1, scannedCount: 2 });
+    expect(run2.linkedSiteId).toBeUndefined();
+    const out = await pushedState(second);
+    expect(out.runs.map((r) => r.id)).toEqual([run2.id, run1.id]);
+    expect(out.runs[0]).toMatchObject({ scannedCount: 1, dedupedCount: 1, createdTasks: 0 });
+    expect(out.runs[1]).toMatchObject({ scannedCount: 1, dedupedCount: 0, createdTasks: 1 });
+  });
+
+  it("R3 item 3: a visible mixed run is omitted whole and the server legacyRows guard accepts the PUT", async () => {
+    const legacyRows = await serverLegacyRows();
+    const defTask = {
+      id: "t-def-ready", title: "Default readiness", source: "readiness", state: "todo", priority: "high",
+      dedupeKey: `readiness:site:${DEFAULT_SITE_ID}`, linkedSiteId: DEFAULT_SITE_ID,
+    };
+    const mixedRun = {
+      id: "run-mixed", workflowId: "readiness", title: "Readiness", createdAt: NOW,
+      createdTasks: 2, scannedCount: 2, dedupedCount: 0, taskIds: [defTask.id, siblingTask.id],
+    };
+    const stored = withRows(legacyState(), { tasks: [defTask, siblingTask], runs: [mixedRun] });
+    const visible = withRows(multiSiteState(), { tasks: [defTask, siblingTask], runs: [mixedRun] });
+    const { calls, impl } = fakeFetch([{ status: 500, body: {} }]);
+    await pushWorkspace(SESSION, visible, 3, undefined, "", impl).catch(() => undefined);
+    expect(calls).toHaveLength(1);
+    const raw = calls[0].rawBody ?? "";
+    const put = (calls[0].body as { state: StudioState }).state;
+    expect(raw).not.toContain(SIBLING_ID);
+    expect(raw).not.toContain(siblingTask.id);
+    expect(put.runs.map((r) => r.id)).not.toContain(mixedRun.id);
+    expect(put.tasks.map((t) => t.id)).toEqual([defTask.id]);
+    const sites = new Set([DEFAULT_SITE_ID, SIBLING_ID]);
+    const merged = legacyRows(stored, sites, put);
+    expect(merged.runs.find((r) => r.id === mixedRun.id)).toStrictEqual(mixedRun);
+    expect(merged.tasks.find((t) => t.id === siblingTask.id)).toStrictEqual(siblingTask);
+    // The Round 3 rewrite (default id only) is what the guard refuses with 403.
+    const rewritten = { ...put, runs: [{ ...mixedRun, taskIds: [defTask.id], createdTasks: 1 }] };
+    expect(refusal(() => legacyRows(stored, sites, rewritten))).toMatchObject(DENIED);
+  });
+
+  it("R3 item 4: a local default delist stays local and the server keeps its listing:site:* rows", async () => {
+    const legacyRows = await serverLegacyRows();
+    const m = await mods();
+    const seed = m.createSeed();
+    const products = seed.products.map((p) => ({ ...p, status: "ready" as const }));
+    const pid = must(products.find((p) => p.description.trim() && p.seoTitle.trim())).id;
+    const legacy = stateSchema.parse({
+      ...seed,
+      products,
+      releases: [],
+      restoreBackup: undefined,
+      site: { ...seed.site, generated: true, productIds: [pid] },
+    }) as StudioState;
+    const s0 = m.reconcileLocalSites(legacy, NOW);
+    const listed = m.reconcileLocalSites(m.createSiteRelease(s0, DEFAULT_SITE_ID).state, NOW);
+    const held = m.delistLocalSite(listed, DEFAULT_SITE_ID, must(m.findSiteMetadata(listed)).siteRevision, LATER);
+    if (!held.ok) throw new Error(held.code);
+    const localListing = openListing(held.state);
+    expect(localListing).toHaveLength(1);
+    const serverListing = {
+      id: "t-srv-listing", title: "Listing", source: "listing", state: "todo", priority: "high",
+      dedupeKey: LISTING_KEY, linkedSiteId: DEFAULT_SITE_ID,
+    };
+    const stored = withRows(legacyState(), { tasks: [serverListing], runs: [] });
+    const visible = new Set([DEFAULT_SITE_ID]);
+    // Default-only data, with and without local site metadata.
+    const bare = { ...held.state, siteMetadata: undefined, listingSource: undefined } as StudioState;
+    for (const state of [held.state, bare]) {
+      expect(hasLocalMultiSiteData(state)).toBe(true);
+      const put = await pushedState(state);
+      expect(JSON.stringify(put)).not.toContain("listing:site:");
+      expect(refusal(() => legacyRows(stored, visible, put))).toBeUndefined();
+      const merged = legacyRows(stored, visible, put);
+      expect(merged.tasks.find((t) => t.id === serverListing.id)).toStrictEqual(serverListing);
+      expect(merged.tasks.some((t) => t.id === localListing[0].id)).toBe(false);
+      // The Round 3 payload, which carried the local listing row, is refused with 403.
+      const leaked = { ...put, tasks: [...put.tasks, localListing[0]] };
+      expect(refusal(() => legacyRows(stored, visible, leaked))).toMatchObject(DENIED);
     }
   });
 });

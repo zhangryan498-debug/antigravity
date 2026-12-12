@@ -231,34 +231,78 @@ function withoutProductFlags<T extends { productFlags?: unknown }>(row: T): T {
 /**
  * M2-S6b (A1 L44, L93): true when the local state carries anything beyond a
  * pure legacy v1 single site: the four multi-site keys, sibling or flagged
- * release/restore snapshots, or sibling-scoped tasks and runs.
+ * release/restore snapshots, or sibling-scoped / listing:site:* tasks and runs.
  */
 export function hasLocalMultiSiteData(state: StudioState): boolean {
   if (LOCAL_MULTI_SITE_KEYS.some((key) => state[key] !== undefined)) return true;
   if (state.releases.some((release) => isSiteScopedSnapshot(release))) return true;
   if (state.restoreBackup !== undefined && isSiteScopedSnapshot(state.restoreBackup))
     return true;
-  const siblingTaskIds = siblingScopedTaskIds(state);
-  return (
-    siblingTaskIds.size > 0 ||
-    state.runs.some(
-      (run) =>
-        isSiblingScopedRow(run) ||
-        (run.taskIds ?? []).some((id) => siblingTaskIds.has(id)),
-    )
+  const protectedIds = legacyProtectedTaskIds(state);
+  return protectedIds.size > 0 || state.runs.some((run) => isLegacyProtectedRun(run, protectedIds));
+}
+
+/**
+ * M2-S6b Role 1 R3 item 4: server legacyRows (permissions.ts:102) protects
+ * every listing:site:* row, site-default included, so none goes into a legacy PUT.
+ */
+function isListingSiteRow(row: object): boolean {
+  const key = (row as { dedupeKey?: unknown }).dedupeKey;
+  return typeof key === "string" && key.startsWith("listing:site:");
+}
+
+/** A task or run the legacy PUT never sends: sibling-scoped or listing:site:*. */
+function isLegacyProtectedRow(row: object): boolean {
+  return isSiblingScopedRow(row) || isListingSiteRow(row);
+}
+
+/** Ids of protected tasks; collected before any task is filtered. */
+function legacyProtectedTaskIds(state: StudioState): Set<string> {
+  return new Set(state.tasks.filter((task) => isLegacyProtectedRow(task)).map((task) => task.id));
+}
+
+/**
+ * M2-S6b Role 1 R3 item 3: server legacyRows (permissions.ts:90-117) protects
+ * a stored run by id once it references a protected task, mixed runs included;
+ * rewriting it is a 403 while omitting it keeps it unchanged on the server.
+ */
+function isLegacyProtectedRun(run: Run, protectedIds: ReadonlySet<string>): boolean {
+  return isLegacyProtectedRow(run) || (run.taskIds ?? []).some((id) => protectedIds.has(id));
+}
+
+const DEFAULT_READINESS_KEYS = new Set(["readiness", "readiness:site", `readiness:site:${DEFAULT_SITE_ID}`]);
+
+function hasOpenDefaultReadinessTask(state: StudioState): boolean {
+  return state.tasks.some(
+    (task) => task.state !== "done" && task.dedupeKey !== undefined && DEFAULT_READINESS_KEYS.has(task.dedupeKey),
   );
 }
 
-/** Ids of tasks tied to a sibling site; collected before any task is filtered. */
-function siblingScopedTaskIds(state: StudioState): Set<string> {
-  return new Set(state.tasks.filter((task) => isSiblingScopedRow(task)).map((task) => task.id));
-}
-
-/** Readiness counts in a legacy upload cover site-default only (at most 1 site). */
-function clampLegacyReadinessCounts(run: Run): Run {
-  if (run.workflowId !== "readiness") return run;
+/**
+ * M2-S6b Role 1 R3 item 2: readiness counts in a legacy upload cover
+ * site-default only and never credit it with a sibling's deduplication.
+ * A kept run that created a task created the default's (sibling runs are
+ * omitted), so site-default could not also have deduped in that inspection.
+ * A run with no new task and a dedupe over several sites but no open default
+ * readiness task has no default provenance: its counts are left out.
+ * Otherwise counts clamp to one site, keeping a genuine default dedupe.
+ */
+function legacyReadinessRun(run: Run, defaultTaskOpen: boolean): Run {
   const scanned = run.scannedCount;
   const deduped = run.dedupedCount;
+  if ((run.createdTasks ?? 0) >= 1) {
+    return {
+      ...run,
+      ...(scanned !== undefined ? { scannedCount: 1 } : {}),
+      ...(deduped !== undefined ? { dedupedCount: 0 } : {}),
+    };
+  }
+  if ((deduped ?? 0) > 0 && (scanned ?? 0) > 1 && !defaultTaskOpen) {
+    const copy = { ...run };
+    delete copy.scannedCount;
+    delete copy.dedupedCount;
+    return copy;
+  }
   const clampScanned = scanned !== undefined && scanned > 1;
   const clampDeduped = deduped !== undefined && deduped > 1;
   if (!clampScanned && !clampDeduped) return run;
@@ -270,28 +314,20 @@ function clampLegacyReadinessCounts(run: Run): Run {
 }
 
 /**
- * M2-S6b Role 1 R2 item 3: a run is owned by a sibling when it says so, or
- * when every task it created was a sibling task. A mixed run keeps only its
- * site-default task ids; readiness counts never carry sibling sites.
+ * M2-S6b Role 1 R3 item 3: a run protected on the server (sibling or
+ * listing:site:* owned, or referencing such a task, mixed runs included) is
+ * omitted whole and never rewritten. Multi-site readiness counts are
+ * normalized to site-default.
  */
 function legacyRuns(state: StudioState): Run[] {
-  const siblingTaskIds = siblingScopedTaskIds(state);
+  const protectedIds = legacyProtectedTaskIds(state);
   const multiSite = (state.sites?.length ?? 0) > 0;
-  const kept: Run[] = [];
-  for (const run of state.runs) {
-    if (isSiblingScopedRow(run)) continue;
-    const taskIds = run.taskIds ?? [];
-    if (!taskIds.some((id) => siblingTaskIds.has(id))) {
-      kept.push(multiSite ? clampLegacyReadinessCounts(run) : run);
-      continue;
-    }
-    const keptTaskIds = taskIds.filter((id) => !siblingTaskIds.has(id));
-    if (keptTaskIds.length === 0) continue; // sibling-only run
-    kept.push(
-      clampLegacyReadinessCounts({ ...run, taskIds: keptTaskIds, createdTasks: keptTaskIds.length }),
+  const defaultTaskOpen = hasOpenDefaultReadinessTask(state);
+  return state.runs
+    .filter((run) => !isLegacyProtectedRun(run, protectedIds))
+    .map((run) =>
+      multiSite && run.workflowId === "readiness" ? legacyReadinessRun(run, defaultTaskOpen) : run,
     );
-  }
-  return kept;
 }
 
 /**
@@ -307,7 +343,7 @@ export function stripLocalMultiSiteFields(state: StudioState): StudioState {
   legacy.releases = state.releases
     .filter((release) => !isSiblingSiteId(release.siteId))
     .map((release) => withoutProductFlags(release));
-  legacy.tasks = state.tasks.filter((task) => !isSiblingScopedRow(task));
+  legacy.tasks = state.tasks.filter((task) => !isLegacyProtectedRow(task));
   legacy.runs = legacyRuns(state);
   if (state.restoreBackup !== undefined) {
     if (isSiblingSiteId(state.restoreBackup.siteId)) delete legacy.restoreBackup;

@@ -15,6 +15,7 @@ import {
   buildSitesIndexManifest,
   decodeListingSourceBytes,
   renameLocalSite,
+  siteEditFormName,
   serializeSitesIndex,
   siteCommandErrorCopy,
   siteOverviewTotals,
@@ -5343,7 +5344,7 @@ export function SiteWorkspace({
     const row = rows.find((r) => r.id === siteId);
     if (!row) return;
     setFormError(null);
-    setForm({ mode: "edit", siteId, name: row.isDefault ? "" : row.name, slug: row.slug });
+    setForm({ mode: "edit", siteId, name: siteEditFormName(state, siteId), slug: row.slug });
   };
 
   return (

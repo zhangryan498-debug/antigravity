@@ -119,6 +119,7 @@ export function SiteAssortmentPanel({
   dirty = false,
   saving = false,
   saveFailed = false,
+  initialQuery = "",
   onReorder,
   onFlagChange,
   onAdd,
@@ -131,6 +132,8 @@ export function SiteAssortmentPanel({
   dirty?: boolean;
   saving?: boolean;
   saveFailed?: boolean;
+  /** Seeds the search box; defaults to empty (used by the S1 no-match test). */
+  initialQuery?: string;
   onReorder: (productIds: string[]) => void;
   onFlagChange: (
     productId: string,
@@ -144,7 +147,7 @@ export function SiteAssortmentPanel({
   const headingId = useId();
   const searchId = useId();
   const stateId = useId();
-  const [query, setQuery] = useState("");
+  const [query, setQuery] = useState(initialQuery);
   const [stateFilter, setStateFilter] = useState<AssortmentStateFilter>("all");
   const [announcement, setAnnouncement] = useState("");
   const pendingFocus = useRef<{ productId: string; dir: "up" | "down" } | null>(null);

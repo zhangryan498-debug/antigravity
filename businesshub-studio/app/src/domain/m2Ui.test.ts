@@ -1,4 +1,26 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import {
+  SITE_DIALOG_COPY,
+  SITE_DIRECTORY_COPY,
+  SiteDirectoryPanel,
+  SiteDirtySwitchDialog,
+  enterModalFocus,
+  handleSiteDialogKeyDown,
+  siteDirtySwitchActions,
+  siteEditFormName,
+  trapTabKey,
+} from "../SiteDirectoryPanel";
+import { ASSORTMENT_COPY, SiteAssortmentPanel } from "../SiteAssortmentPanel";
+import { findSiteMetadata, type Release } from "./model";
+import { delistLocalSite } from "./store";
+
+// SSR has no portal support; render SiteDialog's portal content in place.
+vi.mock("react-dom", async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>();
+  return { ...actual, createPortal: (node: unknown) => node };
+});
 import {
   LISTING_SOURCE_VERSION_CONFLICT_COPY,
   SITE_ERROR_CODES,
@@ -360,21 +382,35 @@ describe("M2-S7 slice 2: listing-source file and sites-index.json manifest", () 
     expect(replaceLocalListingSource(s2WithSite(), { schemaVersion: 1, revision: 1, sites: [{ siteId: "nope", allowListing: true }] }, S2_NOW).ok).toBe(false);
   });
 
-  it("exports sites-index.json in the GET /sites/manifest shape: eligible sites, release fields, LF", () => {
-    const state = s2WithSite();
+  it("exports sites-index.json in the GET /sites/manifest shape: exactly the eligible sites, highest release, LF", () => {
+    const state = m2ManifestFixture();
+    const rows = new Map(buildSiteDirectoryRows(state, S2_NOW).map((r) => [r.id, r]));
+    // The fixture really contains every exclusion cause and two eligible sites.
+    expect(rows.get("site-arch")?.lifecycle).toBe("archived");
+    expect(listingBadgeKeys(rows.get("site-hold")?.listing ?? INITIAL_LISTING)).toContain("listing:manualHold");
+    expect(rows.get("site-veto")?.blockers).toContain("SOURCE_BLOCKED");
+    expect(rows.get("site-raw")?.blockers).toEqual(expect.arrayContaining(["DRAFT_NOT_GENERATED", "NO_SAVED_RELEASE"]));
+    for (const id of ["site-a", "site-b"]) {
+      expect(rows.get(id)?.listing.state).toBe("listed");
+      expect(rows.get(id)?.blockers).toEqual([]);
+    }
     const manifest = buildSitesIndexManifest(state, S2_NOW);
-    const eligible = new Set(
-      buildSiteDirectoryRows(state, S2_NOW)
-        .filter((r) => r.listing.state === "listed" && r.lifecycle !== "archived" && r.blockers.length === 0)
-        .map((r) => r.id),
-    );
     expect(manifest.schemaVersion).toBe(1);
-    expect(manifest.sites.every((s) => eligible.has(s.siteId))).toBe(true);
+    expect(manifest.sites.length).toBe(2);
+    // slug ASC wins over siteId and insertion order; site-a exports its highest release (v3 of 1..3).
+    expect(manifest.sites).toEqual([
+      { siteId: "site-b", slug: "alpha-shop", name: "乙店", releaseId: "rel-site-b-v1", releaseVersion: 1 },
+      { siteId: "site-a", slug: "beta-shop", name: "甲店", releaseId: "rel-site-a-v3", releaseVersion: 3 },
+    ]);
     for (const s of manifest.sites) expect(Object.keys(s)).toEqual(["siteId", "slug", "name", "releaseId", "releaseVersion"]);
     const text = serializeSitesIndex(manifest);
-    expect(text.endsWith("}\n") && !text.endsWith("\n\n")).toBe(true);
-    expect(text.slice(0, -1)).not.toMatch(/\n|": /);
-    expect(JSON.parse(text)).toEqual(manifest);
+    expect(text).toBe(
+      '{"schemaVersion":1,"sites":[' +
+        '{"siteId":"site-b","slug":"alpha-shop","name":"乙店","releaseId":"rel-site-b-v1","releaseVersion":1},' +
+        '{"siteId":"site-a","slug":"beta-shop","name":"甲店","releaseId":"rel-site-a-v3","releaseVersion":3}]}\n',
+    );
+    expect(text).not.toContain("\r");
+    expect(text.indexOf("\n")).toBe(text.length - 1);
     expect(SITE_WORKSPACE_COPY.exportManifestSuccess(3)).toBe("已导出站点清单（sites-index.json），共包含 3 个已收录站点。");
   });
 
@@ -444,5 +480,434 @@ describe("M2-S7 slice 2: dirty-switch decision and assortment wiring", () => {
     expect(items[0].flag.publicationState).toBe("excluded");
     expect(s2AssortmentBadgeKeys(items[0]).length).toBeGreaterThan(0);
     expect(buildAssortmentItems(excluded.state, "site-missing")).toEqual([]);
+  });
+});
+
+// ===========================================================================
+// M2-S7 Round 2 (m2-s7-review-role2.md items 1-3, a1-converged.md L153).
+
+function m2Release(siteId: string, version: number, base: S2State): Release {
+  return { id: `rel-${siteId}-v${version}`, version, createdAt: S2_NOW, site: structuredClone(base.site), products: [], siteId };
+}
+
+function m2Revision(state: S2State, siteId: string): number {
+  const meta = findSiteMetadata(state, siteId);
+  if (!meta) throw new Error(`no site metadata for ${siteId}`);
+  return meta.siteRevision;
+}
+
+/** Two eligible sites (site-a holds releases v1..v3) plus one site per exclusion cause. */
+function m2ManifestFixture(): S2State {
+  const seed = createSeed();
+  const ready = seed.products.filter((p) => p.status === "ready").map((p) => p.id);
+  let state: S2State = {
+    ...seed,
+    releases: [
+      m2Release("site-a", 1, seed),
+      m2Release("site-a", 3, seed),
+      m2Release("site-a", 2, seed),
+      m2Release("site-b", 1, seed),
+      m2Release("site-arch", 1, seed),
+      m2Release("site-hold", 1, seed),
+      m2Release("site-veto", 1, seed),
+    ],
+  };
+  const add = (id: string, slug: string, name: string, generated: boolean) => {
+    const draft = { ...structuredClone(seed.site), productIds: ready.slice(0, 1), generated };
+    state = s2Expect(createLocalSite(state, { id, slug, name, draft }, S2_NOW)).state;
+  };
+  add("site-a", "beta-shop", "甲店", true);
+  add("site-b", "alpha-shop", "乙店", true);
+  add("site-arch", "arch-shop", "归档店", true);
+  add("site-hold", "hold-shop", "暂停店", true);
+  add("site-veto", "veto-shop", "禁收店", true);
+  add("site-raw", "raw-shop", "未生成店", false);
+  state = s2Expect(archiveLocalSite(state, "site-arch", S2_NOW)).state;
+  state = s2Expect(delistLocalSite(state, "site-hold", m2Revision(state, "site-hold"), S2_NOW)).state;
+  const source = { schemaVersion: 1, revision: 1, sites: [{ siteId: "site-veto", allowListing: false }] };
+  state = s2Expect(replaceLocalListingSource(state, source, S2_NOW)).state;
+  return state;
+}
+
+describe("M2-S7 r2 item 1: edit / rename keeps the stored site name", () => {
+  it("pre-fills the site-default edit form with its stored name and keeps it across rows", () => {
+    const state = s2WithSite();
+    const defaultRow = buildSiteDirectoryRows(state, S2_NOW)[0];
+    expect(defaultRow).toMatchObject({ id: S2_DEFAULT_ID, name: "NOMA", isDefault: true });
+    expect(siteEditFormName(state, S2_DEFAULT_ID)).toBe("NOMA");
+    const slug = defaultRow.slug;
+    const renamed = s2Expect(renameLocalSite(state, S2_DEFAULT_ID, { name: "  主站 ", slug }, S2_NOW));
+    expect(siteEditFormName(renamed.state, S2_DEFAULT_ID)).toBe("主站");
+    expect(buildSiteDirectoryRows(renamed.state, S2_NOW)[0].name).toBe("主站");
+    // Saving the untouched form exactly as openEdit pre-fills it keeps the name.
+    const resaved = s2Expect(
+      renameLocalSite(renamed.state, S2_DEFAULT_ID, { name: siteEditFormName(renamed.state, S2_DEFAULT_ID), slug }, S2_NOW),
+    );
+    expect(buildSiteDirectoryRows(resaved.state, S2_NOW)[0].name).toBe("主站");
+    expect(siteEditFormName(state, "site-east")).toBe("华东旗舰店");
+    expect(siteEditFormName(state, "site-missing")).toBe("");
+  });
+
+  it("rejects a blank or whitespace name on a non-default site with VALIDATION_FAILED", () => {
+    const state = s2WithSite();
+    for (const name of ["", "   ", "　"]) {
+      const result = renameLocalSite(state, "site-east", { name, slug: "east-shop" }, S2_NOW);
+      expect(result).toMatchObject({ ok: false, code: "VALIDATION_FAILED" });
+      expect(result.state).toBe(state);
+    }
+    expect(buildSiteDirectoryRows(state, S2_NOW).find((r) => r.id === "site-east")?.name).toBe("华东旗舰店");
+  });
+});
+
+describe("M2-S7 r2 item 3: confirmed and blocked re-list", () => {
+  it("re-lists a manually held, otherwise eligible site with confirm: true and the current revision", () => {
+    const state = m2ManifestFixture();
+    const held = buildSiteDirectoryRows(state, S2_NOW).find((r) => r.id === "site-hold");
+    expect(held?.listing).toMatchObject({ state: "delisted", source: "manual", reason: "MANUAL_HOLD" });
+    expect(held?.blockers).toEqual([]);
+    const rev = m2Revision(state, "site-hold");
+    expect(relistLocalSite(state, "site-hold", { expectedRevision: rev + 1, confirm: true }, S2_NOW).ok).toBe(false);
+    const relisted = s2Expect(relistLocalSite(state, "site-hold", { expectedRevision: rev, confirm: true }, S2_NOW));
+    const after = buildSiteDirectoryRows(relisted.state, S2_NOW).find((r) => r.id === "site-hold");
+    expect(after?.listing.state).toBe("listed");
+    expect(listingBadgeKeys(after?.listing ?? INITIAL_LISTING)).toEqual(["listing:listed"]);
+    expect(buildSitesIndexManifest(relisted.state, S2_NOW).sites.map((s) => s.siteId)).toEqual([
+      "site-b",
+      "site-a",
+      "site-hold",
+    ]);
+  });
+
+  it("refuses a confirmed re-list with SITE_NOT_ELIGIBLE_FOR_LISTING while a live blocker remains", () => {
+    const state = m2ManifestFixture();
+    const vetoed = buildSiteDirectoryRows(state, S2_NOW).find((r) => r.id === "site-veto");
+    expect(vetoed?.listing.state).toBe("delisted");
+    expect(vetoed?.blockers).toEqual(["SOURCE_BLOCKED"]);
+    const blocked = relistLocalSite(state, "site-veto", { expectedRevision: m2Revision(state, "site-veto"), confirm: true }, S2_NOW);
+    expect(blocked).toMatchObject({ ok: false, code: "SITE_NOT_ELIGIBLE_FOR_LISTING" });
+    expect(buildSitesIndexManifest(state, S2_NOW).sites.some((s) => s.siteId === "site-veto")).toBe(false);
+  });
+});
+
+const m2Noop = () => {};
+const m2TestIds = (html: string, ids: readonly string[]) => ids.filter((id) => html.includes(`data-testid="${id}"`));
+const m2Button = (html: string, label: string) => html.includes(`${label}</button>`);
+
+type M2DirectoryProps = Parameters<typeof SiteDirectoryPanel>[0];
+function m2Directory(patch: Partial<M2DirectoryProps> = {}): string {
+  const props: M2DirectoryProps = {
+    rows: [],
+    status: "ready",
+    permissions: { canCreate: true, canManageLifecycle: true, canManageListing: true },
+    onRefresh: m2Noop,
+    onRetry: m2Noop,
+    onCreate: m2Noop,
+    onEdit: m2Noop,
+    onSwitch: m2Noop,
+    onArchive: m2Noop,
+    onRestore: m2Noop,
+    onDelist: m2Noop,
+    onRelist: m2Noop,
+    ...patch,
+  };
+  return renderToStaticMarkup(createElement(SiteDirectoryPanel, props));
+}
+
+const M2_DIRECTORY_STATES = [
+  "site-directory-empty",
+  "site-directory-no-match",
+  "site-directory-denied",
+  "site-directory-retry",
+  "site-directory-read-only",
+] as const;
+const M2_SECRET_ROWS = [
+  row({ id: "site-secret-9", name: "机密旗舰店", slug: "secret-flagship", listing: listing({ state: "listed" }) }),
+  row({ id: "site-hidden-2", name: "内部草稿站", slug: "hidden-draft", lifecycle: "draft" }),
+];
+
+describe("M2-S7 r2 item 3: SiteDirectoryPanel S1 states", () => {
+  const copy = SITE_DIRECTORY_COPY;
+
+  it("loading: busy skeleton and refresh, no rows and no other state", () => {
+    const html = m2Directory({ status: "loading", rows: M2_SECRET_ROWS });
+    expect(m2TestIds(html, M2_DIRECTORY_STATES)).toEqual([]);
+    expect(html).toContain('class="async-pending site-directory-skeleton" aria-busy="true"');
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*aria-busy="true"/);
+    expect(html).not.toContain("data-site-id");
+  });
+
+  it("empty: empty state with the create action only for managers", () => {
+    const html = m2Directory();
+    expect(m2TestIds(html, M2_DIRECTORY_STATES)).toEqual(["site-directory-empty"]);
+    expect(html).toContain(copy.emptyTitle);
+    expect(m2Button(html, copy.create)).toBe(true);
+    const viewer = m2Directory({ permissions: { canCreate: false, canManageLifecycle: false, canManageListing: false } });
+    expect(m2Button(viewer, copy.create)).toBe(false);
+  });
+
+  it("no-match: rows exist but none are visible, with a clear-filters action", () => {
+    const html = m2Directory({ rows: [row({ id: "site-old", name: "旧站", slug: "old-site", lifecycle: "archived", readOnly: true })] });
+    expect(m2TestIds(html, M2_DIRECTORY_STATES)).toEqual(["site-directory-no-match"]);
+    expect(html).toContain(copy.noMatchTitle);
+    expect(m2Button(html, copy.clearFilters)).toBe(true);
+    expect(html).not.toContain("data-site-id");
+  });
+
+  it("denied: uniform non-disclosure, zero leaked site ids, names or slugs", () => {
+    const html = m2Directory({ status: "denied", rows: M2_SECRET_ROWS, readOnly: true, onBackToDirectory: m2Noop });
+    expect(m2TestIds(html, M2_DIRECTORY_STATES)).toEqual(["site-directory-denied"]);
+    expect(html).toContain(copy.deniedTitle);
+    expect(html).toContain(copy.deniedDescription);
+    expect(m2Button(html, copy.deniedNextStep)).toBe(true);
+    for (const secret of M2_SECRET_ROWS) {
+      for (const value of [secret.id, secret.name, secret.slug]) expect(html).not.toContain(value);
+    }
+    expect(html).not.toContain("data-site-id");
+    // Same bytes whether the hidden directory has rows or not.
+    expect(html).toBe(m2Directory({ status: "denied", rows: [], readOnly: true, onBackToDirectory: m2Noop }));
+  });
+
+  it("readOnly: notice, rows stay browsable, no create / edit / listing / lifecycle actions", () => {
+    const full = m2Directory({ rows: M2_SECRET_ROWS });
+    for (const label of [copy.create, copy.edit, copy.delist, copy.archive]) expect(m2Button(full, label)).toBe(true);
+    const html = m2Directory({ rows: M2_SECRET_ROWS, readOnly: true });
+    expect(m2TestIds(html, M2_DIRECTORY_STATES)).toEqual(["site-directory-read-only"]);
+    expect(html).toContain(copy.readOnlyTitle);
+    expect(html).toContain('data-site-id="site-secret-9"');
+    for (const label of [copy.create, copy.edit, copy.delist, copy.archive, copy.relist, copy.restore]) {
+      expect(m2Button(html, label)).toBe(false);
+    }
+    expect(m2Button(html, copy.switchSite)).toBe(true);
+  });
+
+  it("error: alert with a retry affordance and no rows", () => {
+    const html = m2Directory({ status: "error", rows: M2_SECRET_ROWS });
+    expect(m2TestIds(html, M2_DIRECTORY_STATES)).toEqual(["site-directory-retry"]);
+    expect(html).toContain('role="alert"');
+    expect(html).toContain(copy.retryTitle);
+    expect(m2Button(html, copy.retryCta)).toBe(true);
+    expect(html).not.toContain("data-site-id");
+  });
+});
+
+type M2AssortmentProps = Parameters<typeof SiteAssortmentPanel>[0];
+function m2Assortment(patch: Partial<M2AssortmentProps> = {}): string {
+  const props: M2AssortmentProps = {
+    items: [],
+    status: "ready",
+    onReorder: m2Noop,
+    onFlagChange: m2Noop,
+    onAdd: m2Noop,
+    onSave: m2Noop,
+    ...patch,
+  };
+  return renderToStaticMarkup(createElement(SiteAssortmentPanel, props));
+}
+
+const M2_ASSORTMENT_STATES = [
+  "site-assortment-empty",
+  "site-assortment-no-match",
+  "site-assortment-denied",
+  "site-assortment-retry",
+  "site-assortment-read-only",
+] as const;
+const M2_SECRET_ITEMS: AssortmentItem[] = [
+  { productId: "prod-secret-1", name: "机密商品甲", ready: true, flag: { productId: "prod-secret-1", publicationState: "assigned", featured: false } },
+];
+
+describe("M2-S7 r2 item 3: SiteAssortmentPanel S1 states", () => {
+  const copy = ASSORTMENT_COPY;
+
+  it("loading: busy skeleton, no items and no other state", () => {
+    const html = m2Assortment({ status: "loading", items: M2_SECRET_ITEMS });
+    expect(m2TestIds(html, M2_ASSORTMENT_STATES)).toEqual([]);
+    expect(html).toContain('class="async-pending site-assortment-skeleton" aria-busy="true"');
+    expect(html).not.toContain("机密商品甲");
+  });
+
+  it("empty: empty state with the add action only when editable", () => {
+    const html = m2Assortment();
+    expect(m2TestIds(html, M2_ASSORTMENT_STATES)).toEqual(["site-assortment-empty"]);
+    expect(html).toContain(copy.emptyTitle);
+    expect(m2Button(html, copy.add)).toBe(true);
+    expect(m2Button(m2Assortment({ readOnly: true }), copy.add)).toBe(false);
+  });
+
+  it("no-match: items exist but the filter hides them, with a reset action", () => {
+    const html = m2Assortment({ items: M2_SECRET_ITEMS, initialQuery: "不存在的商品" });
+    expect(m2TestIds(html, M2_ASSORTMENT_STATES)).toEqual(["site-assortment-no-match"]);
+    expect(html).toContain(copy.noMatchTitle);
+    expect(m2Button(html, copy.resetFilters)).toBe(true);
+    expect(html).not.toContain("data-product-id");
+  });
+
+  it("denied: uniform non-disclosure, zero leaked product ids or names", () => {
+    const html = m2Assortment({ status: "denied", items: M2_SECRET_ITEMS, onBackToDirectory: m2Noop });
+    expect(m2TestIds(html, M2_ASSORTMENT_STATES)).toEqual(["site-assortment-denied"]);
+    expect(html).toContain(copy.deniedTitle);
+    expect(m2Button(html, copy.deniedNextStep)).toBe(true);
+    expect(html).not.toContain("prod-secret-1");
+    expect(html).not.toContain("机密商品甲");
+    expect(html).toBe(m2Assortment({ status: "denied", items: [], onBackToDirectory: m2Noop }));
+  });
+
+  it("readOnly: notice and items stay visible", () => {
+    const html = m2Assortment({ items: M2_SECRET_ITEMS, readOnly: true });
+    expect(m2TestIds(html, M2_ASSORTMENT_STATES)).toEqual(["site-assortment-read-only"]);
+    expect(html).toContain(copy.readOnlyTitle);
+    expect(html).toContain("机密商品甲");
+  });
+
+  it("saveFailed: alert with a retry affordance", () => {
+    const html = m2Assortment({ items: M2_SECRET_ITEMS, saveFailed: true });
+    expect(m2TestIds(html, M2_ASSORTMENT_STATES)).toEqual(["site-assortment-retry"]);
+    expect(html).toContain(copy.retryTitle);
+    expect(m2Button(html, copy.retryCta)).toBe(true);
+    expect(m2TestIds(m2Assortment({ items: M2_SECRET_ITEMS }), M2_ASSORTMENT_STATES)).toEqual([]);
+  });
+});
+
+type M2FakeElement = { id: string; focus: () => void };
+
+describe("M2-S7 r2 item 3: dialog focus trap, Esc, focus restore and dirty switch", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  function focusFixture(count: number) {
+    const doc: { activeElement: unknown } = { activeElement: null };
+    const items = Array.from({ length: count }, (_, i) => {
+      const el: M2FakeElement = { id: `f${i}`, focus: () => { doc.activeElement = el; } };
+      return el;
+    });
+    const container = {
+      querySelectorAll: () => items,
+      contains: (node: unknown) => items.some((item) => item === node),
+    } as unknown as HTMLElement;
+    vi.stubGlobal("document", doc);
+    return { doc, items, container };
+  }
+  const keyEvent = (key: string, shiftKey = false) => ({ key, shiftKey, preventDefault: vi.fn(), stopPropagation: vi.fn() });
+
+  it("trapTabKey wraps Tab last -> first and Shift+Tab first -> last", () => {
+    const { doc, items, container } = focusFixture(3);
+    items[2].focus();
+    const tab = keyEvent("Tab");
+    expect(trapTabKey(tab, container)).toBe(true);
+    expect(tab.preventDefault).toHaveBeenCalledTimes(1);
+    expect(doc.activeElement).toBe(items[0]);
+    const back = keyEvent("Tab", true);
+    expect(trapTabKey(back, container)).toBe(true);
+    expect(back.preventDefault).toHaveBeenCalledTimes(1);
+    expect(doc.activeElement).toBe(items[2]);
+    items[1].focus();
+    const middle = keyEvent("Tab");
+    expect(trapTabKey(middle, container)).toBe(false);
+    expect(middle.preventDefault).not.toHaveBeenCalled();
+    expect(doc.activeElement).toBe(items[1]);
+  });
+
+  it("trapTabKey clamps focus that escaped the container back inside", () => {
+    const { doc, items, container } = focusFixture(2);
+    doc.activeElement = { id: "outside" };
+    expect(trapTabKey(keyEvent("Tab"), container)).toBe(true);
+    expect(doc.activeElement).toBe(items[0]);
+    doc.activeElement = { id: "outside" };
+    expect(trapTabKey(keyEvent("Tab", true), container)).toBe(true);
+    expect(doc.activeElement).toBe(items[1]);
+  });
+
+  it("trapTabKey swallows Tab with no focusable element and ignores other keys", () => {
+    const { container } = focusFixture(0);
+    const tab = keyEvent("Tab");
+    expect(trapTabKey(tab, container)).toBe(true);
+    expect(tab.preventDefault).toHaveBeenCalledTimes(1);
+    const other = keyEvent("Enter");
+    expect(trapTabKey(other, container)).toBe(false);
+    expect(other.preventDefault).not.toHaveBeenCalled();
+    expect(trapTabKey(keyEvent("Tab"), null)).toBe(false);
+  });
+
+  it("SiteDialog Esc cancels with preventDefault + stopPropagation; Tab stays trapped", () => {
+    const { doc, items, container } = focusFixture(2);
+    items[1].focus();
+    const onCancel = vi.fn();
+    const esc = keyEvent("Escape");
+    handleSiteDialogKeyDown(esc, container, onCancel);
+    expect(esc.preventDefault).toHaveBeenCalledTimes(1);
+    expect(esc.stopPropagation).toHaveBeenCalledTimes(1);
+    expect(onCancel).toHaveBeenCalledTimes(1);
+    expect(doc.activeElement).toBe(items[1]);
+    const tab = keyEvent("Tab");
+    handleSiteDialogKeyDown(tab, container, onCancel);
+    expect(doc.activeElement).toBe(items[0]);
+    expect(tab.stopPropagation).not.toHaveBeenCalled();
+    expect(onCancel).toHaveBeenCalledTimes(1);
+  });
+
+  it("useModalFocus inerts the shell, focuses the initial control and restores the opener on close", () => {
+    const attrs = new Set<string>();
+    const shell = { setAttribute: (name: string) => attrs.add(name), removeAttribute: (name: string) => attrs.delete(name) };
+    const doc = {
+      activeElement: null as unknown,
+      body: { style: { overflow: "auto" } },
+      querySelector: (selector: string) => (selector === ".app-shell" ? shell : null),
+    };
+    const focusable = (id: string) => {
+      const el: M2FakeElement = { id, focus: () => { doc.activeElement = el; } };
+      return el;
+    };
+    const asDoc = doc as unknown as Parameters<typeof enterModalFocus>[0];
+    const asEl = (el: M2FakeElement) => el as unknown as HTMLElement;
+    const opener = focusable("opener");
+    const dialog = focusable("dialog");
+    const save = focusable("save");
+    opener.focus();
+    const close = enterModalFocus(asDoc, asEl(dialog), asEl(save));
+    expect(attrs.has("inert")).toBe(true);
+    expect(doc.body.style.overflow).toBe("hidden");
+    expect(doc.activeElement).toBe(save);
+    close();
+    expect(attrs.has("inert")).toBe(false);
+    expect(doc.body.style.overflow).toBe("auto");
+    expect(doc.activeElement).toBe(opener);
+    const closeBare = enterModalFocus(asDoc, asEl(dialog));
+    expect(doc.activeElement).toBe(dialog);
+    closeBare();
+    expect(doc.activeElement).toBe(opener);
+  });
+
+  it("SiteDirtySwitchDialog renders Save / Discard / Cancel in a labelled modal and maps each action", () => {
+    const calls: string[] = [];
+    const handlers = {
+      onSave: () => calls.push("save"),
+      onDiscard: () => calls.push("discard"),
+      onCancel: () => calls.push("cancel"),
+    };
+    const copy = SITE_DIALOG_COPY.dirtySwitch;
+    const actions = siteDirtySwitchActions(handlers);
+    expect(actions.map((a) => [a.key, a.label, a.disabled])).toEqual([
+      ["cancel", "取消", false],
+      ["discard", "放弃更改并切换", false],
+      ["save", "保存并切换", false],
+    ]);
+    for (const action of actions) action.onClick();
+    expect(calls).toEqual(["cancel", "discard", "save"]);
+    expect(siteDirtySwitchActions({ ...handlers, saving: true }).map((a) => a.disabled)).toEqual([false, true, true]);
+
+    vi.stubGlobal("document", { body: {} });
+    const html = renderToStaticMarkup(createElement(SiteDirtySwitchDialog, handlers));
+    expect(html).toContain('role="dialog"');
+    expect(html).toContain('aria-modal="true"');
+    expect(html).toContain('data-testid="site-dirty-switch-dialog"');
+    const labelledBy = /aria-labelledby="([^"]+)"/.exec(html)?.[1];
+    expect(labelledBy).toBeTruthy();
+    expect(html).toContain(`<h2 id="${labelledBy}">${copy.title}</h2>`);
+    const order = [copy.cancel, copy.discard, copy.save].map((label) => html.indexOf(`${label}</button>`));
+    expect(order.every((index) => index > 0)).toBe(true);
+    expect([...order].sort((a, b) => a - b)).toEqual(order);
+    const busy = renderToStaticMarkup(createElement(SiteDirtySwitchDialog, { ...handlers, saving: true }));
+    expect(busy).toContain('aria-busy="true"');
+    expect(busy.match(/disabled=""/g)?.length).toBe(2);
   });
 });

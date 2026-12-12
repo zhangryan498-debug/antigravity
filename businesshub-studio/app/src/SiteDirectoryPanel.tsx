@@ -287,24 +287,57 @@ export function trapTabKey(
   return false;
 }
 
+type ModalFocusDocument = Pick<Document, "activeElement" | "querySelector" | "body">;
+
+/**
+ * Effect body of useModalFocus: inert shell, locked scroll, initial focus.
+ * The returned cleanup undoes both and restores focus to the opener.
+ */
+export function enterModalFocus(
+  doc: ModalFocusDocument,
+  dialog: HTMLElement | null,
+  initial?: HTMLElement | null,
+): () => void {
+  const previous = doc.activeElement as HTMLElement | null;
+  const shell = doc.querySelector<HTMLElement>(".app-shell");
+  shell?.setAttribute("inert", "");
+  const prevOverflow = doc.body.style.overflow;
+  doc.body.style.overflow = "hidden";
+  (initial ?? dialog)?.focus();
+  return () => {
+    shell?.removeAttribute("inert");
+    doc.body.style.overflow = prevOverflow;
+    previous?.focus();
+  };
+}
+
 /** Mirrors ReleaseUnsavedModal: inert shell, locked scroll, focus restored on close. */
 export function useModalFocus(
   dialogRef: RefObject<HTMLElement | null>,
   initialFocusRef?: RefObject<HTMLElement | null>,
 ) {
-  useEffect(() => {
-    const previous = document.activeElement as HTMLElement | null;
-    const shell = document.querySelector<HTMLElement>(".app-shell");
-    shell?.setAttribute("inert", "");
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
-    (initialFocusRef?.current ?? dialogRef.current)?.focus();
-    return () => {
-      shell?.removeAttribute("inert");
-      document.body.style.overflow = prevOverflow;
-      previous?.focus();
-    };
-  }, [dialogRef, initialFocusRef]);
+  useEffect(
+    () => enterModalFocus(document, dialogRef.current, initialFocusRef?.current),
+    [dialogRef, initialFocusRef],
+  );
+}
+
+/** §3.7: the topmost Esc cancels without bubbling; Tab / Shift+Tab stay trapped. */
+export function handleSiteDialogKeyDown(
+  event: Pick<
+    ReactKeyboardEvent<HTMLElement>,
+    "key" | "shiftKey" | "preventDefault" | "stopPropagation"
+  >,
+  container: HTMLElement | null,
+  onCancel: () => void,
+): void {
+  if (event.key === "Escape") {
+    event.preventDefault();
+    event.stopPropagation();
+    onCancel();
+    return;
+  }
+  trapTabKey(event, container);
 }
 
 export function SiteDialog({
@@ -339,15 +372,7 @@ export function SiteDialog({
         aria-describedby={bodyId}
         tabIndex={-1}
         data-testid={testId}
-        onKeyDown={(event) => {
-          if (event.key === "Escape") {
-            event.preventDefault();
-            event.stopPropagation();
-            onCancel();
-            return;
-          }
-          trapTabKey(event, dialogRef.current);
-        }}
+        onKeyDown={(event) => handleSiteDialogKeyDown(event, dialogRef.current, onCancel)}
       >
         <h2 id={titleId}>{title}</h2>
         <p id={bodyId}>{body}</p>
@@ -396,50 +421,81 @@ export const SITE_DIALOG_COPY = {
   },
 } as const;
 
-/** §3.7 #1: Save / Discard / Cancel guard when switching away from a dirty site. */
-export function SiteDirtySwitchDialog({
-  saving = false,
-  onSave,
-  onDiscard,
-  onCancel,
-}: {
+export type SiteDirtySwitchHandlers = {
   saving?: boolean;
   onSave: () => void;
   onDiscard: () => void;
   onCancel: () => void;
-}) {
+};
+
+export type SiteDirtySwitchAction = {
+  key: "cancel" | "discard" | "save";
+  label: string;
+  className: string;
+  disabled: boolean;
+  onClick: () => void;
+};
+
+/** §3.7 #1 action contract in DOM order: Cancel, Discard, Save (initial focus). */
+export function siteDirtySwitchActions({
+  saving = false,
+  onSave,
+  onDiscard,
+  onCancel,
+}: SiteDirtySwitchHandlers): SiteDirtySwitchAction[] {
+  const copy = SITE_DIALOG_COPY.dirtySwitch;
+  return [
+    {
+      key: "cancel",
+      label: copy.cancel,
+      className: "button button-secondary m2-button-ghost",
+      disabled: false,
+      onClick: onCancel,
+    },
+    {
+      key: "discard",
+      label: copy.discard,
+      className: "button button-secondary m2-button-danger",
+      disabled: saving,
+      onClick: onDiscard,
+    },
+    {
+      key: "save",
+      label: copy.save,
+      className: "button button-primary",
+      disabled: saving,
+      onClick: onSave,
+    },
+  ];
+}
+
+/** §3.7 #1: Save / Discard / Cancel guard when switching away from a dirty site. */
+export function SiteDirtySwitchDialog(props: SiteDirtySwitchHandlers) {
   const saveRef = useRef<HTMLButtonElement>(null);
   const copy = SITE_DIALOG_COPY.dirtySwitch;
+  const saving = props.saving ?? false;
   return (
     <SiteDialog
       title={copy.title}
       body={copy.body}
-      onCancel={onCancel}
+      onCancel={props.onCancel}
       initialFocusRef={saveRef}
       testId="site-dirty-switch-dialog"
       actions={
         <>
-          <button type="button" className="button button-secondary m2-button-ghost" onClick={onCancel}>
-            {copy.cancel}
-          </button>
-          <button
-            type="button"
-            className="button button-secondary m2-button-danger"
-            onClick={onDiscard}
-            disabled={saving}
-          >
-            {copy.discard}
-          </button>
-          <button
-            ref={saveRef}
-            type="button"
-            className="button button-primary"
-            onClick={onSave}
-            disabled={saving}
-            aria-busy={saving || undefined}
-          >
-            {copy.save}
-          </button>
+          {siteDirtySwitchActions(props).map((action) => (
+            <button
+              key={action.key}
+              ref={action.key === "save" ? saveRef : undefined}
+              type="button"
+              className={action.className}
+              onClick={action.onClick}
+              disabled={action.disabled}
+              aria-busy={(action.key === "save" && saving) || undefined}
+            >
+              {action.label}
+            </button>
+          ))}
         </>
       }
     />
@@ -998,6 +1054,19 @@ export function buildAssortmentItems(
   });
 }
 
+/**
+ * Initial `编辑站点信息` name: the stored site name, never the 默认站点 display
+ * fallback, so saving an untouched form cannot erase a named site-default.
+ */
+export function siteEditFormName(state: StudioState, siteId: string): string {
+  const site = findSite(state, siteId);
+  if (!site) return "";
+  const entryName = (state.sites ?? []).find((entry) => entry.id === site.id)?.name;
+  const stored = (findSiteMetadata(state, site.id)?.name ?? entryName ?? site.draft.brand).trim();
+  if (stored || site.id === DEFAULT_SITE_ID) return stored;
+  return site.slug;
+}
+
 /** Rename / re-slug (`编辑站点信息`); site-default keeps its fixed slug. */
 export function renameLocalSite(
   state: StudioState,
@@ -1011,6 +1080,9 @@ export function renameLocalSite(
   const name = input.name.trim();
   const slug = input.slug.trim();
   if (name.length > 80 || !isValidSiteSlug(slug))
+    return { ok: false, code: "VALIDATION_FAILED", state };
+  // Only site-default may fall back to 默认站点; other sites need a name.
+  if (site.id !== DEFAULT_SITE_ID && name.length === 0)
     return { ok: false, code: "VALIDATION_FAILED", state };
   if (site.id === DEFAULT_SITE_ID && slug !== site.slug)
     return { ok: false, code: "VALIDATION_FAILED", state };

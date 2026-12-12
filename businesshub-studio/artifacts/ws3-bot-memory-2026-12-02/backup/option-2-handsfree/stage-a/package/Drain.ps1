@@ -6,7 +6,8 @@ function Request-StageAGracefulRootClose([int]$ProcessId,[long]$CreationTicks) {
 function Read-StageADrainExit { throw 'Exit observation unavailable' }
 
 function Assert-DrainField($Record,$Field,$Expected) {
-    if ($Record -isnot [Collections.IDictionary] -or ![object]::Equals($Record[$Field],$Expected)) {
+    if ($null -eq $Expected -or $Record -isnot [Collections.IDictionary] -or
+        !([Collections.IDictionary]$Record).Contains($Field) -or ![object]::Equals($Record[$Field],$Expected)) {
         throw "Drain mismatch: $Field"
     }
 }
@@ -52,8 +53,9 @@ function Assert-DrainInventory($Inventory,$State) {
         if ($item.role -cin 'Root','Supervisor','Watcher') {
             if ($roles.ContainsKey($item.role)) { throw 'Duplicate process role' }
             $roles[$item.role] = $item
-            Assert-DrainField $State ($item.role + 'Id') $item.processId
-            Assert-DrainField $State ($item.role + 'Ticks') $item.creationTicks
+            $prefix = $item.role.ToLowerInvariant()
+            Assert-DrainField $State ($prefix + 'Id') $item.processId
+            Assert-DrainField $State ($prefix + 'Ticks') $item.creationTicks
         } else {
             Assert-DrainField $item 'appRootId' $State.rootId
             Assert-DrainField $item 'appRootTicks' $State.rootTicks
@@ -89,11 +91,10 @@ function Invoke-StageADrain {
     $ack = Request-StageAGracefulRootClose $current.rootId $current.rootTicks
     Assert-DrainField $ack 'accepted' $true
     Assert-DrainField $ack 'forceAttempted' $false
+    foreach ($key in 'runId','rootId','rootTicks') { Assert-DrainField $ack $key $current[$key] }
     $exitState = Read-StageADrainExit
-    foreach ($record in $ack,$exitState) {
-        foreach ($key in 'runId','rootId','rootTicks') { Assert-DrainField $record $key $current[$key] }
-        Assert-DrainField $record 'forceAttempted' $false
-    }
+    foreach ($key in 'runId','rootId','rootTicks') { Assert-DrainField $exitState $key $current[$key] }
+    Assert-DrainField $exitState 'forceAttempted' $false
     Assert-DrainField $exitState 'complete' $true
     Assert-DrainField $exitState 'cleanExit' $true
     foreach ($field in 'roots','children','tray','helpers','providers','backupProcesses','replacements','jobs','writers') {

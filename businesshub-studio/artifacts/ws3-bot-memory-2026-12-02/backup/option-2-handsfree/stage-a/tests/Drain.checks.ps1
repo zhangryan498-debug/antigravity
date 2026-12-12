@@ -7,6 +7,11 @@ function Read-StageADrainReadiness {
     $trace.Add('ready')
     $copy = $ready.Clone()
     if ($trace.Contains('wait')) { $copy.activeTurns = 0; if ($name -eq 'LateJob') { $copy.conflictingJobs = 1 } }
+    if ($name -like 'Dictionary*') {
+        $record = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+        foreach ($key in $copy.Keys) { $record.Add($key,$copy[$key]) }
+        return $record
+    }
     return $copy
 }
 function Read-StageADrainInventory {
@@ -32,6 +37,13 @@ $waited = "$inventory,wait"
 $late = "$waited,ready"
 $full = "$late,inventory,close,exit"
 $cases = [ordered]@{
+    DictionaryCamelCase=@($full,'')
+    DictionaryPascalCase=@($inventory,'Drain mismatch: rootId')
+    NullRootTicks=@($inventory,'Drain mismatch: rootTicks')
+    BothNullAppRoot=@($inventory,'Drain mismatch: appRootId')
+    'Ack-runId'=@("$late,inventory,close",'Drain mismatch: runId')
+    'Ack-rootId'=@("$late,inventory,close",'Drain mismatch: rootId')
+    'Ack-rootTicks'=@("$late,inventory,close",'Drain mismatch: rootTicks')
     ExpectedLiveApp=@($full,'')
     NonAsciiDigit=@($initial,'Invalid drain run')
     InvalidUtc=@($initial,'Invalid drain run')
@@ -42,7 +54,7 @@ $cases = [ordered]@{
     ForceDuringQuit=@("$late,inventory,close",'Drain mismatch: forceAttempted')
     Busy=@($waited,'Drain mismatch: activeTurns')
     LateJob=@($late,'Drain mismatch: conflictingJobs')
-    ReusedPid=@("$late,inventory",'Drain mismatch: RootTicks')
+    ReusedPid=@("$late,inventory",'Drain mismatch: rootTicks')
     UnknownWriter=@($inventory,'Drain mismatch: unknownWriters')
     WrongSession=@($inventory,'Drain mismatch: session')
     UnauthorizedHelper=@($inventory,'Drain mismatch: authorized')
@@ -95,6 +107,20 @@ foreach ($name in $cases.Keys) {
                     else { $ready.Remove($key) }
                 }
                 'Survivor-*' { $exitReceipt[$name.Substring(9)]=1 }
+                'DictionaryPascalCase' {
+                    foreach ($key in 'rootId','rootTicks') {
+                        $value = $ready[$key]
+                        $ready.Remove($key)
+                        $ready[($key.Substring(0,1).ToUpperInvariant() + $key.Substring(1))] = $value
+                    }
+                }
+                'NullRootTicks' { $ready.rootTicks=$null }
+                'BothNullAppRoot' {
+                    $ready.rootId=$null
+                    $processes[3].appRootId=$null
+                    $processes=$processes[3,0,1,2]
+                }
+                'Ack-*' { $closeReceipt[$name.Substring(4)] = 'wrong' }
                 'Timeout' { $waitReceipt.timedOut=$true }
                 'Deadline' { $waitReceipt.elapsedMs=30000 }
                 'ActiveProvider' { $ready.activeProviders=1 }

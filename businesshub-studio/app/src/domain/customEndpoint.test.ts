@@ -178,6 +178,23 @@ describe("multiple named configs in memory (OQ-1 B, 2b(ii))", () => {
     expect(on.ok && on.config.reasoningEffort).toBe("low");
     expect(JSON.stringify(on)).not.toContain("enable_thinking");
   });
+  it("round-trips a blank supported reasoning effort as the displayed \"medium\" (R1 item 4b)", () => {
+    const base = validateDraft(draft(), { configs: [] });
+    if (!base.ok) throw new Error("fixture");
+    const supported: StoredCustomConfig = { ...base.config, id: "r1", supportsReasoningEffort: true };
+    expect(supported.reasoningEffort).toBeUndefined();
+    const edit = draftFromConfig(supported);
+    expect(edit.reasoningEffort).toBe("medium");
+    const saved = validateDraft(edit, { configs: [supported], editingId: "r1" });
+    expect(saved.ok && saved.config.reasoningEffort).toBe("medium");
+    const blank = validateDraft(draft({ supportsReasoningEffort: true, reasoningEffort: "" }), { configs: [] });
+    expect(blank.ok && blank.config.reasoningEffort).toBe("medium");
+    const unsupported: StoredCustomConfig = { ...base.config, id: "r2", supportsReasoningEffort: false };
+    const off = draftFromConfig(unsupported);
+    expect(off.reasoningEffort).toBe("");
+    const offSaved = validateDraft(off, { configs: [unsupported], editingId: "r2" });
+    expect(offSaved.ok && "reasoningEffort" in offSaved.config).toBe(false);
+  });
 });
 
 describe("pricing $0 vs null (Q02(b), 8b(a)) and daily ceiling", () => {

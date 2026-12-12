@@ -96,6 +96,26 @@ function describedBy(...ids: (string | false | undefined)[]): string | undefined
   return list.length > 0 ? list.join(" ") : undefined;
 }
 
+/**
+ * Deleting a config also drops every panel reference to it: an open edit form (with any
+ * typed write-only credential), a pending revoke confirmation and a revoke receipt.
+ * Edits to a different config are kept.
+ */
+export function deleteConfigState(s: CustomEndpointPanelState, configId: string): CustomEndpointPanelState {
+  return {
+    ...s,
+    configs: removeConfig(s.configs, configId),
+    editing: s.editing?.id === configId ? null : s.editing,
+    revokingId: s.revokingId === configId ? null : s.revokingId,
+    revokedId: s.revokedId === configId ? null : s.revokedId,
+  };
+}
+
+/** Turning the workspace opt-in off discards hidden edit state so no typed credential survives. */
+export function setOptedInState(s: CustomEndpointPanelState, optedIn: boolean): CustomEndpointPanelState {
+  return optedIn ? { ...s, optedIn } : { ...s, optedIn, editing: null, revokingId: null };
+}
+
 export function CustomEndpointSettings({
   session,
   optedIn = false,
@@ -182,7 +202,10 @@ export function CustomEndpointSettings({
               type="checkbox"
               checked={state.optedIn}
               aria-describedby={`${id}-optin-helper`}
-              onChange={(e) => patch({ optedIn: e.target.checked })}
+              onChange={(e) => {
+                const checked = e.target.checked;
+                setState((s) => setOptedInState(s, checked));
+              }}
             />{" "}
             {copy.optIn.toggleLabel}
           </label>
@@ -195,7 +218,7 @@ export function CustomEndpointSettings({
 
       {access === "disabled" && <p role="status">{copy.optIn.disabledMemberView}</p>}
 
-      {state.optedIn && access !== "disabled" && (
+      {state.optedIn && session.permissions.includes("ai:generate") && (
         <div className="custom-endpoints__configs">
           <div>
             <button type="button" onClick={startAdd} disabled={state.editing !== null}>
@@ -213,7 +236,7 @@ export function CustomEndpointSettings({
                   revoking={state.revokingId === config.id}
                   revoked={state.revokedId === config.id}
                   onEdit={() => startEdit(config)}
-                  onDelete={() => patch({ configs: removeConfig(state.configs, config.id), revokedId: null })}
+                  onDelete={() => setState((s) => deleteConfigState(s, config.id))}
                   onRevokeStart={() => patch({ revokingId: config.id, revokedId: null })}
                   onRevokeConfirm={() => revoke(config.id)}
                   onRevokeCancel={() => patch({ revokingId: null })}
@@ -446,7 +469,7 @@ function ConfigForm(props: {
           autoComplete="new-password"
           spellCheck={false}
           value={draft.apiKey}
-          disabled={draft.keyless}
+          disabled={props.allowLoopback && draft.keyless}
           aria-invalid={invalid("apiKey")}
           aria-describedby={describedBy(`${p}-api-key-helper`, errors.apiKey && errId("apiKey"))}
           onChange={(e) => onChange({ apiKey: e.target.value })}

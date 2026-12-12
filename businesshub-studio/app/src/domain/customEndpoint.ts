@@ -5,7 +5,7 @@
 
 /**
  * Every user-visible string S11-F1 adds. Each literal is copied byte-for-byte from the
- * accepted S11-C1 spec (af80dbb8:businesshub-studio/docs/copy/sweep11-custom-endpoint.md);
+ * accepted S11-C1 spec (d168fc37:businesshub-studio/docs/copy/sweep11-custom-endpoint.md);
  * `<token>` placeholders are substituted at runtime with fillTemplate.
  */
 export const CUSTOM_ENDPOINT_COPY = {
@@ -115,7 +115,8 @@ export const CUSTOM_ENDPOINT_COPY = {
     receipt:
       "Credential revoked and wiped. Revoked keyless metadata is retained for 90 days for workspace owner and administrator audit views.",
   },
-  saveStatus: {    localSaved: "Saved locally. No endpoint request was sent, and your active revision was not changed.",
+  saveStatus: {
+    localSaved: "Saved locally. No endpoint request was sent, and your active revision was not changed.",
   },
   pricing: {
     freeBadge: "$0.00 (Free · user-entered)",
@@ -510,7 +511,8 @@ export function draftFromConfig(config: StoredCustomConfig): CustomConfigDraft {
     defaultModelId: config.defaultModelId ?? "",
     presetModels: [...config.presetModels],
     supportsReasoningEffort: config.supportsReasoningEffort,
-    reasoningEffort: config.reasoningEffort ?? "",
+    // The form's effort select shows "medium" when blank; seed the draft with the same value.
+    reasoningEffort: config.supportsReasoningEffort ? (config.reasoningEffort ?? "medium") : "",
     prices: config.prices.map((p) => ({
       model: p.model,
       inputUsdPerMillion: p.inputUsdPerMillion === null ? "" : String(p.inputUsdPerMillion),
@@ -571,8 +573,10 @@ export function validateDraft(draft: CustomConfigDraft, ctx: ValidationContext):
   }
 
   let reasoningEffort: ReasoningEffort | undefined;
-  if (draft.supportsReasoningEffort && draft.reasoningEffort !== "") {
-    if (REASONING_EFFORTS.includes(draft.reasoningEffort)) reasoningEffort = draft.reasoningEffort;
+  if (draft.supportsReasoningEffort) {
+    // A blank effort saves as "medium", the value the form's select displays by default.
+    const effort = draft.reasoningEffort === "" ? "medium" : draft.reasoningEffort;
+    if (REASONING_EFFORTS.includes(effort)) reasoningEffort = effort;
     else errors.reasoningEffort = copy.errors.formInvalid;
   }
 

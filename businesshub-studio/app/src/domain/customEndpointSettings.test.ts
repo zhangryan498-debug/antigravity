@@ -5,12 +5,20 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   CustomEndpointSettings,
+  deleteConfigState,
+  setOptedInState,
   type CustomEndpointPanelState,
   type CustomEndpointSettingsProps,
 } from "../CustomEndpointSettings";
 import { ApiSettingsSection } from "../DefaultModelSettings";
 import type { CloudSession } from "./cloudClient";
-import { CUSTOM_ENDPOINT_COPY as copy, emptyDraft, validateDraft, type StoredCustomConfig } from "./customEndpoint";
+import {
+  CUSTOM_ENDPOINT_COPY as copy,
+  draftFromConfig,
+  emptyDraft,
+  validateDraft,
+  type StoredCustomConfig,
+} from "./customEndpoint";
 
 function session(permissions: string[]): CloudSession {
   return {
@@ -237,6 +245,86 @@ describe("no network, no browser storage, canonical copy only", () => {
     const text = html.replace(/<[^>]*>/g, " ");
     expect(text).not.toContain("sk-live-secret");
     expect(text).not.toMatch(/\b(enable_thinking|Pro plan|Plus plan|subscription tier)\b/i);
+  });
+});
+
+describe("Round 2 remediation (Role 2 R1 items 1-4a)", () => {
+  const keylessSaved: StoredCustomConfig = {
+    ...saved,
+    id: "k1",
+    configName: "Local",
+    baseUrl: "http://127.0.0.1:11434/v1",
+    credential: "keyless",
+  };
+  const passwordInput = (html: string) => html.match(/<input[^>]*type="password"[^>]*>/)?.[0] ?? "";
+  const panel = (over: Partial<CustomEndpointPanelState> = {}): CustomEndpointPanelState => ({
+    optedIn: true,
+    configs: [],
+    editing: null,
+    revokingId: null,
+    revokedId: null,
+    ceilingDraft: "",
+    ceilingError: null,
+    ...over,
+  });
+
+  it("item 1: a saved keyless config stays credential-editable when loopback is off", () => {
+    const initialState = {
+      optedIn: true,
+      configs: [keylessSaved],
+      editing: { id: "k1", draft: draftFromConfig(keylessSaved), errors: {}, submitted: false },
+    };
+    const off = passwordInput(render({ allowLoopback: false, initialState }));
+    expect(off).not.toBe("");
+    expect(off).not.toContain("disabled");
+    // Control: with loopback on, the visible keyless checkbox still locks the field.
+    expect(passwordInput(render({ allowLoopback: true, initialState }))).toContain("disabled");
+    const r = validateDraft(
+      { ...draftFromConfig(keylessSaved), baseUrl: "https://api.example.com/v1", apiKey: "sk-fresh-key-0001" },
+      { configs: [keylessSaved], editingId: "k1", allowLoopback: false },
+    );
+    expect(r.ok).toBe(true);
+    expect(r.ok && r.config.credential).toBe("configured");
+    expect(r.ok && r.apiKey).toBe("sk-fresh-key-0001");
+  });
+
+  it("item 2: deleting the edited config drops the form, typed key and pending revoke", () => {
+    const other: StoredCustomConfig = { ...saved, id: "c2", configName: "Other" };
+    const typed = { id: "c1", draft: { ...draftFromConfig(saved), apiKey: "sk-typed-secret" }, errors: {}, submitted: false };
+    const next = deleteConfigState(panel({ configs: [saved, other], editing: typed, revokingId: "c1", revokedId: "c1" }), "c1");
+    expect(next.configs.map((c) => c.id)).toEqual(["c2"]);
+    expect(next.editing).toBeNull();
+    expect(next.revokingId).toBeNull();
+    expect(next.revokedId).toBeNull();
+    expect(JSON.stringify(next)).not.toContain("sk-typed-secret");
+    const kept = deleteConfigState(panel({ configs: [saved, other], editing: typed, revokingId: "c1" }), "c2");
+    expect(kept.configs.map((c) => c.id)).toEqual(["c1"]);
+    expect(kept.editing).toBe(typed);
+    expect(kept.revokingId).toBe("c1");
+  });
+
+  it("item 3: turning opt-in off clears hidden edit state and pending revoke", () => {
+    const typed = { draft: { ...emptyDraft(), apiKey: "sk-typed-secret" }, errors: {}, submitted: false };
+    const off = setOptedInState(panel({ configs: [saved], editing: typed, revokingId: "c1" }), false);
+    expect(off.optedIn).toBe(false);
+    expect(off.editing).toBeNull();
+    expect(off.revokingId).toBeNull();
+    expect(off.configs).toEqual([saved]);
+    expect(JSON.stringify(off)).not.toContain("sk-typed-secret");
+    const on = setOptedInState(panel({ optedIn: false }), true);
+    expect(on.optedIn).toBe(true);
+  });
+
+  it("item 4a: tenant:manage without ai:generate gets no private-config controls", () => {
+    const html = decode(render({ permissions: ["tenant:manage"], initialState: { optedIn: true } }));
+    expect(html).not.toContain(copy.actions.addConfig);
+    expect(html).not.toContain(copy.panel.empty);
+    expect(html).toContain(copy.optIn.toggleLabel);
+    expect(html).toContain(copy.ceiling.label);
+    expect(html).toContain(copy.audit.heading);
+    expect(html).toContain(copy.retired.heading);
+    // Control: with ai:generate the same opted-in panel shows the config controls.
+    expect(decode(render({ permissions: MANAGE, initialState: { optedIn: true } }))).toContain(copy.actions.addConfig);
   });
 });
 

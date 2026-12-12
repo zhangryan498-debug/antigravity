@@ -349,10 +349,12 @@ export async function executeServerAutomationRun(opts: {
         for (const [index,task] of open.entries()) {
           task.dedupeKey = key;
           task.linkedSiteId = site.id;
-          if (site.ready || index > 0) {
+          if (site.ready && index === 0) {
             task.state = "done";
             task.autoResolvedAt = now;
             autoResolvedTasks++;
+          } else if (index > 0) {
+            task.state = "done";
           }
         }
         if (!site.ready && !open.length) {
@@ -1932,8 +1934,8 @@ export function createBusinessHubServer(options: ServerOptions) {
             .object({ force: z.boolean().optional() })
             .parse(await readJsonBody(req));
 
-          if (suggestion.target.kind === "site" && suggestion.siteId && suggestion.siteId !== "site-default") {
-            const site = await repo.siteRegistry({tenantId,actorId:session.user.id,traceId,action:{kind:"suggestion",siteId:suggestion.siteId,id:suggestionId,decision:action,force:actionBody.force}});
+          if (suggestion.target.kind === "site") {
+            const site = await repo.siteRegistry({tenantId,actorId:session.user.id,traceId,action:{kind:"suggestion",siteId:suggestion.siteId ?? "site-default",id:suggestionId,decision:action,force:actionBody.force}});
             sendJson(req,res,200,{site,suggestion:await repo.getSuggestion(tenantId,suggestionId),workspace:await project(await repo.getWorkspace(tenantId),session.user.id)},traceId);
             return;
           }
@@ -1967,10 +1969,6 @@ export function createBusinessHubServer(options: ServerOptions) {
               if (prod.status === "ready") {
                 prod.status = "review";
               }
-            } else {
-              const siteField = suggestion.target.field;
-              previousValue = nextState.site[siteField];
-              nextState.site[siteField] = suggestion.content;
             }
             const savedWs = await repo.saveWorkspace({
               tenantId,
@@ -2051,24 +2049,6 @@ export function createBusinessHubServer(options: ServerOptions) {
                 prod.status = suggestion.previousStatus;
               }
               prod.updatedAt = new Date().toISOString();
-            } else {
-              const siteField = suggestion.target.field;
-              if (
-                !actionBody.force &&
-                nextState.site[siteField] !== suggestion.content
-              ) {
-                throw new HttpError(
-                  409,
-                  "REVOKE_CONFLICT",
-                  "该站点字段在采纳后已被后续编辑或其他建议更新，已拦截自动回退以防覆盖最新修改",
-                  {
-                    currentValue: nextState.site[siteField],
-                    acceptedValue: suggestion.content,
-                    restoreValue: restoreVal,
-                  },
-                );
-              }
-              nextState.site[siteField] = restoreVal;
             }
             const savedWs = await repo.saveWorkspace({
               tenantId,

@@ -169,6 +169,7 @@ export const runSchema = z.object({
 });
 
 export const releaseSchema = z.object({
+  selectedProductIds: z.array(z.string()).optional(),
   productFlags: patchSiteSchema.shape.productFlags,
   siteId: z.string().optional(),
   id: z.string(),

@@ -540,7 +540,7 @@ function* registryOperation(input: Omit<RegistryInput,"action"> & {action: Regis
     const rights = access.get(action.siteId)!;
     if (row.lifecycle_status === "archived" || !rights.includes("site:write") || !rights.includes("ai:accept"))
       throw new WorkspaceChangeError(403,"PERMISSION_DENIED","Site action denied");
-    const [item] = yield ["SELECT * FROM suggestions WHERE tenant_id=? AND id=? AND target_site_id=? AND target_kind='site'",tenantId,action.id,action.siteId];
+    const [item] = yield ["SELECT * FROM suggestions WHERE tenant_id=? AND id=? AND COALESCE(target_site_id,'site-default')=? AND target_kind='site'",tenantId,action.id,action.siteId];
     if (!item) throw new WorkspaceChangeError(404,"SUGGESTION_NOT_FOUND","Suggestion unavailable");
     const accept = action.decision === "accept";
     if (item.review_status !== (accept ? "pending" : "accepted")) throw new WorkspaceChangeError(409,"INVALID_STATE","Invalid suggestion state");
@@ -550,6 +550,14 @@ function* registryOperation(input: Omit<RegistryInput,"action"> & {action: Regis
     if (!accept && !action.force && previous !== item.content) throw new WorkspaceChangeError(409,"REVOKE_CONFLICT","Site field changed after acceptance");
     draft[field] = String(accept ? item.content : item.previous_value ?? "");
     yield ["UPDATE sites SET draft_json=?,site_revision=?,updated_at=? WHERE tenant_id=? AND id=?",JSON.stringify(draft),revision+1,now,tenantId,action.siteId];
+    if (action.siteId === "site-default") {
+      workspace.revision = revision + 1;
+      yield ["UPDATE tenant_workspaces SET state_json=?,revision=?,updated_by=?,updated_at=? WHERE tenant_id=?",
+        JSON.stringify(state),revision+1,actorId,now,tenantId];
+      yield ["INSERT INTO outbox_events (event_id,tenant_id,event_type,version,actor_id,trace_id,payload_json,occurred_at) VALUES (?,?,?,?,?,?,?,?)",
+        randomBytes(16).toString("hex"),tenantId,accept ? "ai.v1.suggestion_accepted" : "ai.v1.suggestion_revoked",
+        revision+1,actorId,traceId,JSON.stringify({revision:revision+1,productCount:state.products.length}),now];
+    }
     const status = accept ? "accepted" : "revoked";
     yield ["UPDATE suggestions SET review_status=?,previous_value=?,decided_by=?,decided_at=? WHERE tenant_id=? AND id=?",status,accept ? previous : String(item.previous_value ?? ""),actorId,now,tenantId,action.id];
     yield* audit("ai.suggestion_"+status,"suggestion",action.id,JSON.stringify({siteId:action.siteId}));
@@ -617,15 +625,21 @@ function* registryOperation(input: Omit<RegistryInput,"action"> & {action: Regis
     if (action.releaseId && !target) throw new WorkspaceChangeError(404,"RELEASE_NOT_FOUND","Release unavailable");
     const detail = yield* project(row,true);
     const currentFlags = detail.productFlags as NonNullable<PatchSite["productFlags"]>;
-    const draft = target?.site ?? current.draft;
-    const ids = target ? draft.productIds : detail.effectiveProductIds as string[];
-    if (!draft.generated || !ids.length || ids.some(id => !ready.has(id)))
+    const draft = target
+      ? {...target.site, productIds:target.selectedProductIds ?? target.site.productIds}
+      : current.draft;
+    const selected = draft.productIds;
+    if (target && (new Set(selected).size !== selected.length || selected.some(id => !ready.has(id))))
+      throw new WorkspaceChangeError(422,"VALIDATION_FAILED","Restored selection requires current ready products");
+    const savedFlags = new Map(target?.productFlags?.map(flag => [flag.productId, flag]));
+    const flags = target ? selected.map(productId => savedFlags.get(productId)
+      ?? {productId,publicationState:"assigned" as const,featured:false}) : currentFlags;
+    const ids = flags.filter(flag => ready.has(flag.productId) && flag.publicationState !== "excluded").map(flag => flag.productId);
+    if (!draft.generated || !ids.length)
       throw new WorkspaceChangeError(422,"VALIDATION_FAILED","Release requires a generated draft and ready products");
-    const flags = target ? ids.map(productId => target.productFlags?.find(f => f.productId === productId)
-      ?? {productId,publicationState:"assigned" as const,featured:false}) : currentFlags.filter(f => ids.includes(f.productId));
     const release = {id:randomBytes(16).toString("hex"),siteId,createdAt:now,
       version:Math.max(0,...current.releases.map(r => r.version))+1,site:{...draft,productIds:ids},
-      products:ids.map(id => state.products.find(p => p.id === id)!),productFlags:flags};
+      products:ids.map(id => state.products.find(p => p.id === id)!),selectedProductIds:selected,productFlags:flags};
     const history = [release,...(siteId === "site-default" ? state.releases : fromJson<StudioState["releases"]>(row.releases_json))];
     revision = current.revision + 1;
     if (target) {

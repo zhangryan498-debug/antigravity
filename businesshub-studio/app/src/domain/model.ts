@@ -273,6 +273,75 @@ export const runSchema = z.object({
 });
 export type Run = z.infer<typeof runSchema>;
 
+// ===== M2-S6b local site metadata (A1 §2c, Q2=B, Q3=A, Q5=B, Q6=A, OQ-8=B) =====
+// Every field below is strictly `.optional()` with no `.default(...)`, so a
+// legacy v1 file parses and re-serializes byte for byte.
+
+/** OQ-8=B: per-site product flag; a missing flag reads as assigned/false. */
+export const siteProductFlagSchema = z
+  .object({
+    productId: z.string().min(1),
+    publicationState: z.enum(["assigned", "published", "excluded"]),
+    featured: z.boolean(),
+  })
+  .strict();
+export type SiteProductFlag = z.infer<typeof siteProductFlagSchema>;
+
+const productFlagsSchema = z
+  .array(siteProductFlagSchema)
+  .refine(
+    (flags) => new Set(flags.map((f) => f.productId)).size === flags.length,
+    "Duplicate product flag",
+  );
+
+/** Mirrors ListingFields in siteReconciler.ts (Q6=A reason literals). */
+export const listingFieldsSchema = z
+  .object({
+    state: z.enum(["listed", "unlisted", "delisted"]),
+    source: z.enum(["manual", "auto"]).nullable(),
+    automatic: z.boolean(),
+    reason: z
+      .enum([
+        "ARCHIVED",
+        "DRAFT_NOT_GENERATED",
+        "NO_READY_PRODUCT",
+        "NO_SAVED_RELEASE",
+        "SOURCE_BLOCKED",
+        "MANUAL_HOLD",
+        "RELIST_REQUIRED",
+      ])
+      .nullable(),
+    listedAt: z.string().nullable(),
+  })
+  .strict();
+
+export const siteLifecycleSchema = z.enum(["draft", "active", "archived"]);
+export type SiteLifecycleStatus = z.infer<typeof siteLifecycleSchema>;
+
+export const siteLocalMetadataSchema = z
+  .object({
+    siteId: z.string().min(1).max(80),
+    name: z.string().max(80),
+    slug: z.string().min(SITE_SLUG_MIN).max(SITE_SLUG_MAX).regex(SITE_SLUG_PATTERN),
+    lifecycleStatus: siteLifecycleSchema,
+    siteRevision: z.number().int().min(0),
+    listing: listingFieldsSchema,
+    productFlags: productFlagsSchema,
+  })
+  .strict();
+export type SiteLocalMetadata = z.infer<typeof siteLocalMetadataSchema>;
+
+/** A1 L42 listing source file, kept locally (OQ-2=B). Same shape as siteReconciler. */
+export const localListingSourceSchema = z
+  .object({
+    schemaVersion: z.literal(1),
+    revision: z.number().int().safe().positive(),
+    sites: z
+      .array(z.object({ siteId: z.string().min(1), allowListing: z.boolean() }).strict())
+      .refine((e) => new Set(e.map((x) => x.siteId)).size === e.length, "Duplicate site ID"),
+  })
+  .strict();
+
 export const releaseSchema = z.object({
   id: z.string(),
   version: z.number().int().positive(),
@@ -280,6 +349,7 @@ export const releaseSchema = z.object({
   site: siteSchema,
   products: z.array(productSchema),
   siteId: z.string().min(1).optional(),
+  productFlags: productFlagsSchema.optional(),
 });
 export type Release = z.infer<typeof releaseSchema>;
 
@@ -288,6 +358,7 @@ export const restoreBackupSchema = z.object({
   targetVersion: z.number().int().positive(),
   site: siteSchema,
   siteId: z.string().min(1).optional(),
+  productFlags: productFlagsSchema.optional(),
 });
 export type RestoreBackup = z.infer<typeof restoreBackupSchema>;
 
@@ -310,7 +381,21 @@ export const stateSchema = z.object({
   onboarding: onboardingSchema.optional(),
   sites: z.array(siteEntrySchema).optional(),
   restoreBackupsBySite: z.record(z.string(), restoreBackupSchema).optional(),
+  listingSource: localListingSourceSchema.optional(),
+  siteMetadata: z.array(siteLocalMetadataSchema).optional(),
 }).superRefine((state, ctx) => {
+  // M2-S6b: one metadata record per site.
+  const metaIds = new Set<string>();
+  (state.siteMetadata ?? []).forEach((meta, index) => {
+    if (metaIds.has(meta.siteId)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["siteMetadata", index, "siteId"],
+        message: `站点元数据 "${meta.siteId}" 重复`,
+      });
+    }
+    metaIds.add(meta.siteId);
+  });
   // M2-S6a: the top-level restoreBackup belongs to site-default only.
   const top = state.restoreBackup;
   if (top?.siteId !== undefined && top.siteId !== DEFAULT_SITE_ID) {
@@ -391,24 +476,114 @@ export function resolveSiteId(siteId?: string): string {
   return siteId ? siteId : DEFAULT_SITE_ID;
 }
 
+export function findSiteMetadata(
+  state: StudioState,
+  siteId?: string,
+): SiteLocalMetadata | undefined {
+  const id = resolveSiteId(siteId);
+  return state.siteMetadata?.find((meta) => meta.siteId === id);
+}
+
+/**
+ * Q3=A: "site-default" is archived only through its metadata record; a
+ * sibling is archived by its S6a entry flag or its metadata record.
+ */
+export function isSiteArchived(state: StudioState, siteId?: string): boolean {
+  const id = resolveSiteId(siteId);
+  if (findSiteMetadata(state, id)?.lifecycleStatus === "archived") return true;
+  if (id === DEFAULT_SITE_ID) return false;
+  return (state.sites ?? []).some((e) => e.id === id && e.archived === true);
+}
+
+export function savedReleaseCount(state: StudioState, siteId?: string): number {
+  const id = resolveSiteId(siteId);
+  return state.releases.filter((r) => resolveSiteId(r.siteId) === id).length;
+}
+
+/** Q5=B: draft before the first saved release, active after, archived when archived. */
+export function siteLifecycleStatus(
+  state: StudioState,
+  siteId?: string,
+): SiteLifecycleStatus {
+  if (isSiteArchived(state, siteId)) return "archived";
+  return savedReleaseCount(state, siteId) > 0 ? "active" : "draft";
+}
+
 export function listSites(state: StudioState): LocalSite[] {
   const siblings = (state.sites ?? [])
     .filter((entry) => entry.id !== DEFAULT_SITE_ID)
     .map((entry) => ({
       id: entry.id,
       slug: entry.slug,
-      archived: entry.archived === true,
+      archived: isSiteArchived(state, entry.id),
       draft: entry.draft,
     }));
   return [
     {
       id: DEFAULT_SITE_ID,
       slug: DEFAULT_SITE_SLUG,
-      archived: false,
+      archived: isSiteArchived(state, DEFAULT_SITE_ID),
       draft: state.site,
     },
     ...siblings,
   ];
+}
+
+/** Q2=B: at most 50 non-archived sites per tenant, "site-default" included. */
+export const SITE_LIMIT = 50;
+
+export function countNonArchivedSites(state: StudioState): number {
+  return listSites(state).filter((site) => !site.archived).length;
+}
+
+export type SiteCapacityResult =
+  | { ok: true }
+  | { ok: false; code: "SITE_LIMIT_EXCEEDED"; limit: number; count: number };
+
+/** Checks whether `adding` more non-archived sites (create, copy, restore) fit. */
+export function checkSiteCapacity(state: StudioState, adding = 1): SiteCapacityResult {
+  const count = countNonArchivedSites(state);
+  return count + adding <= SITE_LIMIT
+    ? { ok: true }
+    : { ok: false, code: "SITE_LIMIT_EXCEEDED", limit: SITE_LIMIT, count };
+}
+
+/** OQ-8=B: a product without a stored flag reads as assigned / not featured. */
+export function productFlagFor(
+  flags: readonly SiteProductFlag[] | undefined,
+  productId: string,
+): SiteProductFlag {
+  return (
+    flags?.find((f) => f.productId === productId) ?? {
+      productId,
+      publicationState: "assigned",
+      featured: false,
+    }
+  );
+}
+
+/**
+ * OQ-8=B: keep flags only for products still selected in the draft and still
+ * in the master catalog (demotion keeps them); re-adding starts from defaults.
+ */
+export function pruneProductFlags(
+  flags: readonly SiteProductFlag[] | undefined,
+  selectedProductIds: readonly string[],
+  masterProductIds: readonly string[],
+): SiteProductFlag[] {
+  const selected = new Set(selectedProductIds);
+  const master = new Set(masterProductIds);
+  return (flags ?? []).filter((f) => selected.has(f.productId) && master.has(f.productId));
+}
+
+/** OQ-8=B: `excluded` products stay selected but leave the effective assortment. */
+export function effectiveProductIds(
+  selectedProductIds: readonly string[],
+  flags: readonly SiteProductFlag[] | undefined,
+): string[] {
+  return selectedProductIds.filter(
+    (id) => productFlagFor(flags, id).publicationState !== "excluded",
+  );
 }
 
 export function listActiveSites(state: StudioState): LocalSite[] {

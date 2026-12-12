@@ -177,13 +177,25 @@ export const listingSourceSchema = z
 export type ListingSource = z.infer<typeof listingSourceSchema>;
 
 export type SourceReplaceResult =
-  | { ok: true; source: ListingSource }
+  | { ok: true; unchanged: boolean; source: ListingSource }
   | { ok: false; code: "VALIDATION_FAILED" | "SITE_NOT_FOUND" | "VERSION_CONFLICT"; source: ListingSource | undefined };
 
 /**
- * Validates a replacement file. On any failure the previous source is
- * returned unchanged (rollback). IDs must be known same-tenant sites and the
- * revision must advance.
+ * Canonical entry order and key order, as in server/src/db/repository.ts:485:
+ * ascending `siteId` by UTF-16 code unit, keys `{ siteId, allowListing }`.
+ */
+export function canonicalListingSites(sites: ListingSource["sites"]): ListingSource["sites"] {
+  return sites
+    .map(({ siteId, allowListing }) => ({ siteId, allowListing }))
+    .sort((a, b) => (a.siteId < b.siteId ? -1 : a.siteId > b.siteId ? 1 : 0));
+}
+
+/**
+ * Validates a replacement file (A1 L42, server repository.ts:485-496). On any
+ * failure the previous source is returned unchanged (rollback). IDs must be
+ * known same-tenant sites. Resending the current revision with the same
+ * canonical contents is an idempotent no-op; otherwise the revision must be
+ * exactly the next one (the first accepted revision is 1).
  */
 export function replaceListingSource(
   previous: ListingSource | undefined,
@@ -194,9 +206,16 @@ export function replaceListingSource(
   if (!parsed.success) return { ok: false, code: "VALIDATION_FAILED", source: previous };
   if (parsed.data.sites.some((entry) => !knownSiteIds.has(entry.siteId)))
     return { ok: false, code: "SITE_NOT_FOUND", source: previous };
-  if (previous && parsed.data.revision <= previous.revision)
+  const entries = canonicalListingSites(parsed.data.sites);
+  if (
+    previous &&
+    parsed.data.revision === previous.revision &&
+    JSON.stringify(canonicalListingSites(previous.sites)) === JSON.stringify(entries)
+  )
+    return { ok: true, unchanged: true, source: previous };
+  if (parsed.data.revision !== (previous?.revision ?? 0) + 1)
     return { ok: false, code: "VERSION_CONFLICT", source: previous };
-  return { ok: true, source: parsed.data };
+  return { ok: true, unchanged: false, source: { schemaVersion: 1, revision: parsed.data.revision, sites: entries } };
 }
 
 /** Sparse veto: only an explicit `allowListing: false` blocks a site. */

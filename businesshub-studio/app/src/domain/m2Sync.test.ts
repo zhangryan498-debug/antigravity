@@ -15,6 +15,21 @@ import {
   type ListingFields,
   type ListingSource,
 } from "./siteReconciler";
+import {
+  DEFAULT_SITE_ID,
+  SITE_LIMIT,
+  checkSiteCapacity,
+  countNonArchivedSites,
+  effectiveProductIds,
+  listActiveSites,
+  listSites,
+  productFlagFor,
+  pruneProductFlags,
+  siteLifecycleStatus,
+  stateSchema,
+  type SiteLocalMetadata,
+  type StudioState,
+} from "./model";
 import { serializeSitesIndex } from "./staticExport";
 
 const NOW = "2026-12-12T10:00:00.000Z";
@@ -106,7 +121,7 @@ describe("M2-S6b listing source (OQ-2=B)", () => {
 
   it("accepts a valid sparse file and vetoes only explicit false", () => {
     const result = replaceListingSource(undefined, v1, known);
-    expect(result).toEqual({ ok: true, source: v1 });
+    expect(result).toEqual({ ok: true, unchanged: false, source: v1 });
     expect([...vetoedSiteIds(v1)]).toEqual(["site-a"]);
     expect(vetoedSiteIds(undefined).size).toBe(0);
   });
@@ -126,6 +141,56 @@ describe("M2-S6b listing source (OQ-2=B)", () => {
     expect(replaceListingSource(v1, { ...v1, revision: 2, sites: [{ siteId: "other-tenant", allowListing: false }] }, known))
       .toEqual({ ok: false, code: "SITE_NOT_FOUND", source: v1 });
     expect(replaceListingSource(v1, { ...v1, sites: [] }, known)).toEqual({ ok: false, code: "VERSION_CONFLICT", source: v1 });
+  });
+
+  describe("revision parity with server repository.ts:485-496 (Slice 1 remediation 1)", () => {
+    const two: ListingSource = {
+      schemaVersion: 1,
+      revision: 2,
+      sites: [
+        { siteId: "site-a", allowListing: false },
+        { siteId: "site-default", allowListing: true },
+      ],
+    };
+
+    it("rejects a first revision other than 1", () => {
+      expect(replaceListingSource(undefined, { ...v1, revision: 2 }, known)).toEqual({
+        ok: false,
+        code: "VERSION_CONFLICT",
+        source: undefined,
+      });
+    });
+
+    it("rejects a skipped revision 1 -> 3 and an older revision", () => {
+      expect(replaceListingSource(v1, { ...v1, revision: 3 }, known)).toEqual({ ok: false, code: "VERSION_CONFLICT", source: v1 });
+      expect(replaceListingSource(two, { ...two, revision: 1 }, known)).toEqual({ ok: false, code: "VERSION_CONFLICT", source: two });
+    });
+
+    it("treats the same revision with identical canonical entries as an idempotent retry, even reordered", () => {
+      const reordered = { ...two, sites: [...two.sites].reverse() };
+      expect(replaceListingSource(two, reordered, known)).toEqual({ ok: true, unchanged: true, source: two });
+    });
+
+    it("rejects the same revision with changed entries", () => {
+      const changed = { ...two, sites: [{ siteId: "site-a", allowListing: true }, two.sites[1]] };
+      expect(replaceListingSource(two, changed, known)).toEqual({ ok: false, code: "VERSION_CONFLICT", source: two });
+    });
+
+    it("stores accepted entries canonically sorted by siteId with fixed key order", () => {
+      const result = replaceListingSource(v1, { ...two, sites: [{ allowListing: true, siteId: "site-default" }, two.sites[0]] }, known);
+      expect(result).toEqual({ ok: true, unchanged: false, source: two });
+      if (!result.ok) throw new Error("expected ok");
+      expect(JSON.stringify(result.source.sites)).toBe(
+        '[{"siteId":"site-a","allowListing":false},{"siteId":"site-default","allowListing":true}]',
+      );
+    });
+
+    it("an empty sites list at the next revision clears every veto", () => {
+      const result = replaceListingSource(v1, { schemaVersion: 1, revision: 2, sites: [] }, known);
+      expect(result).toEqual({ ok: true, unchanged: false, source: { schemaVersion: 1, revision: 2, sites: [] } });
+      if (!result.ok) throw new Error("expected ok");
+      expect(vetoedSiteIds(result.source).size).toBe(0);
+    });
   });
 
   it("a veto before the first release leaves the site unlisted, never delisted", () => {
@@ -192,5 +257,95 @@ describe("M2-S6b sites-index.json manifest bytes (OQ-1=B, Q4=A)", () => {
     expect(serializeSitesIndex(entries)).toBe(
       '{"schemaVersion":1,"sites":[{"siteId":"s1","slug":"one","name":"One","releaseId":"r3","releaseVersion":3}]}\n',
     );
+  });
+});
+
+describe("M2-S6b local site metadata (model.ts: A1 2c, Q2=B, Q3=A, Q5=B, OQ-8=B)", () => {
+  const AT = "2026-12-12T00:00:00.000Z";
+  const draft = {
+    brand: "B", template: "atelier", kicker: "", headline: "H", description: "", cta: "Go",
+    generated: true, productIds: ["p1", "p2", "p3"],
+  };
+  const legacy = { schemaVersion: 1, products: [], site: draft, workflows: [], tasks: [], runs: [], releases: [] };
+  const release = (siteId?: string) => ({ id: `r-${siteId ?? "d"}`, version: 1, createdAt: AT, site: draft, products: [], ...(siteId ? { siteId } : {}) });
+  const meta = (siteId: string, slug: string, lifecycleStatus: SiteLocalMetadata["lifecycleStatus"]): SiteLocalMetadata => ({
+    siteId, name: siteId, slug, lifecycleStatus, siteRevision: 0,
+    listing: { state: "unlisted", source: null, automatic: true, reason: null, listedAt: null },
+    productFlags: [],
+  });
+  const parse = (x: unknown) => stateSchema.parse(x) as StudioState;
+  const siblings = (n: number) =>
+    Array.from({ length: n }, (_, i) => ({ id: `site-${i}`, slug: `s-${i}`, draft }));
+
+  it("a legacy v1 state re-serializes byte for byte (no defaults injected)", () => {
+    const text = JSON.stringify({ ...legacy, releases: [release()] });
+    expect(JSON.stringify(parse(JSON.parse(text)))).toBe(text);
+  });
+
+  it("listingSource, siteMetadata and release productFlags survive a JSON round trip unchanged", () => {
+    const state = {
+      ...legacy,
+      releases: [{ ...release(), productFlags: [{ productId: "p1", publicationState: "excluded", featured: true }] }],
+      listingSource: { schemaVersion: 1, revision: 2, sites: [{ siteId: DEFAULT_SITE_ID, allowListing: false }] },
+      siteMetadata: [meta(DEFAULT_SITE_ID, "default-site", "archived")],
+    };
+    const text = JSON.stringify(state);
+    expect(JSON.stringify(parse(JSON.parse(text)))).toBe(text);
+  });
+
+  it.each([
+    ["duplicate siteMetadata siteId", { siteMetadata: [meta("site-a", "aa", "draft"), meta("site-a", "aa", "draft")] }],
+    ["unknown metadata key", { siteMetadata: [{ ...meta("site-a", "aa", "draft"), extra: 1 }] }],
+    ["duplicate product flag", { siteMetadata: [{ ...meta("site-a", "aa", "draft"), productFlags: [
+      { productId: "p1", publicationState: "assigned", featured: false },
+      { productId: "p1", publicationState: "excluded", featured: false },
+    ] }] }],
+    ["bad publicationState", { siteMetadata: [{ ...meta("site-a", "aa", "draft"), productFlags: [{ productId: "p1", publicationState: "hidden", featured: false }] }] }],
+    ["listing source revision 0", { listingSource: { schemaVersion: 1, revision: 0, sites: [] } }],
+  ])("rejects invalid local metadata (%s)", (_label, extra) => {
+    expect(stateSchema.safeParse({ ...legacy, ...extra }).success).toBe(false);
+  });
+
+  it("Q5=B: lifecycle is draft before the first saved release, active after, archived when archived", () => {
+    expect(siteLifecycleStatus(parse(legacy))).toBe("draft");
+    const released = parse({ ...legacy, releases: [release()], sites: [{ id: "site-a", slug: "aa", draft }] });
+    expect(siteLifecycleStatus(released)).toBe("active");
+    expect(siteLifecycleStatus(released, "site-a")).toBe("draft");
+    expect(siteLifecycleStatus(parse({ ...legacy, releases: [release("site-a")], sites: [{ id: "site-a", slug: "aa", draft }] }), "site-a")).toBe("active");
+    expect(siteLifecycleStatus(parse({ ...legacy, releases: [release()], siteMetadata: [meta(DEFAULT_SITE_ID, "default-site", "archived")] }))).toBe("archived");
+  });
+
+  it("Q3=A: site-default is archived only by its metadata and then leaves the active list", () => {
+    expect(listSites(parse(legacy))[0]).toMatchObject({ id: DEFAULT_SITE_ID, archived: false });
+    const archived = parse({ ...legacy, siteMetadata: [meta(DEFAULT_SITE_ID, "default-site", "archived")] });
+    expect(listSites(archived)[0]).toMatchObject({ id: DEFAULT_SITE_ID, archived: true, draft });
+    expect(listActiveSites(archived).map((s) => s.id)).toEqual([]);
+  });
+
+  it("Q2=B: counts non-archived sites including site-default and refuses the 51st", () => {
+    const full = parse({ ...legacy, sites: siblings(SITE_LIMIT - 1) });
+    expect(countNonArchivedSites(full)).toBe(SITE_LIMIT);
+    expect(checkSiteCapacity(full)).toEqual({ ok: false, code: "SITE_LIMIT_EXCEEDED", limit: SITE_LIMIT, count: SITE_LIMIT });
+    const freed = parse({ ...legacy, sites: siblings(SITE_LIMIT - 1), siteMetadata: [meta(DEFAULT_SITE_ID, "default-site", "archived")] });
+    expect(countNonArchivedSites(freed)).toBe(SITE_LIMIT - 1);
+    expect(checkSiteCapacity(freed)).toEqual({ ok: true });
+    const siblingArchived = parse({ ...legacy, sites: [...siblings(SITE_LIMIT - 1), { id: "site-x", slug: "sx", draft, archived: true }] });
+    expect(countNonArchivedSites(siblingArchived)).toBe(SITE_LIMIT);
+    expect(checkSiteCapacity(siblingArchived).ok).toBe(false);
+  });
+
+  it("OQ-8=B: missing flags read assigned/false; demotion keeps, deselect/delete prune, re-add starts fresh", () => {
+    expect(productFlagFor(undefined, "p1")).toEqual({ productId: "p1", publicationState: "assigned", featured: false });
+    const flags = [
+      { productId: "p1", publicationState: "excluded" as const, featured: true },
+      { productId: "p2", publicationState: "published" as const, featured: true },
+      { productId: "p3", publicationState: "published" as const, featured: false },
+    ];
+    expect(effectiveProductIds(["p1", "p2", "p3"], flags)).toEqual(["p2", "p3"]);
+    // p1 demoted ready -> review but still in master and selected: kept.
+    // p2 deselected, p3 deleted from master: pruned.
+    const pruned = pruneProductFlags(flags, ["p1", "p3"], ["p1", "p2"]);
+    expect(pruned).toEqual([flags[0]]);
+    expect(productFlagFor(pruned, "p2")).toEqual({ productId: "p2", publicationState: "assigned", featured: false });
   });
 });

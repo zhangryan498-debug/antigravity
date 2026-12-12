@@ -2224,16 +2224,17 @@ Emit-Child 0
                             [IO.File]::WriteAllText($state.full, "revision-$($state.serial)")
                         }
                     }
-                    [void](Invoke-Backup 6 P2 @('-Trigger','manual','-NowUtc','2026-12-10T12:00:00Z') -Published 1)
-                    $old = Join-Path $backup 'versions/20261125T120000Z'
-                    $recent = Join-Path $backup 'versions/20261210T120000Z'
-                    $oldSnapshot = Get-BackupSnapshot $old
-                    $recentSnapshot = Get-BackupSnapshot $recent
                     if ($scenario -ceq 'held-copy') {
                         $policy = Get-Content $approval -Raw | ConvertFrom-Json
                         $policy.revocations.blockedVersions = @('20261125T120000Z')
                         [IO.File]::WriteAllText($approval, (ConvertTo-Json $policy -Depth 8), $utf8)
                     }
+                     $seedExit = if ($scenario -ceq 'held-copy') { 9 } else { 6 }
+                    [void](Invoke-Backup $seedExit P2 @('-Trigger','manual','-NowUtc','2026-12-10T12:00:00Z') -Published 1)
+                    $old = Join-Path $backup 'versions/20261125T120000Z'
+                    $recent = Join-Path $backup 'versions/20261210T120000Z'
+                    $oldSnapshot = Get-BackupSnapshot $old
+                    $recentSnapshot = Get-BackupSnapshot $recent
                     if ($scenario -in 'keep-fault','all-fault') {
                         $probe.faultStep = 'P2'
                         $probe.faultFields = @{ capExceeded = 1 }

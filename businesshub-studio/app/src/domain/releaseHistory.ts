@@ -1,6 +1,10 @@
 import {
   DEFAULT_SITE_ID,
   findSite,
+  findSiteMetadata,
+  effectiveProductIds,
+  pruneProductFlags,
+  type SiteProductFlag,
   money,
   resolveSiteId,
   statusLabels,
@@ -574,32 +578,74 @@ function requireSite(state: StudioState, siteId: string) {
   return site;
 }
 
-/** Snapshot one site's draft, tagged with its siteId; master products are read, never changed. */
+/** M2-S6b Q3=A: an archived site's draft is read-only until it is restored. */
+export const SITE_ARCHIVED_ERROR = "SITE_ARCHIVED: 已归档站点为只读，请先恢复站点";
+
+/**
+ * OQ-8=B: a site's flags pruned to `productIds` and the master catalog, or
+ * undefined for a legacy site without a metadata record (bytes unchanged).
+ */
+export function snapshotProductFlags(
+  state: StudioState,
+  siteId: string,
+  productIds: readonly string[],
+): SiteProductFlag[] | undefined {
+  const meta = findSiteMetadata(state, siteId);
+  if (!meta) return undefined;
+  return pruneProductFlags(
+    meta.productFlags,
+    productIds,
+    state.products.map((p) => p.id),
+  );
+}
+
+/**
+ * Snapshot one site's draft, tagged with its siteId; master products are read,
+ * never changed. A site with S6b metadata snapshots only its effective ready
+ * assortment (not excluded, master `ready`) and records its product flags.
+ */
 export function createSiteRelease(
   state: StudioState,
   siteId: string,
 ): SiteReleaseResult {
   const site = requireSite(state, siteId);
+  if (site.archived) throw new Error(SITE_ARCHIVED_ERROR);
   const draft = site.draft;
-  if (!draft.generated || !draft.productIds.length)
-    throw new Error("请先保存包含已审核商品的站点草稿");
-  if (
-    draft.productIds.some(
-      (id) => !state.products.some((p) => p.id === id && p.status === "ready"),
+  const meta = findSiteMetadata(state, site.id);
+  let productIds: string[];
+  if (meta) {
+    const ready = new Set(
+      state.products.filter((p) => p.status === "ready").map((p) => p.id),
+    );
+    productIds = effectiveProductIds(draft.productIds, meta.productFlags).filter(
+      (id) => ready.has(id),
+    );
+    if (!draft.generated || !productIds.length)
+      throw new Error("请先保存包含已审核商品的站点草稿");
+  } else {
+    if (!draft.generated || !draft.productIds.length)
+      throw new Error("请先保存包含已审核商品的站点草稿");
+    if (
+      draft.productIds.some(
+        (id) => !state.products.some((p) => p.id === id && p.status === "ready"),
+      )
     )
-  )
-    throw new Error("关联商品已变更，请重新审核或生成草稿");
+      throw new Error("关联商品已变更，请重新审核或生成草稿");
+    productIds = draft.productIds;
+  }
   const next = clone(state);
   const version = siteMaxVersion(next.releases, site.id) + 1;
+  const flags = snapshotProductFlags(state, site.id, draft.productIds);
   next.releases.unshift({
     id: newSiteReleaseId(version),
     version,
     createdAt: new Date().toISOString(),
     site: clone(draft),
     products: clone(
-      state.products.filter((product) => draft.productIds.includes(product.id)),
+      state.products.filter((product) => productIds.includes(product.id)),
     ),
     siteId: site.id,
+    ...(flags !== undefined ? { productFlags: flags } : {}),
   });
   return settleSiteWrite(state, next, version);
 }
@@ -618,17 +664,33 @@ export function restoreSiteRelease(
   const target = state.releases.find((r) => r.id === releaseId);
   if (!target || resolveSiteId(target.siteId) !== site.id)
     throw new Error("找不到该站点的本地快照版本");
+  if (site.archived) throw new Error(SITE_ARCHIVED_ERROR);
   const check = checkRestorePreconditions(state, releaseId);
   if (!check.ok) throw new Error(check.reason);
   const next = clone(state);
   const now = new Date().toISOString();
   const version = siteMaxVersion(next.releases, site.id) + 1;
+  // OQ-8=B: the prior draft's flags go into the restore backup; the restored
+  // selection takes the snapshot's flags (legacy snapshot = assigned/false).
+  const priorFlags = snapshotProductFlags(state, site.id, site.draft.productIds);
+  const restoredFlags = findSiteMetadata(state, site.id)
+    ? pruneProductFlags(
+        target.productFlags,
+        target.site.productIds,
+        state.products.map((p) => p.id),
+      )
+    : undefined;
   const backup = {
     savedAt: now,
     targetVersion: target.version,
     site: clone(site.draft),
     siteId: site.id,
+    ...(priorFlags !== undefined ? { productFlags: priorFlags } : {}),
   };
+  if (restoredFlags !== undefined) {
+    const meta = next.siteMetadata?.find((m) => m.siteId === site.id);
+    if (meta) meta.productFlags = clone(restoredFlags);
+  }
   const restored: SiteDraft = { ...clone(target.site), generated: true };
   if (site.id === DEFAULT_SITE_ID) {
     next.restoreBackup = backup;
@@ -641,13 +703,23 @@ export function restoreSiteRelease(
     const entry = next.sites?.find((s) => s.id === site.id);
     if (entry) entry.draft = restored;
   }
+  // OQ-8=B: like createSiteRelease, a flagged snapshot holds only the effective ready assortment.
+  const effective =
+    restoredFlags !== undefined
+      ? new Set(effectiveProductIds(restored.productIds, restoredFlags))
+      : undefined;
   next.releases.unshift({
     id: newSiteReleaseId(version),
     version,
     createdAt: now,
     site: clone(restored),
-    products: clone(check.readyProducts),
+    products: clone(
+      effective
+        ? check.readyProducts.filter((p) => effective.has(p.id))
+        : check.readyProducts,
+    ),
     siteId: site.id,
+    ...(restoredFlags !== undefined ? { productFlags: clone(restoredFlags) } : {}),
   });
   return settleSiteWrite(state, next, version);
 }

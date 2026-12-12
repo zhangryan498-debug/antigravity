@@ -1,8 +1,45 @@
 import {
+  DEFAULT_SITE_ID,
+  checkSiteCapacity,
   normalizeLocalState,
   stateSchema,
   type StudioState,
 } from "./model";
+import { pruneSiteMetadataReferences, reconcileLocalSites } from "./store";
+
+export type SiteBackupImportResult =
+  | { ok: true; state: StudioState }
+  | { ok: false; reason: string; code?: "SITE_LIMIT_EXCEEDED" | "DUPLICATE_SITE_ID" };
+
+/**
+ * M2-S6b import path (Q2=B). Unlike parseBackup (S6a: duplicates keep their
+ * first entry), it refuses duplicate or reserved sibling ids and more than
+ * SITE_LIMIT non-archived sites, with zero truncation; the caller's current
+ * state is untouched on refusal. Accepted imports run local reconciliation.
+ */
+export function importBackupForSites(
+  text: string,
+  now: string = new Date().toISOString(),
+): SiteBackupImportResult {
+  const parsed = parseBackup(text);
+  if (!parsed.ok) return parsed;
+  const raw = JSON.parse(text) as { sites?: { id?: unknown }[] };
+  const ids = (raw.sites ?? []).map((entry) => entry.id);
+  if (ids.includes(DEFAULT_SITE_ID) || new Set(ids).size !== ids.length)
+    return {
+      ok: false,
+      code: "DUPLICATE_SITE_ID",
+      reason: "备份包含重复或保留的站点 ID，已拒绝导入",
+    };
+  const capacity = checkSiteCapacity(parsed.state, 0);
+  if (!capacity.ok)
+    return {
+      ok: false,
+      code: capacity.code,
+      reason: `备份包含 ${capacity.count} 个未归档站点，超过上限 ${capacity.limit}`,
+    };
+  return { ok: true, state: reconcileLocalSites(parsed.state, now) };
+}
 
 /**
  * O2 数据安全：全量 JSON 导出/导入与损坏/旧版数据的显式保护。
@@ -121,7 +158,8 @@ export function inspectStorage(): StorageInspection {
 
 /** 全量备份序列化（包含 schemaVersion 与全部状态）。 */
 export function serializeBackup(state: StudioState): string {
-  return JSON.stringify(state, null, 2);
+  // Orphaned flags would fail stateSchema reference checks on re-import.
+  return JSON.stringify(pruneSiteMetadataReferences(state), null, 2);
 }
 
 export type BackupParseResult =

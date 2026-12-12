@@ -8,11 +8,38 @@ import {
   budgetSaveOutcome,
   LOCAL_BUDGET_REFUSED_ERROR,
   siteMaxVersion,
+  SITE_ARCHIVED_ERROR,
   type ReleaseHistoryMode,
 } from "./releaseHistory";
 import type { SaveOutcome } from "./saveOutcome";
 import {
+  delistListing,
+  listingBlockers,
+  listingTickDue,
+  planListingTask,
+  reconcileListing,
+  relistListing,
+  replaceListingSource,
+  vetoedSiteIds,
+  type ListingBlocker,
+  type ListingFields,
+  type ListingTaskPlan,
+} from "./siteReconciler";
+import {
   DEFAULT_SITE_ID,
+  RESERVED_SITE_SLUGS,
+  checkSiteCapacity,
+  effectiveProductIds,
+  findSiteMetadata,
+  isSiteArchived,
+  isValidSiteSlug,
+  listSites,
+  pruneProductFlags,
+  savedReleaseCount,
+  siteEntrySchema,
+  siteLifecycleStatus,
+  type SiteLocalMetadata,
+  type SiteProductFlag,
   findSite,
   isSiteReady,
   listActiveSites,
@@ -60,7 +87,9 @@ export function loadState(): StudioState {
  */
 export function saveState(state: StudioState): void {
   if (typeof window === "undefined") return;
-  const serialized = JSON.stringify(state);
+  // M2-S6b: drop flags orphaned by a draft or catalog edit so the stored file
+  // always passes stateSchema reference validation on the next load.
+  const serialized = JSON.stringify(pruneSiteMetadataReferences(state));
   if (serialized.length > LOCAL_STORAGE_BUDGET_UNITS)
     throw new Error(LOCAL_BUDGET_REFUSED_ERROR);
   window.localStorage.setItem(STORAGE_KEY, serialized);
@@ -511,6 +540,15 @@ export function createReleaseWithOutcome(
     throw new Error("关联商品已变更，请重新审核或生成草稿");
   const next = clone(state);
   const version = siteMaxVersion(next.releases, DEFAULT_SITE_ID) + 1;
+  // OQ-8=B: record flags only when site-default has S6b metadata (legacy bytes unchanged).
+  const meta = findSiteMetadata(state, DEFAULT_SITE_ID);
+  const flags = meta
+    ? pruneProductFlags(
+        meta.productFlags,
+        state.site.productIds,
+        state.products.map((p) => p.id),
+      )
+    : undefined;
   next.releases.unshift({
     id: `release-${crypto.randomUUID?.() ?? `${Date.now()}-${version}`}`,
     version,
@@ -521,6 +559,7 @@ export function createReleaseWithOutcome(
         next.site.productIds.includes(product.id),
       ),
     ),
+    ...(flags !== undefined ? { productFlags: flags } : {}),
   });
   next.site.generated = true;
   const enforced = enforceReleaseStorageLimits(
@@ -689,16 +728,448 @@ export function updateSiteDraft(
   draft: SiteDraft,
 ): StudioState {
   const id = resolveSiteId(siteId);
+  // M2-S6b Q3=A: an archived site's draft is read-only (state stays unchanged).
+  if (isSiteArchived(state, id)) throw new Error(SITE_ARCHIVED_ERROR);
   const parsed = siteSchema.parse(draft);
   const next = clone(state);
   if (id === DEFAULT_SITE_ID) {
     next.site = parsed;
-    return next;
+  } else {
+    const entry = next.sites?.find((site) => site.id === id);
+    if (!entry) throw new Error("找不到该站点");
+    entry.draft = parsed;
   }
-  const entry = next.sites?.find((site) => site.id === id);
-  if (!entry) throw new Error("找不到该站点");
-  entry.draft = parsed;
+  // OQ-8=B: deselecting prunes the product's flag, so re-adding starts fresh.
+  return pruneSiteMetadataReferences(next);
+}
+
+// ===== M2-S6b local site metadata, listing reconciliation and lifecycle =====
+
+export type SiteCommandCode =
+  | "SITE_LIMIT_EXCEEDED"
+  | "SITE_NOT_FOUND"
+  | "SITE_ARCHIVED"
+  | "SITE_ID_TAKEN"
+  | "SITE_SLUG_TAKEN"
+  | "VALIDATION_FAILED"
+  | "PERMISSION_DENIED"
+  | "VERSION_CONFLICT"
+  | "SITE_ALREADY_LISTED"
+  | "SITE_NOT_ELIGIBLE_FOR_LISTING";
+
+/** A refused command returns the input state itself: nothing is mutated. */
+export type SiteCommandResult =
+  | { ok: true; state: StudioState }
+  | { ok: false; code: SiteCommandCode; state: StudioState; blockers?: ListingBlocker[] };
+
+function refused(
+  state: StudioState,
+  code: SiteCommandCode,
+  blockers?: ListingBlocker[],
+): SiteCommandResult {
+  return blockers ? { ok: false, code, state, blockers } : { ok: false, code, state };
+}
+
+/** Drops metadata for unknown sites and flags whose product left the draft or the catalog. */
+export function pruneSiteMetadataReferences(state: StudioState): StudioState {
+  if (!state.siteMetadata) return state;
+  const master = state.products.map((p) => p.id);
+  const drafts = new Map<string, string[]>();
+  for (const site of listSites(state))
+    if (!drafts.has(site.id)) drafts.set(site.id, site.draft.productIds);
+  let changed = false;
+  const metas: SiteLocalMetadata[] = [];
+  for (const meta of state.siteMetadata) {
+    const selected = drafts.get(meta.siteId);
+    if (!selected) {
+      changed = true;
+      continue;
+    }
+    const flags = pruneProductFlags(meta.productFlags, selected, master);
+    if (flags.length !== meta.productFlags.length) {
+      changed = true;
+      metas.push({ ...meta, productFlags: flags });
+    } else {
+      metas.push(meta);
+    }
+  }
+  return changed ? { ...state, siteMetadata: metas } : state;
+}
+
+function effectiveReadyCount(
+  state: StudioState,
+  productIds: readonly string[],
+  flags: readonly SiteProductFlag[] | undefined,
+): number {
+  const ready = new Set(
+    state.products.filter((p) => p.status === "ready").map((p) => p.id),
+  );
+  return effectiveProductIds(productIds, flags).filter((id) => ready.has(id)).length;
+}
+
+/** Q6=A blockers for one site, from the local state. */
+export function siteListingBlockers(state: StudioState, siteId: string): ListingBlocker[] {
+  const site = findSite(state, siteId);
+  if (!site) return [];
+  const flags = findSiteMetadata(state, site.id)?.productFlags;
+  return listingBlockers({
+    archived: site.archived,
+    generated: site.draft.generated,
+    effectiveReadyProductCount: effectiveReadyCount(state, site.draft.productIds, flags),
+    savedReleaseCount: savedReleaseCount(state, site.id),
+    vetoed: vetoedSiteIds(state.listingSource).has(site.id),
+  });
+}
+
+/** One `listing:site:<siteId>` task: upsert/reopen while delisted, done only on a confirmed re-list. */
+function applyListingTaskPlan(next: StudioState, plan: ListingTaskPlan): void {
+  if (plan.kind === "none") return;
+  const task = next.tasks.find((t) => t.dedupeKey === plan.dedupeKey);
+  if (plan.kind === "resolve") {
+    if (task) task.state = "done";
+    return;
+  }
+  const description = plan.description.slice(0, 1000);
+  if (task) {
+    task.description = description;
+    task.linkedSiteId = plan.linkedSiteId;
+    if (task.state === "done") task.state = "todo";
+    return;
+  }
+  next.tasks.unshift({
+    id: `task-${crypto.randomUUID?.() ?? `${Date.now()}-${plan.dedupeKey}`}`,
+    title: `站点 ${plan.linkedSiteId} 已下架，确认后需人工重新上架`,
+    source: "listing",
+    state: "todo",
+    priority: "high",
+    dedupeKey: plan.dedupeKey,
+    description,
+    linkedSiteId: plan.linkedSiteId,
+    linkedView: "site",
+  });
+}
+
+type SyncOptions = { listing?: ListingFields; confirmedRelist?: boolean };
+
+/**
+ * Mirrors one site into its metadata record and back (A1 L93): name, slug,
+ * Q5=B lifecycle, sibling `entry.archived`, pruned flags and the reconciled
+ * listing. Mutates `next`, which must be a private copy.
+ */
+function syncSiteMetadata(
+  next: StudioState,
+  siteId: string,
+  now: string,
+  options: SyncOptions = {},
+): void {
+  const site = findSite(next, siteId);
+  if (!site) return;
+  const metas = (next.siteMetadata ??= []);
+  const prev = metas.find((m) => m.siteId === site.id);
+  const entry = next.sites?.find((e) => e.id === site.id);
+  const lifecycleStatus = siteLifecycleStatus(next, site.id);
+  const productFlags = pruneProductFlags(
+    prev?.productFlags,
+    site.draft.productIds,
+    next.products.map((p) => p.id),
+  );
+  const blockers = listingBlockers({
+    archived: lifecycleStatus === "archived",
+    generated: site.draft.generated,
+    effectiveReadyProductCount: effectiveReadyCount(next, site.draft.productIds, productFlags),
+    savedReleaseCount: savedReleaseCount(next, site.id),
+    vetoed: vetoedSiteIds(next.listingSource).has(site.id),
+  });
+  const listing = options.listing ?? reconcileListing(prev?.listing, blockers, now);
+  const name = (entry?.name ?? prev?.name ?? site.draft.brand).slice(0, 80);
+  const body = { name, slug: site.slug, lifecycleStatus, listing, productFlags };
+  const prevBody = prev && {
+    name: prev.name,
+    slug: prev.slug,
+    lifecycleStatus: prev.lifecycleStatus,
+    listing: prev.listing,
+    productFlags: prev.productFlags,
+  };
+  const changed = JSON.stringify(body) !== JSON.stringify(prevBody);
+  const record: SiteLocalMetadata = {
+    siteId: site.id,
+    name,
+    slug: site.slug,
+    lifecycleStatus,
+    siteRevision: prev ? prev.siteRevision + (changed ? 1 : 0) : 0,
+    listing,
+    productFlags,
+  };
+  if (prev) metas[metas.indexOf(prev)] = record;
+  else metas.push(record);
+  if (entry) {
+    entry.name = name;
+    if (lifecycleStatus === "archived") entry.archived = true;
+    else if (entry.archived !== undefined) entry.archived = false;
+  }
+  applyListingTaskPlan(
+    next,
+    planListingTask(site.id, listing, blockers, options.confirmedRelist === true),
+  );
+}
+
+/** Pure local reconciliation for every site: backup import, commits, open/resume and the tick. */
+export function reconcileLocalSites(state: StudioState, now: string): StudioState {
+  const next = pruneSiteMetadataReferences(clone(state));
+  for (const site of listSites(next)) syncSiteMetadata(next, site.id, now);
   return next;
+}
+
+/** Quarter-hour UTC source tick: runs once per new quarter (catch-up once), else a no-op. */
+export function runListingTick(
+  state: StudioState,
+  nowMs: number,
+  lastQuarter?: number,
+): { state: StudioState; lastQuarter: number | undefined; ran: boolean } {
+  const tick = listingTickDue(lastQuarter, nowMs);
+  return {
+    state: tick.due ? reconcileLocalSites(state, new Date(nowMs).toISOString()) : state,
+    lastQuarter: tick.lastQuarter,
+    ran: tick.due,
+  };
+}
+
+/** OQ-2=B: replace the local listing source; any failure keeps the previous one. */
+export function replaceLocalListingSource(
+  state: StudioState,
+  candidate: unknown,
+  now: string,
+): SiteCommandResult {
+  const known = new Set(listSites(state).map((s) => s.id));
+  const result = replaceListingSource(state.listingSource, candidate, known);
+  if (!result.ok) return refused(state, result.code);
+  if (result.unchanged) return { ok: true, state };
+  return { ok: true, state: reconcileLocalSites({ ...state, listingSource: result.source }, now) };
+}
+
+/** Manual delist (MANUAL_HOLD); an archived site is read-only. */
+export function delistLocalSite(
+  state: StudioState,
+  siteId: string,
+  expectedRevision: number,
+  now: string,
+): SiteCommandResult {
+  const site = findSite(state, siteId);
+  if (!site) return refused(state, "SITE_NOT_FOUND");
+  const meta = findSiteMetadata(state, site.id);
+  const result = delistListing({
+    archived: site.archived,
+    siteRevision: meta?.siteRevision ?? 0,
+    expectedRevision,
+  });
+  if (!result.ok) return refused(state, result.code);
+  const next = clone(state);
+  syncSiteMetadata(next, site.id, now, { listing: result.listing });
+  return { ok: true, state: next };
+}
+
+/** Confirmed human re-list; the only path that resolves the listing task. */
+export function relistLocalSite(
+  state: StudioState,
+  siteId: string,
+  command: { expectedRevision: number; confirm: unknown },
+  now: string,
+): SiteCommandResult {
+  const site = findSite(state, siteId);
+  if (!site) return refused(state, "SITE_NOT_FOUND");
+  const meta = findSiteMetadata(state, site.id);
+  const result = relistListing(
+    meta?.listing,
+    siteListingBlockers(state, site.id),
+    {
+      archived: site.archived,
+      siteRevision: meta?.siteRevision ?? 0,
+      expectedRevision: command.expectedRevision,
+      confirm: command.confirm,
+    },
+    now,
+  );
+  if (!result.ok) return refused(state, result.code, result.blockers);
+  const next = clone(state);
+  syncSiteMetadata(next, site.id, now, { listing: result.listing, confirmedRelist: true });
+  return { ok: true, state: next };
+}
+
+export type NewSiteInput = { id: string; slug: string; name?: string };
+
+function claimCode(state: StudioState, input: NewSiteInput): SiteCommandCode | null {
+  const sites = listSites(state);
+  if (input.id === DEFAULT_SITE_ID || sites.some((s) => s.id === input.id))
+    return "SITE_ID_TAKEN";
+  if (!isValidSiteSlug(input.slug)) return "VALIDATION_FAILED";
+  if (RESERVED_SITE_SLUGS.includes(input.slug) || sites.some((s) => s.slug === input.slug))
+    return "SITE_SLUG_TAKEN";
+  return null;
+}
+
+/** Q2=B: a new non-archived site must fit under SITE_LIMIT, atomically. */
+export function createLocalSite(
+  state: StudioState,
+  input: NewSiteInput & { draft: SiteDraft },
+  now: string,
+  productFlags?: readonly SiteProductFlag[],
+): SiteCommandResult {
+  const capacity = checkSiteCapacity(state);
+  if (!capacity.ok) return refused(state, capacity.code);
+  const claim = claimCode(state, input);
+  if (claim) return refused(state, claim);
+  const entry = siteEntrySchema.safeParse({
+    id: input.id,
+    slug: input.slug,
+    ...(input.name !== undefined ? { name: input.name } : {}),
+    draft: input.draft,
+  });
+  if (!entry.success) return refused(state, "VALIDATION_FAILED");
+  const next = clone(state);
+  next.sites = [...(next.sites ?? []), entry.data];
+  let created = reconcileLocalSites(next, now);
+  if (productFlags?.length) {
+    const meta = created.siteMetadata?.find((m) => m.siteId === entry.data.id);
+    if (meta)
+      meta.productFlags = pruneProductFlags(
+        clone([...productFlags]),
+        entry.data.draft.productIds,
+        created.products.map((p) => p.id),
+      );
+    created = reconcileLocalSites(created, now);
+  }
+  return { ok: true, state: created };
+}
+
+/** Copies a site's draft and flags into a new sibling (counts against Q2=B). */
+export function copyLocalSite(
+  state: StudioState,
+  sourceSiteId: string,
+  input: NewSiteInput,
+  now: string,
+): SiteCommandResult {
+  const source = findSite(state, sourceSiteId);
+  if (!source) return refused(state, "SITE_NOT_FOUND");
+  return createLocalSite(
+    state,
+    { ...input, draft: clone(source.draft) },
+    now,
+    findSiteMetadata(state, source.id)?.productFlags,
+  );
+}
+
+function withArchived(
+  state: StudioState,
+  siteId: string,
+  archived: boolean,
+  now: string,
+): StudioState {
+  const next = reconcileLocalSites(state, now);
+  const meta = next.siteMetadata?.find((m) => m.siteId === siteId);
+  const base = findSiteMetadata(state, siteId)?.siteRevision ?? meta?.siteRevision;
+  if (meta) meta.lifecycleStatus = archived ? "archived" : "draft";
+  const entry = next.sites?.find((e) => e.id === siteId);
+  if (entry) entry.archived = archived;
+  return bumpSiteRevisionOnce(reconcileLocalSites(next, now), siteId, base);
+}
+
+/**
+ * A1 §2 L31: one command bumps a site's siteRevision once, however many of its
+ * effects (lifecycle, listing, flags) reconciliation also saw change. Mutates
+ * `next`, which must be a private copy; no base means no prior record.
+ */
+function bumpSiteRevisionOnce(
+  next: StudioState,
+  siteId: string,
+  base: number | undefined,
+): StudioState {
+  const meta = next.siteMetadata?.find((m) => m.siteId === siteId);
+  if (meta && base !== undefined) meta.siteRevision = base + 1;
+  return next;
+}
+
+/**
+ * OQ-8=B §3.4: deletes a master product, prunes it from every site's draft
+ * selection and flags (site-default included) and bumps each affected site's
+ * siteRevision once. Saved releases are history and stay byte-identical.
+ */
+export function deleteMasterProduct(
+  state: StudioState,
+  productId: string,
+  now: string,
+): StudioState {
+  if (!state.products.some((p) => p.id === productId)) return state;
+  const bases = new Map<string, number | undefined>();
+  for (const site of listSites(state)) {
+    const meta = findSiteMetadata(state, site.id);
+    if (
+      site.draft.productIds.includes(productId) ||
+      meta?.productFlags.some((f) => f.productId === productId)
+    )
+      bases.set(site.id, meta?.siteRevision);
+  }
+  const next = clone(state);
+  next.products = next.products.filter((p) => p.id !== productId);
+  const drop = (draft: SiteDraft) => {
+    draft.productIds = draft.productIds.filter((id) => id !== productId);
+  };
+  drop(next.site);
+  for (const entry of next.sites ?? []) drop(entry.draft);
+  const reconciled = reconcileLocalSites(next, now);
+  for (const [siteId, base] of bases) bumpSiteRevisionOnce(reconciled, siteId, base);
+  return reconciled;
+}
+
+/** Q3=A: any site, "site-default" included, can be archived; archiving frees a slot. */
+export function archiveLocalSite(
+  state: StudioState,
+  siteId: string,
+  now: string,
+): SiteCommandResult {
+  const site = findSite(state, siteId);
+  if (!site) return refused(state, "SITE_NOT_FOUND");
+  if (site.archived) return { ok: true, state };
+  return { ok: true, state: withArchived(state, site.id, true, now) };
+}
+
+/** Lifecycle restore; at SITE_LIMIT it fails atomically. Never auto-relists. */
+export function restoreLocalSite(
+  state: StudioState,
+  siteId: string,
+  now: string,
+): SiteCommandResult {
+  const site = findSite(state, siteId);
+  if (!site) return refused(state, "SITE_NOT_FOUND");
+  if (!site.archived) return { ok: true, state };
+  const capacity = checkSiteCapacity(state);
+  if (!capacity.ok) return refused(state, capacity.code);
+  return { ok: true, state: withArchived(state, site.id, false, now) };
+}
+
+/** OQ-8=B: set one selected product's publication state / featured mark. */
+export function setSiteProductFlag(
+  state: StudioState,
+  siteId: string,
+  flag: SiteProductFlag,
+  now: string,
+): SiteCommandResult {
+  const site = findSite(state, siteId);
+  if (!site) return refused(state, "SITE_NOT_FOUND");
+  if (site.archived) return refused(state, "SITE_ARCHIVED");
+  if (!site.draft.productIds.includes(flag.productId))
+    return refused(state, "VALIDATION_FAILED");
+  const next = reconcileLocalSites(state, now);
+  const meta = next.siteMetadata?.find((m) => m.siteId === site.id);
+  if (!meta) return refused(state, "SITE_NOT_FOUND");
+  const base = findSiteMetadata(state, site.id)?.siteRevision ?? meta.siteRevision;
+  meta.productFlags = [
+    ...meta.productFlags.filter((f) => f.productId !== flag.productId),
+    { productId: flag.productId, publicationState: flag.publicationState, featured: flag.featured },
+  ];
+  return {
+    ok: true,
+    state: bumpSiteRevisionOnce(reconcileLocalSites(next, now), site.id, base),
+  };
 }
 
 export type KeyValueStorage = Pick<Storage, "getItem" | "setItem" | "removeItem">;

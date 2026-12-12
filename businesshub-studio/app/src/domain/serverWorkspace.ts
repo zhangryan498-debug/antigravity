@@ -191,6 +191,24 @@ export function parseServerWorkspace(
   return v.workspace;
 }
 
+const LOCAL_MULTI_SITE_KEYS = [
+  "listingSource",
+  "siteMetadata",
+  "sites",
+  "restoreBackupsBySite",
+] as const;
+
+/**
+ * A1 L44: local multi-site fields never go into the legacy cloud PUT /workspace.
+ * A state without any of them is returned as is (same object, same bytes).
+ */
+export function stripLocalMultiSiteFields(state: StudioState): StudioState {
+  if (!LOCAL_MULTI_SITE_KEYS.some((key) => key in state)) return state;
+  const legacy: Partial<StudioState> = { ...state };
+  for (const key of LOCAL_MULTI_SITE_KEYS) delete legacy[key];
+  return legacy as StudioState;
+}
+
 export function parseServerWorkspaceWrite(
   payload: unknown,
   expectedTenantId: string,

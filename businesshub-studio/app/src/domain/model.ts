@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { listingSourceSchema } from "./siteReconciler";
 
 export const allowedImageMimeSchema = z.enum([
   "image/jpeg",
@@ -331,16 +332,8 @@ export const siteLocalMetadataSchema = z
   .strict();
 export type SiteLocalMetadata = z.infer<typeof siteLocalMetadataSchema>;
 
-/** A1 L42 listing source file, kept locally (OQ-2=B). Same shape as siteReconciler. */
-export const localListingSourceSchema = z
-  .object({
-    schemaVersion: z.literal(1),
-    revision: z.number().int().safe().positive(),
-    sites: z
-      .array(z.object({ siteId: z.string().min(1), allowListing: z.boolean() }).strict())
-      .refine((e) => new Set(e.map((x) => x.siteId)).size === e.length, "Duplicate site ID"),
-  })
-  .strict();
+// A1 L42 listing source file, kept locally (OQ-2=B): the single schema lives in
+// siteReconciler.ts (which imports only zod, so there is no import cycle).
 
 export const releaseSchema = z.object({
   id: z.string(),
@@ -381,10 +374,19 @@ export const stateSchema = z.object({
   onboarding: onboardingSchema.optional(),
   sites: z.array(siteEntrySchema).optional(),
   restoreBackupsBySite: z.record(z.string(), restoreBackupSchema).optional(),
-  listingSource: localListingSourceSchema.optional(),
+  listingSource: listingSourceSchema.optional(),
   siteMetadata: z.array(siteLocalMetadataSchema).optional(),
 }).superRefine((state, ctx) => {
-  // M2-S6b: one metadata record per site.
+  // M2-S6b (A1 L93): references resolve against "site-default" and the first
+  // sibling entry per id (the one normalizeLocalState keeps).
+  const draftProducts = new Map<string, ReadonlySet<string>>([
+    [DEFAULT_SITE_ID, new Set(state.site.productIds)],
+  ]);
+  (state.sites ?? []).forEach((entry) => {
+    if (!draftProducts.has(entry.id))
+      draftProducts.set(entry.id, new Set(entry.draft.productIds));
+  });
+  // M2-S6b: one metadata record per known site; flags only for selected products.
   const metaIds = new Set<string>();
   (state.siteMetadata ?? []).forEach((meta, index) => {
     if (metaIds.has(meta.siteId)) {
@@ -395,6 +397,31 @@ export const stateSchema = z.object({
       });
     }
     metaIds.add(meta.siteId);
+    const selected = draftProducts.get(meta.siteId);
+    if (!selected) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["siteMetadata", index, "siteId"],
+        message: `站点元数据引用了不存在的站点 "${meta.siteId}"`,
+      });
+      return;
+    }
+    meta.productFlags.forEach((flag, flagIndex) => {
+      if (!selected.has(flag.productId))
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["siteMetadata", index, "productFlags", flagIndex, "productId"],
+          message: `商品标记引用了未选入该站点的商品 "${flag.productId}"`,
+        });
+    });
+  });
+  (state.listingSource?.sites ?? []).forEach((entry, index) => {
+    if (!draftProducts.has(entry.siteId))
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["listingSource", "sites", index, "siteId"],
+        message: `上架来源引用了不存在的站点 "${entry.siteId}"`,
+      });
   });
   // M2-S6a: the top-level restoreBackup belongs to site-default only.
   const top = state.restoreBackup;

@@ -11,6 +11,7 @@ import {
   hasPermission,
   memberPasswordSchema,
   stateSchema,
+  type CreateSite,
   type ProductStatus,
   type Role,
   type SchedulerConfig,
@@ -237,7 +238,7 @@ function redactMetadata(meta: Record<string, unknown>): Record<string, unknown> 
 type SiteRoleView = NonNullable<ReturnType<typeof siteProjection>>;
 type GrantInput = { tenantId: string; siteId: string; actorId: string; traceId: string; memberId?: string; method: string; role?: Role; revision?: number };
 type Row = Record<string, unknown>;
-const visibleRolesSql = `SELECT s.id, m.role AS tenant_role, b.role AS binding FROM memberships m
+const visibleRolesSql = `SELECT s.id, s.lifecycle_status, m.role AS tenant_role, b.role AS binding FROM memberships m
   JOIN sites s ON s.tenant_id=m.tenant_id LEFT JOIN site_role_bindings b ON b.tenant_id=m.tenant_id AND b.site_id=s.id AND b.user_id=m.user_id
   WHERE m.tenant_id=? AND m.user_id=? AND m.status='active' ORDER BY s.id`;
 function visibleRoles(rows: Row[]): SiteRoleView[] {
@@ -251,10 +252,13 @@ function authorizeLegacySave(rows: Row[], stored: unknown, incoming: StudioState
   const role = rows[0]?.tenant_role as Role;
   if (!site || !hasPermission(role,"workspace:write")) throw new WorkspaceChangeError(403,"PERMISSION_DENIED","Workspace write denied");
   const merged = legacyRows(current,new Set(roles.map(row => row.siteId)),incoming);
+  if (rows.some(r => r.id === "site-default" && r.lifecycle_status === "archived") && JSON.stringify(current.site) !== JSON.stringify(merged.site)) {
+    throw new WorkspaceChangeError(403,"PERMISSION_DENIED","Archived draft is read-only");
+  }
   authorizeWorkspaceChange(role,current,merged,site.permissions);
   return merged;
 }
-type Statement = [string, ...(string | number)[]];
+type Statement = [string, ...(string | number | null)[]];
 function* grantOperation(input: GrantInput): Generator<Statement, Record<string, unknown>, Row[]> {
   const { tenantId, siteId, actorId, memberId, method, traceId } = input;
   const [actor] = yield [`SELECT m.role,u.email FROM memberships m JOIN users u ON u.id=m.user_id
@@ -289,10 +293,135 @@ function* grantOperation(input: GrantInput): Generator<Statement, Record<string,
     randomBytes(16).toString("hex"),tenantId,action,revision+1,actorId,traceId,metadata,now];
   return {binding:input.role ? {userId:memberId,role:input.role} : null,revision:revision+1};
 }
+type RegistryAction =
+  | { kind: "create"; body: CreateSite; key: string; digest: string; path: string }
+  | { kind: "list"; limit: number; after?: [string,string]; q?: string; listing?: string; lifecycle?: string }
+  | { kind: "detail"; siteId: string }
+  | { kind: "archive" | "restore"; siteId: string; revision: number };
+type RegistryInput = { tenantId: string; actorId: string; traceId: string; action: RegistryAction };
+function fromJson<T>(value: unknown): T {
+  return (typeof value === "string" ? JSON.parse(value) : value) as T;
+}
+function* checkCapacity(tenantId: string): Generator<Statement, void, Row[]> {
+  const [count] = yield ["SELECT count(*) AS total FROM sites WHERE tenant_id=? AND lifecycle_status <> 'archived'",tenantId];
+  if (Number(count.total) >= 50) throw new WorkspaceChangeError(422,"SITE_LIMIT_EXCEEDED","Tenant site limit reached");
+}
+function* registryOperation(input: RegistryInput): Generator<Statement, Row, Row[]> {
+  const { tenantId, actorId, action, traceId } = input;
+  const [actor] = yield ["SELECT m.role,u.email FROM memberships m JOIN users u ON u.id=m.user_id WHERE m.tenant_id=? AND m.user_id=? AND m.status='active'",tenantId,actorId];
+  if (!actor) throw new WorkspaceChangeError(403,"TENANT_ACCESS_DENIED","Active membership required");
+  const roles = visibleRoles(yield [visibleRolesSql,tenantId,actorId]);
+  const access = new Map(roles.map(role => [role.siteId,role.permissions]));
+  const requireRead = (id: string) => {
+    if (!access.get(id)?.includes("workspace:read")) throw new WorkspaceChangeError(404,"SITE_NOT_FOUND","Site unavailable");
+  };
+  const [workspace] = yield ["SELECT state_json,revision FROM tenant_workspaces WHERE tenant_id=?",tenantId];
+  const state = fromJson<StudioState>(workspace.state_json);
+  const ready = new Set(state.products.filter(p => p.status === "ready").map(p => p.id));
+  const now = new Date().toISOString();
+  const siteData = (row: Row) => {
+    const isDefault = row.id === "site-default";
+    const draft = isDefault ? state.site : fromJson<StudioState["site"]>(row.draft_json);
+    const history = isDefault ? state.releases : fromJson<StudioState["releases"]>(row.releases_json);
+    const releases = history.filter(r => (r.siteId ?? "site-default") === row.id);
+    const backup = isDefault ? state.restoreBackup : fromJson(row.restore_backup_json);
+    return {draft,releases,backup,revision:Number(isDefault ? workspace.revision : row.site_revision)};
+  };
+  function* readSite(id: string): Generator<Statement,Row,Row[]> {
+    requireRead(id);
+    const [row] = yield ["SELECT * FROM sites WHERE tenant_id=? AND id=?",tenantId,id];
+    if (!row) throw new WorkspaceChangeError(404,"SITE_NOT_FOUND","Site unavailable");
+    return row;
+  }
+  function* project(row: Row, detail: boolean): Generator<Statement,Row,Row[]> {
+    const id = String(row.id);
+    const {draft,releases,backup,revision} = siteData(row);
+    const flags = yield ["SELECT product_id,publication_state,featured FROM site_product_flags WHERE tenant_id=? AND site_id=?",tenantId,id];
+    const byProduct = new Map(flags.map(f => [f.product_id,f]));
+    const excluded = new Set(flags.filter(f => f.publication_state === "excluded").map(f => f.product_id));
+    const ids = (draft.productIds ?? []).filter(pid => ready.has(pid) && !excluded.has(pid));
+    const site = {id,slug:row.slug,name:row.name,lifecycleStatus:row.lifecycle_status === "archived" ? "archived" : releases.length ? "active" : "draft",
+      listingState:row.listing_state ?? "unlisted",listingReason:row.listing_reason,siteRevision:revision,
+      effectiveReadyProductCount:ids.length,latestReleaseVersion:releases.reduce((v,r) => Math.max(v,r.version),0) || null,
+      updatedAt:row.updated_at,capabilities:access.get(id)};
+    if (!detail) return site;
+    return {site,draft,siteRevision:revision,effectiveProductIds:ids,capabilities:site.capabilities,
+      releases:releases.map(({id,version,createdAt}) => ({id,version,createdAt})),restoreBackup:backup ?? null,
+      productFlags:(draft.productIds ?? []).map(productId => ({productId,publicationState:byProduct.get(productId)?.publication_state ?? "assigned",featured:Boolean(byProduct.get(productId)?.featured)}))};
+  }
+  if (action.kind === "detail") return yield* project(yield* readSite(action.siteId),true);
+  if (action.kind === "list") {
+    const sites: Row[] = [];
+    const rows = yield ["SELECT id,name FROM sites WHERE tenant_id=? ORDER BY name,id",tenantId];
+    let after = !action.after;
+    for (const row of rows) {
+      if (!after) {
+        after = row.name === action.after![0] && row.id === action.after![1];
+        continue;
+      }
+      if (!access.has(String(row.id)) || (action.q && !String(row.name).toLowerCase().includes(action.q.toLowerCase()))) continue;
+      const summary = yield* project(yield* readSite(String(row.id)),false);
+      if ((action.listing && action.listing !== summary.listingState) || (action.lifecycle && action.lifecycle !== summary.lifecycleStatus)) continue;
+      sites.push(summary);
+      if (sites.length > action.limit) break;
+    }
+    const page = sites.slice(0,action.limit);
+    const last = page.at(-1);
+    return {sites:page,nextCursor:sites.length > page.length && last ? Buffer.from(JSON.stringify([last.name,last.id])).toString("base64url") : null};
+  }
+  const permission = action.kind === "create" ? "site:create" : "site:archive";
+  if (!hasPermission(actor.role as Role,permission)) throw new WorkspaceChangeError(403,"PERMISSION_DENIED","Manager required");
+  let siteId: string;
+  let revision: number;
+  if (action.kind === "create") {
+    const {body,key,digest,path} = action;
+    const [cached] = yield ["SELECT * FROM idempotency_keys WHERE tenant_id=? AND idem_key=?",tenantId,key];
+    if (cached) {
+      if (cached.actor_id !== actorId || cached.method !== "POST" || cached.path !== path || cached.request_digest !== digest)
+        throw new WorkspaceChangeError(409,"IDEMPOTENCY_KEY_CONFLICT","Request differs");
+      if (cached.source_site_id) requireRead(String(cached.source_site_id));
+      requireRead(String(cached.site_id));
+      return fromJson<Row>(cached.response_json);
+    }
+    const source = body.sourceSiteId ? yield* readSite(body.sourceSiteId) : undefined;
+    yield* checkCapacity(tenantId);
+    siteId = "site-" + randomBytes(12).toString("hex");
+    const slug = body.slug ?? siteId;
+    const duplicate = yield ["SELECT id FROM sites WHERE tenant_id=? AND slug=?",tenantId,slug];
+    if (duplicate.length || ["default-site","site-default"].includes(slug)) throw new WorkspaceChangeError(422,"SLUG_DUPLICATE","Slug unavailable");
+    const draft = source ? siteData(source).draft : {...createDefaultStudioSeed().site,generated:false,productIds:[]};
+    if (new Set(draft.productIds).size !== draft.productIds.length || draft.productIds.some(id => !ready.has(id)))
+      throw new WorkspaceChangeError(422,"VALIDATION_FAILED","Invalid source assortment");
+    yield ["INSERT INTO sites (tenant_id,id,slug,name,listing_state,auto_maintain_listing,draft_json,created_at,updated_at) VALUES (?,?,?,?,'unlisted',TRUE,?,?,?)",tenantId,siteId,slug,body.name,JSON.stringify({...draft,template:body.template ?? draft.template}),now,now];
+    if (source) yield ["INSERT INTO site_product_flags (tenant_id,site_id,product_id,publication_state,featured) SELECT tenant_id,?,product_id,publication_state,featured FROM site_product_flags WHERE tenant_id=? AND site_id=?",siteId,tenantId,String(source.id)];
+    revision = 1;
+  } else {
+    siteId = action.siteId;
+    const row = yield* readSite(siteId);
+    const current = siteData(row);
+    if (current.revision !== action.revision) throw new VersionConflictError(current.revision);
+    const archive = action.kind === "archive";
+    if (archive === (row.lifecycle_status === "archived")) return yield* project(row,true);
+    if (!archive) yield* checkCapacity(tenantId);
+    revision = current.revision + 1;
+    yield ["UPDATE sites SET lifecycle_status=?,archived_at=?,site_revision=?,updated_at=? WHERE tenant_id=? AND id=?",archive ? "archived" : current.releases.length ? "active" : "draft",archive ? now : null,revision,now,tenantId,siteId];
+    if (siteId === "site-default") yield ["UPDATE tenant_workspaces SET revision=?,updated_at=?,updated_by=? WHERE tenant_id=?",revision,now,actorId,tenantId];
+  }
+  const event = {create:"site.created",archive:"site.archived",restore:"site.restored"}[action.kind];
+  const meta = JSON.stringify({siteId});
+  yield ["INSERT INTO audit_logs (id,tenant_id,actor_id,actor_email,actor_role,action,resource_type,resource_id,trace_id,metadata_json,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",randomBytes(16).toString("hex"),tenantId,actorId,String(actor.email),String(actor.role),event,"site",siteId,traceId,meta,now];
+  yield ["INSERT INTO outbox_events (event_id,tenant_id,event_type,version,actor_id,trace_id,payload_json,occurred_at) VALUES (?,?,?,?,?,?,?,?)",randomBytes(16).toString("hex"),tenantId,event,revision,actorId,traceId,meta,now];
+  if (action.kind === "create") access.set(siteId,siteProjection(actor.role as Role,siteId)!.permissions);
+  const result = yield* project(yield* readSite(siteId),true);
+  if (action.kind === "create") yield ["INSERT INTO idempotency_keys (tenant_id,idem_key,method,path,status_code,response_json,created_at,actor_id,request_digest,site_id,source_site_id) VALUES (?,?,'POST',?,201,?,?,?,?,?,?)",tenantId,action.key,action.path,JSON.stringify(result),now,actorId,action.digest,siteId,action.body.sourceSiteId ?? null];
+  return result;
+}
+
 function pgSql(sql: string) { let index = 0; return sql.replace(/\?/g, () => "$" + ++index); }
 
 export interface Repository {
   listSiteRoles(tenantId: string,userId: string): Promise<SiteRoleView[]>;
+  siteRegistry(input: RegistryInput): Promise<Row>;
   siteGrant(input: GrantInput): Promise<Record<string, unknown>>;
   readonly driver: "sqlite" | "postgres";
   close(): Promise<void>;
@@ -447,10 +576,13 @@ export class SqliteRepository implements Repository {
   async listSiteRoles(tenantId: string,userId: string) {
     return visibleRoles(this.db.prepare(visibleRolesSql).all(tenantId,userId));
   }
-  async siteGrant(input: GrantInput) {
+  async siteRegistry(input: RegistryInput) { return this.runSiteOperation(input,registryOperation(input)); }
+
+  async siteGrant(input: GrantInput) { return this.runSiteOperation(input,grantOperation(input)); }
+
+  private async runSiteOperation(input: {tenantId:string}, operation: Generator<Statement,Row,Row[]>) {
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      const operation = grantOperation(input);
       let step = operation.next();
       while (!step.done) {
         const [sql,...params] = step.value;
@@ -1538,12 +1670,15 @@ export class PostgresRepository implements Repository {
   async listSiteRoles(tenantId: string,userId: string) {
     return visibleRoles((await this.pool.query(pgSql(visibleRolesSql),[tenantId,userId])).rows);
   }
-  async siteGrant(input: GrantInput) {
+  async siteRegistry(input: RegistryInput) { return this.runSiteOperation(input,registryOperation(input)); }
+
+  async siteGrant(input: GrantInput) { return this.runSiteOperation(input,grantOperation(input)); }
+
+  private async runSiteOperation(input: {tenantId:string}, operation: Generator<Statement,Row,Row[]>) {
     const client = await this.pool.connect();
     try {
       await client.query("BEGIN");
       await client.query("SELECT id FROM tenants WHERE id=$1 FOR UPDATE",[input.tenantId]);
-      const operation = grantOperation(input);
       let step = operation.next();
       while (!step.done) {
         const [sql,...params] = step.value;

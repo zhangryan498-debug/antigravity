@@ -1,0 +1,191 @@
+﻿import type { AddressInfo } from "node:net";
+import * as permissions from "../src/modules/workspace/permissions.js";
+import { expect, it, vi } from "vitest";
+import { createBusinessHubServer } from "../src/app.js";
+import { SqliteRepository } from "../src/db/repository.js";
+
+it("paginates authorized sites in stable name and id order with bounded limits", async () => {
+  const repo = new SqliteRepository();
+  const { tenant, user } = await repo.registerUserWithTenant({email:"owner@example.invalid", password:"test-password", displayName:"Owner", tenantName:"Sites"});
+  const member = await repo.upsertMemberRole({tenantId:tenant.id, email:"member@example.invalid", password:"test-password", role:"viewer"});
+  const ownerToken = await repo.createSession(user.id, tenant.id);
+  const token = await repo.createSession(member.userId, tenant.id);
+  const insert = repo.db.prepare("INSERT INTO sites (tenant_id,id,slug,name,lifecycle_status,listing_state,draft_json,created_at,updated_at) VALUES (?,?,?,?,?,?,?, ?,?)");
+  const grant = repo.db.prepare("INSERT INTO site_role_bindings (tenant_id,site_id,user_id,role,created_by,created_at,updated_at) VALUES (?,?,?,'viewer',?,'2026-01-01','2026-01-01')");
+  repo.db.prepare("UPDATE sites SET name='A Default', listing_state='listed' WHERE tenant_id=? AND id='site-default'").run(tenant.id);
+  for (let i = 0; i < 49; i++) {
+    const id = `site-${String(i).padStart(2,"0")}`;
+    insert.run(tenant.id,id,id,i < 30 ? "Duplicate" : `Name ${id}`,i % 2 ? "archived" : "draft",i % 2 ? "unlisted" : "listed","{}","2026-01-01","2026-01-01");
+    if (i !== 48) grant.run(tenant.id,id,member.userId,user.id);
+  }
+  const server = createBusinessHubServer({repo, appEnv:"development"});
+  await new Promise<void>(resolve => server.listen(0,"127.0.0.1",resolve));
+  const root = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/v1/tenants/${tenant.id}/sites`;
+  const get = async (query = "", auth = token) => {
+    const response = await fetch(root + query, {headers:{Authorization:`Bearer ${auth}`}});
+    expect(response.status).toBe(200);
+    return await response.json() as {sites:{id:string; name:string; listingState:string; lifecycleStatus:string}[]; nextCursor:string | null; traceId:string};
+  };
+  try {
+    const first = await get();
+    expect(first.sites).toHaveLength(25);
+    expect(first.traceId).toEqual(expect.any(String));
+    expect(first.nextCursor).toEqual(expect.any(String));
+    expect(first.nextCursor).not.toContain(first.sites[24].id);
+    const second = await get(`?cursor=${encodeURIComponent(first.nextCursor!)}`);
+    expect(second.nextCursor).toBeNull();
+    const ids = [...first.sites,...second.sites].map(site => site.id);
+    expect(ids).toEqual(["site-default",...Array.from({length:48},(_,i) => `site-${String(i).padStart(2,"0")}`)]);
+    expect(new Set(ids).size).toBe(49);
+    expect(ids).not.toContain("site-48");
+    const maximum = await get("?limit=50",ownerToken);
+    expect(maximum.sites).toHaveLength(50);
+    expect(maximum.nextCursor).toBeNull();
+    const small = await get("?limit=2");
+    expect(small.sites).toHaveLength(2);
+    expect(small.nextCursor).toEqual(expect.any(String));
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await repo.close();
+  }
+});
+
+it("filters the visible directory by query, listing state and lifecycle status", async () => {
+  const repo = new SqliteRepository();
+  const { tenant, user } = await repo.registerUserWithTenant({email:"owner@example.invalid", password:"test-password", displayName:"Owner", tenantName:"Sites"});
+  const member = await repo.upsertMemberRole({tenantId:tenant.id, email:"member@example.invalid", password:"test-password", role:"viewer"});
+  const token = await repo.createSession(member.userId,tenant.id);
+  const insert = repo.db.prepare("INSERT INTO sites (tenant_id,id,slug,name,lifecycle_status,listing_state,draft_json,created_at,updated_at) VALUES (?,?,?,?,?,?,?, ?,?)");
+  for (const [id,name,lifecycle,listing] of [["match","Needle One","draft","listed"],["other-state","Needle Two","archived","unlisted"],["hidden","Needle Hidden","draft","listed"]]) {
+    insert.run(tenant.id,id,id,name,lifecycle,listing,"{}","2026-01-01","2026-01-01");
+    if (id !== "hidden") repo.db.prepare("INSERT INTO site_role_bindings (tenant_id,site_id,user_id,role,created_by,created_at,updated_at) VALUES (?,?,?,'viewer',?,'2026-01-01','2026-01-01')").run(tenant.id,id,member.userId,user.id);
+  }
+  const server = createBusinessHubServer({repo,appEnv:"development"});
+  await new Promise<void>(resolve => server.listen(0,"127.0.0.1",resolve));
+  try {
+    const root = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/v1/tenants/${tenant.id}/sites`;
+    const ids = async (query:string) => {
+      const response = await fetch(root + query,{headers:{Authorization:`Bearer ${token}`}});
+      expect(response.status).toBe(200);
+      const data = await response.json() as {sites:{id:string}[]};
+      return data.sites.map(site => site.id);
+    };
+    expect(await ids("?q=Needle")).toEqual(["match","other-state"]);
+    expect(await ids("?q=Needle&listingState=listed")).toEqual(["match"]);
+    expect(await ids("?q=Needle&lifecycleStatus=archived")).toEqual(["other-state"]);
+    expect(await ids("?q=Needle&listingState=listed&lifecycleStatus=archived")).toEqual([]);
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await repo.close();
+  }
+});
+
+async function registryFixture(run: (ctx: Awaited<ReturnType<typeof setupRegistry>>) => Promise<void>) {
+  const ctx = await setupRegistry();
+  try { await run(ctx); }
+  finally {
+    await new Promise<void>(resolve => ctx.server.close(() => resolve()));
+    await ctx.repo.close();
+  }
+}
+
+async function setupRegistry() {
+  const repo = new SqliteRepository();
+  const {tenant,user} = await repo.registerUserWithTenant({email:"a@example.invalid",password:"test-password",displayName:"Owner",tenantName:"A"});
+  const admin = await repo.upsertMemberRole({tenantId:tenant.id,email:"b@example.invalid",role:"admin",password:"test-password"});
+  const owner = await repo.createSession(user.id,tenant.id);
+  const second = await repo.createSession(admin.userId,tenant.id);
+  const server = createBusinessHubServer({repo,appEnv:"development"});
+  await new Promise<void>(resolve => server.listen(0,"127.0.0.1",resolve));
+  const base = "http://127.0.0.1:" + (server.address() as AddressInfo).port + "/api/v1/tenants/";
+  async function request(path = "", body?: unknown, key?: string, token = owner, tenantId = tenant.id) {
+    const response = await fetch(base + tenantId + "/sites" + path,{
+      method:body === undefined ? "GET" : "POST",
+      headers:{Authorization:"Bearer " + token,"Content-Type":"application/json",...(key ? {"Idempotency-Key":key} : {})},
+      body:body === undefined ? undefined : JSON.stringify(body),
+    });
+    return {status:response.status,data:await response.json()};
+  }
+  return {repo,server,tenant,user,owner,second,request};
+}
+
+it("shows create, archive and restore to a second client on its next read with list and detail fields", () =>
+  registryFixture(async ({request,second}) => {
+    const created = await request("",{name:"New site"},"create");
+    expect(created.status).toBe(201);
+    const {id} = created.data.site;
+    const read = () => request("/"+id,undefined,undefined,second);
+    const list = await request("?q=New",undefined,undefined,second);
+    expect(list.data.sites).toEqual([expect.objectContaining({id,name:"New site",slug:id,lifecycleStatus:"draft",listingState:"unlisted",
+      listingReason:null,siteRevision:1,effectiveReadyProductCount:0,latestReleaseVersion:null,updatedAt:expect.any(String),capabilities:expect.any(Array)})]);
+    expect((await read()).data).toMatchObject({site:{id},draft:{productIds:[],generated:false},effectiveProductIds:[],siteRevision:1,releases:[],restoreBackup:null,capabilities:expect.any(Array)});
+    expect((await request("/"+id+"/archive",{expectedRevision:1})).status).toBe(200);
+    expect((await read()).data.site).toMatchObject({lifecycleStatus:"archived",siteRevision:2});
+    expect((await request("/"+id+"/restore",{expectedRevision:2})).status).toBe(200);
+    expect((await read()).data.site).toMatchObject({lifecycleStatus:"draft",siteRevision:3});
+    expect((await request("?limit=51")).status).toBe(400);
+    expect((await request("?cursor=invalid")).status).toBe(400);
+  }));
+
+it("serializes concurrent keys at 49/50/51, replays at cap, frees archived slots and isolates tenants", () =>
+  registryFixture(async ({repo,tenant,request}) => {
+    const insert = repo.db.prepare("INSERT INTO sites (tenant_id,id,slug,name,draft_json,created_at,updated_at) VALUES (?,?,?,?,?,?,?)");
+    for (let i=0;i<48;i++) insert.run(tenant.id,"s"+i,"s"+i,"Site","{}","2026-01-01","2026-01-01");
+    const body = {name:"Concurrent"};
+    const attempts = await Promise.all(["first","second"].map(key => request("",body,key)));
+    expect(attempts.map(a=>a.status).sort()).toEqual([201,422]);
+    const index = attempts.findIndex(a=>a.status===201);
+    expect(attempts[1-index].data.error.code).toBe("SITE_LIMIT_EXCEEDED");
+    const key = ["first","second"][index];
+    const id = attempts[index].data.site.id;
+    expect((await request("",body,key)).data.site.id).toBe(id);
+    const other = await repo.registerUserWithTenant({email:"other@example.invalid",displayName:"Owner",password:"test-password",tenantName:"B"});
+    const token = await repo.createSession(other.user.id,other.tenant.id);
+    expect((await request("",body,key,token,other.tenant.id)).status).toBe(201);
+    expect((await request("/"+id+"/archive",{expectedRevision:1})).status).toBe(200);
+    expect((await request("",body,"replacement")).status).toBe(201);
+    expect((await request("/"+id+"/restore",{expectedRevision:2})).data.error.code).toBe("SITE_LIMIT_EXCEEDED");
+    expect((await request("/"+id)).data.site.siteRevision).toBe(2);
+  }));
+
+it("rejects missing keys with 400 and changed actor or body with 409", () =>
+  registryFixture(async ({request,second}) => {
+    const body = {name:"Original"};
+    expect(await request("",body)).toMatchObject({status:400,data:{error:{code:"MISSING_IDEMPOTENCY_KEY"}}});
+    expect((await request("",body,"key")).status).toBe(201);
+    for (const attempt of [await request("",{name:"Changed"},"key"),await request("",body,"key",second)])
+      expect(attempt).toMatchObject({status:409,data:{error:{code:"IDEMPOTENCY_KEY_CONFLICT"}}});
+  }));
+
+it("returns identical 404s for missing, hidden and revoked sources, with no copied content on denied reads", () =>
+  registryFixture(async ({repo,tenant,request}) => {
+    const source = (await request("",{name:"Source"},"source")).data.site.id;
+    const draft = (await request("/"+source)).data.draft;
+    draft.headline = "Private source headline";
+    repo.db.prepare("UPDATE sites SET draft_json=? WHERE tenant_id=? AND id=?").run(JSON.stringify(draft),tenant.id,source);
+    const count = () => repo.db.prepare("SELECT COUNT(*) AS n FROM sites WHERE tenant_id=?").get(tenant.id)!.n;
+    const body = {name:"Copy",sourceSiteId:source};
+    const missing = await request("",{...body,sourceSiteId:"missing"},"missing");
+    expect(missing).toMatchObject({status:404,data:{error:{code:"SITE_NOT_FOUND"}}});
+    const real = permissions.siteProjection;
+    const projection = vi.spyOn(permissions,"siteProjection");
+    const deny = () => projection.mockImplementation((role,id,binding) => id === source ? undefined : real(role,id,binding));
+    try {
+      deny();
+      const hidden = await request("",body,"copy");
+      expect(hidden.status).toBe(404);
+      expect(hidden.data.error).toEqual(missing.data.error);
+      expect(JSON.stringify(hidden.data)).not.toContain(draft.headline);
+      expect(count()).toBe(2);
+      projection.mockImplementation(real);
+      const copy = await request("",body,"copy");
+      expect(copy.status).toBe(201);
+      expect(copy.data.draft.headline).toBe(draft.headline);
+      deny();
+      const revoked = await request("",body,"copy");
+      expect(revoked.status).toBe(404);
+      expect(revoked.data.error).toEqual(missing.data.error);
+      expect(JSON.stringify(revoked.data)).not.toContain(draft.headline);
+      expect(count()).toBe(3);
+    } finally { projection.mockRestore(); }
+  }));

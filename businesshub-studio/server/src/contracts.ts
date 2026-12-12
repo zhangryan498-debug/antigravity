@@ -64,6 +64,14 @@ export const templateSchema = z.enum([
   "monochrome",
   "botanica",
 ]);
+export const createSiteSchema = z.object({
+  name: z.string().trim().min(1).max(80),
+  slug: z.string().min(2).max(64).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/).optional(),
+  template: templateSchema.optional(),
+  sourceSiteId: z.string().min(1).optional(),
+}).strict();
+export type CreateSite = z.infer<typeof createSiteSchema>;
+
 export type TemplateId = z.infer<typeof templateSchema>;
 
 export const faqItemSchema = z.object({

@@ -11,6 +11,7 @@ import { outboundClient, OutboundRequestError, type OutboundClient } from "./mod
 import { legacyRows, permitsSiteReferences, WorkspaceChangeError } from "./modules/workspace/permissions.js";
 import { ShopifyCredentialError, validateCredentialKeys, type CredentialKeys } from "./modules/shopify/credentials.js";
 import {
+  createSiteSchema,
   backupEnvelopeSchema,
   batchGenerateInputSchema,
   generateSuggestionInputSchema,
@@ -1132,6 +1133,45 @@ export function createBusinessHubServer(options: ServerOptions) {
               [...original.state.tasks,...original.state.runs].some(row => hiddenIds.has(row.id))) return workspaceResponse({...current,state:projected});
           return workspaceResponse({...original,state:filtered});
         };
+        const lifecycle = /^\/sites\/([^/]+)\/(archive|restore)$/.exec(subPath);
+        const detail = /^\/sites\/([^/]+)$/.exec(subPath);
+        if ((subPath === "/sites" && ["GET","POST"].includes(method)) ||
+            (detail && method === "GET" && decodeURIComponent(detail[1]) !== "manifest") || (lifecycle && method === "POST")) {
+          const {session} = await requireTenantAccess(req,tenantId,method === "GET" ? "workspace:read" : lifecycle ? "site:archive" : "site:create");
+          let action: Parameters<Repository["siteRegistry"]>[0]["action"];
+          if (method === "POST" && !lifecycle) {
+            if (!idemKey) throw new HttpError(400,"MISSING_IDEMPOTENCY_KEY","Idempotency-Key required");
+            const body = createSiteSchema.parse(await readJsonBody(req));
+            action = {kind:"create",body,key:idemKey,digest:requestDigest(body),path};
+          } else if (lifecycle) {
+            const {expectedRevision} = z.object({expectedRevision:z.number().int().safe().positive().optional()}).strict().parse(await readJsonBody(req));
+            const header = req.headers["if-match"];
+            if (header !== undefined && (typeof header !== "string" || !/^"[0-9]+"$/.test(header))) throw new HttpError(400,"INVALID_REVISION","Invalid If-Match");
+            const revision = typeof header === "string" ? Number(header.slice(1,-1)) : expectedRevision;
+            if (revision === undefined) throw new HttpError(400,"MISSING_REVISION","Revision required");
+            if (!Number.isSafeInteger(revision) || revision < 1 || (expectedRevision !== undefined && revision !== expectedRevision)) throw new HttpError(400,"INVALID_REVISION","Invalid revision");
+            action = {kind:lifecycle[2] === "archive" ? "archive" : "restore",siteId:decodeURIComponent(lifecycle[1]),revision};
+          } else if (detail) {
+            action = {kind:"detail",siteId:decodeURIComponent(detail[1])};
+          } else {
+            const params = url.searchParams;
+            const limit = Number(params.get("limit") ?? 25);
+            if (!Number.isSafeInteger(limit) || limit < 1 || limit > 50) throw new HttpError(400,"INVALID_LIMIT","Limit must be between 1 and 50");
+            let after: [string,string] | undefined;
+            if (params.has("cursor")) {
+              try {
+                const cursor = params.get("cursor")!;
+                const decoded = Buffer.from(cursor,"base64url");
+                if (decoded.toString("base64url") !== cursor) throw Error();
+                after = z.tuple([z.string(),z.string()]).parse(JSON.parse(decoded.toString()));
+              } catch { throw new HttpError(400,"INVALID_CURSOR","Invalid cursor"); }
+            }
+            action = {kind:"list",limit,after,q:params.get("q") ?? undefined,listing:params.get("listingState") ?? undefined,lifecycle:params.get("lifecycleStatus") ?? undefined};
+          }
+          const result = await repo.siteRegistry({tenantId,actorId:session.user.id,traceId,action});
+          sendJson(req,res,action.kind === "create" ? 201 : 200,{...result,traceId},traceId);
+          return;
+        }
         const grant = /^\/sites\/([^/]+)\/members(?:\/([^/]+)\/role)?$/.exec(subPath);
         if (grant && (method === "GET" || (grant[2] && (method === "PUT" || method === "DELETE")))) {
           const {session} = await requireTenantAccess(req,tenantId,"tenant:manage");

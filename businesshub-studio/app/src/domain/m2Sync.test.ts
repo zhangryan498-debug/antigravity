@@ -1685,3 +1685,224 @@ describe("M2-S6b Slice 3: late responses are dropped (cloudRequestGuard)", () =>
     ).rejects.toMatchObject({ code: "VERSION_CONFLICT" });
   });
 });
+
+describe("M2-S6b Round 3a: Role 1 R2 items 2-4 (ownership fields, run taskIds, in-memory reconcile)", () => {
+  const mods = async () => ({
+    ...(await import("./store")),
+    ...(await import("./backup")),
+    ...(await import("./releaseHistory")),
+    ...(await import("./seed")),
+    ...(await import("./model")),
+  });
+  const must = <T,>(value: T | undefined | null): T => {
+    if (value === undefined || value === null) throw new Error("missing");
+    return value;
+  };
+  const memoryWindow = () => {
+    const mem = new Map<string, string>();
+    vi.stubGlobal("window", {
+      localStorage: {
+        getItem: (k: string) => mem.get(k) ?? null,
+        setItem: (k: string, v: string) => void mem.set(k, v),
+        removeItem: (k: string) => void mem.delete(k),
+      },
+    });
+    return mem;
+  };
+  const LISTING_KEY = `listing:site:${DEFAULT_SITE_ID}`;
+  const openListing = (s: StudioState) =>
+    s.tasks.filter((t) => t.dedupeKey === LISTING_KEY && t.state !== "done");
+  const readinessTasks = (s: StudioState) =>
+    s.tasks.filter((t) => t.dedupeKey?.startsWith("readiness:"));
+  async function pushedState(state: StudioState): Promise<StudioState> {
+    const { calls, impl } = fakeFetch([{ status: 500, body: {} }]);
+    await pushWorkspace(SESSION, state, 3, undefined, "", impl).catch(() => undefined);
+    expect(calls).toHaveLength(1);
+    return (calls[0].body as { state: StudioState }).state;
+  }
+
+  const ownRun = { id: "run-own", workflowId: "readiness", title: "Readiness", createdAt: NOW, createdTasks: 0 };
+  const ownTask = { id: "t-own", title: "Own", source: "test", state: "todo" as const, priority: "normal" as const };
+  const ownershipCases: { label: string; rows: Parameters<typeof withRows>[1]; kind: "runs" | "tasks"; id: string; field: string }[] = [
+    { label: "run siteId", rows: { runs: [{ ...ownRun, siteId: SIBLING_ID }] }, kind: "runs", id: "run-own", field: "siteId" },
+    { label: "run linkedSiteId", rows: { runs: [{ ...ownRun, linkedSiteId: SIBLING_ID }] }, kind: "runs", id: "run-own", field: "linkedSiteId" },
+    { label: "run dedupeKey", rows: { runs: [{ ...ownRun, dedupeKey: `readiness:site:${SIBLING_ID}` }] }, kind: "runs", id: "run-own", field: "dedupeKey" },
+    { label: "task siteId", rows: { tasks: [{ ...ownTask, siteId: SIBLING_ID }] }, kind: "tasks", id: "t-own", field: "siteId" },
+  ];
+
+  it.each(ownershipCases)("item 2: a lone $label survives parseBackup and save/load and still gates the upload", async (c) => {
+    const m = await mods();
+    const state = withRows(legacyState(), c.rows);
+    const field = (s: StudioState) =>
+      (must((s[c.kind] as { id: string }[]).find((r) => r.id === c.id)) as Record<string, unknown>)[c.field];
+    expect(field(state)).toBeDefined();
+    const parsed = m.parseBackup(JSON.stringify(state));
+    if (!parsed.ok) throw new Error(parsed.reason);
+    expect(field(parsed.state)).toBe(field(state));
+    expect(hasLocalMultiSiteData(parsed.state)).toBe(true);
+    memoryWindow();
+    try {
+      m.saveState(parsed.state, LATER);
+      const loaded = m.loadState();
+      expect(field(loaded)).toBe(field(state));
+      expect(hasLocalMultiSiteData(loaded)).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    const { calls, impl } = fakeFetch([]);
+    await expect(migrateLocalBackupToServer(SESSION, parsed.state, "", impl)).rejects.toMatchObject({
+      code: "UPLOAD_NOT_CONFIRMED",
+    });
+    expect(calls).toHaveLength(0);
+    const pushed = await pushedState(parsed.state);
+    expect((pushed[c.kind] as { id: string }[]).some((r) => r.id === c.id)).toBe(false);
+  });
+
+  it("item 2: a pure legacy v1 payload without ownership fields round-trips byte-for-byte", async () => {
+    const m = await mods();
+    const canon = JSON.stringify(stateSchema.parse(legacyState()));
+    const parsed = m.parseBackup(canon);
+    if (!parsed.ok) throw new Error(parsed.reason);
+    expect(JSON.stringify(parsed.state)).toBe(canon);
+    for (const run of parsed.state.runs)
+      for (const key of ["siteId", "linkedSiteId", "dedupeKey"]) expect(key in run).toBe(false);
+    for (const task of parsed.state.tasks) expect("siteId" in task).toBe(false);
+    memoryWindow();
+    try {
+      m.saveState(parsed.state, LATER);
+      expect(m.loadState()).toEqual(parsed.state);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  async function readinessRun(defaultReady: boolean, siblingReady: boolean) {
+    const m = await mods();
+    const seed = m.createSeed();
+    const products = seed.products.map((p) => ({ ...p, status: "ready" as const }));
+    const ready = { ...seed.site, generated: true, productIds: products.slice(0, 2).map((p) => p.id) };
+    const unready = { ...ready, generated: false };
+    const base = stateSchema.parse({
+      ...seed,
+      products,
+      releases: [],
+      restoreBackup: undefined,
+      tasks: [],
+      runs: [],
+      site: defaultReady ? ready : unready,
+      workflows: seed.workflows.map((w) => (w.id === "readiness" ? { ...w, enabled: true } : w)),
+    }) as StudioState;
+    const created = m.createLocalSite(base, { id: SIBLING_ID, slug: "s-0", draft: siblingReady ? ready : unready }, NOW);
+    if (!created.ok) throw new Error(created.code);
+    const ran = m.runWorkflow(created.state, "readiness");
+    return { ran, run: must(ran.runs[0]) };
+  }
+
+  it("item 3: a sibling-only readiness run is dropped with its sibling task, tagged or not", async () => {
+    const { ran, run } = await readinessRun(true, false);
+    expect(run.taskIds).toHaveLength(1);
+    expect(run.linkedSiteId).toBe(SIBLING_ID);
+    const siblingTaskId = must(run.taskIds?.[0]);
+    const untagged = { ...ran, runs: ran.runs.map((r) => (r.id === run.id ? { ...r, linkedSiteId: undefined } : r)) };
+    expect(hasLocalMultiSiteData({ ...untagged, tasks: untagged.tasks.filter((t) => t.id !== siblingTaskId) })).toBe(true);
+    for (const state of [ran, untagged]) {
+      const out = await pushedState(state);
+      expect(readinessTasks(out)).toEqual([]);
+      expect(out.runs).toEqual([]);
+      expect(JSON.stringify(out)).not.toContain(siblingTaskId);
+    }
+  });
+
+  it("item 3: a mixed readiness run keeps only the default task id and count", async () => {
+    const { ran, run } = await readinessRun(false, false);
+    expect(run.taskIds).toHaveLength(2);
+    expect(run.scannedCount).toBe(2);
+    expect(run.linkedSiteId).toBeUndefined();
+    const defaultTask = must(ran.tasks.find((t) => t.dedupeKey === `readiness:site:${DEFAULT_SITE_ID}`));
+    const out = await pushedState(ran);
+    expect(readinessTasks(out).map((t) => t.id)).toEqual([defaultTask.id]);
+    expect(out.runs).toHaveLength(1);
+    expect(out.runs[0]).toMatchObject({ id: run.id, taskIds: [defaultTask.id], createdTasks: 1 });
+    expect(must(out.runs[0].scannedCount)).toBeLessThanOrEqual(1);
+    expect(JSON.stringify(out.runs)).not.toContain(SIBLING_ID);
+  });
+
+  it("item 3: a default-only readiness run keeps its task with no sibling count", async () => {
+    const { ran, run } = await readinessRun(false, true);
+    expect(run.taskIds).toHaveLength(1);
+    expect(run.scannedCount).toBe(2);
+    const out = await pushedState(ran);
+    expect(readinessTasks(out).map((t) => t.id)).toEqual(run.taskIds);
+    expect(out.runs).toHaveLength(1);
+    expect(out.runs[0]).toMatchObject({ id: run.id, taskIds: run.taskIds, createdTasks: 1, scannedCount: 1 });
+    expect(out.runs[0]).not.toHaveProperty("linkedSiteId");
+  });
+
+  it("item 4: edit, approve and event runs return the reconciled OQ-4=B hold in memory and in storage", async () => {
+    const m = await mods();
+    const seed = m.createSeed();
+    const products = seed.products.map((p) => ({ ...p, status: "ready" as const }));
+    const pid = must(products.find((p) => p.description.trim() && p.seoTitle.trim())).id;
+    const legacy = stateSchema.parse({
+      ...seed,
+      products,
+      releases: [],
+      restoreBackup: undefined,
+      site: { ...seed.site, generated: true, productIds: [pid] },
+    }) as StudioState;
+    const s0 = m.reconcileLocalSites(legacy, NOW);
+    const listed = m.reconcileLocalSites(m.createSiteRelease(s0, DEFAULT_SITE_ID).state, NOW);
+    expect(must(m.findSiteMetadata(listed)).listing.state).toBe("listed");
+    const product = must(listed.products.find((p) => p.id === pid));
+    memoryWindow();
+    try {
+      const input = { ...product, stock: product.stock + 1 } as unknown as Parameters<typeof m.updateProduct>[2];
+      let s = m.updateProduct(listed, pid, input, LATER);
+      expect(must(s.products.find((p) => p.id === pid)).status).toBe("review");
+      const hold = { state: "delisted", source: "auto", reason: "NO_READY_PRODUCT" };
+      expect(must(m.findSiteMetadata(s)).listing).toMatchObject(hold);
+      s = m.runEventDrivenWorkflows(s, LATER);
+      expect(must(m.findSiteMetadata(s)).listing).toMatchObject(hold);
+      expect(openListing(s)).toHaveLength(1);
+      m.saveState(s, LATER);
+      expect(must(m.findSiteMetadata(m.loadState())).listing).toMatchObject(hold);
+      // Approve straight from memory: no reload and no tick.
+      s = m.approveProduct(s, pid, LATER);
+      const relist = { state: "delisted", source: "auto", reason: "RELIST_REQUIRED" };
+      expect(must(m.findSiteMetadata(s)).listing).toMatchObject(relist);
+      s = m.runEventDrivenWorkflows(s, LATER);
+      expect(must(m.findSiteMetadata(s)).listing).toMatchObject(relist);
+      expect(openListing(s)).toHaveLength(1);
+      m.saveState(s, LATER);
+      const stored = m.loadState();
+      expect(must(m.findSiteMetadata(stored)).listing).toMatchObject(relist);
+      expect(openListing(stored)).toHaveLength(1);
+      const relisted = m.relistLocalSite(
+        s,
+        DEFAULT_SITE_ID,
+        { expectedRevision: must(m.findSiteMetadata(s)).siteRevision, confirm: true },
+        LATER,
+      );
+      if (!relisted.ok) throw new Error(relisted.code);
+      expect(must(m.findSiteMetadata(relisted.state)).listing.state).toBe("listed");
+      expect(openListing(relisted.state)).toHaveLength(0);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("item 4: pure legacy edit, approve and event runs gain no site metadata", async () => {
+    const m = await mods();
+    const legacy = legacyState();
+    const product = must(legacy.products.find((p) => p.description.trim() && p.seoTitle.trim()));
+    const input = { ...product } as unknown as Parameters<typeof m.updateProduct>[2];
+    const edited = m.updateProduct(legacy, product.id, input, LATER);
+    const approved = m.approveProduct(edited, product.id, LATER);
+    const evented = m.runEventDrivenWorkflows(approved, LATER);
+    for (const s of [edited, approved, evented]) {
+      expect(s.siteMetadata).toBeUndefined();
+      expect(s.listingSource).toBeUndefined();
+      expect(JSON.stringify(s)).not.toContain("siteMetadata");
+    }
+  });
+});

@@ -95,10 +95,7 @@ export function saveState(
   // carrying siteMetadata or listingSource is reconciled first (A1 L103-109),
   // so the committed copy always holds its listing transition; a pure legacy
   // state keeps its exact bytes.
-  const committed =
-    state.siteMetadata === undefined && state.listingSource === undefined
-      ? pruneSiteMetadataReferences(state)
-      : reconcileLocalSites(state, now);
+  const committed = reconcileIfTracked(state, now);
   const serialized = JSON.stringify(committed);
   if (serialized.length > LOCAL_STORAGE_BUDGET_UNITS)
     throw new Error(LOCAL_BUDGET_REFUSED_ERROR);
@@ -222,20 +219,24 @@ export function updateWorkflowConfig(
 /**
  * 当任意规则开启了 autoRunOnChange（数据变更自动巡检）时，在目录/站点变更后自动触发对应规则
  */
-export function runEventDrivenWorkflows(state: StudioState): StudioState {
+export function runEventDrivenWorkflows(
+  state: StudioState,
+  now: string = new Date().toISOString(),
+): StudioState {
   let current = autoResolveTasks(state).state;
   for (const wf of current.workflows) {
     if (wf.enabled && wf.config?.autoRunOnChange) {
       current = runWorkflow(current, wf.id, "event");
     }
   }
-  return current;
+  return reconcileIfTracked(current, now);
 }
 
 export function updateProduct(
   state: StudioState,
   id: string,
   input: ProductInput,
+  now: string = new Date().toISOString(),
 ): StudioState {
   input = productInputSchema.parse(input);
   if (state.products.some((p) => p.id !== id && p.sku === input.sku))
@@ -246,13 +247,13 @@ export function updateProduct(
   const { media, ...rest } = input;
   Object.assign(product, rest, {
     status: "review",
-    updatedAt: new Date().toISOString(),
+    updatedAt: now,
   });
   if (media !== undefined) {
     if (media.length > 0) product.media = normalizeMediaOrder(media);
     else delete product.media;
   }
-  return next;
+  return reconcileIfTracked(next, now);
 }
 
 export function addProduct(
@@ -300,23 +301,29 @@ export function bulkImport(
   return next;
 }
 
-export function approveProduct(state: StudioState, id: string): StudioState {
+export function approveProduct(
+  state: StudioState,
+  id: string,
+  now: string = new Date().toISOString(),
+): StudioState {
   const product = state.products.find((p) => p.id === id);
   if (!product || !product.description.trim() || !product.seoTitle.trim())
     throw new Error("审核前请补齐商品描述与 SEO 标题");
-  return {
-    ...state,
-    products: state.products.map((p) =>
-      p.id === id
-        ? { ...p, status: "ready", updatedAt: new Date().toISOString() }
-        : p,
-    ),
-  };
+  return reconcileIfTracked(
+    {
+      ...state,
+      products: state.products.map((p) =>
+        p.id === id ? { ...p, status: "ready", updatedAt: now } : p,
+      ),
+    },
+    now,
+  );
 }
 
 export function generateSite(
   state: StudioState,
   draft: SiteDraft,
+  now: string = new Date().toISOString(),
 ): StudioState {
   const next = clone(state);
   siteSchema.parse(draft);
@@ -346,7 +353,7 @@ export function generateSite(
       dedupeKey: `site-review-${draft.template}`,
       linkedView: "site",
     });
-  return next;
+  return reconcileIfTracked(next, now);
 }
 
 export function toggleWorkflow(state: StudioState, id: string): StudioState {
@@ -404,6 +411,7 @@ export function runWorkflow(
   let createdTasks = 0;
   let dedupedCount = 0;
   const taskIds: string[] = [];
+  const readinessSiteIds = new Set<string>();
   const pushTask = (task: Task) => {
     next.tasks.unshift(task);
     taskIds.push(task.id);
@@ -488,6 +496,7 @@ export function runWorkflow(
             return;
           }
           const singleSiteTitle = !multiSite && site.id === DEFAULT_SITE_ID;
+          readinessSiteIds.add(site.id);
           pushTask({
             id: crypto.randomUUID(),
             title: singleSiteTitle
@@ -522,6 +531,11 @@ export function runWorkflow(
     failedCount: 0,
     taskIds,
     ...(triggerSource ? { triggerSource } : {}),
+    // M2-S6b: a multi-site readiness run whose only new task is a sibling's
+    // names that sibling, so the legacy upload drops it with the task.
+    ...(next.sites !== undefined && readinessSiteIds.size === 1 && !readinessSiteIds.has(DEFAULT_SITE_ID)
+      ? { linkedSiteId: [...readinessSiteIds][0] }
+      : {}),
   });
   next.runs = next.runs.slice(0, RUNS_STORAGE_LIMIT);
   return next;
@@ -756,9 +770,7 @@ export function updateSiteDraft(
     entry.draft = parsed;
   }
   // OQ-8=B: deselecting prunes the product's flag, so re-adding starts fresh.
-  const pruned = pruneSiteMetadataReferences(next);
-  if (pruned.siteMetadata === undefined && pruned.listingSource === undefined) return pruned;
-  return reconcileLocalSites(pruned, now);
+  return reconcileIfTracked(pruneSiteMetadataReferences(next), now);
 }
 
 // ===== M2-S6b local site metadata, listing reconciliation and lifecycle =====
@@ -936,6 +948,18 @@ export function reconcileLocalSites(state: StudioState, now: string): StudioStat
   const next = pruneSiteMetadataReferences(clone(state));
   for (const site of listSites(next)) syncSiteMetadata(next, site.id, now);
   return next;
+}
+
+/**
+ * M2-S6b Role 1 R2 item 4: every committed local mutation of a state that
+ * tracks siteMetadata or listingSource returns it reconciled, so the in-memory
+ * copy holds the same listing transition (OQ-4=B hold) as storage. A pure
+ * legacy state is returned as is and gains no metadata.
+ */
+function reconcileIfTracked(state: StudioState, now: string): StudioState {
+  return state.siteMetadata === undefined && state.listingSource === undefined
+    ? state
+    : reconcileLocalSites(state, now);
 }
 
 /** Quarter-hour UTC source tick: runs once per new quarter (catch-up once), else a no-op. */

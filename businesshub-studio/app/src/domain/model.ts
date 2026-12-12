@@ -217,6 +217,8 @@ export const taskSchema = z.object({
   description: z.string().max(1000).optional(),
   linkedProductId: z.string().optional(),
   linkedSiteId: z.string().optional(),
+  // M2-S6b: server taskSchema ownership marker; kept as is, never defaulted.
+  siteId: z.string().optional(),
   linkedView: viewSchema.optional(),
   autoResolvedAt: z.string().optional(),
 });
@@ -271,6 +273,10 @@ export const runSchema = z.object({
   taskIds: z.array(z.string()).optional(),
   failedReason: z.string().optional(),
   triggerSource: z.enum(["manual", "event", "scheduler"]).optional(),
+  // M2-S6b: server runSchema ownership markers; kept as is, never defaulted.
+  dedupeKey: z.string().optional(),
+  linkedSiteId: z.string().optional(),
+  siteId: z.string().optional(),
 });
 export type Run = z.infer<typeof runSchema>;
 

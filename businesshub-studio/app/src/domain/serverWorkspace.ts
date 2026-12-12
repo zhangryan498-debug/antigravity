@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { stateSchema, type StudioState, DEFAULT_SITE_ID } from "./model";
+import { stateSchema, type Run, type StudioState, DEFAULT_SITE_ID } from "./model";
 
 /**
  * U-13: every server workspace payload is validated here BEFORE it may replace
@@ -238,10 +238,60 @@ export function hasLocalMultiSiteData(state: StudioState): boolean {
   if (state.releases.some((release) => isSiteScopedSnapshot(release))) return true;
   if (state.restoreBackup !== undefined && isSiteScopedSnapshot(state.restoreBackup))
     return true;
+  const siblingTaskIds = siblingScopedTaskIds(state);
   return (
-    state.tasks.some((task) => isSiblingScopedRow(task)) ||
-    state.runs.some((run) => isSiblingScopedRow(run))
+    siblingTaskIds.size > 0 ||
+    state.runs.some(
+      (run) =>
+        isSiblingScopedRow(run) ||
+        (run.taskIds ?? []).some((id) => siblingTaskIds.has(id)),
+    )
   );
+}
+
+/** Ids of tasks tied to a sibling site; collected before any task is filtered. */
+function siblingScopedTaskIds(state: StudioState): Set<string> {
+  return new Set(state.tasks.filter((task) => isSiblingScopedRow(task)).map((task) => task.id));
+}
+
+/** Readiness counts in a legacy upload cover site-default only (at most 1 site). */
+function clampLegacyReadinessCounts(run: Run): Run {
+  if (run.workflowId !== "readiness") return run;
+  const scanned = run.scannedCount;
+  const deduped = run.dedupedCount;
+  const clampScanned = scanned !== undefined && scanned > 1;
+  const clampDeduped = deduped !== undefined && deduped > 1;
+  if (!clampScanned && !clampDeduped) return run;
+  return {
+    ...run,
+    ...(clampScanned ? { scannedCount: 1 } : {}),
+    ...(clampDeduped ? { dedupedCount: 1 } : {}),
+  };
+}
+
+/**
+ * M2-S6b Role 1 R2 item 3: a run is owned by a sibling when it says so, or
+ * when every task it created was a sibling task. A mixed run keeps only its
+ * site-default task ids; readiness counts never carry sibling sites.
+ */
+function legacyRuns(state: StudioState): Run[] {
+  const siblingTaskIds = siblingScopedTaskIds(state);
+  const multiSite = (state.sites?.length ?? 0) > 0;
+  const kept: Run[] = [];
+  for (const run of state.runs) {
+    if (isSiblingScopedRow(run)) continue;
+    const taskIds = run.taskIds ?? [];
+    if (!taskIds.some((id) => siblingTaskIds.has(id))) {
+      kept.push(multiSite ? clampLegacyReadinessCounts(run) : run);
+      continue;
+    }
+    const keptTaskIds = taskIds.filter((id) => !siblingTaskIds.has(id));
+    if (keptTaskIds.length === 0) continue; // sibling-only run
+    kept.push(
+      clampLegacyReadinessCounts({ ...run, taskIds: keptTaskIds, createdTasks: keptTaskIds.length }),
+    );
+  }
+  return kept;
 }
 
 /**
@@ -258,7 +308,7 @@ export function stripLocalMultiSiteFields(state: StudioState): StudioState {
     .filter((release) => !isSiblingSiteId(release.siteId))
     .map((release) => withoutProductFlags(release));
   legacy.tasks = state.tasks.filter((task) => !isSiblingScopedRow(task));
-  legacy.runs = state.runs.filter((run) => !isSiblingScopedRow(run));
+  legacy.runs = legacyRuns(state);
   if (state.restoreBackup !== undefined) {
     if (isSiblingSiteId(state.restoreBackup.siteId)) delete legacy.restoreBackup;
     else legacy.restoreBackup = withoutProductFlags(state.restoreBackup);

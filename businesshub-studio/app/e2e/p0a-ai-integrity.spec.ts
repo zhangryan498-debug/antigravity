@@ -26,6 +26,10 @@ test.describe("P0-A 发布门禁：AI 建议采纳与撤销逐字节可逆及 re
     await expect(page.getByTestId("cloud-revision-badge")).toHaveText("r2");
     await expect(page.getByText(/已同步到服务端版本 r2/)).toBeVisible();
 
+    // 冷启动不写入本地存储，且同步不回写本地；拉取服务端 r2 以落盘本地快照
+    await page.getByRole("button", { name: "从服务端拉取最新工作区" }).click();
+    await expect(page.getByText(/已拉取服务端工作区版本 r2/)).toBeVisible();
+
     // 记录采纳前本地快照字节
     const snapshotBefore = await page.evaluate(() => {
       const raw = localStorage.getItem("businesshub-studio:v1");

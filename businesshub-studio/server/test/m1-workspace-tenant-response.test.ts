@@ -122,6 +122,22 @@ describe("M1 U-13 authorized workspace response identity (SQLite HTTP)", () => {
     });
   }
 
+  it("imports authenticated backup JSON larger than 6 MiB", async () => {
+    const { state, revision } = await repo.getWorkspace(target);
+    state.site.brand = "Large backup import";
+    // JSON whitespace exercises the wire size without changing the backup schema.
+    const body = " ".repeat(7 * 1024 * 1024) + JSON.stringify({ state });
+    const response = await fetch(`${base}/api/v1/tenants/${target}/migrate/import-backup`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${targetToken}`, "Content-Type": "application/json" },
+      body,
+    });
+    const result = await response.json();
+    expect(response.status, result.error?.code).toBe(200);
+    expect(result.revision).toBe(revision + 1);
+    expect(result.state.site.brand).toBe("Large backup import");
+  });
+
   for (const ready of [false, true]) {
     it(`approve: ${ready ? "already-ready no-op" : "new approval"} identifies B`, async () => {
       const ws = await repo.getWorkspace(target);

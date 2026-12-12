@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { getHeapStatistics } from "node:v8";
 import { AiGenerationSelectionError, prepareAiGeneration } from "./modules/ai/acceptance.js";
 import { readAiModels, selectableAiModels, type TenantAiModelContext } from "./modules/ai/models.js";
 import { AiSettingsError, maskedAiCredential, readTenantAiContext, sealAiCredential } from "./modules/ai/settings.js";
@@ -129,28 +130,36 @@ function replayResponse(
   return { ...(cached.response as Record<string, unknown>), tenantId };
 }
 
-async function readRawBody(
-  req: IncomingMessage,
-  maxBytes = 6 * 1024 * 1024,
-): Promise<Buffer> {
+// Reserve headroom across handlers for concatenation, UTF-8 decoding and parsed
+// objects. Actual JSON expansion varies with its shape; this is an estimate.
+let reservedBodyMemory = 0;
+const bodyReservations = new WeakMap<IncomingMessage, number>();
+
+function checkBodyMemory(additional = 0): void {
+  const available = Math.min(process.availableMemory(), getHeapStatistics().total_available_size);
+  if (available < reservedBodyMemory + additional + 8 * 1024 * 1024) {
+    throw new HttpError(503, "SERVER_BUSY", "Insufficient memory to process requests");
+  }
+}
+
+async function readRawBody(req: IncomingMessage): Promise<Buffer> {
   const chunks: Buffer[] = [];
-  let total = 0;
   for await (const chunk of req) {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    total += buf.length;
-    if (total > maxBytes) {
-      throw new HttpError(413, "PAYLOAD_TOO_LARGE", "请求体超过 6MB 上限");
-    }
+    const estimate = 256 + 12 * buf.length;
+    checkBodyMemory(estimate);
+    reservedBodyMemory += estimate;
+    bodyReservations.set(req, (bodyReservations.get(req) ?? 0) + estimate);
     chunks.push(buf);
   }
-  return chunks.length === 0 ? Buffer.alloc(0) : Buffer.concat(chunks);
+  checkBodyMemory();
+  return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
 }
 
 async function readJsonBody(
   req: IncomingMessage,
-  maxBytes = 6 * 1024 * 1024,
 ): Promise<unknown> {
-  const rawBuf = await readRawBody(req, maxBytes);
+  const rawBuf = await readRawBody(req);
   if (rawBuf.length === 0) return {};
   const raw = rawBuf.toString("utf-8").trim();
   if (!raw) return {};
@@ -824,7 +833,7 @@ export function createBusinessHubServer(options: ServerOptions) {
       const webhookMatch = path.match(/^\/api\/v1\/webhooks\/shopify\/([^/]+)$/);
       if (method === "POST" && webhookMatch) {
         const tenantId = decodeURIComponent(webhookMatch[1]);
-        const rawBuf = await readRawBody(req, 2 * 1024 * 1024);
+        const rawBuf = await readRawBody(req);
         const conn = await repo.getShopifyConnection(tenantId);
         if (!conn || !conn.encryptedWebhookSecret) {
           throw new HttpError(
@@ -851,6 +860,7 @@ export function createBusinessHubServer(options: ServerOptions) {
         }
 
         let parsedPayload: Record<string, unknown> = {};
+        checkBodyMemory();
         try {
           parsedPayload = JSON.parse(rawBuf.toString("utf-8")) as Record<
             string,
@@ -1340,7 +1350,7 @@ export function createBusinessHubServer(options: ServerOptions) {
               z.object({ provider: z.string().min(1).max(100), region: z.string().min(1).max(100),
                 apiKey: z.string().min(1).max(8192).refine(value => value.trim().length > 0),
                 defaultModel: z.string().min(1).max(200).nullable().optional() }).strict(),
-            ]).safeParse(await readJsonBody(req, 16_384));
+            ]).safeParse(await readJsonBody(req));
             // Do not echo arbitrary request fields or credentials in validation errors.
             if (!parsed.success) throw new HttpError(422, "VALIDATION_FAILED", "Invalid model settings");
             const input = parsed.data;
@@ -2581,6 +2591,8 @@ export function createBusinessHubServer(options: ServerOptions) {
         error: { code: "INTERNAL_ERROR", message },
       }, traceId);
     } finally {
+      reservedBodyMemory -= bodyReservations.get(req) ?? 0;
+      bodyReservations.delete(req);
       finishAiModelGeneration?.();
     }
   });

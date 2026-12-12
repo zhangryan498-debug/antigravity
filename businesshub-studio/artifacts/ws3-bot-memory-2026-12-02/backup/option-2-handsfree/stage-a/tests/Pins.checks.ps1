@@ -44,8 +44,8 @@ function Start-StageABlobReader($Start) {
 }
 
 $keys = 'probeSha256','gateBlobSha256','backupBlobSha256'
-$cases = @('entry','receipt','checkoutOnly','commit','host','operator','trustedLocalModules','fixedLocalNtfsRoots')
-foreach ($key in $keys) { $cases += "raw-$key","reported-$key" }
+$cases = @('entry','receipt','checkoutOnly','commit','commitTrailingNull','host','operator','trustedLocalModules','fixedLocalNtfsRoots')
+foreach ($key in $keys) { $cases += "raw-$key","reported-$key","reportedTrailingNull-$key" }
 foreach ($case in $cases) {
     $observation = $null
     Invoke-BoundaryCase -Receipt ([ref]$observation) -Body {
@@ -60,6 +60,13 @@ foreach ($case in $cases) {
         for ($i = 0; $i -lt $keys.Count; $i++) {
             $key = $keys[$i]
             $bytes[$key] = [byte[]](0,255,$i,13,10)
+            if ($case -eq 'receipt') {
+                $report[$key] = $report[$key].Substring(0,32).ToUpperInvariant() + $report[$key].Substring(32)
+            }
+            if ($case -eq "reportedTrailingNull-$key") {
+                $report[$key] += [char]0
+                $expectedError = "Receipt mismatch: $key"
+            }
             if ($case -eq "raw-$key") { $bytes[$key][0] = 1; $expectedError = "Raw mismatch: $key" }
             if ($case -eq "reported-$key") { $report[$key] = '0' * 64; $expectedError = "Receipt mismatch: $key" }
         }
@@ -69,6 +76,7 @@ foreach ($case in $cases) {
                 $expectedError = 'Git blob unavailable'
             }
             commit { $report.gateCommit = '0' * 40; $expectedError = 'Receipt exit or commit mismatch' }
+            commitTrailingNull { $report.gateCommit += [char]0; $expectedError = 'Receipt exit or commit mismatch' }
             host { $platformFixture.host = 'other'; $expectedError = 'Host or operator mismatch' }
             operator { $platformFixture.operator = 'other\28030'; $expectedError = 'Host or operator mismatch' }
             trustedLocalModules { $platformFixture.trustedLocalModules = 'unknown'; $expectedError = 'Unverified trustedLocalModules' }

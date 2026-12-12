@@ -98,11 +98,15 @@ function Assert-StageAPins {
     }
     if ($PSBoundParameters.ContainsKey('Receipt')) {
         if ($null -eq $Receipt -or $Receipt.exitCode -isnot [int] -or $Receipt.exitCode -ne 0 -or
-            $Receipt.gateCommit -isnot [string] -or $Receipt.gateCommit -cne '54804cc8305f159524a98ebb1ef261601b04d176') {
+            $Receipt.gateCommit -isnot [string] -or
+            ![string]::Equals($Receipt.gateCommit, '54804cc8305f159524a98ebb1ef261601b04d176', [StringComparison]::Ordinal)) {
             throw 'Receipt exit or commit mismatch'
         }
         foreach ($key in $expected.Keys) {
-            if ($Receipt[$key] -isnot [string] -or $Receipt[$key] -ine $actual[$key]) { throw "Receipt mismatch: $key" }
+            if ($Receipt[$key] -isnot [string] -or
+                ![string]::Equals($Receipt[$key], $actual[$key], [StringComparison]::OrdinalIgnoreCase)) {
+                throw "Receipt mismatch: $key"
+            }
         }
     }
 }

@@ -1248,7 +1248,7 @@ export function CloudWorkbench({
           data-testid="revoke-conflict-banner"
         >
           <div>
-            <strong>检测到乱序回退冲突（409 REVOKE_CONFLICT）</strong>
+            <strong>检测到乱序回退冲突</strong>
             <p>{revokeConflictPrompt.message}</p>
           </div>
           <div className="modal-actions">

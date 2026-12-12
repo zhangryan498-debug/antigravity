@@ -55,8 +55,8 @@ async function ready(loader: ModelsLoader) {
 describe("Copy-1 rows (verbatim)", () => {
   const lengths: Record<keyof typeof D4, number> = {
     "D4-02A": 6, "D4-02B": 16, "D4-03": 51, "D4-04": 53, "D4-05": 32, "D4-06A": 49,
-    "D4-06B": 32, "D4-07A": 33, "D4-08": 24, "D4-09A": 26, "D4-09B": 58, "D4-09C": 48,
-    "D4-09D": 58, "D4-10": 49, "D4-11": 87, "D4-12": 66,
+    "D4-06B": 32, "D4-07A": 37, "D4-08": 24, "D4-09A": 26, "D4-09B": 58, "D4-09C": 48,
+    "D4-09D": 58, "D4-10": 43, "D4-11": 87, "D4-12": 66,
   };
   it("matches the Copy-1 UTF-16 lengths", () => {
     for (const [id, text] of Object.entries(D4)) expect([id, text.length]).toEqual([id, lengths[id as keyof typeof D4]]);

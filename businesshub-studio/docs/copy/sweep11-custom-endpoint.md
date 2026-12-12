@@ -477,3 +477,44 @@ Implements Ryan's binding 2026-12-12 `Q13(d)` second-half rule (`r5` L355) while
 3. **Zero vendor or plan copy (`J-Q4`):** No plan/tier marketing labels or billing-type assumptions appear in any UI copy string.
 4. **Zero credential text:** No secret, API key, bearer token, or key-prefix literal appears anywhere in this document.
 5. **Zero raw upstream echo:** Every error and Test message omits raw upstream response bodies and raw Test reply text.
+
+---
+
+## 13. Addendum 1 — S11-F1 Settings Panel Chrome, Actions & Client Validation Copy
+
+Addendum 1 appends the **16** canonical English UI strings required by `S11-F1` Slice 2 inside `ApiSettingsSection` so that 100% of `S11-F1` UI copy originates from canonical `S11-C1` with zero invented frontend strings. Existing lines `L1–L479` are preserved byte-identical, no meaning in locked Amendment B1 (`b1-converged-r5.md`, SHA-256 `3F1F9363BE89A1A17E3609758A96461A3EB76B8441DDD8755577AA8101C3826D`) is altered, and `Cancel` remains governed by §§5.2–5.3 & §9.3 without redefinition. Each row below defines **exactly one** unambiguous, backtick-quoted canonical UI string (zero slash-separated alternatives, zero vendor/plan/tier copy per `J-Q4`, zero credential/secret text, and zero raw upstream echo).
+
+### 13.1 Panel Heading & Empty Configuration-List State (2 Entries)
+
+| # | UI Element / State | Placement | Canonical UI Copy |
+|---|---|---|---|
+| 1 | Panel heading inside `ApiSettingsSection` | `ApiSettingsSection` custom-endpoints panel header | `Private custom endpoints` |
+| 2 | Empty configuration-list state (owner has 0 private configurations) | Owner private-configuration list when count is 0 (opt-in enabled) | `No private configurations yet. Select Add configuration to create one.` |
+
+### 13.2 Settings Panel Action Buttons (11 Entries)
+
+All 11 action button labels are distinct from one another, distinct from §9.1 (`Test connection`) and §2.4 confirmation/receipt text, and reuse §§5.2–5.3 / §9.3 (`Cancel`) without redefinition.
+
+| # | Action | Placement | Canonical UI Copy |
+|---|---|---|---|
+| 3 | Add / New configuration (start creating a new private configuration) | Custom endpoints panel toolbar | `Add configuration` |
+| 4 | Save configuration (submit/save the configuration form) | Configuration form primary action | `Save configuration` |
+| 5 | Edit / Select configuration (open an existing private configuration from the list for editing) | Saved private configuration row / card | `Edit configuration` |
+| 6 | Remove / Delete configuration (delete an existing private configuration from the list) | Saved private configuration row / card | `Delete configuration` |
+| 7 | Revoke credential trigger (triggers existing §2.4 revoke confirmation flow; distinct from §9.1 `Test connection` and §2.4 confirmation text) | Owner saved private configuration card | `Revoke credential` |
+| 8 | Add preset model (add an entry to `Preset models`) | `Preset models` section toolbar | `Add preset model` |
+| 9 | Remove preset model (remove an entry from `Preset models`) | `Preset models` item row | `Remove preset model` |
+| 10 | Add unit price row (add a model pricing row to `Unit price`) | `Unit price` table toolbar | `Add unit price row` |
+| 11 | Remove unit price row (remove a model pricing row from `Unit price`) | `Unit price` table row | `Remove unit price row` |
+| 12 | Save daily spend alert ceiling (save the `Daily spend alert ceiling (USD)` input) | Workspace owner & admin daily ceiling form | `Save daily spend ceiling` |
+| 13 | Clear daily spend alert ceiling (clear/unset the `Daily spend alert ceiling (USD)` input) | Workspace owner & admin daily ceiling form | `Clear daily spend ceiling` |
+
+### 13.3 Dedicated Client Field Validation Errors (3 Entries)
+
+Matches §2.3 validation tone, with zero credential/input echo and zero raw upstream echo.
+
+| # | Validation Condition | Placement | Canonical UI Copy |
+|---|---|---|---|
+| 14 | Empty or duplicate `Configuration name` | `Configuration name` field error | `Enter a unique configuration name. This name cannot be blank or match another private configuration.` |
+| 15 | Duplicate `Model ID` in `Unit price` rows | `Unit price` table field error | `Each model ID can appear only once in the unit price table. Remove or update the duplicate row.` |
+| 16 | Invalid numeric input for `Unit price` (input/output USD per 1M tokens) or `Daily spend alert ceiling (USD)` | `Unit price` or `Daily spend alert ceiling (USD)` field error | `Enter a valid USD amount: use 0 or a positive number for unit price, or a positive number for the daily spend alert ceiling.` |

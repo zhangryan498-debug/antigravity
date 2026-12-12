@@ -6,7 +6,7 @@
 //   section 4 rows C2-C4, exemption list X (L110), section 7 orders 1-3.
 //
 // Usage (from the businesshub-studio directory):
-//   node scripts/rule-checks/check-rule-docs.mjs <c2|c3|c4|c8|c5|c6|c9> [--root <dir>]
+//   node scripts/rule-checks/check-rule-docs.mjs <c1|c2|c3|c4|c4b|c8|c5|c6|c9> [--root <dir>]
 //
 // Exit codes: 0 = all checks agree, 1 = mismatch (file:line reported),
 //             2 = usage error or the canonical source could not be parsed.
@@ -29,9 +29,6 @@ const EXPECTED_TAB_COUNT = 3;
 // Exemption list X (inventory L110). Hard-coded; it may only shrink.
 // Paths are relative to the businesshub-studio root, with forward slashes.
 const EXEMPT = [
-  // (iii) copies
-  { kind: 'exact', path: 'knowledge-base/06-Operations/project-operating-rules.md' }, // K1
-  { kind: 'exact', path: 'knowledge-base/06-Operations/audit-2026-12-10-tools-prompts-constraints.md' }, // V1
   // dated records
   { kind: 'exact', path: 'docs/operations/audit-2026-12-10-tools-prompts-constraints.md' }, // U1/U2
   { kind: 'regex', re: /^docs\/operations\/audit-pass2-[^/]*\.md$/ },
@@ -290,7 +287,24 @@ function admissionCells(line) {
   return line.trim().replace(/^\||\|$/g, '').split(/(?<!\\)\|/).map(cell => cell.trim());
 }
 
-function runC4(root) {
+function runC1(root) {
+  for (const name of ['project-operating-rules.md', 'audit-2026-12-10-tools-prompts-constraints.md']) {
+    const source = 'docs/operations/' + name;
+    const copy = 'knowledge-base/06-Operations/' + name;
+    if (!lstatSync(join(root, source), { throwIfNoEntry: false })?.isFile()) {
+      console.error(source + ':1: missing canonical file');
+      return 1;
+    }
+    if (lstatSync(join(root, copy), { throwIfNoEntry: false })) {
+      console.error(copy + ':1: obsolete KB copy reintroduced');
+      return 1;
+    }
+  }
+  console.log('C1 OK: both canonical files present and KB copies absent');
+  return 0;
+}
+
+function runC4(root, noPlaceholders = false) {
   let lines;
   try {
     lines = readFileSync(join(root, ADMISSIONS), 'utf8').split(/\r?\n/);
@@ -305,6 +319,19 @@ function runC4(root) {
       separator.length !== 7 || !separator.every(cell => /^:?-{3,}:?$/.test(cell))) {
     console.error(`${ADMISSIONS}:${Math.max(1, header + 1)}: expected seven-column admissions table`);
     return 2;
+  }
+  if (noPlaceholders) {
+    for (const [index, line] of lines.entries()) {
+      if (!line.includes('|')) continue;
+      const cells = admissionCells(line);
+      if (/^\(?none assessed in this run\)?$/i.test(cells[1]) ||
+          (cells.length === 7 && cells.slice(2).every(cell => !cell || cell === '-'))) {
+        console.error(ADMISSIONS + ':' + (index + 1) + ': placeholder admission row');
+        return 1;
+      }
+    }
+    console.log('C4b OK: no placeholder admissions');
+    return 0;
   }
   let rows = 0;
   for (let i = header + 2; i < lines.length && lines[i].trim(); i++) {
@@ -553,7 +580,7 @@ function runC9(root) {
 }
 
 
-const CHECKS = { c2: runC2, c3: runC3, c4: runC4, c8: runC8, c5: runC5, c6: runC6, c9: runC9 };
+const CHECKS = { c1: runC1, c2: runC2, c3: runC3, c4: runC4, c4b: root => runC4(root, true), c8: runC8, c5: runC5, c6: runC6, c9: runC9 };
 
 function main(argv) {
   const [name, ...rest] = argv;

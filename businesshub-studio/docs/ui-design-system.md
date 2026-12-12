@@ -491,3 +491,65 @@ z.tooltip    = 500
 - [ ] 状态不依赖单一颜色；图表有数据表/文本替代。
 - [ ] 首屏优先加载结构骨架，图片懒加载；保存/发布期间不阻塞其他可安全操作。
 - [ ] 支持 `prefers-reduced-motion`，无必要的循环动效和自动跳转。
+
+---
+
+## 8. M2 多站点工作区扩展契约（增量）
+
+> **权威细则**：本节为 v1.0 设计系统的增量扩展，不修改既有第 1–7 节契约；完整文案表、状态映射与 3 段式错误文案以 `artifacts/next-phase/m2-framework/m2-ui-copy-spec.md` 为准（依据锁定框架 `m2-framework-converged.md` 与 `m2-oq-decisions-20261212.md`：`OQ-1 = B`、`OQ-3 = B1`、`OQ-4 = B`、`OQ-7 = A`、`OQ-9` 50 站点上限）。
+
+### 8.1 标准中文术语与范围边界
+
+- **导航保持 6 个顶层路由不变**：`站点目录`、`当前站点切换器`、`单站选品` 与 `站点清单导出` 收纳于现有站点工作台内，`单站成员权限` 收纳于云端工作台内。
+- **核心实体与操作术语（全界面统一）**：`站点`、`默认站点`（`site-default`）、`站点标识（slug）`、`站点目录`、`当前站点切换器`、`单站选品`、`站点清单（sites-index.json）`、`单站成员权限`、`发布快照`；操作按钮使用具体动词：`新建站点`、`编辑站点信息`、`归档站点`、`恢复站点`、`确认重新收录`、`手动暂停收录`、`导出站点清单（sites-index.json）`、`切换站点`、`授予站点角色`、`移除站点角色`。
+- **生命周期状态（`OQ-7 = A` 仅可恢复归档，M2 无物理删除）**：`草稿`（`draft`）、`启用中`（`active`）、`已归档`（`archived`）。
+- **收录状态（`OQ-3 = B1` 发布快照驱动自动收录 + `OQ-4 = B` 移出后须人工确认重新收录）**：`已收录`（`listed`）、`未收录`（`unlisted`）、`已移出收录`（`delisted`，自动移出）、`已手动暂停收录`（`manual_hold`）。
+- **范围护栏**：本节仅覆盖框架 §2–§4 已定义状态，**不预设** `OQ-2 = B` 外部数据源对账/冲突状态（留待 Addendum A1 锁定后的后续文案切片补充），亦**不包含**物理删除状态与任何新增字节上限说明。
+
+### 8.2 状态徽标 WS1 Token 映射与非颜色识别规则
+
+- **零未 token 化原始色值**：M2 状态徽标仅允许复用 `app/src/styles.css` 既有 `:root` CSS 变量与 `.status-chip` / `.status-*` 语义类，禁止写入任何未在 `app/src/styles.css` 定义的原始色值。
+- **对比度契约（WCAG AA `>= 4.5:1`）**：在 `11px–12px` 徽标文案与 `12×12` 图标上，前景色必须使用深阶 `var(--*-ink)` / `var(--ink-600)` / `var(--ink-700)` / `var(--indigo)` token，搭配对应 `var(--*-soft)` 背景与 `1px` `var(--*-border)` / `var(--line-strong)` 描边。
+- **强制“图标 + 中文标签”非颜色双编码**：每个激活状态徽标均须在 `.status-chip` 内渲染 `app/src/Icon.tsx` 既有 `12×12` 线框图标（`aria-hidden="true"`）与中文标签，禁止仅用颜色或孤立圆点传达状态：
+
+| 状态 / 提示 | 中文标签 | CSS 语义类 | 前景 / 背景 / 边框 Token（`app/src/styles.css`） | 非颜色图标（`Icon.tsx`） |
+|---|---|---|---|---|
+| 生命周期：`draft` | `草稿` | `.status-chip.status-neutral` | `var(--ink-600)` / `var(--ink-100)` / `1px solid var(--line-strong)` | `pen` |
+| 生命周期：`active` | `启用中` | `.status-chip.status-info` | `var(--blue-ink)` / `var(--blue-soft)` / `1px solid var(--blue-border)` | `globe` |
+| 生命周期：`archived` | `已归档` | `.status-chip.status-neutral` | `var(--ink-700)` / `var(--surface-soft)` / `1px dashed var(--line-strong)` | `layers` |
+| 收录状态：`listed` | `已收录` | `.status-chip.status-success` | `var(--teal-ink)` / `var(--teal-soft)` / `1px solid var(--teal-border)` | `check` |
+| 收录状态：`unlisted` | `未收录` | `.status-chip.status-neutral` | `var(--ink-600)` / `var(--ink-100)` / `1px solid var(--line-strong)` | `circle` |
+| 收录状态：`delisted`（自动） | `已移出收录` | `.status-chip.status-danger` | `var(--red-ink)` / `var(--red-soft)` / `1px solid var(--red-border)` | `alert` |
+| 收录状态：`manual_hold` | `已手动暂停收录` | `.status-chip.status-warning` | `var(--amber-ink)` / `var(--amber-soft)` / `1px solid var(--amber-border)` | `pause` |
+| 选品排除：非 `ready` 商品 | `未就绪·已排除` | `.status-chip.status-warning` | `var(--amber-ink)` / `var(--amber-soft)` / `1px solid var(--amber-border)` | `clock` |
+| 默认站点标识 | `默认站点` | `.status-chip.status-info` | `var(--indigo)` / `var(--indigo-soft)` / `1px solid var(--indigo-border)` | `check-square` |
+| 只读权限标识 | `只读` | `.status-chip.status-neutral` | `var(--ink-600)` / `var(--ink-100)` / `1px solid var(--line-strong)` | `help` |
+
+### 8.3 状态反馈与防误操作规范（五大 M2 界面）
+
+- **空状态**：复用 `EmptyState` 组件骨架（`role="status"`、图标 + 标题 + 说明 + 单一具体动词按钮），区分“首次/无条目”与“筛选无结果”（完整示例见 `m2-ui-copy-spec.md` §3）。
+- **加载态**：按钮复用 `BusyLabel` 固定宽度切换（`idle` / `active`），列表与预览区优先渲染 `SkeletonRegion`（`.async-pending` / `.skeleton-stack` / `.skeleton-bar`，`aria-busy="true"`），超过 3 秒补充阶段文案。
+- **拒绝与只读态（非泄露原则）**：对不可访问或不存在的目标站点一律展示统一中性文案（`无法访问所选站点` / `当前账号无法查看或操作该站点`），不得区分“不存在”与“无权限”，不得回显隐藏站点 ID。
+- **重试态**：说明中断原因、确认未保存的本地更改已保留，并提供单一明确重试动作（如 `重新加载` / `重试切换` / `重新保存` / `重新导出`）。
+- **高风险与防丢失拦截**：
+  - 切换站点时若存在未保存草稿，必须弹出拦截框（复用焦点锁定与顶层 `Esc` 关闭模式），提供 `保存并切换`、`放弃更改并切换`、`取消`。
+  - 归档确认必须说明可恢复性与发布历史/审计记录完整保留；自动移出收录后恢复收录必须经人工确认（`确认重新收录`）。
+  - 单站选品中降级为非 `ready` 的商品保留在草稿内，以 `未就绪·已排除` 徽标与 `.field-hint` 说明其`暂不参与当前站点发布`。
+
+### 8.4 3 段式错误文案规则（`p14ErrorCopy` 契约）
+
+所有 M2 错误提示必须遵循 `app/src/p14ErrorCopy.ts` 的 3 段式结构（**发生了什么与数据保留状态 + 用户可读原因 + 明确下一步**），**严禁拼接原始 `err.message`、堆栈或隐藏站点 ID**（诊断 `traceId` 仅可置于次要“复制诊断信息”入口）。完整逐字文案定义见 `m2-ui-copy-spec.md` §4，覆盖全部 7 个必需错误码：
+
+- `SLUG_DUPLICATE`：保留表单输入，提示租户内 `slug` 重复并引导更换唯一标识。
+- `SITE_NOT_FOUND`：统一非泄露文案，不区分不存在与无权访问。
+- `PERMISSION_DENIED`：说明当前账号缺少对应单站权限且本地内容未变，引导切换站点/账号或联系管理员。
+- `VERSION_CONFLICT`：明确告知未保存的本地编辑已完整保留，引导先重新加载最新版本核对差异后再重新应用保存。
+- `IDEMPOTENCY_KEY_CONFLICT`：说明相同提交标识与已有请求冲突且未重复创建或改动，引导刷新站点目录核对后重试。
+- `SITE_LIMIT_EXCEEDED`：完整 3 段式文案，明确当前租户已达 50 个站点数量上限（`OQ-9`），引导复用现有站点或调整规划（不引导物理删除）。
+- `STORAGE_BUDGET_EXCEEDED`：沿用现有已上线本地存储预算拒绝语义、说明不删除历史快照且保留页面编辑，**不宣布任何新的字节上限**（`tied to Ryan's open question on existing byte limits`）。
+
+### 8.5 M2 增量验收补充项
+
+- [ ] M2 全部状态徽标仅引用 `app/src/styles.css` 既有 token，同时具备 `Icon.tsx` 图标与中文标签，且对比度 `>= 4.5:1`。
+- [ ] 390px 窄屏下站点目录、切换器、选品列表与单站成员权限面板零横向溢出，多字状态徽标正常折行不遮挡操作按钮。
+- [ ] 桌面端命中区 `>= 32px`（图标）/ `>= 36px`（文本按钮），窄屏/粗指针 `>= 44×44px`；单站选品排序、弹窗焦点锁定与顶层 `Esc` 关闭均支持纯键盘操作并遵守 `prefers-reduced-motion`。

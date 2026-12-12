@@ -94,3 +94,37 @@ it.each([["JSON", "{"], ["schema", "{}"], ["length", JSON.stringify({ content: "
     await expect(run({ ...envelope, choices: [{ message: { content } }] })).rejects.toMatchObject({ statusCode: 502,
       errorCode: "OUTPUT_SCHEMA_INVALID" });
   });
+
+const privateDetail = "private upstream diagnostic";
+
+async function checkWireError(operation: "generation" | "discovery", status: number, body: string,
+  code: string, retryable: boolean) {
+  const fixture = outboundFixture({ status, chunks: [Buffer.from(body)] });
+  const call = operation === "generation"
+    ? generateCustomOpenAi(config, request, context, fixture.client)
+    : discoverCustomModels(config, fixture.client);
+  const error = await call.then(() => { throw new Error("Expected provider failure"); }, reason => reason);
+  expect(error).toMatchObject({ statusCode: 502, code, retryable, message: code });
+  expect(JSON.stringify(error)).not.toContain(privateDetail);
+  expect(fixture.calls).toHaveLength(1);
+}
+
+it("classifies explicit structured generation model_not_found without exposing upstream text", async () => {
+  const body = JSON.stringify({ error: { code: "model_not_found", message: privateDetail } });
+  await checkWireError("generation", 404, body, "PROVIDER_MODEL_NOT_FOUND", false);
+});
+it("keeps text-only generation 404 generic despite model_not_found in its body", async () => {
+  await checkWireError("generation", 404, "model_not_found " + privateDetail, "PROVIDER_HTTP_ERROR", false);
+});
+it("keeps discovery 404 generic even for a structured model_not_found", async () => {
+  await checkWireError("discovery", 404, JSON.stringify({ error: { code: "model_not_found" } }), "PROVIDER_HTTP_ERROR", false);
+});
+
+for (const operation of ["generation", "discovery"] as const) {
+  it.each([[400, false], [401, false], [403, false], [404, false], [422, false], [429, true],
+    [500, true], [503, true], [599, true]] as const)(
+    operation + " maps HTTP %i to generic 502 with retryable=%s, one send and no upstream detail", async (status, retryable) => {
+      const body = JSON.stringify({ error: { code: "other", message: "model_not_found " + privateDetail } });
+      await checkWireError(operation, status, body, "PROVIDER_HTTP_ERROR", retryable);
+    });
+}

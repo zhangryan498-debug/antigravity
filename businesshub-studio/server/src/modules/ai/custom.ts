@@ -5,7 +5,7 @@ import { buildSafePrompts, MAX_OUTPUT_TOKENS, validateSuggestionOutput, type Gen
 import { isPublicAddress, type OutboundClient } from "../outbound.js";
 
 export class CustomInputError extends Error {
-  constructor(readonly statusCode: number, readonly code: string) { super(code); }
+  constructor(readonly statusCode: number, readonly code: string, readonly retryable = false) { super(code); }
 }
 
 function reject(code = "VALIDATION_FAILED"): never { throw new CustomInputError(422, code); }
@@ -114,8 +114,19 @@ function legacyList(config: CustomConfig, fetchList: ModelListFetcher) {
   return fetchList({ method: "GET", url: config.baseUrl + (anthropic ? "/v1/models" : "/models"), headers });
 }
 
-async function readCustomJson(response: Response, invalidCode: string): Promise<unknown> {
-  if (!response.ok) throw new CustomInputError(502, "PROVIDER_HTTP_ERROR");
+async function readCustomJson(response: Response, action: "generation" | "discovery"): Promise<unknown> {
+  if (!response.ok) {
+    const status = response.status;
+    if (action === "generation" && [400, 404, 422].includes(status)) {
+      // The checked transport has already bounded the body. Only the exact indicator is public.
+      const body: unknown = await response.json().catch(() => undefined);
+      if (field(field(body, "error"), "code") === "model_not_found") {
+        throw new CustomInputError(502, "PROVIDER_MODEL_NOT_FOUND");
+      }
+    }
+    throw new CustomInputError(502, "PROVIDER_HTTP_ERROR", status === 429 || status >= 500);
+  }
+  const invalidCode = action === "generation" ? "OUTPUT_SCHEMA_INVALID" : "PROVIDER_MODEL_LIST_INVALID";
   try { return await response.json(); }
   catch { throw new CustomInputError(502, invalidCode); }
 }
@@ -126,7 +137,7 @@ async function checkedOpenAiList(config: CustomConfig, client: OutboundClient) {
     baseUrl: config.baseUrl, path: "models", protocol: config.protocol,
     action: "discovery", apiKey: config.apiKey ?? null,
   });
-  return readCustomJson(response, "PROVIDER_MODEL_LIST_INVALID");
+  return readCustomJson(response, "discovery");
 }
 
 function customUsage(value: unknown, config: CustomConfig, model: string) {
@@ -163,7 +174,7 @@ export async function generateCustomOpenAi(configInput: unknown, generationInput
       max_tokens: MAX_OUTPUT_TOKENS, ...(reasoningEffort && { reasoning_effort: reasoningEffort }),
     }),
   });
-  const data = await readCustomJson(response, "OUTPUT_SCHEMA_INVALID");
+  const data = await readCustomJson(response, "generation");
   const returnedModel = field(data, "model");
   if (typeof returnedModel !== "string" || !returnedModel.trim()) throw new CustomInputError(502, "PROVIDER_IDENTITY_INVALID");
   const choices = field(data, "choices");

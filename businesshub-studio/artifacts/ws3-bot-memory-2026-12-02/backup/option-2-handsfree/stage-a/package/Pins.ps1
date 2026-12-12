@@ -13,19 +13,22 @@ function Get-StageAStreamDigest([IO.Stream]$Stream) {
     finally { $sha.Dispose() }
 }
 
-function Open-StageAProbe {
-    [IO.File]::OpenRead([IO.Path]::Combine($PSScriptRoot, 'ws3-readonly-probe-r3.ps1'))
+function Open-StageAProbe([string]$Path) {
+    [IO.File]::OpenRead($Path)
 }
 
 function Get-StageAProbeDigest {
-    $stream = Open-StageAProbe
+    $path = [IO.Path]::Combine($PSScriptRoot, 'ws3-readonly-probe-r3.ps1')
+    Assert-StageALocalFile $path
+    $stream = Open-StageAProbe $path
     try { Get-StageAStreamDigest $stream } finally { $stream.Dispose() }
 }
 
 function Get-StageABlobDigest([ValidateSet('WS3-Gates.ps1','Backup-BotMemory.ps1')][string]$Name) {
     $object = '54804cc8305f159524a98ebb1ef261601b04d176:businesshub-studio/artifacts/ws3-bot-memory-2026-12-02/backup/' + $Name
     $start = [Diagnostics.ProcessStartInfo]::new()
-    $start.FileName = 'C:\Program Files\Git\cmd\git.exe'
+    $start.FileName = 'D:\tools\git\cmd\git.exe'
+    Assert-StageALocalFile $start.FileName
     $start.WorkingDirectory = 'D:\work\antigravity'
     $start.Arguments = '--no-replace-objects cat-file blob ' + $object
     $start.UseShellExecute = $false
@@ -50,12 +53,60 @@ function Start-StageABlobReader([Diagnostics.ProcessStartInfo]$Start) {
     [Diagnostics.Process]::Start($Start)
 }
 
+function Test-StageAPinText($Value, [string]$Expected) {
+    $Value -is [string] -and [string]::Equals($Value, $Expected, [StringComparison]::OrdinalIgnoreCase)
+}
+
+function Get-StageAVolume([string]$Root) { [IO.DriveInfo]::new($Root) }
+function Get-StageAAttributes([string]$Path) { [IO.File]::GetAttributes($Path) }
+
 function Assert-StageALocalDirectory([string]$Path) {
-    $volume = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($Path))
-    if ($volume.DriveType -ne 'Fixed' -or $volume.DriveFormat -ine 'NTFS') { throw 'Volume mismatch' }
-    for ($dir = [IO.DirectoryInfo]::new($Path); $null -ne $dir; $dir = $dir.Parent) {
-        $dir.Refresh()
-        if (!$dir.Exists -or ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Directory mismatch' }
+    $volume = Get-StageAVolume ([IO.Path]::GetPathRoot($Path))
+    if ($volume.DriveType -isnot [IO.DriveType] -or $volume.DriveType -ne [IO.DriveType]::Fixed -or
+        !(Test-StageAPinText $volume.DriveFormat 'NTFS')) { throw 'Volume mismatch' }
+    for ($dir = $Path; $dir; $dir = [IO.Path]::GetDirectoryName($dir)) {
+        $flags = Get-StageAAttributes $dir
+        if ($flags -isnot [IO.FileAttributes] -or !($flags -band [IO.FileAttributes]::Directory) -or
+            ($flags -band [IO.FileAttributes]::ReparsePoint)) { throw 'Directory mismatch' }
+    }
+}
+
+function Assert-StageALocalFile([string]$Path) {
+    Assert-StageALocalDirectory ([IO.Path]::GetDirectoryName($Path))
+    $flags = Get-StageAAttributes $Path
+    if ($flags -isnot [IO.FileAttributes] -or ($flags -band [IO.FileAttributes]'Directory,ReparsePoint')) {
+        throw 'File mismatch'
+    }
+}
+
+function Get-StageAModules([string]$Name, [switch]$ListAvailable) {
+    Microsoft.PowerShell.Core\Get-Module -Name $Name -ListAvailable:$ListAvailable -ErrorAction Stop
+}
+
+function Get-StageAIdentity {
+    @{ host = [Environment]::MachineName; operator = [Security.Principal.WindowsIdentity]::GetCurrent().Name }
+}
+
+function Assert-StageAModules {
+    $systemHome = 'C:\Windows\System32\WindowsPowerShell\v1.0'
+    foreach ($name in 'Microsoft.PowerShell.Management','Microsoft.PowerShell.Utility','ScheduledTasks') {
+        $base = [IO.Path]::Combine($systemHome, 'Modules', $name)
+        $manifest = [IO.Path]::Combine($base, "$name.psd1")
+        Assert-StageALocalFile $manifest
+        $available = @(Get-StageAModules $name -ListAvailable)
+        $loaded = @(Get-StageAModules $name)
+        if ($available.Count -ne 1 -or $loaded.Count -gt 1 -or
+            !(Test-StageAPinText $available[0].ModuleBase $base)) { throw 'Module provenance mismatch' }
+        foreach ($module in ($available + $loaded)) {
+            if (!(Test-StageAPinText $module.Name $name) -or !(Test-StageAPinText $module.Path $manifest)) {
+                throw 'Module provenance mismatch'
+            }
+        }
+        if ($loaded.Count -eq 1 -and !(Test-StageAPinText $loaded[0].ModuleBase $base)) {
+            if ($name -eq 'ScheduledTasks' -or !(Test-StageAPinText $loaded[0].ModuleBase $systemHome)) {
+                throw 'Module provenance mismatch'
+            }
+        }
     }
 }
 
@@ -63,30 +114,16 @@ function Get-StageAPlatform {
     foreach ($path in 'C:\Users\28030\.openmausbot','D:\omb-memory-backup','D:\work\antigravity',$PSScriptRoot) {
         Assert-StageALocalDirectory $path
     }
-    $moduleRoot = 'C:\Windows\System32\WindowsPowerShell\v1.0\Modules'
-    foreach ($name in 'Microsoft.PowerShell.Management','Microsoft.PowerShell.Utility','ScheduledTasks') {
-        $expectedBase = [IO.Path]::Combine($moduleRoot, $name)
-        Assert-StageALocalDirectory $expectedBase
-        $modules = @(Microsoft.PowerShell.Core\Get-Module -Name $name)
-        if ($modules.Count -eq 0) { $modules = @(Microsoft.PowerShell.Core\Get-Module -ListAvailable -Name $name) }
-        if ($modules.Count -ne 1 -or $modules[0].ModuleBase -ine $expectedBase) { throw 'Module provenance mismatch' }
-    }
-    @{
-        host = [Environment]::MachineName
-        operator = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-        trustedLocalModules = $true
-        fixedLocalNtfsRoots = $true
-    }
+    Assert-StageAModules
+    Get-StageAIdentity
 }
 
 function Assert-StageAPins {
     param([hashtable]$Receipt)
     $Platform = Get-StageAPlatform
-    if ($Platform.host -isnot [string] -or $Platform.host -ine 'worker1' -or
-        $Platform.operator -isnot [string] -or $Platform.operator -ine 'worker1\28030') { throw 'Host or operator mismatch' }
-    foreach ($key in 'trustedLocalModules','fixedLocalNtfsRoots') {
-        if ($Platform[$key] -isnot [bool] -or !$Platform[$key]) { throw "Unverified $key" }
-    }
+    $computer = [string][char]0x6587 + [char]0x548C
+    if (!(Test-StageAPinText $Platform.host $computer) -or
+        !(Test-StageAPinText $Platform.operator ($computer + '\28030'))) { throw 'Host or operator mismatch' }
     $expected = Get-StageAPinDigests
     $actual = @{
         probeSha256 = Get-StageAProbeDigest
@@ -94,7 +131,7 @@ function Assert-StageAPins {
         backupBlobSha256 = Get-StageABlobDigest 'Backup-BotMemory.ps1'
     }
     foreach ($key in $expected.Keys) {
-        if ($actual[$key] -isnot [string] -or $actual[$key] -ine $expected[$key]) { throw "Raw mismatch: $key" }
+        if (!(Test-StageAPinText $actual[$key] $expected[$key])) { throw "Raw mismatch: $key" }
     }
     if ($PSBoundParameters.ContainsKey('Receipt')) {
         if ($null -eq $Receipt -or $Receipt.exitCode -isnot [int] -or $Receipt.exitCode -ne 0 -or

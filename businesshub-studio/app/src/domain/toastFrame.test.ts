@@ -5,7 +5,7 @@ import { Icon } from "../Icon";
 import { ToastFrame } from "../ToastFrame";
 
 // P0-7 check (2): error toast -> role="alert" + alert icon; success -> role="status" + check icon.
-const icon = (name: "alert" | "check") => renderToStaticMarkup(createElement(Icon, { name, size: 15 }));
+const icon = (name: "alert" | "check") => renderToStaticMarkup(createElement(Icon, { name, size: 16 }));
 const render = (isError: boolean) =>
   renderToStaticMarkup(createElement(ToastFrame, { isError, children: "保存结果" }));
 

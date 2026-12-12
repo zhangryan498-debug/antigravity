@@ -367,7 +367,7 @@ function App() {
     try {
       saveState(next);
     } catch {
-      showToast("浏览器存储不可用：写入已回滚，任务未变更，请重试");
+      showErrorToast("浏览器存储不可用：写入已回滚，任务未变更，请重试");
       return;
     }
     const prevTasks = studio.tasks;
@@ -386,7 +386,7 @@ function App() {
     try {
       saveState(next);
     } catch {
-      showToast("浏览器存储不可用：撤销写入已回滚，请重试");
+      showErrorToast("浏览器存储不可用：撤销写入已回滚，请重试");
       return;
     }
     setStudio(next);
@@ -447,7 +447,7 @@ function App() {
     try {
       saveState(next);
     } catch {
-      showToast("浏览器存储不可用：撤销写入已回滚，请重试");
+      showErrorToast("浏览器存储不可用：撤销写入已回滚，请重试");
       return;
     }
     setStudio(next);
@@ -774,7 +774,7 @@ const createTask = (input: TaskInput) => {
         `已创建任务「${input.title.trim()}」，进入待处理`,
       );
     } catch (error) {
-      showToast(error instanceof Error ? error.message : "创建任务失败");
+      showErrorToast(error instanceof Error ? error.message : "创建任务失败");
     }
   };
   const transitionTaskById = (id: string, action: TaskTransition) => {
@@ -808,7 +808,7 @@ const createTask = (input: TaskInput) => {
         message = after.dueAt ? "截止时间已更新" : "截止时间已清除";
       commitTasks(next, message);
     } catch (error) {
-      showToast(error instanceof Error ? error.message : "更新任务失败");
+      showErrorToast(error instanceof Error ? error.message : "更新任务失败");
     }
   };
   const storageBlocked =
@@ -924,7 +924,7 @@ const createTask = (input: TaskInput) => {
     try {
       generated = runEventDrivenWorkflows(generateSite(studio, draft));
     } catch {
-      showToast("请填写品牌名、主标题和按钮文案，并检查字段长度");
+      showErrorToast("请填写品牌名、主标题和按钮文案，并检查字段长度");
       return false;
     }
     if (!commitPersistFirst(generated)) return false;
@@ -964,14 +964,14 @@ const createTask = (input: TaskInput) => {
         cloudSession ? "cloud" : "local",
       );
       if (!outcome.ok) {
-        showToast(outcome.error);
+        showErrorToast(outcome.error);
         return;
       }
       const createdVersion = next.releases[0]?.version ?? 1;
       if (!commit(next)) return;
       showToast(`已创建本地版本 #${createdVersion}，未发布到公网`);
     } catch (error) {
-      showToast(error instanceof Error ? error.message : "快照保存失败");
+      showErrorToast(error instanceof Error ? error.message : "快照保存失败");
     }
   };
   const onRestoreReleaseById = (
@@ -1051,7 +1051,7 @@ const createTask = (input: TaskInput) => {
   const runAutomation = (id: string) => {
     const flow = studio.workflows.find((item) => item.id === id);
     if (!flow || !flow.enabled) {
-      showToast("该规则已暂停，启用后才能运行");
+      showErrorToast("该规则已暂停，启用后才能运行");
       return;
     }
     let next: StudioState;
@@ -1580,7 +1580,7 @@ const createTask = (input: TaskInput) => {
                     showToast("商品已审核，可纳入站点草稿");
                   }
                 } catch (error) {
-                  showToast(
+                  showErrorToast(
                     error instanceof Error ? error.message : "审核失败",
                   );
                 }

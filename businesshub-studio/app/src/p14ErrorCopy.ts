@@ -223,3 +223,139 @@ export function formatDemoConnectError(err: unknown): string {
   }
   return "演示租户连接状态未确认，本地商品数据未被替换。请查看当前租户，再决定是否重新连接。";
 }
+
+// M2-S7 (a1-converged.md L153): three-part site error copy, verbatim from
+// m2-ui-copy-spec.md §4 / §4.1 @ 2ec53e58. Raw err.message, stack traces and
+// site IDs are never interpolated; SITE_NOT_FOUND is identical for missing,
+// cross-tenant and hidden sites (uniform non-disclosure).
+export const SITE_ERROR_CODES = [
+  "SLUG_DUPLICATE",
+  "SITE_NOT_FOUND",
+  "PERMISSION_DENIED",
+  "VERSION_CONFLICT",
+  "IDEMPOTENCY_KEY_CONFLICT",
+  "STORAGE_BUDGET_EXCEEDED",
+  "SITE_LIMIT_EXCEEDED",
+  "VALIDATION_FAILED",
+  "REVOKE_CONFLICT",
+  "SITE_ALREADY_LISTED",
+  "SITE_NOT_ELIGIBLE_FOR_LISTING",
+] as const;
+export type SiteErrorCode = (typeof SITE_ERROR_CODES)[number];
+
+/** [what happened + preservation, user-safe why, next action] */
+export type SiteErrorParts = readonly [string, string, string];
+
+export const SITE_ERROR_PARTS: Readonly<Record<SiteErrorCode, SiteErrorParts>> = {
+  SLUG_DUPLICATE: [
+    "站点信息未保存",
+    "当前租户下已有相同站点标识（slug），已填表单内容已保留",
+    "请更换为唯一的英文短横线标识后重新提交",
+  ],
+  SITE_NOT_FOUND: [
+    "无法访问所选站点",
+    "当前账号无法查看或操作该站点，原工作区内容未变",
+    "请返回站点目录选择可访问站点，或联系租户管理员确认授权",
+  ],
+  PERMISSION_DENIED: [
+    "本次站点操作未执行",
+    "当前账号缺少该站点的对应操作权限，本地内容未变",
+    "请切换至有权限的站点或账号，或联系租户管理员调整单站成员权限",
+  ],
+  VERSION_CONFLICT: [
+    "站点修改未提交",
+    "云端站点版本已更新，当前未保存的本地编辑已完整保留在页面中",
+    "请先重新加载最新版本核对差异，再重新应用并保存",
+  ],
+  IDEMPOTENCY_KEY_CONFLICT: [
+    "本次提交已被安全拦截",
+    "相同提交标识与已有请求内容不一致，未重复创建或改动站点",
+    "请刷新站点目录核对是否已生成目标站点，再发起新请求",
+  ],
+  STORAGE_BUDGET_EXCEEDED: [
+    "本地保存未完成且页面编辑与历史快照已保留",
+    "当前工作区数据超出本地存储空间预算",
+    "请先导出工作区备份，或精简未保存草稿后再试",
+  ],
+  SITE_LIMIT_EXCEEDED: [
+    "站点创建、恢复或导入未完成且现有数据已保留",
+    "本次操作将使租户的非归档站点超过 50 个",
+    "请先归档闲置站点释放名额，或复用现有站点后再试",
+  ],
+  VALIDATION_FAILED: [
+    "本次提交未保存且原有配置与草稿已保留",
+    "输入字段、选品标记、数据源格式、确认项或角色参数不符合规范",
+    "请按页面提示核对修正后重新提交",
+  ],
+  REVOKE_CONFLICT: [
+    "AI 建议撤销未执行且站点当前内容已保留",
+    "该建议已被处理或站点版本已更新",
+    "请刷新站点详情核对最新建议状态与版本后再试",
+  ],
+  SITE_ALREADY_LISTED: [
+    "重新收录操作未重复执行且站点数据未变",
+    "该站点当前已处于已收录状态",
+    "请刷新站点目录查看最新收录状态，无需重复确认",
+  ],
+  SITE_NOT_ELIGIBLE_FOR_LISTING: [
+    "站点暂未转为已收录且当前草稿与历史已保留",
+    "该站点未处于待确认状态或仍有未解除的收录阻塞项",
+    "请先按页面展示的实时原因逐项处理后再确认重新收录",
+  ],
+};
+
+export function renderSiteErrorCopy(code: SiteErrorCode): string {
+  const [what, why, next] = SITE_ERROR_PARTS[code];
+  return `${what}，${why}。${next}。`;
+}
+
+/** §4 row 3 policy note: manager-only operations (tenant:manage). */
+export const SITE_MANAGER_PERMISSION_DENIED_COPY =
+  "本次操作未执行，本地内容未变。当前账号没有租户管理权限。请联系租户所有者或管理员处理。";
+/** §4: merchant listing source version conflict (409). */
+export const LISTING_SOURCE_VERSION_CONFLICT_COPY =
+  "数据源未替换，原有快照已保留。提交的版本与当前内容冲突、版本过旧或跳过了下一版本。请重新加载数据源，核对内容后按下一版本提交。";
+/** §4.1 network unreachable / statusCode 0. */
+export const SITE_NETWORK_ERROR_COPY =
+  "站点操作结果未确认，与云端服务连接中断，未保存的本地编辑已保留在当前页面。请检查网络连接后刷新站点状态，再决定是否重试。";
+/** §4.1 unexpected fallback. */
+export const SITE_FALLBACK_ERROR_COPY =
+  "站点操作未完成，云端服务响应异常，当前未保存的本地编辑已保留。请稍后重试，或复制诊断信息联系管理员排查。";
+
+export function isSiteErrorCode(code: unknown): code is SiteErrorCode {
+  return typeof code === "string" && (SITE_ERROR_CODES as readonly string[]).includes(code);
+}
+
+export type SiteErrorContext = {
+  /** The action needs tenant:manage (create, archive/restore, grants, source). */
+  managerOnly?: boolean;
+  /** The action targets the merchant listing source (GET/PUT /sites/listing-source). */
+  listingSource?: boolean;
+};
+
+/**
+ * Maps a CloudApiError, a local command result ({ code }) or a bare code to
+ * site copy. Only the code and status are read; the message never is.
+ */
+export function formatSiteError(err: unknown, context: SiteErrorContext = {}): string {
+  let code: unknown;
+  let statusCode: unknown;
+  const cloud = asCloudApiError(err);
+  if (cloud) {
+    code = cloud.code;
+    statusCode = cloud.statusCode;
+  } else if (typeof err === "string") {
+    code = err;
+  } else if (err !== null && typeof err === "object") {
+    code = (err as { code?: unknown }).code;
+  }
+  if (code === "NETWORK_UNREACHABLE" || statusCode === 0) return SITE_NETWORK_ERROR_COPY;
+  if (context.listingSource && code === "VERSION_CONFLICT") {
+    return LISTING_SOURCE_VERSION_CONFLICT_COPY;
+  }
+  if (context.managerOnly && code === "PERMISSION_DENIED") {
+    return SITE_MANAGER_PERMISSION_DENIED_COPY;
+  }
+  if (isSiteErrorCode(code)) return renderSiteErrorCopy(code);
+  return SITE_FALLBACK_ERROR_COPY;
+}

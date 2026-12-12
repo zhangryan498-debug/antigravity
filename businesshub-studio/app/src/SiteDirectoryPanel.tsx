@@ -1,0 +1,880 @@
+// M2-S7 (a1-converged.md L153): 站点目录 surface + shared M2 status chips and
+// confirmation dialogs. Copy is verbatim from m2-ui-copy-spec.md @ 2ec53e58
+// (§1.2–§1.7, §2.3, §3.1, §3.7); tokens follow ui-design-system.md §8.2.
+import {
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
+  type RefObject,
+} from "react";
+import { createPortal } from "react-dom";
+import { BusyLabel, SkeletonRegion } from "./AsyncFeedback";
+import { EmptyState } from "./EmptyState";
+import { Icon, type IconName } from "./Icon";
+import type { SiteLifecycleStatus } from "./domain/model";
+import type { ListingBlocker, ListingFields, ListingReason } from "./domain/siteReconciler";
+
+// ---------------------------------------------------------------------------
+// Status badges (§2.3): icon + canonical label, WS1 tokens only.
+
+export type SiteBadgeTone = "success" | "warning" | "neutral" | "danger" | "info";
+/** Token set: foreground / background / border (see .m2-chip--* in styles.css). */
+export type SiteBadgeVariant =
+  | "neutral"
+  | "archived"
+  | "teal"
+  | "amber"
+  | "red"
+  | "blue"
+  | "purple"
+  | "indigo";
+
+export type SiteBadge = {
+  label: string;
+  tone: SiteBadgeTone;
+  variant: SiteBadgeVariant;
+  icon: IconName;
+};
+
+export type SiteBadgeKey =
+  | "lifecycle:draft"
+  | "lifecycle:active"
+  | "lifecycle:archived"
+  | "listing:listed"
+  | "listing:unlisted"
+  | "listing:delisted"
+  | "listing:manualHold"
+  | "listing:relistRequired"
+  | `reason:${ListingBlocker}`
+  | "flag:assigned"
+  | "flag:published"
+  | "flag:excluded"
+  | "flag:featured"
+  | "flag:demoted"
+  | "tag:default"
+  | "tag:readOnly";
+
+export const SITE_BADGES: Readonly<Record<SiteBadgeKey, SiteBadge>> = {
+  "lifecycle:draft": { label: "草稿", tone: "neutral", variant: "neutral", icon: "pen" },
+  "lifecycle:active": { label: "启用中", tone: "info", variant: "blue", icon: "globe" },
+  "lifecycle:archived": { label: "已归档", tone: "neutral", variant: "archived", icon: "layers" },
+  "listing:listed": { label: "已收录", tone: "success", variant: "teal", icon: "check" },
+  "listing:unlisted": { label: "未收录", tone: "neutral", variant: "neutral", icon: "circle" },
+  "listing:delisted": { label: "已移出收录", tone: "danger", variant: "red", icon: "alert" },
+  "listing:manualHold": { label: "已手动暂停收录", tone: "warning", variant: "amber", icon: "pause" },
+  "listing:relistRequired": {
+    label: "待人工确认重新收录",
+    tone: "info",
+    variant: "blue",
+    icon: "repeat",
+  },
+  "reason:ARCHIVED": { label: "站点已归档", tone: "neutral", variant: "archived", icon: "layers" },
+  "reason:DRAFT_NOT_GENERATED": {
+    label: "尚未生成草稿",
+    tone: "warning",
+    variant: "amber",
+    icon: "pen",
+  },
+  "reason:NO_READY_PRODUCT": {
+    label: "无有效已就绪选品",
+    tone: "warning",
+    variant: "amber",
+    icon: "package",
+  },
+  "reason:NO_SAVED_RELEASE": {
+    label: "尚无发布快照",
+    tone: "warning",
+    variant: "amber",
+    icon: "clock",
+  },
+  "reason:SOURCE_BLOCKED": {
+    label: "商户数据源禁收",
+    tone: "danger",
+    variant: "red",
+    icon: "alert",
+  },
+  "flag:assigned": { label: "已分配", tone: "neutral", variant: "neutral", icon: "package" },
+  "flag:published": { label: "已标注展示", tone: "success", variant: "teal", icon: "check-square" },
+  "flag:excluded": { label: "已排除", tone: "danger", variant: "red", icon: "x" },
+  "flag:featured": { label: "主推", tone: "info", variant: "purple", icon: "sparkles" },
+  "flag:demoted": { label: "未就绪·已排除", tone: "warning", variant: "amber", icon: "clock" },
+  "tag:default": { label: "默认站点", tone: "info", variant: "indigo", icon: "check-square" },
+  "tag:readOnly": { label: "只读", tone: "neutral", variant: "neutral", icon: "help" },
+};
+
+/** §1.4 full explanatory reason sentences (Q6=A + MANUAL_HOLD + RELIST_REQUIRED). */
+export const LISTING_REASON_SENTENCES: Readonly<Record<ListingReason, string>> = {
+  ARCHIVED: "当前站点已归档，请先恢复站点并满足收录条件后再确认重新收录。",
+  DRAFT_NOT_GENERATED: "当前站点尚未生成有效草稿页面，请生成并保存草稿后继续。",
+  NO_READY_PRODUCT: "当前有效已就绪选品为 0，请在单站选品中保留并启用至少 1 件就绪商品。",
+  NO_SAVED_RELEASE: "当前站点尚无已保存的发布快照，请先发布一个版本快照。",
+  SOURCE_BLOCKED: "商户收录数据源已将该站点设为禁收，需由管理员更新数据源解除限制。",
+  MANUAL_HOLD: "该站点已被操作员手动暂停收录，系统不会自动恢复，需手动确认重新收录。",
+  RELIST_REQUIRED: "当前已满足全部收录条件，但此前曾被移出收录，请由操作员确认重新收录。",
+};
+
+export function SiteStatusChip({ badgeKey }: { badgeKey: SiteBadgeKey }) {
+  const badge = SITE_BADGES[badgeKey];
+  return (
+    <span
+      className={`status-chip status-${badge.tone} m2-chip m2-chip--${badge.variant}`}
+      data-badge={badgeKey}
+    >
+      <Icon name={badge.icon} size={12} strokeWidth={1.8} />
+      {badge.label}
+    </span>
+  );
+}
+
+/** §1.3: state chip, plus the RELIST_REQUIRED cue alongside a held status. */
+export function listingBadgeKeys(listing: ListingFields): SiteBadgeKey[] {
+  if (listing.state === "listed") return ["listing:listed"];
+  if (listing.state === "unlisted") return ["listing:unlisted"];
+  const manual = listing.source === "manual" || listing.reason === "MANUAL_HOLD";
+  const keys: SiteBadgeKey[] = [manual ? "listing:manualHold" : "listing:delisted"];
+  if (listing.reason === "RELIST_REQUIRED") keys.push("listing:relistRequired");
+  return keys;
+}
+
+export function lifecycleBadgeKey(status: SiteLifecycleStatus): SiteBadgeKey {
+  return `lifecycle:${status}`;
+}
+
+export function reasonBadgeKey(blocker: ListingBlocker): SiteBadgeKey {
+  return `reason:${blocker}`;
+}
+
+// ---------------------------------------------------------------------------
+// Directory rows, search and filters.
+
+export type SiteDirectoryRow = {
+  id: string;
+  /** Display name; callers pass "默认站点" when the default site's brand is empty. */
+  name: string;
+  slug: string;
+  isDefault: boolean;
+  lifecycle: SiteLifecycleStatus;
+  listing: ListingFields;
+  /** Live Q6=A blockers in precedence order (siteListingBlockers). */
+  blockers: readonly ListingBlocker[];
+  readOnly: boolean;
+};
+
+export const DEFAULT_SITE_DISPLAY_NAME = "默认站点";
+
+export type SiteLifecycleFilter = "all" | SiteLifecycleStatus;
+export type SiteListingFilter =
+  | "all"
+  | "listed"
+  | "unlisted"
+  | "delisted"
+  | "manualHold"
+  | "relistRequired";
+
+export type SiteDirectoryFilters = {
+  query: string;
+  lifecycle: SiteLifecycleFilter;
+  listing: SiteListingFilter;
+  /** Archive filter: archived sites stay hidden unless shown or filtered for. */
+  showArchived: boolean;
+};
+
+export const EMPTY_SITE_FILTERS: SiteDirectoryFilters = Object.freeze({
+  query: "",
+  lifecycle: "all",
+  listing: "all",
+  showArchived: false,
+}) as SiteDirectoryFilters;
+
+/** NFKC folds full-width forms so Chinese/ASCII mixed queries match. */
+export function normalizeSiteSearch(text: string): string {
+  return text.normalize("NFKC").trim().toLowerCase();
+}
+
+export function hasActiveSiteFilters(filters: SiteDirectoryFilters): boolean {
+  return (
+    normalizeSiteSearch(filters.query) !== "" ||
+    filters.lifecycle !== "all" ||
+    filters.listing !== "all" ||
+    filters.showArchived
+  );
+}
+
+export function filterSiteRows(
+  rows: readonly SiteDirectoryRow[],
+  filters: SiteDirectoryFilters,
+): SiteDirectoryRow[] {
+  const query = normalizeSiteSearch(filters.query);
+  return rows.filter((row) => {
+    if (
+      row.lifecycle === "archived" &&
+      !filters.showArchived &&
+      filters.lifecycle !== "archived"
+    ) {
+      return false;
+    }
+    if (filters.lifecycle !== "all" && row.lifecycle !== filters.lifecycle) return false;
+    if (
+      filters.listing !== "all" &&
+      !listingBadgeKeys(row.listing).includes(`listing:${filters.listing}`)
+    ) {
+      return false;
+    }
+    if (query && !normalizeSiteSearch(`${row.name} ${row.slug}`).includes(query)) return false;
+    return true;
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Dialog infrastructure (§3.7): focus trap, topmost Esc, focus restoration.
+
+const FOCUSABLE =
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+/** Keeps Tab / Shift+Tab inside `container`. Returns true when it wrapped. */
+export function trapTabKey(
+  event: Pick<ReactKeyboardEvent<HTMLElement>, "key" | "shiftKey" | "preventDefault">,
+  container: HTMLElement | null,
+): boolean {
+  if (event.key !== "Tab" || !container) return false;
+  const items = Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE));
+  if (items.length === 0) {
+    event.preventDefault();
+    return true;
+  }
+  const first = items[0];
+  const last = items[items.length - 1];
+  const active = document.activeElement;
+  if (event.shiftKey && (active === first || !container.contains(active))) {
+    event.preventDefault();
+    last.focus();
+    return true;
+  }
+  if (!event.shiftKey && (active === last || !container.contains(active))) {
+    event.preventDefault();
+    first.focus();
+    return true;
+  }
+  return false;
+}
+
+/** Mirrors ReleaseUnsavedModal: inert shell, locked scroll, focus restored on close. */
+export function useModalFocus(
+  dialogRef: RefObject<HTMLElement | null>,
+  initialFocusRef?: RefObject<HTMLElement | null>,
+) {
+  useEffect(() => {
+    const previous = document.activeElement as HTMLElement | null;
+    const shell = document.querySelector<HTMLElement>(".app-shell");
+    shell?.setAttribute("inert", "");
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    (initialFocusRef?.current ?? dialogRef.current)?.focus();
+    return () => {
+      shell?.removeAttribute("inert");
+      document.body.style.overflow = prevOverflow;
+      previous?.focus();
+    };
+  }, [dialogRef, initialFocusRef]);
+}
+
+export function SiteDialog({
+  title,
+  body,
+  children,
+  actions,
+  onCancel,
+  initialFocusRef,
+  testId,
+}: {
+  title: string;
+  body: ReactNode;
+  children?: ReactNode;
+  actions: ReactNode;
+  onCancel: () => void;
+  initialFocusRef?: RefObject<HTMLElement | null>;
+  testId?: string;
+}) {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const titleId = useId();
+  const bodyId = useId();
+  useModalFocus(dialogRef, initialFocusRef);
+  return createPortal(
+    <div className="form-modal m2-dialog-backdrop">
+      <div
+        ref={dialogRef}
+        className="card m2-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        aria-describedby={bodyId}
+        tabIndex={-1}
+        data-testid={testId}
+        onKeyDown={(event) => {
+          if (event.key === "Escape") {
+            event.preventDefault();
+            event.stopPropagation();
+            onCancel();
+            return;
+          }
+          trapTabKey(event, dialogRef.current);
+        }}
+      >
+        <h2 id={titleId}>{title}</h2>
+        <p id={bodyId}>{body}</p>
+        {children}
+        <div className="modal-actions m2-dialog-actions">{actions}</div>
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
+export const SITE_DIALOG_COPY = {
+  dirtySwitch: {
+    title: "当前站点有未保存的更改",
+    body: "切换站点前请先保存草稿改动；若选择放弃，未保存的本地编辑将被清除。",
+    save: "保存并切换",
+    discard: "放弃更改并切换",
+    cancel: "取消",
+  },
+  archive: {
+    title: "归档所选站点",
+    body: "归档后站点将设为只读，保留发布历史与审计记录，并释放 1 个非归档站点名额。已收录的站点将移出收录。有空余名额时可恢复站点。",
+    defaultSiteNote:
+      "默认站点归档后仍可接收共享工作区保存且不改旧路由指向，但其已归档草稿将冻结，禁止直接编辑。",
+    confirm: "确认归档",
+    cancel: "取消",
+  },
+  restore: {
+    title: "恢复已归档站点",
+    body: "非归档站点已达 50 个时，恢复将失败且数据不变。恢复后，有发布快照的站点为启用中，否则为草稿。已移出收录或已手动暂停收录的站点满足条件后需人工确认重新收录。其他站点首次满足条件时自动收录。",
+    confirm: "恢复站点",
+    cancel: "取消",
+  },
+  delist: {
+    title: "确认手动暂停收录",
+    body: "确认后将立即移出收录并关闭自动维护，草稿与发布历史完整保留；系统将同步维护关联待办，直至人工确认重新收录。",
+    confirm: "手动暂停收录",
+    cancel: "取消",
+  },
+  relist: {
+    title: "确认重新收录站点",
+    body: "经人工确认后将恢复为已收录并重启自动收录维护，同时关闭关联收录任务。",
+    blockedPreviewHint: "当前仍存在未解除的阻塞条件，请先处理下方实时原因后再确认重新收录：",
+    confirm: "确认重新收录",
+    cancel: "取消",
+  },
+} as const;
+
+/** §3.7 #1: Save / Discard / Cancel guard when switching away from a dirty site. */
+export function SiteDirtySwitchDialog({
+  saving = false,
+  onSave,
+  onDiscard,
+  onCancel,
+}: {
+  saving?: boolean;
+  onSave: () => void;
+  onDiscard: () => void;
+  onCancel: () => void;
+}) {
+  const saveRef = useRef<HTMLButtonElement>(null);
+  const copy = SITE_DIALOG_COPY.dirtySwitch;
+  return (
+    <SiteDialog
+      title={copy.title}
+      body={copy.body}
+      onCancel={onCancel}
+      initialFocusRef={saveRef}
+      testId="site-dirty-switch-dialog"
+      actions={
+        <>
+          <button type="button" className="button button-secondary m2-button-ghost" onClick={onCancel}>
+            {copy.cancel}
+          </button>
+          <button
+            type="button"
+            className="button button-secondary m2-button-danger"
+            onClick={onDiscard}
+            disabled={saving}
+          >
+            {copy.discard}
+          </button>
+          <button
+            ref={saveRef}
+            type="button"
+            className="button button-primary"
+            onClick={onSave}
+            disabled={saving}
+            aria-busy={saving || undefined}
+          >
+            {copy.save}
+          </button>
+        </>
+      }
+    />
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Loading stage hint (§3: >3s).
+
+export function useStageHint(active: boolean, delayMs = 3000): boolean {
+  const [shown, setShown] = useState(false);
+  useEffect(() => {
+    if (!active) return;
+    const timer = window.setTimeout(() => setShown(true), delayMs);
+    return () => {
+      window.clearTimeout(timer);
+      setShown(false);
+    };
+  }, [active, delayMs]);
+  return active && shown;
+}
+
+// ---------------------------------------------------------------------------
+// 站点目录 panel.
+
+export const SITE_DIRECTORY_COPY = {
+  heading: "站点目录",
+  create: "新建站点",
+  edit: "编辑站点信息",
+  archive: "归档站点",
+  restore: "恢复站点",
+  delist: "手动暂停收录",
+  relist: "确认重新收录",
+  switchSite: "切换站点",
+  refreshIdle: "刷新站点目录",
+  refreshActive: "刷新目录中…",
+  stageHint: "正在读取站点目录与收录状态，请稍候。",
+  emptyTitle: "暂无可用站点",
+  emptyDescription: "新建站点后可集中维护站点信息、单站选品与收录状态。",
+  noMatchTitle: "未找到匹配的站点",
+  noMatchDescription: "当前筛选或搜索条件下没有站点记录，请调整条件后重试。",
+  clearFilters: "清空筛选条件",
+  deniedTitle: "无法访问所选站点",
+  deniedDescription: "当前账号无法查看或操作该站点，请联系租户管理员确认权限。",
+  deniedNextStep: "返回站点目录",
+  readOnlyTitle: "当前仅可浏览站点目录",
+  readOnlyDescription: "当前账号仅具备查看权限，无法新建站点或调整目录状态。",
+  readOnlyNextStep: "联系管理员授权",
+  retryTitle: "站点目录加载失败",
+  retryDescription: "暂时无法获取最新站点列表，未保存的本地更改仍保留在当前设备。",
+  retryCta: "重新加载",
+  // Filter control labels: not in the S1 spec (copy gap, see Slice 1 report).
+  searchLabel: "搜索站点名称或标识",
+  lifecycleFilterLabel: "生命周期",
+  listingFilterLabel: "收录状态",
+  allOption: "全部",
+  showArchived: "显示已归档站点",
+} as const;
+
+export type SiteDirectoryStatus = "ready" | "loading" | "error" | "denied";
+
+export type SiteDirectoryPermissions = {
+  /** Manager-only (tenant:manage): create sites. */
+  canCreate: boolean;
+  /** Manager-only (tenant:manage): archive / restore. */
+  canManageLifecycle: boolean;
+  /** site:list_manage: manual delist and confirmed relist. */
+  canManageListing: boolean;
+};
+
+type PendingSiteAction = { kind: "archive" | "restore" | "delist" | "relist"; row: SiteDirectoryRow };
+
+export function SiteDirectoryPanel({
+  rows,
+  status,
+  readOnly = false,
+  refreshing = false,
+  activeSiteId,
+  permissions,
+  actionError,
+  onRefresh,
+  onRetry,
+  onCreate,
+  onEdit,
+  onSwitch,
+  onArchive,
+  onRestore,
+  onDelist,
+  onRelist,
+  onBackToDirectory,
+}: {
+  rows: readonly SiteDirectoryRow[];
+  status: SiteDirectoryStatus;
+  readOnly?: boolean;
+  refreshing?: boolean;
+  activeSiteId?: string;
+  permissions: SiteDirectoryPermissions;
+  /** Already formatted with formatSiteError; never a raw message. */
+  actionError?: string | null;
+  onRefresh: () => void;
+  onRetry: () => void;
+  onCreate: () => void;
+  onEdit: (siteId: string) => void;
+  onSwitch: (siteId: string) => void;
+  onArchive: (siteId: string) => void;
+  onRestore: (siteId: string) => void;
+  onDelist: (siteId: string) => void;
+  /** Q7=A: the caller submits the literal `confirm: true` with the revision. */
+  onRelist: (siteId: string, body: { confirm: true }) => void;
+  onBackToDirectory?: () => void;
+}) {
+  const copy = SITE_DIRECTORY_COPY;
+  const headingId = useId();
+  const searchId = useId();
+  const lifecycleId = useId();
+  const listingId = useId();
+  const archivedId = useId();
+  const [filters, setFilters] = useState<SiteDirectoryFilters>(EMPTY_SITE_FILTERS);
+  const [pending, setPending] = useState<PendingSiteAction | null>(null);
+  const cancelRef = useRef<HTMLButtonElement>(null);
+  const confirmRef = useRef<HTMLButtonElement>(null);
+  const loading = status === "loading" || refreshing;
+  const stageHint = useStageHint(loading);
+  const visibleRows = useMemo(() => filterSiteRows(rows, filters), [rows, filters]);
+  const canCreate = permissions.canCreate && !readOnly;
+
+  const confirmPending = () => {
+    if (!pending) return;
+    const id = pending.row.id;
+    if (pending.kind === "archive") onArchive(id);
+    else if (pending.kind === "restore") onRestore(id);
+    else if (pending.kind === "delist") onDelist(id);
+    else onRelist(id, { confirm: true });
+    setPending(null);
+  };
+
+  const createButton = canCreate ? (
+    <button type="button" className="button button-primary" onClick={onCreate}>
+      <Icon name="plus" size={16} />
+      {copy.create}
+    </button>
+  ) : undefined;
+
+  let body: ReactNode;
+  if (status === "denied") {
+    body = (
+      <EmptyState
+        icon="layers"
+        title={copy.deniedTitle}
+        description={copy.deniedDescription}
+        action={
+          onBackToDirectory ? (
+            <button type="button" className="button button-secondary" onClick={onBackToDirectory}>
+              {copy.deniedNextStep}
+            </button>
+          ) : undefined
+        }
+        testId="site-directory-denied"
+      />
+    );
+  } else if (status === "error") {
+    body = (
+      <div className="m2-retry" role="alert" data-testid="site-directory-retry">
+        <strong>{copy.retryTitle}</strong>
+        <p>{copy.retryDescription}</p>
+        <button type="button" className="button button-secondary" onClick={onRetry}>
+          {copy.retryCta}
+        </button>
+      </div>
+    );
+  } else if (status === "loading") {
+    body = <SkeletonRegion lines={4} className="site-directory-skeleton" />;
+  } else if (rows.length === 0) {
+    body = (
+      <EmptyState
+        icon="layers"
+        title={copy.emptyTitle}
+        description={copy.emptyDescription}
+        action={createButton}
+        testId="site-directory-empty"
+      />
+    );
+  } else if (visibleRows.length === 0) {
+    body = (
+      <EmptyState
+        compact
+        icon="layers"
+        title={copy.noMatchTitle}
+        description={copy.noMatchDescription}
+        action={
+          <button
+            type="button"
+            className="button button-secondary"
+            onClick={() => setFilters(EMPTY_SITE_FILTERS)}
+          >
+            {copy.clearFilters}
+          </button>
+        }
+        testId="site-directory-no-match"
+      />
+    );
+  } else {
+    body = (
+      <ul className="site-directory-list" aria-labelledby={headingId}>
+        {visibleRows.map((row) => {
+          const archived = row.lifecycle === "archived";
+          const held = row.listing.state === "delisted";
+          const manualHold = listingBadgeKeys(row.listing).includes("listing:manualHold");
+          const showBlockers = row.listing.state !== "listed" && row.blockers.length > 0;
+          const isActive = row.id === activeSiteId;
+          return (
+            <li
+              key={row.id}
+              className={`site-row${archived ? " site-row-archived" : ""}`}
+              data-site-id={row.id}
+              aria-current={isActive ? "true" : undefined}
+            >
+              <div className="site-row-main">
+                <div className="site-row-title">
+                  <strong>{row.name}</strong>
+                  <code className="site-row-slug">{row.slug}</code>
+                </div>
+                <div className="site-row-chips">
+                  {row.isDefault && <SiteStatusChip badgeKey="tag:default" />}
+                  <SiteStatusChip badgeKey={lifecycleBadgeKey(row.lifecycle)} />
+                  {listingBadgeKeys(row.listing).map((key) => (
+                    <SiteStatusChip key={key} badgeKey={key} />
+                  ))}
+                  {row.readOnly && <SiteStatusChip badgeKey="tag:readOnly" />}
+                </div>
+                {showBlockers && (
+                  <div className="site-row-reasons">
+                    {row.blockers.map((blocker) => (
+                      <SiteStatusChip key={blocker} badgeKey={reasonBadgeKey(blocker)} />
+                    ))}
+                  </div>
+                )}
+              </div>
+              <div className="site-row-actions">
+                {!isActive && !archived && (
+                  <button type="button" className="button button-secondary" onClick={() => onSwitch(row.id)}>
+                    {copy.switchSite}
+                  </button>
+                )}
+                {!row.readOnly && !archived && !readOnly && (
+                  <button type="button" className="button button-secondary" onClick={() => onEdit(row.id)}>
+                    {copy.edit}
+                  </button>
+                )}
+                {permissions.canManageListing && !readOnly && !archived && !manualHold && (
+                  <button
+                    type="button"
+                    className="button button-secondary"
+                    onClick={() => setPending({ kind: "delist", row })}
+                  >
+                    {copy.delist}
+                  </button>
+                )}
+                {permissions.canManageListing && !readOnly && held && (
+                  <button
+                    type="button"
+                    className="button button-secondary"
+                    onClick={() => setPending({ kind: "relist", row })}
+                  >
+                    {copy.relist}
+                  </button>
+                )}
+                {permissions.canManageLifecycle && !readOnly && !archived && (
+                  <button
+                    type="button"
+                    className="button button-secondary m2-button-danger"
+                    onClick={() => setPending({ kind: "archive", row })}
+                  >
+                    {copy.archive}
+                  </button>
+                )}
+                {permissions.canManageLifecycle && !readOnly && archived && (
+                  <button
+                    type="button"
+                    className="button button-secondary"
+                    onClick={() => setPending({ kind: "restore", row })}
+                  >
+                    {copy.restore}
+                  </button>
+                )}
+              </div>
+            </li>
+          );
+        })}
+      </ul>
+    );
+  }
+
+  return (
+    <section className="site-directory" aria-labelledby={headingId} data-testid="site-directory">
+      <header className="site-directory-head">
+        <h2 id={headingId}>{copy.heading}</h2>
+        <div className="site-directory-actions">
+          <button
+            type="button"
+            className="button button-secondary"
+            onClick={onRefresh}
+            disabled={loading}
+            aria-busy={loading || undefined}
+          >
+            <BusyLabel busy={loading} idle={copy.refreshIdle} active={copy.refreshActive} />
+          </button>
+          {createButton}
+        </div>
+      </header>
+      {stageHint && (
+        <p className="field-hint" role="status">
+          {copy.stageHint}
+        </p>
+      )}
+      {readOnly && status !== "denied" && (
+        <div className="m2-notice" role="note" data-testid="site-directory-read-only">
+          <SiteStatusChip badgeKey="tag:readOnly" />
+          <div>
+            <strong>{copy.readOnlyTitle}</strong>
+            <p>{copy.readOnlyDescription}</p>
+            <p className="field-hint">{copy.readOnlyNextStep}</p>
+          </div>
+        </div>
+      )}
+      {status === "ready" && rows.length > 0 && (
+        <div className="site-directory-filters" role="search">
+          <label className="m2-field" htmlFor={searchId}>
+            <span>{copy.searchLabel}</span>
+            <input
+              id={searchId}
+              type="search"
+              value={filters.query}
+              onChange={(e) => setFilters({ ...filters, query: e.target.value })}
+            />
+          </label>
+          <label className="m2-field" htmlFor={lifecycleId}>
+            <span>{copy.lifecycleFilterLabel}</span>
+            <select
+              id={lifecycleId}
+              value={filters.lifecycle}
+              onChange={(e) =>
+                setFilters({ ...filters, lifecycle: e.target.value as SiteLifecycleFilter })
+              }
+            >
+              <option value="all">{copy.allOption}</option>
+              <option value="draft">{SITE_BADGES["lifecycle:draft"].label}</option>
+              <option value="active">{SITE_BADGES["lifecycle:active"].label}</option>
+              <option value="archived">{SITE_BADGES["lifecycle:archived"].label}</option>
+            </select>
+          </label>
+          <label className="m2-field" htmlFor={listingId}>
+            <span>{copy.listingFilterLabel}</span>
+            <select
+              id={listingId}
+              value={filters.listing}
+              onChange={(e) =>
+                setFilters({ ...filters, listing: e.target.value as SiteListingFilter })
+              }
+            >
+              <option value="all">{copy.allOption}</option>
+              <option value="listed">{SITE_BADGES["listing:listed"].label}</option>
+              <option value="unlisted">{SITE_BADGES["listing:unlisted"].label}</option>
+              <option value="delisted">{SITE_BADGES["listing:delisted"].label}</option>
+              <option value="manualHold">{SITE_BADGES["listing:manualHold"].label}</option>
+              <option value="relistRequired">{SITE_BADGES["listing:relistRequired"].label}</option>
+            </select>
+          </label>
+          <label className="m2-check" htmlFor={archivedId}>
+            <input
+              id={archivedId}
+              type="checkbox"
+              checked={filters.showArchived}
+              onChange={(e) => setFilters({ ...filters, showArchived: e.target.checked })}
+            />
+            <span>{copy.showArchived}</span>
+          </label>
+        </div>
+      )}
+      {actionError && (
+        <p className="m2-action-error" role="alert">
+          {actionError}
+        </p>
+      )}
+      {body}
+      {pending && (
+        <SiteActionDialog
+          pending={pending}
+          cancelRef={cancelRef}
+          confirmRef={confirmRef}
+          onCancel={() => setPending(null)}
+          onConfirm={confirmPending}
+        />
+      )}
+    </section>
+  );
+}
+
+function SiteActionDialog({
+  pending,
+  cancelRef,
+  confirmRef,
+  onCancel,
+  onConfirm,
+}: {
+  pending: PendingSiteAction;
+  cancelRef: RefObject<HTMLButtonElement>;
+  confirmRef: RefObject<HTMLButtonElement>;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  const { kind, row } = pending;
+  const copy = SITE_DIALOG_COPY[kind];
+  const blocked = kind === "relist" && row.blockers.length > 0;
+  // Destructive dialogs open on the safe button; constructive ones on confirm.
+  const destructive = kind === "archive" || kind === "delist";
+  const confirmClass =
+    kind === "restore" || kind === "relist"
+      ? "button button-primary"
+      : "button button-secondary m2-button-danger";
+  return (
+    <SiteDialog
+      title={copy.title}
+      body={copy.body}
+      onCancel={onCancel}
+      initialFocusRef={destructive || blocked ? cancelRef : confirmRef}
+      testId={`site-${kind}-dialog`}
+      actions={
+        <>
+          <button ref={cancelRef} type="button" className="button button-secondary" onClick={onCancel}>
+            {copy.cancel}
+          </button>
+          <button
+            ref={confirmRef}
+            type="button"
+            className={confirmClass}
+            onClick={onConfirm}
+            disabled={blocked}
+          >
+            {copy.confirm}
+          </button>
+        </>
+      }
+    >
+      {kind === "archive" && row.isDefault && (
+        <p className="field-hint">{SITE_DIALOG_COPY.archive.defaultSiteNote}</p>
+      )}
+      {blocked && (
+        <div className="m2-blockers" role="group" aria-label={SITE_DIALOG_COPY.relist.blockedPreviewHint}>
+          <p className="field-hint">{SITE_DIALOG_COPY.relist.blockedPreviewHint}</p>
+          <ul>
+            {row.blockers.map((blocker) => (
+              <li key={blocker}>
+                <SiteStatusChip badgeKey={reasonBadgeKey(blocker)} />
+                <span>{LISTING_REASON_SENTENCES[blocker]}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </SiteDialog>
+  );
+}

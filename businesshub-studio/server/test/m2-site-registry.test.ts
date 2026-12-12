@@ -118,7 +118,7 @@ it("shows create, archive and restore to a second client on its next read with l
     const read = () => request("/"+id,undefined,undefined,second);
     const list = await request("?q=New",undefined,undefined,second);
     expect(list.data.sites).toEqual([expect.objectContaining({id,name:"New site",slug:id,lifecycleStatus:"draft",listingState:"unlisted",
-      listingReason:null,siteRevision:1,effectiveReadyProductCount:0,latestReleaseVersion:null,updatedAt:expect.any(String),capabilities:expect.any(Array)})]);
+      listingReason:"DRAFT_NOT_GENERATED",siteRevision:1,effectiveReadyProductCount:0,latestReleaseVersion:null,updatedAt:expect.any(String),capabilities:expect.any(Array)})]);
     expect((await read()).data).toMatchObject({site:{id},draft:{productIds:[],generated:false},effectiveProductIds:[],siteRevision:1,releases:[],restoreBackup:null,capabilities:expect.any(Array)});
     expect((await request("/"+id+"/archive",{expectedRevision:1})).status).toBe(200);
     expect((await read()).data.site).toMatchObject({lifecycleStatus:"archived",siteRevision:2});
@@ -589,6 +589,39 @@ it("reports NO_SAVED_RELEASE until the first saved release lists the eligible si
     next.state.releases = [{id:"first",version:1,createdAt:"2026-01-01T00:00:00.000Z",site:{...next.state.site},products:next.state.products.filter(p => p.status === "ready")}];
     await repo.saveWorkspace({tenantId:tenant.id,expectedRevision:next.revision,actorId:user.id,state:next.state,eventType:"fixture.release",traceId:"fixture"});
     expect((await request("/site-default")).data).toMatchObject({site:{lifecycleStatus:"active",listingState:"listed",listingReason:null},blockers:[]});
+  }));
+
+it.each([
+  {excluded:false, reason:"NO_SAVED_RELEASE"},
+  {excluded:true, reason:"NO_READY_PRODUCT"},
+])("initializes the copied listing reason at revision one (excluded=$excluded)", ({excluded,reason}) =>
+  registryFixture(async ctx => {
+    const {repo,tenant,user,request} = ctx;
+    const ws = await repo.getWorkspace(tenant.id);
+    ws.state.site.generated = true;
+    ws.state.site.productIds = ["p-tote"];
+    ws.state.releases = [{id:"source",version:1,createdAt:"2026-01-01T00:00:00.000Z",site:{...ws.state.site},products:ws.state.products.filter(p => p.status === "ready")}];
+    await repo.saveWorkspace({tenantId:tenant.id,actorId:user.id,state:ws.state,eventType:"fixture",traceId:"fixture"});
+    if (excluded) repo.db.prepare("INSERT INTO site_product_flags (tenant_id,site_id,product_id,publication_state) VALUES (?,'site-default','p-tote','excluded')").run(tenant.id);
+    const source = listingClient(ctx);
+    expect((await source(1)).status).toBe(200);
+    const copy = () => request("",{name:"Copy",sourceSiteId:"site-default"},"copy");
+    const receipt = await copy();
+    expect(receipt.status).toBe(201);
+    const {id,updatedAt} = receipt.data.site;
+    const site = {id,updatedAt,listingReason:reason,siteRevision:1};
+    const detail = {site,releases:[],blockers:excluded ? ["NO_READY_PRODUCT","NO_SAVED_RELEASE"] : ["NO_SAVED_RELEASE"]};
+    expect(receipt.data).toMatchObject(detail);
+    expect((await copy()).data).toMatchObject(detail);
+    expect((await request("?q=Copy")).data.sites).toMatchObject([site]);
+    const read = () => request("/"+id);
+    expect((await read()).data).toMatchObject(detail);
+    const events = () => repo.db.prepare("SELECT COUNT(*) AS n FROM outbox_events WHERE tenant_id=? AND event_type='site.listing.changed'").get(tenant.id)?.n;
+    const before = events();
+    expect((await source(2)).data).toMatchObject({changedSites:0});
+    await createListingTick(repo)(Date.now());
+    expect((await read()).data).toMatchObject(detail);
+    expect(events()).toBe(before);
   }));
 
 it("rejects blocked re-list with the actual blocker and preserves the hold", () =>

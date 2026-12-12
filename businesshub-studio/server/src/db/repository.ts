@@ -534,7 +534,9 @@ function* registryOperation(input: Omit<RegistryInput,"action"> & {action: Regis
     const draft = source ? siteData(source).draft : {...createDefaultStudioSeed().site,generated:false,productIds:[]};
     if (new Set(draft.productIds).size !== draft.productIds.length || draft.productIds.some(id => !ready.has(id)))
       throw new WorkspaceChangeError(422,"VALIDATION_FAILED","Invalid source assortment");
-    yield ["INSERT INTO sites (tenant_id,id,slug,name,listing_state,auto_maintain_listing,draft_json,created_at,updated_at) VALUES (?,?,?,?,'unlisted',TRUE,?,?,?)",tenantId,siteId,slug,body.name,JSON.stringify({...draft,template:body.template ?? draft.template}),now,now];
+    const readyCount = source ? Number((yield* project(source,false)).effectiveReadyProductCount) : 0;
+    const reason = listingBlockers(false,draft.generated === true,readyCount,0,false)[0];
+    yield ["INSERT INTO sites (tenant_id,id,slug,name,listing_state,listing_reason,auto_maintain_listing,draft_json,created_at,updated_at) VALUES (?,?,?,?,'unlisted',?,TRUE,?,?,?)",tenantId,siteId,slug,body.name,reason,JSON.stringify({...draft,template:body.template ?? draft.template}),now,now];
     if (source) yield ["INSERT INTO site_product_flags (tenant_id,site_id,product_id,publication_state,featured) SELECT tenant_id,?,product_id,publication_state,featured FROM site_product_flags WHERE tenant_id=? AND site_id=?",siteId,tenantId,String(source.id)];
     revision = 1;
   } else {

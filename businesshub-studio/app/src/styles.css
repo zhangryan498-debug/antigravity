@@ -2575,8 +2575,13 @@ textarea {
   /* ── WS1 P1-9 touch floor (VS-SPACE-03): buttons and row checkbox wrappers.
      S1-D7: min-width is a plain floor, so wider component minimums such as
      .template-card (178px) still win. S1-D5: the 44x44 hit area sits on the
-     .row-select-wrap label; the checkbox itself keeps its own size. */
-  button { min-width: 44px; min-height: 44px !important; box-sizing: border-box; }
+     .row-select-wrap label; the checkbox itself keeps its own size.
+     S12 follow-up: the !important 44px height floor skips the button components
+     whose own min-height is always taller (.workspace-switcher 60px, .metric-card
+     141-174px, .activity-row 55-61px, .task-mini 52-58px, .template-card 58px),
+     so it no longer lowers them; they still get the plain 44px floor. */
+  button { min-width: 44px; min-height: 44px; box-sizing: border-box; }
+  button:not(.workspace-switcher, .metric-card, .activity-row, .task-mini, .template-card) { min-height: 44px !important; }
   .row-select-wrap { min-width: 44px; min-height: 44px; box-sizing: border-box; }
 }
 

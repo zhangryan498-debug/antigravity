@@ -89,3 +89,95 @@ test.describe("WS1 S12 touch targets (S1-D7, S1-D5)", () => {
     await expect(checkbox).toBeChecked();
   });
 });
+
+// S12 follow-up: the generic button height floor. Every visible button keeps a
+// computed min-height >= 44px, and the floor no longer lowers button components
+// whose own min-height is taller (.metric-card, .activity-row, .task-mini,
+// .template-card).
+async function visibleButtonMinHeights(page: Page) {
+  return page.locator("button:visible").evaluateAll((els) =>
+    els.map((el) => ({
+      label:
+        el.getAttribute("aria-label") ||
+        el.className ||
+        (el.textContent ?? "").trim().slice(0, 24),
+      minHeight: parseFloat(getComputedStyle(el).minHeight),
+    })),
+  );
+}
+
+async function expectGenericButtonFloor(page: Page) {
+  const buttons = await visibleButtonMinHeights(page);
+  expect(buttons.length, "visible buttons found").toBeGreaterThan(5);
+  for (const b of buttons) {
+    expect(b.minHeight, `button "${b.label}" min-height`).toBeGreaterThanOrEqual(
+      44,
+    );
+  }
+}
+
+// The component's own min-height (always > 44px) must win; before the fix the
+// !important floor clamped it to exactly 44px.
+async function expectOwnTallerMinHeight(page: Page, selector: string) {
+  const values = await page
+    .locator(selector)
+    .evaluateAll((els) =>
+      els.map((el) => parseFloat(getComputedStyle(el).minHeight)),
+    );
+  expect(values.length, `${selector} found`).toBeGreaterThan(0);
+  for (const v of values) {
+    expect(v, `${selector} keeps its own min-height`).toBeGreaterThan(44);
+  }
+}
+
+test.describe("WS1 S12 button min-height floor (coarse pointer)", () => {
+  test.describe("coarse pointer at desktop width", () => {
+    test.use({ viewport: DESKTOP, hasTouch: true });
+
+    test("generic buttons keep min-height >= 44px", async ({ page }) => {
+      await page.goto("/");
+      expect(
+        await page.evaluate(() => [
+          matchMedia("(pointer: coarse)").matches,
+          matchMedia("(max-width: 800px)").matches,
+        ]),
+        "coarse pointer on, narrow-width query off",
+      ).toEqual([true, false]);
+      await expect(page.locator(".metric-card").first()).toBeVisible();
+      await expectGenericButtonFloor(page);
+      await expect(page.locator("button.workspace-switcher")).toBeVisible();
+      for (const sel of [
+        ".workspace-switcher",
+        ".metric-card",
+        ".activity-row",
+        ".task-mini",
+      ]) {
+        await expectOwnTallerMinHeight(page, `button${sel}`);
+      }
+    });
+  });
+
+  test("taller button components keep their own min-height at 390x844", async ({
+    page,
+  }) => {
+    await page.goto("/");
+    await page.setViewportSize(MOBILE);
+    await expect
+      .poll(() => page.evaluate((q) => matchMedia(q).matches, TOUCH_FLOOR))
+      .toBe(true);
+    await expect(page.locator(".metric-card").first()).toBeVisible();
+    await expectGenericButtonFloor(page);
+    for (const sel of [".metric-card", ".activity-row", ".task-mini"]) {
+      await expectOwnTallerMinHeight(page, `button${sel}`);
+    }
+
+    await page.getByRole("button", { name: "打开菜单" }).click();
+    await expect(page.locator("button.workspace-switcher")).toBeVisible();
+    await expectOwnTallerMinHeight(page, "button.workspace-switcher");
+
+    await openViewThenMobile(page, "站点生成");
+    await expect(page.locator(".template-card").first()).toBeVisible();
+    await expectOwnTallerMinHeight(page, "button.template-card");
+    await expectGenericButtonFloor(page);
+  });
+});

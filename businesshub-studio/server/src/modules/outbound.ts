@@ -102,7 +102,7 @@ function customDestination(base: string, path: string, allowLoopback: boolean): 
   // Inspect raw components before URL parsing normalizes aliases and dot segments.
   if (!/^https?:\/\/[^/]/i.test(base) || /[\\?#\s]/u.test(base + path) || hasAsciiControl(base + path) ||
       /[@%]/.test(base.split("/")[2]) || /\/\.{1,2}(?:\/|$)/.test(base) ||
-      /%(?![89a-f][0-9a-f])/i.test(base + path) ||
+      /%(?![89a-f][0-9a-f])/i.test(base) || /%(?:[01][0-9a-f]|7f|23|25|2e|2f|3f|5c)/i.test(path) ||
       path.split("/").some(part => !part || part === "." || part === "..")) destinationError();
   let url: URL;
   try { decodeURIComponent(base); decodeURIComponent(path); url = new URL(base); } catch { return destinationError(); }

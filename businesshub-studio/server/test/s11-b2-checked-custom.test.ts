@@ -175,3 +175,27 @@ it("rejects every ASCII control in the base, path or credential before DNS or tr
   expect(f.lookup).not.toHaveBeenCalled();
   expect(f.calls).toHaveLength(0);
 });
+
+it.each([
+  ["gemini-2.5:preview", "/prefix/models/gemini-2.5%3Apreview:generateContent"],
+  ["model+v1", "/prefix/models/model%2Bv1:generateContent"],
+  ["org@model", "/prefix/models/org%40model:generateContent"],
+  ["my model", "/prefix/models/my%20model:generateContent"],
+])("preserves the encoded wire path for %s", async (model, expectedPath) => {
+  const f = outboundFixture();
+  const path = `models/${encodeURIComponent(model)}:generateContent`;
+  await f.client.requestCustom({ ...base, path, action: "generation", protocol: "gemini-generate-content" });
+  expect(f.calls.map(call => call.options.path)).toEqual([expectedPath]);
+});
+
+it("denies unsafe paths before DNS or network", async () => {
+  const f = outboundFixture();
+  const escapes = ["%2e", "%2f", "%5c", "%25", "%3f", "%23", "%00", "%1f", "%7f"];
+  const paths = [...escapes, ...escapes.map(escape => escape.toUpperCase()), "%", "%2", "%GG", "%C3%28",
+    "\u0001", "a b", "a\\b", "a?b", "a#b", "", "/models", "models/", "a//b", "a/./b", "a/../b"];
+  for (const path of paths) {
+    await expect(f.client.requestCustom({ ...base, path })).rejects.toMatchObject(denied);
+  }
+  expect(f.lookup).not.toHaveBeenCalled();
+  expect(f.calls).toHaveLength(0);
+});

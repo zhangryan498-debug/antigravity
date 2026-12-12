@@ -85,9 +85,37 @@ export const CUSTOM_ENDPOINT_COPY = {
       "Save blocked. This destination is not permitted by outbound security policy. Your previous saved configuration was kept unchanged, and no candidate credential was stored.",
     formInvalid:
       "Save blocked. Fix the highlighted configuration fields and try again. Your previous saved configuration was kept unchanged.",
+    configNameInvalid:
+      "Enter a unique configuration name. This name cannot be blank or match another private configuration.",
+    priceDuplicate: "Each model ID can appear only once in the unit price table. Remove or update the duplicate row.",
+    amountInvalid:
+      "Enter a valid USD amount: use 0 or a positive number for unit price, or a positive number for the daily spend alert ceiling.",
   },
-  saveStatus: {
-    localSaved: "Saved locally. No endpoint request was sent, and your active revision was not changed.",
+  panel: {
+    heading: "Private custom endpoints",
+    empty: "No private configurations yet. Select Add configuration to create one.",
+  },
+  actions: {
+    addConfig: "Add configuration",
+    saveConfig: "Save configuration",
+    editConfig: "Edit configuration",
+    deleteConfig: "Delete configuration",
+    revokeCredential: "Revoke credential",
+    addPreset: "Add preset model",
+    removePreset: "Remove preset model",
+    addPriceRow: "Add unit price row",
+    removePriceRow: "Remove unit price row",
+    saveCeiling: "Save daily spend ceiling",
+    clearCeiling: "Clear daily spend ceiling",
+    cancel: "Cancel",
+  },
+  revoke: {
+    confirm:
+      "Revoke this credential? The encrypted key will be wiped immediately and any queued batch items for this configuration will halt.",
+    receipt:
+      "Credential revoked and wiped. Revoked keyless metadata is retained for 90 days for workspace owner and administrator audit views.",
+  },
+  saveStatus: {    localSaved: "Saved locally. No endpoint request was sent, and your active revision was not changed.",
   },
   pricing: {
     freeBadge: "$0.00 (Free · user-entered)",
@@ -384,9 +412,9 @@ export function parseUnitPrice(raw: string): FieldResult<UnitPrice> {
   if (hasControlChars(raw)) return { ok: false, error: copy.errors.controlChars };
   const value = trimAsciiSpaces(raw);
   if (value === "") return { ok: true, value: null };
-  if (!/^\d+(\.\d+)?$/.test(value)) return { ok: false, error: copy.form.priceHelper };
+  if (!/^\d+(\.\d+)?$/.test(value)) return { ok: false, error: copy.errors.amountInvalid };
   const n = Number(value);
-  return Number.isFinite(n) && n >= 0 ? { ok: true, value: n } : { ok: false, error: copy.form.priceHelper };
+  return Number.isFinite(n) && n >= 0 ? { ok: true, value: n } : { ok: false, error: copy.errors.amountInvalid };
 }
 
 export type PricingStatus = "free" | "priced" | "unpriced";
@@ -404,16 +432,16 @@ export function pricingCopy(status: PricingStatus): { badge: string; text: strin
 }
 
 // ---------------------------------------------------------------------------
-// Owner/admin daily ceiling (Q02(c)-(d)); blank means no ceiling.
+// Owner/admin daily ceiling (Q02(c)-(d)); blank means no ceiling and the ceiling must be > 0.
 
 export function parseDailyCeiling(raw: string): FieldResult<number | null> {
   if (hasControlChars(raw)) return { ok: false, error: copy.errors.controlChars };
   const value = trimAsciiSpaces(raw);
   if (value === "") return { ok: true, value: null };
   const n = Number(value);
-  return /^\d+(\.\d+)?$/.test(value) && Number.isFinite(n) && n >= 0
+  return /^\d+(\.\d+)?$/.test(value) && Number.isFinite(n) && n > 0
     ? { ok: true, value: n }
-    : { ok: false, error: copy.errors.formInvalid };
+    : { ok: false, error: copy.errors.amountInvalid };
 }
 
 // ---------------------------------------------------------------------------
@@ -517,7 +545,7 @@ export function validateDraft(draft: CustomConfigDraft, ctx: ValidationContext):
   else {
     configName = trimAsciiSpaces(draft.configName);
     const taken = ctx.configs.some((c) => c.id !== ctx.editingId && c.configName === configName);
-    if (configName.trim().length === 0 || taken) errors.configName = copy.form.configNameHelper;
+    if (configName.trim().length === 0 || taken) errors.configName = copy.errors.configNameInvalid;
   }
 
   const allowLoopback = ctx.allowLoopback === true;
@@ -556,7 +584,7 @@ export function validateDraft(draft: CustomConfigDraft, ctx: ValidationContext):
     if (!model.ok) errors.prices = model.error;
     else if (!input.ok) errors.prices = input.error;
     else if (!output.ok) errors.prices = output.error;
-    else if (prices.some((p) => p.model === model.value)) errors.prices = copy.errors.formInvalid;
+    else if (prices.some((p) => p.model === model.value)) errors.prices = copy.errors.priceDuplicate;
     else prices.push({ model: model.value, inputUsdPerMillion: input.value, outputUsdPerMillion: output.value });
     if (errors.prices) break;
   }

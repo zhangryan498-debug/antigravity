@@ -162,7 +162,7 @@ describe("multiple named configs in memory (OQ-1 B, 2b(ii))", () => {
     if (!a.ok) throw new Error("fixture");
     let list = upsertConfig([], a.config, "a");
     const dup = validateDraft(draft(), { configs: list });
-    expect(dup).toMatchObject({ ok: false, errors: { configName: copy.form.configNameHelper } });
+    expect(dup).toMatchObject({ ok: false, errors: { configName: copy.errors.configNameInvalid } });
     const b = validateDraft(draft({ configName: "Second" }), { configs: list });
     if (!b.ok) throw new Error("fixture");
     list = upsertConfig(list, b.config, "b");
@@ -197,12 +197,25 @@ describe("pricing $0 vs null (Q02(b), 8b(a)) and daily ceiling", () => {
       { model: "m", inputUsdPerMillion: "1", outputUsdPerMillion: "2" },
       { model: "m", inputUsdPerMillion: "", outputUsdPerMillion: "" },
     ];
-    expect(validateDraft(draft({ prices }), { configs: [] })).toMatchObject({ ok: false, errors: { prices: copy.errors.formInvalid } });
+    expect(validateDraft(draft({ prices }), { configs: [] })).toMatchObject({ ok: false, errors: { prices: copy.errors.priceDuplicate } });
   });
   it("parses the ceiling and fills the timezone placeholder", () => {
     expect(parseDailyCeiling("")).toEqual({ ok: true, value: null });
     expect(parseDailyCeiling("25.50")).toEqual({ ok: true, value: 25.5 });
-    expect(parseDailyCeiling("-3").ok).toBe(false);
+    expect(parseDailyCeiling("-3")).toEqual({ ok: false, error: copy.errors.amountInvalid });
+    // Carry-forward (Role 1 + Role 2): the ceiling must be > 0; unit price keeps $0 free.
+    expect(parseDailyCeiling("0")).toEqual({ ok: false, error: copy.errors.amountInvalid });
+    expect(parseDailyCeiling("0.00")).toEqual({ ok: false, error: copy.errors.amountInvalid });
+    expect(parseDailyCeiling("0.01")).toEqual({ ok: true, value: 0.01 });
+    expect(parseDailyCeiling("  25.50  ")).toEqual({ ok: true, value: 25.5 });
+    expect(parseDailyCeiling("1e3")).toEqual({ ok: false, error: copy.errors.amountInvalid });
+    expect(parseDailyCeiling("5\n")).toEqual({ ok: false, error: copy.errors.controlChars });
+    expect(parseUnitPrice("0")).toEqual({ ok: true, value: 0 });
+    expect(parseUnitPrice("abc")).toEqual({ ok: false, error: copy.errors.amountInvalid });
+    expect(copy.errors.configNameInvalid).toBe("Enter a unique configuration name. This name cannot be blank or match another private configuration.");
+    expect(copy.errors.priceDuplicate).toBe("Each model ID can appear only once in the unit price table. Remove or update the duplicate row.");
+    expect(copy.errors.amountInvalid).toBe("Enter a valid USD amount: use 0 or a positive number for unit price, or a positive number for the daily spend alert ceiling.");
+    expect(validateDraft(draft({ configName: "  " }), { configs: [] })).toMatchObject({ ok: false, errors: { configName: copy.errors.configNameInvalid } });
     expect(fillTemplate(copy.ceiling.helper, { workspaceTimezone: "America/Denver" })).toContain("midnight (America/Denver)");
   });
 });
@@ -225,7 +238,7 @@ describe("whitespace-only values are rejected (B1 contracts.ts:613,615)", () => 
     expect(validateBaseUrl(" ", "openai-compatible")).toEqual({ ok: false, error: copy.errors.baseUrl });
     expect(validateDraft(draft({ configName: " " }), { configs: [] })).toMatchObject({
       ok: false,
-      errors: { configName: copy.form.configNameHelper },
+      errors: { configName: copy.errors.configNameInvalid },
     });
   });
 });

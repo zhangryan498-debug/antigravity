@@ -1,3 +1,4 @@
+import type { CustomProtocol } from "../contracts.js";
 import { lookup as dnsLookup } from "node:dns/promises";
 import type { LookupAddress } from "node:dns";
 import { request as httpRequest } from "node:http";
@@ -76,12 +77,46 @@ type RequestInput = {
   body?: string;
 };
 
+export interface CustomRequest {
+  baseUrl: string;
+  path: string;
+  protocol: CustomProtocol;
+  apiKey: string | null;
+  action: "generation" | "discovery" | "test";
+  body?: string;
+}
+
+function loopback(host: string): boolean {
+  return host === "localhost" || host === "127.0.0.1" || host === "::1";
+}
+
+function customDestination(base: string, path: string, allowLoopback: boolean): URL {
+  // Inspect raw components before URL parsing normalizes aliases and dot segments.
+  if (!/^https?:\/\/[^/]/i.test(base) || /[\\?#\s\x00-\x1f\x7f]/u.test(base + path) ||
+      /[@%]/.test(base.split("/")[2]) || /\/\.{1,2}(?:\/|$)/.test(base) ||
+      /%(?![89a-f][0-9a-f])/i.test(base + path) ||
+      path.split("/").some(part => !part || part === "." || part === "..")) destinationError();
+  let url: URL;
+  try { decodeURIComponent(base); decodeURIComponent(path); url = new URL(base); } catch { return destinationError(); }
+  const host = url.hostname.replace(/^\[|\]$/g, "");
+  if (url.port === "0") destinationError();
+  if (loopback(host)) {
+    if (!allowLoopback || !/^(localhost|127\.0\.0\.1|\[::1\])(:[0-9]+)?$/i.test(base.split("/")[2])) destinationError();
+  } else {
+    if (url.protocol !== "https:") destinationError();
+    destination("https://" + url.hostname, "notification");
+  }
+  url.pathname = url.pathname.replace(/\/+$/, "") + "/" + path;
+  return url;
+}
+
 export class OutboundClient {
   private readonly buckets = new Map<string, { count: number; resetAt: number }>();
   constructor(private readonly dependencies: {
     lookup?: (hostname: string) => Promise<LookupAddress[]>;
     httpRequest?: typeof httpRequest;
     httpsRequest?: typeof httpsRequest;
+    allowCustomLoopback?: boolean;
     now?: () => number;
   } = {}) {}
 
@@ -109,17 +144,51 @@ export class OutboundClient {
       throw new OutboundRequestError("OUTBOUND_BODY_TOO_LARGE", 413, "Outbound request body exceeds 6 MiB");
     }
     this.consume(input.kind, input.tenantId);
+    return this.timedSend(url, input, OUTBOUND_LIMITS[input.kind].timeoutMs, false);
+  }
+
+  async requestCustom(input: CustomRequest): Promise<Response> {
+    const allow = this.dependencies.allowCustomLoopback ?? (process.env.ALLOW_CUSTOM_AI_LOOPBACK === "1");
+    const url = customDestination(input.baseUrl, input.path, allow);
+    const local = loopback(url.hostname.replace(/^\[|\]$/g, ""));
+    const headers: Record<string, string> = {};
+    const key = input.apiKey;
+    if (key === null ? !local : typeof key !== "string" || !key.trim() || /[\x00-\x1f\x7f]/.test(key)) {
+      throw new OutboundRequestError("VALIDATION_FAILED", 422, "Invalid custom provider credential");
+    }
+    switch (input.protocol) {
+      case "anthropic-messages":
+        headers["anthropic-version"] = "2023-06-01";
+        if (key) headers["x-api-key"] = key;
+        break;
+      case "gemini-generate-content":
+        if (key) headers["x-goog-api-key"] = key;
+        break;
+      case "openai-compatible":
+        if (key) headers.Authorization = "Bearer " + key;
+        break;
+      default: throw new OutboundRequestError("VALIDATION_FAILED", 422, "Invalid custom provider protocol");
+    }
+    if (Buffer.byteLength(input.body ?? "") > OUTBOUND_MAX_BYTES) {
+      throw new OutboundRequestError("PROVIDER_BODY_TOO_LARGE", 413, "Provider request body exceeds 6 MiB");
+    }
+    if (input.body !== undefined) headers["Content-Type"] = "application/json";
+    return this.timedSend(url, { headers, body: input.body, method: input.action === "discovery" ? "GET" : "POST" },
+      input.action === "test" ? 15_000 : 25_000, true);
+  }
+
+  private async timedSend(url: URL, input: Pick<RequestInput, "method" | "body" | "headers">, timeoutMs: number, custom: boolean): Promise<Response> {
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     const deadline = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
-        const error = new OutboundRequestError("OUTBOUND_TIMEOUT", 504, "Outbound request timed out");
+        const error = new OutboundRequestError(custom ? "PROVIDER_TIMEOUT" : "OUTBOUND_TIMEOUT", 504, "Outbound request timed out");
         reject(error);
         controller.abort(error);
-      }, OUTBOUND_LIMITS[input.kind].timeoutMs);
+      }, timeoutMs);
     });
     try {
-      return await Promise.race([this.send(url, input, controller.signal), deadline]);
+      return await Promise.race([this.send(url, input, controller.signal, custom), deadline]);
     } catch (error) {
       if (error instanceof OutboundRequestError) throw error;
       throw new OutboundRequestError("OUTBOUND_NETWORK_ERROR", 502, "Outbound request failed");
@@ -128,12 +197,13 @@ export class OutboundClient {
     }
   }
 
-  private async send(url: URL, input: RequestInput, signal: AbortSignal): Promise<Response> {
+  private async send(url: URL, input: Pick<RequestInput, "method" | "body" | "headers">, signal: AbortSignal, custom: boolean): Promise<Response> {
     const host = url.hostname.replace(/^\[|\]$/g, "");
     const literalFamily = isIP(host);
     const addresses = literalFamily ? [{ address: host, family: literalFamily }] :
       await (this.dependencies.lookup ?? (hostname => dnsLookup(hostname, { all: true, verbatim: true })))(host);
-    if (!addresses.length || addresses.some(entry => !isPublicAddress(entry.address) || isIP(entry.address) !== entry.family)) destinationError();
+    const allowed = custom && loopback(host) ? (ip: string) => ip === "::1" || ip === "127.0.0.1" : isPublicAddress;
+    if (!addresses.length || addresses.some(entry => !allowed(entry.address) || isIP(entry.address) !== entry.family)) destinationError();
     signal.throwIfAborted();
     const address = addresses[0];
     const secure = url.protocol === "https:";
@@ -142,7 +212,7 @@ export class OutboundClient {
       // Connect to the checked address itself. Preserve Host, SNI and certificate validation for the original hostname.
       const options: RequestOptions = {
         protocol: url.protocol, hostname: address.address, family: address.family,
-        port: secure ? 443 : 80, path: `${url.pathname}${url.search}`, method: input.method ?? "GET",
+        port: Number(url.port) || (secure ? 443 : 80), path: `${url.pathname}${url.search}`, method: input.method ?? "GET",
         headers: { ...input.headers, Host: url.host, "Accept-Encoding": "identity" },
         agent: false, signal,
         ...(secure ? { servername: literalFamily ? "" : host } : {}),
@@ -165,7 +235,7 @@ export class OutboundClient {
           return;
         }
         if (Number(res.headers["content-length"]) > OUTBOUND_MAX_BYTES) {
-          fail(new OutboundRequestError("OUTBOUND_BODY_TOO_LARGE", 502, "Outbound response body exceeds 6 MiB"));
+          fail(new OutboundRequestError(custom ? "PROVIDER_BODY_TOO_LARGE" : "OUTBOUND_BODY_TOO_LARGE", 502, "Outbound response body exceeds 6 MiB"));
           return;
         }
         const chunks: Buffer[] = [];
@@ -173,7 +243,7 @@ export class OutboundClient {
         res.on("data", (chunk: Buffer) => {
           size += chunk.length;
           if (size > OUTBOUND_MAX_BYTES) {
-            fail(new OutboundRequestError("OUTBOUND_BODY_TOO_LARGE", 502, "Outbound response body exceeds 6 MiB"));
+            fail(new OutboundRequestError(custom ? "PROVIDER_BODY_TOO_LARGE" : "OUTBOUND_BODY_TOO_LARGE", 502, "Outbound response body exceeds 6 MiB"));
           } else chunks.push(chunk);
         });
         res.on("end", () => {

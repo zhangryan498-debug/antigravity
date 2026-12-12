@@ -7,6 +7,47 @@ trusted operator configuration: custom hosts, ports and protocols supported by
 the existing Fetch adapter are preserved, without the tenant-URL/DNS restrictions
 below. There is no new provider-address environment override or live endpoint probe.
 
+## Custom provider transport (S11-B2)
+
+`OutboundClient.requestCustom` implements the checked server transport for
+custom generation, model-list discovery, and the explicit Test action. Caller
+integration is pending.
+The operator-configured provider exemption above remains limited to the existing
+operator/official routes. Shopify and notification policies below are unchanged.
+
+- Public custom endpoints use HTTPS on any valid port (1–65535), with validated
+  gateway path prefixes. The final joined URL stays strictly beneath the approved
+  base path and retains its canonical authority.
+- The server operator flag `ALLOW_CUSTOM_AI_LOOPBACK=1` enables loopback for single-user local installations;
+  it defaults off. When enabled, `127.0.0.1`, `::1`, and `localhost` are allowed
+  on any valid port, including HTTP. Every `localhost` resolution must be loopback.
+  Private LAN, link-local and cloud metadata addresses, including Azure
+  `168.63.129.16`, remain blocked regardless of the flag.
+- Public endpoints require credentials and one protocol-fixed authorization
+  header. Credentialed loopback also sends one; explicitly keyless loopback
+  sends none. Never send credentials in a query string or user-selected headers.
+- Immediately before connecting, resolve and validate all A/AAAA answers. Reject
+  mixed unsafe, malformed, wrong-family or empty answers. Connect to one checked
+  address without another DNS lookup, retry or fallback, preserving Host, TLS SNI
+  and certificate validation. Reject redirects and require identity encoding.
+- Requests and responses are limited to 6 MiB each. Oversized requests fail
+  before network access with `413 PROVIDER_BODY_TOO_LARGE`; oversized responses
+  fail with `502 PROVIDER_BODY_TOO_LARGE` and abort or destroy the stream.
+  Generation and discovery have total deadlines of 25,000 ms server / 20,000 ms
+  direct; the explicit Test action has a 15,000 ms total deadline.
+- Unsafe or empty DNS results return `422 OUTBOUND_DESTINATION_DENIED`;
+  DNS/connection failures return `502 OUTBOUND_NETWORK_ERROR` or
+  `502 PROVIDER_HTTP_ERROR`; redirects return `502 OUTBOUND_REDIRECT_DENIED`;
+  non-identity encoding returns `502 OUTBOUND_ENCODING_DENIED`; deadline expiry
+  returns `504 PROVIDER_TIMEOUT`.
+
+Q01(A) plans removal of the general local AI rate counter across custom generation,
+model discovery, official generation and the legacy API. The separate Test-only
+limit is 10 sent tests per configuration per hour, one at a time, enforced at the
+Test action boundary (`429 TEST_RATE_LIMITED`). These are planned caller changes;
+the existing AI rate budget described below remains current until those changes
+are implemented. Existing official pricing and budgets remain separate.
+
 ## Destination rules
 
 - Shopify connections, authorization-link generation and real catalog pull/push

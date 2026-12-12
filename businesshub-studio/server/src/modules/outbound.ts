@@ -90,9 +90,17 @@ function loopback(host: string): boolean {
   return host === "localhost" || host === "127.0.0.1" || host === "::1";
 }
 
+function hasAsciiControl(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code <= 31 || code === 127) return true;
+  }
+  return false;
+}
+
 function customDestination(base: string, path: string, allowLoopback: boolean): URL {
   // Inspect raw components before URL parsing normalizes aliases and dot segments.
-  if (!/^https?:\/\/[^/]/i.test(base) || /[\\?#\s\x00-\x1f\x7f]/u.test(base + path) ||
+  if (!/^https?:\/\/[^/]/i.test(base) || /[\\?#\s]/u.test(base + path) || hasAsciiControl(base + path) ||
       /[@%]/.test(base.split("/")[2]) || /\/\.{1,2}(?:\/|$)/.test(base) ||
       /%(?![89a-f][0-9a-f])/i.test(base + path) ||
       path.split("/").some(part => !part || part === "." || part === "..")) destinationError();
@@ -153,7 +161,7 @@ export class OutboundClient {
     const local = loopback(url.hostname.replace(/^\[|\]$/g, ""));
     const headers: Record<string, string> = {};
     const key = input.apiKey;
-    if (key === null ? !local : typeof key !== "string" || !key.trim() || /[\x00-\x1f\x7f]/.test(key)) {
+    if (key === null ? !local : typeof key !== "string" || !key.trim() || hasAsciiControl(key)) {
       throw new OutboundRequestError("VALIDATION_FAILED", 422, "Invalid custom provider credential");
     }
     switch (input.protocol) {

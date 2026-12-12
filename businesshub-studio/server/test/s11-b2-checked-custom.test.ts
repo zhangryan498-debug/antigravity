@@ -133,3 +133,16 @@ it("custom transport admits 61 same-host sends and 1025 switched hosts including
   }
   expect(f.calls).toHaveLength(1086);
 });
+
+it("rejects every ASCII control in the base, path or credential before DNS or transport", async () => {
+  const f = outboundFixture();
+  for (const code of [...Array(32).keys(), 127]) {
+    const control = String.fromCharCode(code);
+    await expect(f.client.requestCustom({ ...base, baseUrl: base.baseUrl + control })).rejects.toMatchObject(denied);
+    await expect(f.client.requestCustom({ ...base, path: "mod" + control + "els" })).rejects.toMatchObject(denied);
+    await expect(f.client.requestCustom({ ...base, apiKey: "a" + control + "b" }))
+      .rejects.toMatchObject({ code: "VALIDATION_FAILED", statusCode: 422 });
+  }
+  expect(f.lookup).not.toHaveBeenCalled();
+  expect(f.calls).toHaveLength(0);
+});

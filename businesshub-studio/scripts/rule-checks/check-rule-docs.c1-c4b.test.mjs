@@ -63,3 +63,13 @@ test('C4b rejects former TA3 placeholder alongside a real record', t => {
   check(root, 'c4b', 1);
 });
 
+test('C4b rejects incomplete synthetic admission alongside a real record', t => {
+  const root = fixture(t);
+  const row = '| 2026-12-11 | Example v1 | - | - | - | - | Reviewer |\n';
+  put(root, admissions, table + real + row);
+  const child = spawnSync(process.execPath, [cli, 'c4b', '--root', root], { encoding: 'utf8' });
+  assert.ifError(child.error);
+  const output = child.stdout + child.stderr;
+  assert.equal(child.status, 1, output);
+  assert.ok(output.includes(`${admissions}:4:`), output);
+});

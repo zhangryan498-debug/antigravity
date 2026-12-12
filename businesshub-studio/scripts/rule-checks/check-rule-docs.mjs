@@ -325,7 +325,7 @@ function runC4(root, noPlaceholders = false) {
       if (!line.includes('|')) continue;
       const cells = admissionCells(line);
       if (/^\(?none assessed in this run\)?$/i.test(cells[1]) ||
-          (cells.length === 7 && cells.slice(2).every(cell => !cell || cell === '-'))) {
+          (cells.length === 7 && cells.slice(2, 5).every(cell => !cell || cell === '-'))) {
         console.error(ADMISSIONS + ':' + (index + 1) + ': placeholder admission row');
         return 1;
       }

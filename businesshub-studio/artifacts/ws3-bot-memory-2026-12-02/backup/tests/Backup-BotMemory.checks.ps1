@@ -1,5 +1,5 @@
 # Synthetic checks for WS3 backup. Windows PowerShell 5.1.
-param([switch]$InventoryOnly, [switch]$AuthorityOnly, [switch]$UninstallOnly)
+param([switch]$InventoryOnly, [switch]$AuthorityOnly, [switch]$UninstallOnly, [switch]$F55Only)
 
 $ErrorActionPreference = 'Stop'
 $backupScript = Join-Path $PSScriptRoot '..\Backup-BotMemory.ps1'
@@ -324,11 +324,11 @@ function Test-CaptureLimits {
                         $rows = @(Get-Content -LiteralPath (Join-Path $backup 'runs.log') |
                             ForEach-Object { ConvertFrom-Json -InputObject $_ } | Where-Object runId -CEQ $r.runId)
                         $entry = $manifest.skipped[0]
-                        $tuple = "$($entry.path)|$($entry.reason)|$($entry.attempts)"
+                        $tuple = "$($entry.path)|$($entry.reason)|$($entry.attempts)|$($entry.observedChange.ToString().ToLowerInvariant())|$($entry.presentAtEnd.ToString().ToLowerInvariant())"
                         Assert-Case 'F11a successful run has one matching runs.log row with exit 6 published 1' (
                             $rows.Count -eq 1 -and $rows[0].exit -eq 6 -and $rows[0].published -eq 1)
                         Assert-Case 'F11a single runs.log skipped tuple matches manifest path reason and 3 attempts' (
-                            $tuple -ceq "$pathUnderTest|changing-after-3-attempts|3" -and
+                            $tuple -ceq "$pathUnderTest|changing-after-3-attempts|3|true|true" -and
                             $rows[0].skipped -is [array] -and $rows[0].skipped.Count -eq 1 -and $rows[0].skipped[0] -ceq $tuple)
                         Assert-Case 'F11a changed sibling published under original pin' (
                             [IO.File]::ReadAllText((Join-Path $version "payload/$workspace/memory/other.md")) -ceq 'fresh')
@@ -1085,7 +1085,12 @@ foreach ($fbLoc in $fbDirs) {
         }
     }
 }
-$finalMissing = [string[]]@(Get-ChildMissing $primary.buffers)
+$finalMissing = [string[]]@(foreach ($need in (Get-ChildMissing $primary.buffers)) {
+    if ($need -ceq '<notes-any>') {
+        $present = @($primary.manifest.skipped | Where-Object { $_.presentAtEnd -and $_.path -clike '*/memory/*' })
+        if ($present.Count) { $present | ForEach-Object path } else { $need }
+    } else { $need }
+})
 [Array]::Sort($finalMissing, [StringComparer]::Ordinal)
 $out.missingRequired = $finalMissing.Count
 if ($ValidateOnly -and ($isPending -or $restrictNotes)) {
@@ -1234,7 +1239,174 @@ Emit-Child 0
         }
     }
 
+    function Test-F55Publication {
+        # Exercise each C7 outcome with its own retained baseline and the real V7 reader.
+        foreach ($variant in 'a','b','b-pair','c','c-pair','d','e','f','g','g-sole','i') {
+            $fixture = New-PubRoot
+            $source = Join-Path $fixture 'source'
+            $backup = Join-Path $fixture 'backup'
+            $approval = Join-Path $fixture 'approvals.json'
+            $q = "$workspace/memory/q.md"
+            $hooks = @()
+            $global:Ws3F55 = @{ variant=$variant; p=$note; q=$q; lock=$null; attempts=0; restored=@() }
+            try {
+                if ($variant -eq 'i') { Set-FixtureFile $q 'stable-q' }
+                Write-Policy -MaxFiles 32
+                $pin = (Get-FileHash $approval).Hash
+                $seed = Invoke-Backup 0 P2 @('-Trigger','manual','-NowUtc','2026-12-01T12:00:00Z') -FixturePath $fixture -Published 1
+                if ($variant -eq 'a') { [IO.File]::Delete((Join-Path $source $note)) }
+                if ($variant -in 'a','b-pair','c-pair','g') { Set-FixtureFile $q 'stable-q' }
+                $firstLine = (Select-String -LiteralPath $backupScript -SimpleMatch '$first = Read-Source $Path').LineNumber
+                $compareLine = (Select-String -LiteralPath $backupScript -SimpleMatch '$comparison = Read-Source $Path').LineNumber
+                $lateLine = (Select-String -LiteralPath $backupScript -SimpleMatch '$late = Get-Inventory').LineNumber
+                $hooks += Set-PSBreakpoint -Script $backupScript -Line $firstLine -Action {
+                    $st = $global:Ws3F55
+                    if ($Path -ceq $st.p) {
+                        $st.attempts++
+                        $full = Join-Path $source $Path
+                        if ($st.variant -in 'b','b-pair','i' -and !$st.lock) { $st.lock = [IO.File]::Open($full,'Open','ReadWrite','None') }
+                        if ($st.variant -in 'g','g-sole') { [IO.File]::Delete($full) }
+                    }
+                }
+                $hooks += Set-PSBreakpoint -Script $backupScript -Line $compareLine -Action {
+                    $st = $global:Ws3F55
+                    $full = Join-Path $source $Path
+                    if (($Path -ceq $st.p -and $st.variant -in 'c','c-pair','d') -or
+                        ($Path -ceq $st.q -and $st.variant -in 'a','b-pair','c-pair')) {
+                        [IO.File]::AppendAllText($full,'x')
+                    } elseif ($Path -ceq $st.p -and $st.variant -eq 'e') {
+                        [IO.File]::SetLastWriteTimeUtc($full,[IO.File]::GetLastWriteTimeUtc($full).AddSeconds(2))
+                    } elseif ($Path -ceq $st.p -and $st.variant -eq 'f') {
+                        [IO.File]::Copy($full,"$full.tmp")
+                        [IO.File]::Replace("$full.tmp",$full,"$full.old")
+                        [IO.File]::Delete("$full.old")
+                    }
+                }
+                $hooks += Set-PSBreakpoint -Script $backupScript -Line $lateLine -Action {
+                    $st = $global:Ws3F55
+                    $full = Join-Path $source $st.p
+                    if ($st.lock) { $st.lock.Dispose(); $st.lock=$null }
+                    if ($st.variant -in 'c','c-pair','i') { [IO.File]::Delete($full) }
+                    if ($st.variant -in 'g','g-sole') { [IO.File]::WriteAllText($full,'reappeared') }
+                }
+                $exitCode = if ($variant -eq 'c') { 3 } else { 6 }
+                $step = if ($variant -eq 'c') { 'W5' } else { 'P2' }
+                $r = Invoke-Backup $exitCode $step @('-Trigger','manual','-NowUtc','2026-12-02T12:00:00Z') -FixturePath $fixture -Published ([int]($variant -ne 'c'))
+                $row = Get-Content (Join-Path $backup 'runs.log') -Tail 1 | ConvertFrom-Json
+                $expected = switch -Wildcard ($variant) {
+                    'a' { "$q|changing-after-3-attempts|3|true|true" }
+                    'b*' { "$note|read-error-after-3-attempts|3|false|true" }
+                    'c*' { "$note|vanished-at-final-listing|3|true|false" }
+                    'd' { "$note|changing-after-3-attempts|3|true|true" }
+                    'e' { "$note|metadata-unstable-after-3-attempts|3|false|true" }
+                    'f' { "$note|metadata-unstable-after-3-attempts|3|false|true" }
+                    'g*' { "$note|vanished|1|false|true" }
+                    'i' { "$note|vanished-at-final-listing|3|false|false" }
+                }
+                if ($variant -like '*-pair') { $expected = @($expected,"$q|changing-after-3-attempts|3|true|true") }
+                Assert-Case "F55 $variant exact skip tuples and P2 prune" (($row.skipped -join ',') -ceq ($expected -join ',') -and $r.pruned -eq 0)
+                if ($variant -eq 'c') { continue }
+                $version = Join-Path $backup "versions/$($r.version)"
+                $m = Get-Content (Join-Path $version 'manifest.json') -Raw | ConvertFrom-Json
+                $eligible = if ($variant -in 'a','b-pair','c-pair') { $q } elseif ($variant -eq 'd') { $note } else { '' }
+                $restorable = $variant -in 'd','g','i'
+                $missingNames = switch ($variant) {
+                    'b-pair' { $note; $q }
+                    { $_ -in 'a','c-pair' } { $q }
+                    { $_ -in 'b','e','f','g-sole' } { $note }
+                }
+                Assert-Case "F55 $variant W6 eligibility and missing" (($m.fallbackNotePaths -join '|') -ceq $eligible -and
+                    ($m.unrestorableRequired -join '|') -ceq ($missingNames -join '|') -and $m.unrestorableRequiredCount -eq @($missingNames | Where-Object { $_ }).Count -and $r.fallbackSupplied -eq [int]($variant -eq 'd'))
+                $realDrill = Join-Path $PSScriptRoot '../Restore-Drill.ps1'
+                $line = (Select-String -LiteralPath $realDrill -SimpleMatch '$verified = Read-VerifiedTree $data').LineNumber
+                $hooks += Set-PSBreakpoint -Script $realDrill -Line $line -Action {
+                    $global:Ws3F55.restored = @(Get-ChildItem $data -File -Recurse | Where-Object DirectoryName -like '*\memory' | ForEach-Object Name)
+                }
+                foreach ($composite in 0,1) {
+                    $opts = @{}
+                    if ($composite) { $opts.FallbackVersions = @(Join-Path $backup "versions/$($seed.version)") }
+                    $global:Ws3F55.restored = @()
+                    $d = & $realDrill -FixtureRoot $fixture -FixtureApprovalSha256 $pin -Version $version @opts | ConvertFrom-Json
+                    $ok = $restorable -and ($variant -ne 'd' -or $composite)
+                    $names = if (!$ok) { '' } elseif ($variant -eq 'd') { 'normal.md' } else { 'q.md' }
+                    Assert-Case "F55 $variant V7 composite=$composite exit fallback and target notes" (
+                        $d.exit -eq $(if ($ok) {0} else {9}) -and $d.fallbackSupplied -eq [int]($variant -eq 'd' -and $ok) -and
+                        ($global:Ws3F55.restored -join ',') -ceq $names -and ($ok -or $d.files -eq 0))
+                }
+                if ($variant -eq 'e') {
+                    $global:Ws3F55.variant = 'b'
+                    $changed = Invoke-Backup 6 P2 @('-Trigger','manual','-NowUtc','2026-12-03T12:00:00Z') -FixturePath $fixture -Published 1
+                    $repeat = Invoke-Backup 6 P2 @('-Trigger','manual','-NowUtc','2026-12-04T12:00:00Z') -FixturePath $fixture -Published 0
+                    $next = Get-Content (Join-Path $backup "versions/$($changed.version)/manifest.json") -Raw | ConvertFrom-Json
+                    Assert-Case 'F55 e reason-only transition publishes once' ($next.skipped[0].reason -ceq 'read-error-after-3-attempts' -and
+                        ($next.files.sha256 -join ',') -ceq ($m.files.sha256 -join ',') -and ($next.unrestorableRequired -join ',') -ceq $note -and
+                        $next.fallbackNotePaths.Count -eq 0 -and $repeat.published -eq 0)
+                }
+            } finally {
+                if ($global:Ws3F55.lock) { $global:Ws3F55.lock.Dispose() }
+                foreach ($hook in $hooks) { Remove-PSBreakpoint -Breakpoint $hook }
+                Remove-Variable Ws3F55 -Scope Global
+                Remove-PubRoot $fixture
+            }
+        }
+
+        # F55(d) & F55(b/h): V0 -> V1 (proven byte change, fallbackSupplied=1) -> V2 (3 I/O errors, fallbackNotePaths=[], unrestorableRequired=[p]) -> T4 repeat (6,0)
+        $caseRoot = New-PubRoot
+        try {
+            $fixture = $caseRoot; $source = Join-Path $caseRoot 'source'; $backup = Join-Path $caseRoot 'backup'; $approval = Join-Path $caseRoot 'approvals.json'
+            Write-Policy -MaxFiles 32
+            [void](Invoke-Backup 0 P2 @('-Trigger','manual','-NowUtc','2026-12-01T12:00:00Z') -FixturePath $caseRoot -Published 1)
+            $compareLine = (Select-String -LiteralPath $backupScript -SimpleMatch '$comparison = Read-Source $Path').LineNumber
+            $firstLine = (Select-String -LiteralPath $backupScript -SimpleMatch '$first = Read-Source $Path').LineNumber
+            $lateLine = (Select-String -LiteralPath $backupScript -SimpleMatch '$late = Get-Inventory').LineNumber
+
+            $global:Ws3F55h = @{ target = $note; full = (Join-Path $source $note); n = 0; lock = $null }
+            $bpChg = Set-PSBreakpoint -Script $backupScript -Line $compareLine -Action {
+                $st = $global:Ws3F55h
+                if ($Path -ceq $st.target) { $st.n++; [IO.File]::WriteAllText($st.full, "v1-chg-$($st.n)") }
+            }
+            try {
+                $rV1 = Invoke-Backup 6 P2 @('-Trigger','manual','-NowUtc','2026-12-02T12:00:00Z') -FixturePath $caseRoot -Published 1
+            } finally { Remove-PSBreakpoint -Breakpoint $bpChg }
+            Assert-Case 'F55(d/h) V1 proven byte changes supply 1 verified V0 fallback note' (
+                $rV1.fallbackSupplied -eq 1 -and $rV1.unrestorableRequiredCount -eq 0)
+
+            $hooks = @()
+            $hooks += Set-PSBreakpoint -Script $backupScript -Line $firstLine -Action {
+                $st = $global:Ws3F55h
+                if ($Path -ceq $st.target -and $null -eq $st.lock) {
+                    $st.lock = [IO.File]::Open($st.full, 'Open', 'ReadWrite', 'None')
+                }
+            }
+            $hooks += Set-PSBreakpoint -Script $backupScript -Line $lateLine -Action {
+                $st = $global:Ws3F55h
+                if ($null -ne $st.lock) { $st.lock.Dispose(); $st.lock = $null }
+            }
+            try {
+                $rV2 = Invoke-Backup 6 P2 @('-Trigger','manual','-NowUtc','2026-12-03T12:00:00Z') -FixturePath $caseRoot -Published 1
+                $mV2 = Get-Content -LiteralPath (Join-Path $backup "versions/$($rV2.version)/manifest.json") -Raw | ConvertFrom-Json
+                Assert-Case 'F55(b/h) V2 read errors without proven change publish distinct version with 0 fallback notes' (
+                    @($mV2.fallbackNotePaths).Count -eq 0 -and $rV2.fallbackSupplied -eq 0 -and
+                    $rV2.unrestorableRequiredCount -eq 1 -and $rV2.unrestorableRequired[0] -ceq $note)
+
+                $history = @(Get-ChildItem (Join-Path $backup 'versions') -Directory | Where-Object Name -CNE $rV2.version | ForEach-Object FullName)
+                $realDrill = Join-Path $PSScriptRoot '../Restore-Drill.ps1'
+                $direct = & $realDrill -FixtureRoot $fixture -FixtureApprovalSha256 (Get-FileHash $approval).Hash -Version (Join-Path $backup "versions/$($rV2.version)") -FallbackVersions $history | ConvertFrom-Json
+                Assert-Case 'F55 h V2 rejects V1 and V0 at V7' ($history.Count -eq 2 -and $direct.exit -eq 9 -and $direct.files -eq 0 -and
+                    $direct.fallbackSupplied -eq 0 -and $rV2.pruned -eq 0 -and $mV2.skipped[0].reason -ceq 'read-error-after-3-attempts')
+                $rT4 = Invoke-Backup 6 P2 @('-Trigger','manual','-NowUtc','2026-12-04T12:00:00Z') -FixturePath $caseRoot -Published 0
+                Assert-Case 'F55(h) T4 repeated V2 state within 7 days skips duplicate publication (6,0)' (
+                    $rT4.published -eq 0 -and @(Get-ChildItem -LiteralPath (Join-Path $backup 'versions') -Directory -Force).Count -eq 3)
+            } finally {
+                if ($null -ne $global:Ws3F55h.lock) { $global:Ws3F55h.lock.Dispose() }
+                foreach ($hk in $hooks) { if ($hk) { Remove-PSBreakpoint -Breakpoint $hk } }
+                Remove-Variable -Name Ws3F55h -Scope Global -ErrorAction SilentlyContinue
+            }
+        } finally { Remove-PubRoot $caseRoot }
+    }
+
     try {
+        if ($F55Only) { Test-F55Publication; return }
         # 1. Exact schema 4 (17 fields) & F45 (1-day normal change, refresh=false, staged=published manifest SHA-256)
         $caseRoot = New-PubRoot
         try {
@@ -1830,7 +2002,7 @@ Emit-Child 0
                     $r = Invoke-Backup $expected P2 @('-Trigger','manual','-NowUtc','2026-12-31T12:00:00Z') -Published 1
                     $version = Join-Path $backup "versions/$($r.version)"
                     $m = Get-Content (Join-Path $version 'manifest.json') -Raw | ConvertFrom-Json
-                    $missing = if ($exact) { '' } else { '<notes-any>' }
+                    $missing = if ($exact) { '' } else { $newNote }
                     Assert-Case "F54 exact=$exact changing new.md and retained history" (
                         $global:Ws3NoteCheck.writes -eq 3 -and $m.skipped.Count -eq 1 -and $m.skipped[0].path -ceq $newNote -and
                         $m.skipped[0].attempts -eq 3 -and $m.skipped[0].reason -ceq 'changing-after-3-attempts' -and
@@ -2116,150 +2288,7 @@ Emit-Child 0
             }
         }
 
-        # 7. F55 Publication Eligibility Matrix: F55(a), F55(c), F55(g), F55(d), F55(b/h) V0->V1->V2->T4
-        $caseRoot = New-PubRoot
-        try {
-            $fixture = $caseRoot; $source = Join-Path $caseRoot 'source'; $backup = Join-Path $caseRoot 'backup'; $approval = Join-Path $caseRoot 'approvals.json'
-            Write-Policy -MaxFiles 32
-            [void](Invoke-Backup 0 P2 @('-Trigger','manual','-NowUtc','2026-12-01T12:00:00Z') -FixturePath $caseRoot -Published 1)
-            $otherNote = "$workspace/memory/other.md"
-            [IO.File]::Delete((Join-Path $source $note))
-            Set-FixtureFile $otherNote 'unbacked-0'
-            $compareLine = (Select-String -LiteralPath $backupScript -SimpleMatch '$comparison = Read-Source $Path').LineNumber
-            $global:Ws3F55a = @{ target = $otherNote; full = (Join-Path $source $otherNote); n = 0 }
-            $bp = Set-PSBreakpoint -Script $backupScript -Line $compareLine -Action {
-                $st = $global:Ws3F55a
-                if ($Path -ceq $st.target) { $st.n++; [IO.File]::WriteAllText($st.full, "unbacked-$($st.n)") }
-            }
-            try {
-                $r55a = Invoke-Backup 6 P2 @('-Trigger','manual','-NowUtc','2026-12-02T12:00:00Z') -FixturePath $caseRoot -Published 1
-            } finally {
-                Remove-PSBreakpoint -Breakpoint $bp
-                Remove-Variable -Name Ws3F55a -Scope Global -ErrorAction SilentlyContinue
-            }
-            Assert-Case 'F55(a) unbacked changing note at new path supplies 0 old notes and records <notes-any>' (
-                $r55a.fallbackSupplied -eq 0 -and $r55a.unrestorableRequiredCount -eq 1 -and
-                $r55a.unrestorableRequired[0] -ceq '<notes-any>')
-        } finally { Remove-PubRoot $caseRoot }
-
-        # F55(c) & F55(g): sole vanished note fails (3,0) at W5; changing sole note deleted before C7 drops eligibility; vanished p + stable q publishes (6,1)
-        $caseRoot = New-PubRoot
-        try {
-            $fixture = $caseRoot; $source = Join-Path $caseRoot 'source'; $backup = Join-Path $caseRoot 'backup'; $approval = Join-Path $caseRoot 'approvals.json'
-            Write-Policy -MaxFiles 32
-            [void](Invoke-Backup 0 P2 @('-Trigger','manual','-NowUtc','2026-12-01T12:00:00Z') -FixturePath $caseRoot -Published 1)
-            $firstLine = (Select-String -LiteralPath $backupScript -SimpleMatch '$first = Read-Source $Path').LineNumber
-            $lateLine = (Select-String -LiteralPath $backupScript -SimpleMatch '$late = Get-Inventory').LineNumber
-            $compareLine = (Select-String -LiteralPath $backupScript -SimpleMatch '$comparison = Read-Source $Path').LineNumber
-
-            # Sole note vanishes during capture -> (3,0) at W5
-            $bp1 = Set-PSBreakpoint -Script $backupScript -Line $firstLine -Action {
-                if ($Path -clike '*/memory/*') { [IO.File]::Delete((Join-Path $source $Path)) }
-            }
-            try {
-                $r55cSole = Invoke-Backup 3 W5 @('-Trigger','manual','-NowUtc','2026-12-02T12:00:00Z') -FixturePath $caseRoot -Published 0
-                Assert-Case 'F55(c) sole vanished note stops (3,0) at W5' ($r55cSole.published -eq 0 -and (Assert-CleanPendingAndBalancedClaims $backup))
-            } finally { Remove-PSBreakpoint -Breakpoint $bp1 }
-
-            # Changing sole note disappears right before C7 -> fallbackNotePaths filtered to empty, publishes (6,1) with <notes-any>
-            Set-FixtureFile $note 'present-start'
-            $global:Ws3F55c = @{ target = $note; full = (Join-Path $source $note); n = 0 }
-            $hooks = @()
-            $hooks += Set-PSBreakpoint -Script $backupScript -Line $compareLine -Action {
-                $st = $global:Ws3F55c
-                if ($Path -ceq $st.target) { $st.n++; [IO.File]::WriteAllText($st.full, "chg-$($st.n)") }
-            }
-            $hooks += Set-PSBreakpoint -Script $backupScript -Line $lateLine -Action {
-                [IO.File]::Delete($global:Ws3F55c.full)
-            }
-            try {
-                $r55cLate = Invoke-Backup 6 P2 @('-Trigger','manual','-NowUtc','2026-12-02T12:01:00Z') -FixturePath $caseRoot -Published 1
-                $m55c = Get-Content -LiteralPath (Join-Path $backup "versions/$($r55cLate.version)/manifest.json") -Raw | ConvertFrom-Json
-                Assert-Case 'F55(c) changing note absent at C7 clears fallbackNotePaths and supplies 0 old notes' (
-                    @($m55c.fallbackNotePaths).Count -eq 0 -and $r55cLate.fallbackSupplied -eq 0 -and
-                    $r55cLate.unrestorableRequired[0] -ceq '<notes-any>')
-            } finally {
-                foreach ($hk in $hooks) { if ($hk) { Remove-PSBreakpoint -Breakpoint $hk } }
-                Remove-Variable -Name Ws3F55c -Scope Global -ErrorAction SilentlyContinue
-            }
-
-            # F55(g): note p vanishes on read, recreated before C7, sibling note q stable -> (6,1), 0 fallback, p absent
-            Set-FixtureFile $note 'reappear-p'
-            $qNote = "$workspace/memory/q.md"
-            Set-FixtureFile $qNote 'stable-q'
-            $global:Ws3F55g = @{ p = $note; full = (Join-Path $source $note) }
-            $hooks = @()
-            $hooks += Set-PSBreakpoint -Script $backupScript -Line $firstLine -Action {
-                if ($Path -ceq $global:Ws3F55g.p -and [IO.File]::Exists($global:Ws3F55g.full)) {
-                    [IO.File]::Delete($global:Ws3F55g.full)
-                }
-            }
-            $hooks += Set-PSBreakpoint -Script $backupScript -Line $lateLine -Action {
-                [IO.File]::WriteAllText($global:Ws3F55g.full, 'reappeared-before-c7')
-            }
-            try {
-                $r55g = Invoke-Backup 6 P2 @('-Trigger','manual','-NowUtc','2026-12-02T12:02:00Z') -FixturePath $caseRoot -Published 1
-                $v55g = Join-Path $backup "versions/$($r55g.version)"
-                $m55g = Get-Content -LiteralPath (Join-Path $v55g 'manifest.json') -Raw | ConvertFrom-Json
-                Assert-Case 'F55(g) vanished-then-recreated note excluded from payload and fallback eligibility while stable q publishes' (
-                    $r55g.unrestorableRequiredCount -eq 0 -and $r55g.fallbackSupplied -eq 0 -and
-                    @($m55g.fallbackNotePaths).Count -eq 0 -and $m55g.skipped[0].reason -ceq 'vanished' -and
-                    -not [IO.File]::Exists((Join-Path $v55g "payload/$note")) -and
-                    [IO.File]::Exists((Join-Path $v55g "payload/$qNote")))
-            } finally {
-                foreach ($hk in $hooks) { if ($hk) { Remove-PSBreakpoint -Breakpoint $hk } }
-                Remove-Variable -Name Ws3F55g -Scope Global -ErrorAction SilentlyContinue
-            }
-        } finally { Remove-PubRoot $caseRoot }
-
-        # F55(d) & F55(b/h): V0 -> V1 (proven byte change, fallbackSupplied=1) -> V2 (3 I/O errors, fallbackNotePaths=[], unrestorableRequired=['<notes-any>']) -> T4 repeat (6,0)
-        $caseRoot = New-PubRoot
-        try {
-            $fixture = $caseRoot; $source = Join-Path $caseRoot 'source'; $backup = Join-Path $caseRoot 'backup'; $approval = Join-Path $caseRoot 'approvals.json'
-            Write-Policy -MaxFiles 32
-            [void](Invoke-Backup 0 P2 @('-Trigger','manual','-NowUtc','2026-12-01T12:00:00Z') -FixturePath $caseRoot -Published 1)
-            $compareLine = (Select-String -LiteralPath $backupScript -SimpleMatch '$comparison = Read-Source $Path').LineNumber
-            $firstLine = (Select-String -LiteralPath $backupScript -SimpleMatch '$first = Read-Source $Path').LineNumber
-            $lateLine = (Select-String -LiteralPath $backupScript -SimpleMatch '$late = Get-Inventory').LineNumber
-
-            $global:Ws3F55h = @{ target = $note; full = (Join-Path $source $note); n = 0; lock = $null }
-            $bpChg = Set-PSBreakpoint -Script $backupScript -Line $compareLine -Action {
-                $st = $global:Ws3F55h
-                if ($Path -ceq $st.target) { $st.n++; [IO.File]::WriteAllText($st.full, "v1-chg-$($st.n)") }
-            }
-            try {
-                $rV1 = Invoke-Backup 6 P2 @('-Trigger','manual','-NowUtc','2026-12-02T12:00:00Z') -FixturePath $caseRoot -Published 1
-            } finally { Remove-PSBreakpoint -Breakpoint $bpChg }
-            Assert-Case 'F55(d/h) V1 proven byte changes supply 1 verified V0 fallback note' (
-                $rV1.fallbackSupplied -eq 1 -and $rV1.unrestorableRequiredCount -eq 0)
-
-            $hooks = @()
-            $hooks += Set-PSBreakpoint -Script $backupScript -Line $firstLine -Action {
-                $st = $global:Ws3F55h
-                if ($Path -ceq $st.target -and $null -eq $st.lock) {
-                    $st.lock = [IO.File]::Open($st.full, 'Open', 'ReadWrite', 'None')
-                }
-            }
-            $hooks += Set-PSBreakpoint -Script $backupScript -Line $lateLine -Action {
-                $st = $global:Ws3F55h
-                if ($null -ne $st.lock) { $st.lock.Dispose(); $st.lock = $null }
-            }
-            try {
-                $rV2 = Invoke-Backup 6 P2 @('-Trigger','manual','-NowUtc','2026-12-03T12:00:00Z') -FixturePath $caseRoot -Published 1
-                $mV2 = Get-Content -LiteralPath (Join-Path $backup "versions/$($rV2.version)/manifest.json") -Raw | ConvertFrom-Json
-                Assert-Case 'F55(b/h) V2 read errors without proven change publish distinct version with 0 fallback notes' (
-                    @($mV2.fallbackNotePaths).Count -eq 0 -and $rV2.fallbackSupplied -eq 0 -and
-                    $rV2.unrestorableRequiredCount -eq 1 -and $rV2.unrestorableRequired[0] -ceq '<notes-any>')
-
-                $rT4 = Invoke-Backup 6 P2 @('-Trigger','manual','-NowUtc','2026-12-04T12:00:00Z') -FixturePath $caseRoot -Published 0
-                Assert-Case 'F55(h) T4 repeated V2 state within 7 days skips duplicate publication (6,0)' (
-                    $rT4.published -eq 0 -and @(Get-ChildItem -LiteralPath (Join-Path $backup 'versions') -Directory -Force).Count -eq 3)
-            } finally {
-                if ($null -ne $global:Ws3F55h.lock) { $global:Ws3F55h.lock.Dispose() }
-                foreach ($hk in $hooks) { if ($hk) { Remove-PSBreakpoint -Breakpoint $hk } }
-                Remove-Variable -Name Ws3F55h -Scope Global -ErrorAction SilentlyContinue
-            }
-        } finally { Remove-PubRoot $caseRoot }
+        Test-F55Publication
 
         # 8. F53(b,c) Publication Gates: Exact-limit Test-Owned, W7/W8/W9 local capacity (8,0) vs mismatch (9,0), grow-during-read, W9 all 12 child fault flags & real composite cap with zero second calls
         $caseRoot = New-PubRoot
@@ -2312,7 +2341,7 @@ Emit-Child 0
             $afterReadLine = (Select-String -LiteralPath (Join-Path $pubBin 'WS3-Gates.ps1') -SimpleMatch 'if ($read -eq 0) { return @{ ok = $true').LineNumber
             # W7 (captured + skips) > maxFiles -> (8,0) capExceeded=1
             $bp = Set-PSBreakpoint -Script $backupScript -Line ($w7Line + 1) -Action {
-                $skips.Add([ordered]@{ path = 'team-memory.json'; reason = 'vanished'; attempts = 1 })
+                $skips.Add([ordered]@{ path = 'team-memory.json'; reason = 'vanished'; attempts = 1; observedChange = $false; presentAtEnd = $false })
             }
             try {
                 Set-FixtureFile $note 'note-w7c'
@@ -2380,7 +2409,7 @@ Emit-Child 0
                     [IO.File]::WriteAllText($approval, (ConvertTo-Json $pol -Depth 5), $utf8)
                     $pin = (Get-FileHash $approval).Hash.ToLowerInvariant()
                     $countHook = Set-PSBreakpoint -Script $backupScript -Line ($w7Line + 1) -Action {
-                        $skips.Add([ordered]@{path="$workspace/memory/vanished.md"; reason='vanished'; attempts=1})
+                        $skips.Add([ordered]@{path="$workspace/memory/vanished.md"; reason='vanished'; attempts=1; observedChange=$false; presentAtEnd=$false})
                         $s.files = $captured.Count
                         $s.skipped = $skips.Count
                     }
@@ -2966,9 +2995,10 @@ try {
         [void][Management.Automation.Language.Parser]::ParseFile($script, [ref]$tokens, [ref]$errors)
         Assert-Case 'PS5.1 parser' ($errors.Count -eq 0)
     }
-    if ($AuthorityOnly) { Test-ChildAuthorityMutation; Test-CaptureLimits; Test-Authority; Test-Publication }
+    if ($F55Only) { Test-Publication }
+    elseif ($AuthorityOnly) { Test-ChildAuthorityMutation; Test-CaptureLimits; Test-Authority; Test-Publication }
     else { Test-InventoryCapacity }
-    if ($InventoryOnly -or $AuthorityOnly) {
+    if ($InventoryOnly -or $AuthorityOnly -or $F55Only) {
         $total = 0
         foreach ($case in $passes.Keys) {
             Write-Output "$case $($passes[$case]) passed"
@@ -3356,11 +3386,11 @@ try {
         Assert-Case 'F11 admitted attempts discarded after three changes' (
             $global:Ws3FixtureComparison.changes -eq 3 -and $r.attempts -eq 16 -and
             $r.admissionFailures -eq 0 -and $r.captureWrites -eq 16 -and $r.skippedCount -eq 1 -and
-            $run.skipped[0] -ceq "$note|changing-after-3-attempts|3" -and $run.runId -ceq $r.runId -and
+            $run.skipped[0] -ceq "$note|changing-after-3-attempts|3|true|true" -and $run.runId -ceq $r.runId -and
             $r.stamp -ceq '20261231T120000Z')
         Assert-Case 'P3 class counts exclude skipped Note' ($run.classCounts.standing -eq 10 -and
             $run.classCounts.notes -eq 1 -and $run.classCounts.logs -eq 1 -and $run.classCounts.team -eq 1 -and
-            $run.skipped.Count -eq 1 -and $run.skipped[0] -ceq "$note|changing-after-3-attempts|3")
+            $run.skipped.Count -eq 1 -and $run.skipped[0] -ceq "$note|changing-after-3-attempts|3|true|true")
         Assert-Case 'W3 and P3 release staging and lock' (
             @(Get-ChildItem -LiteralPath (Join-Path $backup 'pending') -Force).Count -eq 2 -and
             (Test-Path -LiteralPath $foreignPending) -and (Test-Path -LiteralPath $unclaimed) -and
@@ -3858,7 +3888,7 @@ $stream.Write($bytes, 0, $bytes.Length)
     }
 
 } finally {
-    if (-not ($InventoryOnly -or $AuthorityOnly)) {
+    if (-not ($InventoryOnly -or $AuthorityOnly -or $F55Only)) {
         foreach ($case in $passes.Keys) { Write-Output "$case $($passes[$case]) passed" }
     }
     if ([IO.Directory]::Exists($fixture)) { [IO.Directory]::Delete($fixture, $true) }

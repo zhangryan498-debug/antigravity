@@ -152,6 +152,10 @@ function Add-GateCounts($Totals, $Counts) {
     if ($Counts.total) { Stop-Backup 2 }
 }
 
+function Get-SkipComparison($Entries) {
+    foreach ($entry in $Entries) { "$($entry.path)|$($entry.reason)|$($entry.observedChange)|$($entry.presentAtEnd)" }
+}
+
 function Get-RequiredMissing([string[]]$Paths, [string[]]$Dirs) {
     foreach ($id in $ids) {
         if ("workspaces/$id/MEMORY.md" -cnotin $Paths) { "workspaces/$id/MEMORY.md" }
@@ -199,6 +203,14 @@ function Test-SameRead($First, $Second) {
         $First.size -eq $First.handleLength -and $Second.size -eq $Second.handleLength)
 }
 
+function Add-SourceObservation($Evidence, $Read) {
+    if ($Read.state -cne 'ok') { return }
+    $metadata = "$($Read.identity)|$($Read.modified.Ticks)|$($Read.handleLength)"
+    if ($null -eq $Evidence.digest) { $Evidence.digest = $Read.sha; $Evidence.metadata = $metadata }
+    if ($Evidence.digest -cne $Read.sha) { $Evidence.changed = $true }
+    if ($Evidence.metadata -cne $metadata -or $Read.size -ne $Read.handleLength) { $Evidence.varied = $true }
+}
+
 function Get-Capture([string]$Path, [string]$Payload) {
     $parts = $Path.Split('/')
     $workspace = if ($parts.Length -gt 1) { $parts[1] } else { '' }
@@ -209,13 +221,14 @@ function Get-Capture([string]$Path, [string]$Payload) {
         5 { 'logs' }
     }
     $maxBytes = Get-Ws3ClassMaxBytes $policy $class
-    $changedAttempts = 0
+    $evidence = @{ digest = $null; metadata = $null; changed = $false; varied = $false }
     $target = if ($Payload) { Join-Path $Payload $Path }
     for ($attempt = 1; $attempt -le 3; $attempt++) {
         $result.attempts++
         $first = Read-Source $Path $maxBytes
+        Add-SourceObservation $evidence $first
         if ($first.state -ceq 'capExceeded') { Stop-BackupCapacity }
-        if ($first.state -eq 'vanished') { return @{ reason = 'vanished'; attempts = $attempt } }
+        if ($first.state -eq 'vanished') { return @{ reason = 'vanished'; attempts = $attempt; observedChange = $evidence.changed } }
         if ($first.state -eq 'ok') {
             $stableFailure = 0
             $stage = $false
@@ -252,13 +265,14 @@ function Get-Capture([string]$Path, [string]$Payload) {
                 } catch { Stop-Backup 8 }
             }
             $comparison = Read-Source $Path $maxBytes
+            Add-SourceObservation $evidence $comparison
             if ($comparison.state -ceq 'capExceeded') {
                 try { if ($stage -and $Payload) { [IO.File]::Delete($target) } }
                 finally { Stop-BackupCapacity }
             }
             if ($comparison.state -eq 'vanished') {
                 if ($stage -and $Payload) { [IO.File]::Delete($target) }
-                return @{ reason = 'vanished'; attempts = $attempt }
+                return @{ reason = 'vanished'; attempts = $attempt; observedChange = $evidence.changed }
             }
             if ($comparison.state -eq 'ok') {
                 $same = Test-SameRead $first $comparison
@@ -271,13 +285,15 @@ function Get-Capture([string]$Path, [string]$Payload) {
                         path = $Path; bytes = $first.size; sha256 = $first.sha
                         lastWriteUtc = $first.modified.ToString('o', [Globalization.CultureInfo]::InvariantCulture) } }
                 }
-                $changedAttempts++
             }
             if ($stage -and $Payload) { [IO.File]::Delete($target) }
         }
         if ($attempt -lt 3) { Start-Sleep -Milliseconds (500 * $attempt) }
     }
-    return @{ reason = 'changing-after-3-attempts'; attempts = 3; provenChange = ($changedAttempts -eq 3) }
+    $reason = if ($evidence.changed) { 'changing-after-3-attempts' }
+              elseif ($evidence.varied) { 'metadata-unstable-after-3-attempts' }
+              else { 'read-error-after-3-attempts' }
+    return @{ reason = $reason; attempts = 3; observedChange = $evidence.changed }
 }
 
 function Add-NativeSupport {
@@ -516,7 +532,6 @@ $stageName = $null
 $claimsPath = $null
 $skips = [Collections.Generic.List[object]]::new()
 $captured = [Collections.Generic.List[object]]::new()
-$proof = [Collections.Generic.List[string]]::new()
 try {
     $options = @{}
     for ($index = 0; $index -lt $args.Count; $index++) {
@@ -686,9 +701,9 @@ try {
                 $captured.Add($capture.file)
                 $result.classCounts[$capture.file.class]++
             } else {
-                $skips.Add([ordered]@{ path = $path; reason = $capture.reason; attempts = $capture.attempts })
+                $skips.Add([ordered]@{ path = $path; reason = $capture.reason; attempts = $capture.attempts
+                    observedChange = $capture.observedChange; presentAtEnd = $capture.reason -cne 'vanished' })
                 $result.skippedCount++
-                if (-not $dry -and $capture.provenChange -and $path -clike '*/memory/*') { $proof.Add($path) }
             }
         }
         if (-not $dry) {
@@ -697,11 +712,15 @@ try {
             $latePaths = [Collections.Generic.HashSet[string]]::new([string[]]$late.files, [StringComparer]::Ordinal)
             $result.addedDuringRun = @($late.files | Where-Object { -not $originalPaths.Contains($_) }).Count
             # These names passed R2 and the same ordinal paths passed R1 structure checks again at C7.
-            $fallbackNotePaths = @($proof | Where-Object { $latePaths.Contains($_) })
+            foreach ($skip in $skips) {
+                $skip.presentAtEnd = $latePaths.Contains($skip.path)
+                if (-not $skip.presentAtEnd -and $skip.reason -cne 'vanished') { $skip.reason = 'vanished-at-final-listing' }
+            }
+            $fallbackNotePaths = @($skips | Where-Object { $_.reason -ceq 'changing-after-3-attempts' -and $_.path -clike '*/memory/*' } | ForEach-Object path)
             $result.step = 'W5'
         }
         $present = @($captured | ForEach-Object { $_.path }) +
-            @($skips | Where-Object reason -CEQ 'changing-after-3-attempts' | ForEach-Object { $_.path })
+            @($skips | Where-Object { $_.presentAtEnd } | ForEach-Object { $_.path })
         if (@(Get-RequiredMissing $present $inventory.dirs).Count) { Stop-Backup 3 }
         if ($captured.Count -eq 0) { Stop-Backup 5 }
         if (-not $dry) {
@@ -733,7 +752,7 @@ try {
             if ($history.Count) {
                 $previous = $history[0].manifest
                 $previousPaths = @($previous.files.path) + @($previous.skipped |
-                    Where-Object reason -CEQ 'changing-after-3-attempts' | ForEach-Object path)
+                    Where-Object { $_.presentAtEnd } | ForEach-Object path)
                 $notes = @($present -clike '*/memory/*').Count
                 $previousNotes = @($previousPaths -clike '*/memory/*').Count
                 if (2 * $present.Count -lt $previousPaths.Count -or 2 * $notes -lt $previousNotes) { Stop-Backup 3 }
@@ -744,7 +763,7 @@ try {
             $result.step = 'W6'
             $missing = [Collections.Generic.List[string]]::new()
             foreach ($need in (Get-RequiredMissing @($captured | ForEach-Object path) $inventory.dirs)) {
-                $eligible = if ($need -ceq '<notes-any>') { $fallbackNotePaths } else { $need }
+                $eligible = if ($need -ceq '<notes-any>') { $fallbackNotePaths } elseif ($need -cin @($skips | Where-Object reason -CEQ 'changing-after-3-attempts' | ForEach-Object path)) { $need }
                 $found = $false
                 foreach ($prior in $history) {
                     if (@($prior.manifest.files | Where-Object { $_.path -cin $eligible }).Count) {
@@ -752,7 +771,13 @@ try {
                         break
                     }
                 }
-                if (-not $found) { $missing.Add($need) }
+                if (-not $found) {
+                    if ($need -ceq '<notes-any>') {
+                        foreach ($entry in $skips) {
+                            if ($entry.presentAtEnd -and $entry.path -clike '*/memory/*') { $missing.Add($entry.path) }
+                        }
+                    } else { $missing.Add($need) }
+                }
             }
             $missing.Sort([StringComparer]::Ordinal)
             $result.unrestorableRequired = $missing.ToArray()
@@ -762,7 +787,8 @@ try {
                 ForEach-Object { "$($_.path)|$($_.sha256.ToLowerInvariant())" })
             $changed = -not $previous -or ($fileSet -join "`n") -cne ($priorSet -join "`n") -or
                 -not (Test-DirSet -Walked $inventory.dirs -Expected $previous.dirs) -or
-                (@($skips | ForEach-Object path) -join "`n") -cne ($previous.skipped.path -join "`n") -or
+                ((Get-SkipComparison $skips) -join "`n") -cne ((Get-SkipComparison $previous.skipped) -join "`n") -or
+                ($missing -join "`n") -cne ($previous.unrestorableRequired -join "`n") -or
                 ($fallbackNotePaths -join "`n") -cne ($previous.fallbackNotePaths -join "`n")
             $result.refresh = -not $changed -and $previous.createdUtc -clt $now.AddDays(-29).ToString(
                 "yyyyMMdd'T'HHmmss'Z'", [Globalization.CultureInfo]::InvariantCulture)
@@ -1044,7 +1070,7 @@ try {
                 $record = [ordered]@{ utc = $result.stamp }
                 foreach ($key in $result.Keys) { $record[$key] = $result[$key] }
                 $record.logWritten = 1
-                $record.skipped = @($skips | ForEach-Object { "$($_.path)|$($_.reason)|$($_.attempts)" })
+                $record.skipped = @($skips | ForEach-Object { "$($_.path)|$($_.reason)|$($_.attempts)|$($_.observedChange.ToString().ToLowerInvariant())|$($_.presentAtEnd.ToString().ToLowerInvariant())" })
                 Write-Ws3Line (Join-Path $backup 'runs.log') (ConvertTo-Json -InputObject $record -Depth 12 -Compress)
                 $result.logWritten = 1
             } catch {

@@ -361,14 +361,19 @@ function Read-Version($Location, [switch]$PrimaryVersion) {
         if ($class -cne 'team') { $workspaces[$path.Split('/')[1]][$class]++ }
     }
     foreach ($entry in $manifest.skipped) {
-        Assert-Shape $entry @('path','reason','attempts')
+        Assert-Shape $entry @('path','reason','attempts','observedChange','presentAtEnd')
         $path = $entry.path
         if ($path -isnot [string]) { Stop-Drill offAllowlist }
         Assert-Path $path $allowedFile
         if (-not $seen.Add($path)) { Stop-Drill unlisted }
         Assert-Count $entry.attempts
-        if ($entry.reason -isnot [string] -or $entry.reason -cnotin 'vanished','changing-after-3-attempts' -or
-            $entry.attempts -notin 1,2,3 -or ($entry.reason -ceq 'changing-after-3-attempts' -and $entry.attempts -ne 3)) {
+        if ($entry.observedChange -isnot [bool] -or $entry.presentAtEnd -isnot [bool] -or $entry.reason -isnot [string] -or
+            $entry.reason -cnotin 'vanished','vanished-at-final-listing','changing-after-3-attempts',
+                'metadata-unstable-after-3-attempts','read-error-after-3-attempts' -or
+            $entry.attempts -notin 1,2,3 -or ($entry.reason -cne 'vanished' -and $entry.attempts -ne 3) -or
+            ($entry.reason -ceq 'vanished-at-final-listing' -and $entry.presentAtEnd) -or
+            ($entry.reason -like '*-after-3-attempts' -and (-not $entry.presentAtEnd -or
+                $entry.observedChange -ne ($entry.reason -ceq 'changing-after-3-attempts')))) {
             Stop-Drill missingOrMismatch
         }
         $skips.Add($path, $entry.reason)
@@ -409,14 +414,13 @@ function Read-Version($Location, [switch]$PrimaryVersion) {
     Assert-OrdinalOrder $manifest.fallbackNotePaths
     foreach ($identifier in $manifest.unrestorableRequired) {
         if ($identifier -isnot [string]) { Stop-Drill missingOrMismatch }
-        if ($identifier -ceq '<notes-any>') {
+        if ($identifier -clike '*/memory/*') {
             if ($classes.notes + $classes.logs -gt 0 -or
-                'changing-after-3-attempts' -cnotin @($manifest.skipped |
-                    Where-Object { $_.path -clike '*/memory/*' } | ForEach-Object { $_.reason })) {
+                -not @($manifest.skipped |
+                    Where-Object { $_.presentAtEnd -and $_.path -ceq $identifier }).Count) {
                 Stop-Drill missingOrMismatch
             }
-        } elseif ($identifier -cnotin $required -or -not $skips.ContainsKey($identifier) -or
-            $skips[$identifier] -cne 'changing-after-3-attempts') { Stop-Drill missingOrMismatch }
+        } elseif ($identifier -cnotin $required -or -not $skips.ContainsKey($identifier)) { Stop-Drill missingOrMismatch }
     }
     Assert-OrdinalOrder $manifest.unrestorableRequired
     $buffers = Read-VerifiedTree (Join-Path $Location.FullName 'payload') $files $dirs
@@ -449,9 +453,12 @@ function Get-VersionLocation([string]$Path, [switch]$AllowPending) {
     return $versionEntry
 }
 
-function Get-Missing($Buffers) {
+function Get-Missing($Buffers, $Skipped) {
     foreach ($path in $required) { if (-not $Buffers.ContainsKey($path)) { $path } }
-    if (-not @($Buffers.Keys | Where-Object { $_ -clike '*/memory/*' }).Count) { '<notes-any>' }
+    if (-not @($Buffers.Keys | Where-Object { $_ -clike '*/memory/*' }).Count) {
+        $present = @($Skipped | Where-Object { $_.presentAtEnd -and $_.path -clike '*/memory/*' })
+        if ($present.Count) { $present | ForEach-Object path } else { '<notes-any>' }
+    }
 }
 
 function Add-Fallbacks($Primary, $Locations, $Dirs) {
@@ -601,7 +608,7 @@ try {
         $restoreBuffers = [Collections.Generic.Dictionary[string,object]]::new($primary.buffers, [StringComparer]::Ordinal)
     }
     Add-Fallbacks $primary @($fallbacks | Sort-Object Name -Descending) $dirs
-    $missing = [string[]]@(Get-Missing $primary.buffers)
+    $missing = [string[]]@(Get-Missing $primary.buffers $primary.manifest.skipped)
     [Array]::Sort($missing, [StringComparer]::Ordinal)
     $result.missingRequired = $missing.Count
     if ($ValidateOnly -and ($isPending -or $restrictFallbackNotes)) { $result.missingRequiredPaths = $missing }

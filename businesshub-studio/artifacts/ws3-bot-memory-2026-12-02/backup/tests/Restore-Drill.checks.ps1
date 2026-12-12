@@ -610,7 +610,7 @@ try {
 
     # Review items 4 and 5: reject exchanged entry shapes and noncanonical separators.
     $claimBytes = [IO.File]::ReadAllBytes($claimsPath)
-    $skipRecord = [pscustomobject]@{path="workspaces/$($ids[0])/memory/skip.md"; reason='vanished'; attempts=1}
+    $skipRecord = [pscustomobject]@{path="workspaces/$($ids[0])/memory/skip.md"; reason='vanished'; attempts=1; observedChange=$false; presentAtEnd=$false}
     $control = $baseManifest | ConvertFrom-Json
     $control.skipped = @($skipRecord)
     Write-Json $manifestPath $control
@@ -639,7 +639,9 @@ try {
         } elseif ($case -ceq 'files') {
             ($fixture.files | Where-Object { $_.path -ceq $note }).path = $note.Replace('/', '\')
         } elseif ($case -ceq 'skipped') {
-            $fixture.skipped = @([pscustomobject]@{path=$skipRecord.path.Replace('/', '\'); reason=$skipRecord.reason; attempts=$skipRecord.attempts})
+            $badSkip = $skipRecord.PSObject.Copy()
+            $badSkip.path = $badSkip.path.Replace('/', '\')
+            $fixture.skipped = @($badSkip)
         } else {
             $fixture.dirs = @($fixture.dirs | ForEach-Object { if ($_ -ceq "workspaces/$($ids[0])/memory") { $_.Replace('/', '\') } else { $_ } })
         }
@@ -651,6 +653,9 @@ try {
         $assertions += 3
         if ($receipt.exit -ne 9 -or $receipt.phase -cne 'V' -or $receipt.$counter -lt 1 -or -not $sameClaims -or $scratchCount -ne 0) {
             $regressionFailures.Add("$case : $($receipt | ConvertTo-Json -Compress); claimsUnchanged=$sameClaims; scratch=$scratchCount")
+        }
+        if ($case -ceq 'skipped') {
+            Write-Output "Malformed skipped path exit=$($receipt.exit) excludedPaths=$($receipt.excludedPaths) missingOrMismatch=$($receipt.missingOrMismatch) unchangedClaims=$sameClaims scratch=$scratchCount"
         }
         [IO.File]::WriteAllBytes($claimsPath, $claimBytes)
     }
@@ -939,7 +944,7 @@ try {
     $manifest.fileCount = 11
     $manifest.classCounts.standing = 9
     $manifest.perWorkspace[$ids[0]].standing = 0
-    $manifest.skipped = @(@{path=$standing; reason='changing-after-3-attempts'; attempts=3})
+    $manifest.skipped = @(@{path=$standing; reason='changing-after-3-attempts'; attempts=3; observedChange=$true; presentAtEnd=$true})
     $manifest.unrestorableRequiredCount = 1
     $manifest.unrestorableRequired = @($standing)
     Write-Json $manifestPath $manifest
@@ -1033,12 +1038,12 @@ try {
         Remove-Variable -Scope Script -Name ws3SnapshotProbe
         [IO.File]::WriteAllBytes($approvalsPath, $snapshotBytes)
     }
-    $manifest.skipped = @(@{path=$standing; reason='vanished'; attempts=1})
+    $manifest.skipped = @(@{path=$standing; reason='vanished'; attempts=1; observedChange=$false; presentAtEnd=$false})
     $manifest.unrestorableRequiredCount = 0
     $manifest.unrestorableRequired = @()
     Write-Json $manifestPath $manifest
     Assert-Rejected 'missingRequired' -Fallback @($fallback)
-    $manifest.skipped = @(@{path=$standing; reason='changing-after-3-attempts'; attempts=3})
+    $manifest.skipped = @(@{path=$standing; reason='changing-after-3-attempts'; attempts=3; observedChange=$true; presentAtEnd=$true})
     Write-Json $manifestPath $manifest
     $fallbackStanding = Join-Path $fallbackPayload $standing
     [IO.File]::WriteAllText($fallbackStanding, 'Unapproved synthetic fallback prose.', $encoding)
@@ -1085,9 +1090,9 @@ try {
     $manifest.classCounts.notes = 0
     $manifest.perWorkspace[$ids[0]].standing = 1
     $manifest.perWorkspace[$ids[0]].notes = 0
-    $manifest.skipped = @(@{path=$logNote; reason='changing-after-3-attempts'; attempts=3})
+    $manifest.skipped = @(@{path=$logNote; reason='changing-after-3-attempts'; attempts=3; observedChange=$true; presentAtEnd=$true})
     $manifest.fallbackNotePaths = @($logNote)
-    $manifest.unrestorableRequired = @('<notes-any>')
+    $manifest.unrestorableRequired = @($logNote)
     $manifest.unrestorableRequiredCount = 1
     Write-Json $manifestPath $manifest
     Assert-Rejected 'missingRequired'
@@ -1100,8 +1105,10 @@ try {
     [IO.Directory]::CreateDirectory($older) | Out-Null
     $receipt = Invoke-Drill $version @($older,$fallback) -ValidateOnly
     Assert-Check ($receipt.exit -eq 0 -and $receipt.fallbackSupplied -eq 1) 'newest eligible fallback checked before unused older version'
-    $manifest.skipped += @{path=$note; reason='changing-after-3-attempts'; attempts=3}
+    $manifest.skipped += @{path=$note; reason='changing-after-3-attempts'; attempts=3; observedChange=$true; presentAtEnd=$true}
     $manifest.fallbackNotePaths += $note
+    $manifest.unrestorableRequired += $note
+    $manifest.unrestorableRequiredCount = 2
     Write-Json $manifestPath $manifest
     $receipt = Invoke-Drill $version @($fallback) -ValidateOnly
     Assert-Check ($receipt.exit -eq 0 -and $receipt.dirs -eq 22 -and $receipt.fallbackSupplied -eq 1) 'ordinal fallback selects log/current before note'
@@ -1128,10 +1135,10 @@ try {
         Write-Json $pendingManifest $manifest
 
         $receipt = & $script -Version $pending -FixtureRoot $root -FixtureApprovalSha256 (Get-FixturePin) -ExpectedParentApprovalSha256 (Get-FixturePin) -RunLock $heldLock -ValidateOnly | ConvertFrom-Json
-        Assert-Check ($LASTEXITCODE -eq 9 -and $receipt.exit -eq 9 -and $receipt.missingRequired -eq 1) 'locked ValidateOnly reports incomplete pending version'
+        Assert-Check ($LASTEXITCODE -eq 9 -and $receipt.exit -eq 9 -and $receipt.missingRequired -eq 2) 'locked ValidateOnly reports incomplete pending version'
         $receipt = & $script -Version $pending -FixtureRoot $root -FixtureApprovalSha256 (Get-FixturePin) -ExpectedParentApprovalSha256 (Get-FixturePin) -RunLock $heldLock -VerifyCapturedSubset | ConvertFrom-Json
         Assert-Check ($LASTEXITCODE -eq 0 -and $receipt.phase -ceq 'W' -and $receipt.verifiedHashes -eq 11 -and
-            $receipt.missingRequired -eq 1 -and $receipt.fallbackSupplied -eq 0) 'W9 verifies the captured subset with one known missing Note'
+            $receipt.missingRequired -eq 2 -and $receipt.fallbackSupplied -eq 0) 'W9 verifies the captured subset with two known missing Notes'
         Assert-Check ($heldLock.IsOpen) 'W9 preserves the caller-owned lock'
         $pendingClaims = @([IO.File]::ReadAllLines($claimsPath))
         Assert-Check ($pendingClaims[-2] -cmatch '^claim (d-20261201T000000Z-[a-f0-9]{16})$' -and

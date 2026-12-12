@@ -4,6 +4,7 @@ import { outboundFixture } from "./helpers/outbound-fixture.js";
 
 import { createDefaultStudioSeed } from "../src/contracts.js";
 import { AiRequestBudget, runValidatedSuggestionGeneration } from "../src/modules/ai/providers.js";
+import { validateCustomConfig } from "../src/modules/ai/custom.js";
 import { syntheticPricedModels } from "./synthetic-model-prices.js";
 
 const base: CustomRequest = { baseUrl: "https://gateway.example:8443/prefix", path: "models",
@@ -128,9 +129,13 @@ it.each(["generation", "test", "discovery"] as const)("aborts a stalled %s at it
   expect(f.calls[0].destroyed).toBe(true);
 });
 
-it("admits checked custom and provider bursts across host, mode and tenant switches", async () => {
+it.each(["HTTP statuses", "thrown failures"])("admits checked custom and provider bursts across host, mode and tenant switches: %s", async mode => {
   const custom = outboundFixture({ status: 503 });
   const transport = vi.fn<typeof fetch>(async () => new Response(null, { status: 429 }));
+  if (mode === "thrown failures") {
+    custom.request.mockImplementation(() => { throw new Error("synthetic transport failure"); });
+    transport.mockRejectedValue(new Error("synthetic transport failure"));
+  }
   const seed = createDefaultStudioSeed();
   const [model] = syntheticPricedModels("openai", [{ modelId: "fixture", displayName: "Fixture" }]);
   const reserve = vi.spyOn(AiRequestBudget.prototype, "reserve");
@@ -141,9 +146,13 @@ it("admits checked custom and provider bursts across host, mode and tenant switc
     for (let i = 0; i < 1085; i++) {
       const tenantId = "tenant-" + Math.max(0, i - 60);
       for (const action of ["generation", "discovery"] as const) {
-        const response = await custom.client.requestCustom({ ...base, action,
+        const pending = custom.client.requestCustom({ ...base, action,
           baseUrl: "https://gateway" + (i % 2) + ".example", path: action === "generation" ? "chat/completions" : "models" });
-        expect(response.status).toBe(503);
+        if (mode === "thrown failures") {
+          await expect(pending).rejects.toMatchObject({ code: "OUTBOUND_NETWORK_ERROR", statusCode: 502 });
+        } else {
+          expect((await pending).status).toBe(503);
+        }
       }
       for (const official of [true, false]) {
         const cfg = official ? { modelRegion: "global", modelPrice: model.price } : { openaiBaseUrl: "https://legacy.example" };
@@ -152,7 +161,7 @@ it("admits checked custom and provider bursts across host, mode and tenant switc
           .rejects.toMatchObject({ errorCode: "PROVIDER_HTTP_ERROR", statusCode: 502, retryable: true });
       }
     }
-    expect(custom.calls).toHaveLength(2170);
+    expect(custom.request).toHaveBeenCalledTimes(2170);
     expect(transport).toHaveBeenCalledTimes(2170);
     expect(reserve).not.toHaveBeenCalled();
     expect(consume).not.toHaveBeenCalled();
@@ -198,4 +207,92 @@ it("denies unsafe paths before DNS or network", async () => {
   }
   expect(f.lookup).not.toHaveBeenCalled();
   expect(f.calls).toHaveLength(0);
+});
+
+it("keeps the exact operation below each accepted base", async () => {
+  for (const [suffix, path] of [["", "/models"], ["/v1", "/v1/models"], [":443", "/models"], [":443/v1/", "/v1/models"]]) {
+    const f = outboundFixture();
+    await f.client.requestCustom({ ...base, baseUrl: "https://gateway.example" + suffix });
+    expect(f.calls.map(c => c.options)).toMatchObject([{ method: "GET", port: 443, path }]);
+  }
+  expect(() => validateCustomConfig({ configName: "Fixture", apiKey: "fixture", protocol: "anthropic-messages",
+    baseUrl: "https://gateway.example:443/v1/" })).toThrow("VALIDATION_FAILED");
+});
+
+it("rejects local suffixes and single-label hosts before lookup", async () => {
+  const f = outboundFixture();
+  for (const host of ["gateway", ...["local", "localhost", "internal", "lan", "home", "test", "invalid"].map(s => "gateway." + s)]) {
+    await expect(f.client.requestCustom({ ...base, baseUrl: "https://" + host })).rejects.toMatchObject(denied);
+  }
+  expect(f.lookup).not.toHaveBeenCalled();
+  expect(f.request).not.toHaveBeenCalled();
+});
+
+it("rejects each reserved custom subnet before transport", async () => {
+  const f = outboundFixture();
+  for (const address of ["0.0.0.1", "10.0.0.1", "100.64.0.1", "127.0.0.2", "169.254.0.1", "172.16.0.1",
+    "192.0.0.1", "192.0.2.1", "192.88.99.1", "192.168.0.1", "198.18.0.1", "198.51.100.1", "203.0.113.1",
+    "224.0.0.1", "240.0.0.1", "168.63.129.16", "2001::1", "2001:db8::1", "2002::1", "3fff::1", "fc00::1",
+    "fe80::1", "ff02::1", "::ffff:192.0.2.1", "64:ff9b::1", "64:ff9b:1::1"]) {
+    f.lookup.mockResolvedValueOnce([publicAnswer, { address, family: address.includes(":") ? 6 : 4 }]);
+    await expect(f.client.requestCustom(base), address).rejects.toMatchObject(denied);
+  }
+  expect(f.request).not.toHaveBeenCalled();
+});
+
+it("rejects a br response and destroys its stream", async () => {
+  const f = outboundFixture({ headers: { "content-encoding": "br" } });
+  await expect(f.client.requestCustom(base)).rejects.toMatchObject({ code: "OUTBOUND_ENCODING_DENIED", statusCode: 502 });
+  expect(f.calls[0].response.destroyed).toBe(true);
+});
+
+it("rejects an absolute same-origin redirect without following", async () => {
+  const f = outboundFixture({ status: 307, headers: { location: base.baseUrl + "/other" } });
+  await expect(f.client.requestCustom(base)).rejects.toMatchObject({ code: "OUTBOUND_REDIRECT_DENIED", statusCode: 502 });
+  expect(f.request).toHaveBeenCalledOnce();
+});
+
+it("preserves exactly 6291456 custom request and response bytes", async () => {
+  const size = 6291456;
+  const body = "x".repeat(size - 2) + "\u00e9";
+  const bytes = Buffer.alloc(size, 98);
+  const f = outboundFixture({ headers: { "content-length": String(size) }, chunks: [bytes.subarray(0, 8), bytes.subarray(8)] });
+  const response = await f.client.requestCustom({ ...base, action: "generation", body });
+  expect(response.status).toBe(200);
+  expect(Buffer.byteLength(body)).toBe(size);
+  expect(f.calls[0].body === body).toBe(true);
+  expect(Buffer.from(await response.arrayBuffer()).equals(bytes)).toBe(true);
+});
+
+it("times out stalled custom DNS and ignores late answers", async () => {
+  vi.useFakeTimers();
+  const f = outboundFixture();
+  let release!: (answers: typeof publicAnswer[]) => void;
+  f.lookup.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+  const result = vi.fn();
+  const pending = f.client.requestCustom(base).then(result, result);
+  await vi.advanceTimersByTimeAsync(24999);
+  expect(result).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(result).toHaveBeenCalledWith(expect.objectContaining({ code: "PROVIDER_TIMEOUT", statusCode: 504 }));
+  release([publicAnswer]);
+  await vi.advanceTimersByTimeAsync(0);
+  await pending;
+  expect(f.request).not.toHaveBeenCalled();
+});
+
+it("times out stalled headers when the custom double ignores abort", async () => {
+  vi.useFakeTimers();
+  const f = outboundFixture({ hang: "headers" });
+  const send = f.request.getMockImplementation()!;
+  f.request.mockImplementationOnce((options, receive) => send({ ...options, signal: undefined }, receive));
+  const result = vi.fn();
+  const pending = f.client.requestCustom({ ...base, action: "test" }).then(result, result);
+  await vi.advanceTimersByTimeAsync(14999);
+  expect(f.request).toHaveBeenCalledOnce();
+  expect(result).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(f.request.mock.calls[0][0].signal?.aborted).toBe(true);
+  expect(result).toHaveBeenCalledWith(expect.objectContaining({ code: "PROVIDER_TIMEOUT", statusCode: 504 }));
+  await pending;
 });

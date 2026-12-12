@@ -1,4 +1,4 @@
-﻿import type { AddressInfo } from "node:net";
+import type { AddressInfo } from "node:net";
 import * as permissions from "../src/modules/workspace/permissions.js";
 import { expect, it, vi } from "vitest";
 import { createBusinessHubServer } from "../src/app.js";
@@ -188,4 +188,65 @@ it("returns identical 404s for missing, hidden and revoked sources, with no copi
       expect(JSON.stringify(revoked.data)).not.toContain(draft.headline);
       expect(count()).toBe(3);
     } finally { projection.mockRestore(); }
+  }));
+
+it("checks visibility before lifecycle permission and revision on archive and restore", () =>
+  registryFixture(async ({repo,tenant,request}) => {
+    const viewer = await repo.upsertMemberRole({tenantId:tenant.id,email:"viewer@example.invalid",role:"viewer",password:"test-password"});
+    const token = await repo.createSession(viewer.userId,tenant.id);
+    const created = await request("",{name:"Hidden sibling"},"hidden");
+    expect(created.status).toBe(201);
+    const sibling = created.data.site.id;
+    const snapshot = () => ({
+      sites:repo.db.prepare("SELECT id,lifecycle_status,site_revision,archived_at,updated_at FROM sites WHERE tenant_id=? ORDER BY id").all(tenant.id),
+      workspace:repo.db.prepare("SELECT revision,updated_at FROM tenant_workspaces WHERE tenant_id=?").get(tenant.id),
+      audit:repo.db.prepare("SELECT count(*) AS n FROM audit_logs WHERE tenant_id=?").get(tenant.id),
+      outbox:repo.db.prepare("SELECT count(*) AS n FROM outbox_events WHERE tenant_id=?").get(tenant.id),
+    });
+    let revision = 1;
+    for (const operation of ["archive","restore"]) {
+      const before = snapshot();
+      // A stale revision must not take precedence over visibility or permission.
+      const denied = (id:string) => request("/"+id+"/"+operation,{expectedRevision:99},undefined,token);
+      const missing = await denied("missing-sibling");
+      const hidden = await denied(sibling);
+      expect(missing).toMatchObject({status:404,data:{error:{code:"SITE_NOT_FOUND"}}});
+      expect(hidden.status).toBe(404);
+      expect(hidden.data.error).toEqual(missing.data.error);
+      expect(await denied("site-default")).toMatchObject({status:403,data:{error:{code:"PERMISSION_DENIED"}}});
+      expect(snapshot()).toEqual(before);
+      const allowed = await request("/"+sibling+"/"+operation,{expectedRevision:revision});
+      revision++;
+      expect(allowed).toMatchObject({status:200,data:{siteRevision:revision,site:{lifecycleStatus:operation === "archive" ? "archived" : "draft"}}});
+    }
+  }));
+
+it("treats a newly hidden cursor anchor like a nonexistent anchor with a later visible site", () =>
+  registryFixture(async ({repo,tenant,user,request}) => {
+    const viewer = await repo.upsertMemberRole({tenantId:tenant.id,email:"viewer@example.invalid",role:"viewer",password:"test-password"});
+    const token = await repo.createSession(viewer.userId,tenant.id);
+    const createVisible = async (name:string) => {
+      const created = await request("",{name},name);
+      expect(created.status).toBe(201);
+      const id = created.data.site.id;
+      await repo.siteGrant({tenantId:tenant.id,siteId:id,actorId:user.id,memberId:viewer.userId,method:"PUT",role:"viewer",revision:1,traceId:"grant-fixture"});
+      return id;
+    };
+    const anchor = await createVisible("Cursor A");
+    const later = await createVisible("Cursor B");
+    const page = async (cursor?:string) => {
+      const response = await request("?q=Cursor&limit=1"+(cursor ? "&cursor="+encodeURIComponent(cursor) : ""),undefined,undefined,token);
+      expect(response.status).toBe(200);
+      return {ids:response.data.sites.map((s:{id:string}) => s.id),nextCursor:response.data.nextCursor};
+    };
+    const first = await page();
+    expect(first.ids).toEqual([anchor]);
+    expect(first.nextCursor).toEqual(expect.any(String));
+    expect(await page(first.nextCursor)).toEqual({ids:[later],nextCursor:null});
+    await repo.siteGrant({tenantId:tenant.id,siteId:anchor,actorId:user.id,memberId:viewer.userId,method:"DELETE",revision:2,traceId:"revoke-fixture"});
+    expect(await page()).toEqual({ids:[later],nextCursor:null});
+    const absent = Buffer.from(JSON.stringify(["Cursor A","missing-sibling"])).toString("base64url");
+    const noPage = await page(absent);
+    expect(noPage).toEqual({ids:[],nextCursor:null});
+    expect(await page(first.nextCursor)).toEqual(noPage);
   }));

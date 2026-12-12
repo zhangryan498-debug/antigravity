@@ -1137,7 +1137,7 @@ export function createBusinessHubServer(options: ServerOptions) {
         const detail = /^\/sites\/([^/]+)$/.exec(subPath);
         if ((subPath === "/sites" && ["GET","POST"].includes(method)) ||
             (detail && method === "GET" && decodeURIComponent(detail[1]) !== "manifest") || (lifecycle && method === "POST")) {
-          const {session} = await requireTenantAccess(req,tenantId,method === "GET" ? "workspace:read" : lifecycle ? "site:archive" : "site:create");
+          const {session} = await requireTenantAccess(req,tenantId,method === "POST" && !lifecycle ? "site:create" : "workspace:read");
           let action: Parameters<Repository["siteRegistry"]>[0]["action"];
           if (method === "POST" && !lifecycle) {
             if (!idemKey) throw new HttpError(400,"MISSING_IDEMPOTENCY_KEY","Idempotency-Key required");

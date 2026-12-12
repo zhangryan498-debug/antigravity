@@ -355,11 +355,12 @@ function* registryOperation(input: RegistryInput): Generator<Statement, Row, Row
     const rows = yield ["SELECT id,name FROM sites WHERE tenant_id=? ORDER BY name,id",tenantId];
     let after = !action.after;
     for (const row of rows) {
+      if (!access.get(String(row.id))?.includes("workspace:read")) continue;
       if (!after) {
         after = row.name === action.after![0] && row.id === action.after![1];
         continue;
       }
-      if (!access.has(String(row.id)) || (action.q && !String(row.name).toLowerCase().includes(action.q.toLowerCase()))) continue;
+      if (action.q && !String(row.name).toLowerCase().includes(action.q.toLowerCase())) continue;
       const summary = yield* project(yield* readSite(String(row.id)),false);
       if ((action.listing && action.listing !== summary.listingState) || (action.lifecycle && action.lifecycle !== summary.lifecycleStatus)) continue;
       sites.push(summary);
@@ -369,11 +370,10 @@ function* registryOperation(input: RegistryInput): Generator<Statement, Row, Row
     const last = page.at(-1);
     return {sites:page,nextCursor:sites.length > page.length && last ? Buffer.from(JSON.stringify([last.name,last.id])).toString("base64url") : null};
   }
-  const permission = action.kind === "create" ? "site:create" : "site:archive";
-  if (!hasPermission(actor.role as Role,permission)) throw new WorkspaceChangeError(403,"PERMISSION_DENIED","Manager required");
   let siteId: string;
   let revision: number;
   if (action.kind === "create") {
+    if (!hasPermission(actor.role as Role,"site:create")) throw new WorkspaceChangeError(403,"PERMISSION_DENIED","Manager required");
     const {body,key,digest,path} = action;
     const [cached] = yield ["SELECT * FROM idempotency_keys WHERE tenant_id=? AND idem_key=?",tenantId,key];
     if (cached) {
@@ -398,6 +398,7 @@ function* registryOperation(input: RegistryInput): Generator<Statement, Row, Row
   } else {
     siteId = action.siteId;
     const row = yield* readSite(siteId);
+    if (!hasPermission(actor.role as Role,"site:archive")) throw new WorkspaceChangeError(403,"PERMISSION_DENIED","Manager required");
     const current = siteData(row);
     if (current.revision !== action.revision) throw new VersionConflictError(current.revision);
     const archive = action.kind === "archive";

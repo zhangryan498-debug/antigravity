@@ -32,7 +32,7 @@ Every required item from `b1-converged-r5.md` L321 and preserved `sweep11-conver
 | 8 | Preserved `r4` L298 outbound data disclosure (`r4` L233–L240 `buildSafePrompts(ctx)` fields & exclusions) | `r4` L233–L240, L298; `r5` L226 | `### 5.1 Outbound Data Disclosure (buildSafePrompts(ctx) Inventory & Exclusions)` |
 | 9 | `10b(ii)` consent disclosure (recipient & approved data categories; reuse on non-recipient bumps per `Q09(a)`) | `r5` L321, L155, L227, L351 (`Q09(a)`) | `### 5.2 Per-Destination-Revision Consent Disclosure (10b(ii), Q09(a))` |
 | 10 | Generation form selection, freehand override (`Q06(c)`), single-request override (`Q08(c)`), reasoning effort (`Q10`) & pin revalidation (`3b(ii)`) | `r4` L109–L117; `r5` L153–L154, L202 | `### 5.3 Generation Selection, Freehand Override & Pin Revalidation` |
-| 11 | Pre-acceptance denials (`422 VALIDATION_FAILED`, `422 OUTBOUND_DESTINATION_DENIED`, `422 LLM_MODEL_NOT_ALLOWED`, `422 INVALID_AI_CONTEXT`, `409`, `403`, `404`) | `r4` L150, L298; `r5` L161 | `### 6.1 Pre-Acceptance Denials` |
+| 11 | Pre-acceptance denials (`422 VALIDATION_FAILED`, `422 OUTBOUND_DESTINATION_DENIED`, `422 LLM_MODEL_NOT_ALLOWED`, `422 INVALID_AI_CONTEXT`, `409`, `403`) | `r4` L150, L298; `r5` L161 | `### 6.1 Pre-Acceptance Denials` |
 | 12 | Runtime DNS policy refusal (`422 OUTBOUND_DESTINATION_DENIED`), unreachable server (`502 OUTBOUND_NETWORK_ERROR`), upstream redirect (`502 OUTBOUND_REDIRECT_DENIED`) & encoding denied (`502 OUTBOUND_ENCODING_DENIED`) | `r4` L151–L153, L156, L298; `r5` L165–L167, L170 | `### 6.2 Runtime DNS Policy, Unreachable Server, Redirect & Encoding Errors` |
 | 13 | Request oversize (`413 PROVIDER_BODY_TOO_LARGE`, 0 network) vs response oversize (`502 PROVIDER_BODY_TOO_LARGE`) | `r5` L321, L169–L170; `r4` L155–L156, L218–L219 | `### 6.3 Request Oversize (413) vs Response Oversize (502)` |
 | 14 | Timeout billing-uncertainty warning (`504 PROVIDER_TIMEOUT`, `r4` L157 / `8b(c)`, 25s/20s gen/`S-2` vs 15s Test) | `r5` L321, L171, L220; `r4` L157, L220 | `### 6.4 Timeout Billing-Uncertainty Warning (504 PROVIDER_TIMEOUT)` |
@@ -143,7 +143,7 @@ Every `S-2` discovery failure blocks saving, stores **zero** failed candidate cr
 | `502 PROVIDER_HTTP_ERROR` (upstream `401`/`403`) | `false` | Endpoint rejected authentication or access when listing models (neutral; zero billing-type inference) | `Save blocked. The endpoint denied access while listing models. Verify your credential and endpoint permissions, then try again. Your previous saved configuration was kept unchanged, and no candidate credential was stored.` |
 | `502 PROVIDER_HTTP_ERROR` (ambiguous `400`/`404`/`422`) | `false` | Endpoint returned an ambiguous client error when listing models | `Save blocked. The endpoint rejected the model-list request. Verify both the server base URL path and the selected protocol, then try again. Your previous saved configuration was kept unchanged.` |
 | `502 PROVIDER_HTTP_ERROR` (upstream `429`/`5xx`) | `true` | Endpoint reported upstream quota limit or temporary server error | `Save blocked. The endpoint reported a temporary availability or upstream quota error while listing models. Try saving again later. Your previous saved configuration was kept unchanged, and no candidate credential was stored.` |
-| `504 PROVIDER_TIMEOUT` | `true` | Model-list request timed out (`25 s` server / `20 s` direct) | `Save blocked. The server did not respond in time while listing models. Your previous saved configuration was kept unchanged, and no candidate credential was stored. Try again later.` |
+| `504 PROVIDER_TIMEOUT` | `true` | Model-list request timed out (`25 s` server / `20 s` direct) | `Save blocked. The server did not respond in time while listing models (timeout). Do not assume the endpoint charged nothing: the provider may still have processed the request. Because the outcome is unclear, this attempt is not counted in your spend or usage totals. Your previous saved configuration was kept unchanged, and no candidate credential was stored. Try again later.` |
 
 ---
 
@@ -228,8 +228,9 @@ Rejected before DNS/transport and before the acceptance transaction (0 outbound 
 | `422 LLM_MODEL_NOT_ALLOWED` | Custom-endpoint mode only (`r4` L137): disallowed custom model ID syntax on generation (does not alter unchanged `A1 r2 §A` `D4-06A` copy on non-CLI catalog/server-managed modes; see §11.2) | `The entered model ID is not valid for this protocol. Correct the model ID and try again.` *(Applies strictly to custom-endpoint mode; non-CLI modes preserve `A1 r2 §A` `D4-06A` verbatim per §11.2.)* |
 | `422 INVALID_AI_CONTEXT` | Query-string tenant/user scope override rejected | `Request rejected because workspace or user context cannot be overridden in the URL.` |
 | `409` (conflict / stale revision) | Expected `revision` no longer matches active configuration revision | `This configuration changed before your request was accepted. Reload the updated configuration, revalidate your selection if prompted, and submit again.` |
-| `403` (forbidden / missing opt-in / missing consent / foreign ref / held host) | Caller lacks `ai:generate`, workspace opt-in is disabled, `10b(ii)` consent is missing, `configRef` belongs to another user, or host is held | Use the specific sub-state message: opt-in (§2.1), non-owner (§2.2), held host (§4.3), or consent (`Consent is required for <endpointOrigin> before sending data. Review and confirm consent to continue.`). |
-| `404` (not found / revoked / deleted `configRef`) | Referenced private configuration was revoked or deleted | `This custom configuration is no longer active because it was revoked or deleted. Choose another configuration or create a new one.` |
+| `403` (missing `ai:generate` permission) | Caller lacks `ai:generate` permission (including an opted-in user or configuration owner without generation permission) | `You need generation permission in this workspace. Ask a workspace administrator for access.` |
+| `403` (forbidden / missing opt-in / missing consent / foreign ref / held host) | Workspace opt-in is disabled, `10b(ii)` consent is missing, `configRef` belongs to another user, or host is held | Use the specific sub-state message: opt-in (§2.1), non-owner (§2.2), held host (§4.3), or consent (`Consent is required for <endpointOrigin> before sending data. Review and confirm consent to continue.`). |
+| `403` / `409` / `422` (revoked or deleted `configRef`, locked `r5` L161 pre-acceptance status set; 0 outbound calls) | Referenced private configuration was revoked or deleted | `This custom configuration is no longer active because it was revoked or deleted. No request was sent. Choose another configuration or create a new one.` |
 
 ### 6.2 Runtime DNS Policy, Unreachable Server, Redirect & Encoding Errors
 
@@ -252,7 +253,7 @@ Rejected before DNS/transport and before the acceptance transaction (0 outbound 
 | Operation & Deadline | `retryable` | Canonical UI Copy |
 |---|---|---|
 | Generation timeout (`25 s` server / `20 s` direct, `r4` L157, `8b(c)`) | `true` | `The server did not respond in time (timeout). Do not assume this request was free upstream: the provider may still have processed and billed it. Because the outcome is unclear, this attempt is not counted in your spend or usage totals. No suggestion was saved; submit again manually if needed.` |
-| `S-2` discovery timeout (`25 s` server / `20 s` direct) | `true` | See Section 3 (`504 PROVIDER_TIMEOUT`). |
+| `S-2` discovery timeout (`25 s` server / `20 s` direct) | `true` | See Section 3 (`504 PROVIDER_TIMEOUT` — states the model-list request timed out, warns against assuming the endpoint charged nothing upstream, notes it is not counted in spend/usage, keeps save blocked, preserves the prior saved record, and discards any candidate credential). |
 | Explicit `"Test"` timeout (`15 s`, confirmed `part3` B.2 item 4) | `true` | See Section 9.5 (`504 PROVIDER_TIMEOUT` — warns against assuming zero upstream charge and is not counted in spend/usage). |
 
 ### 6.5 Unknown Model, Ambiguous 404/400/422, Upstream Auth & Quota/Server Errors
@@ -334,7 +335,7 @@ All halt triggers stop remaining queued sends immediately (**0 further sends**) 
 
 | Halt Trigger | Code(s) | Canonical UI Copy |
 |---|---|---|
-| Key revoked, deleted, or rotated/replaced (`S-3(d)`, incl. `Q08(a)` key re-entry after `baseUrl`/`protocol` change committed on `S-2` success per `Q08(d)` Option 1) | `403` / `409` / `404` | `Batch halted immediately because the configuration's credential was revoked, deleted, or replaced. No further items were sent; <completedCount> already-completed suggestions were kept.` |
+| Key revoked, deleted, or rotated/replaced (`S-3(d)`, incl. `Q08(a)` key re-entry after `baseUrl`/`protocol` change committed on `S-2` success per `Q08(d)` Option 1) | `403` / `409` / `422` | `Batch halted immediately because the configuration's credential was revoked, deleted, or replaced. No further items were sent; <completedCount> already-completed suggestions were kept.` |
 | Workspace membership removed (`Q15(a)(i)`, confirmed `part3` B.1 item 4) | `403` | `Batch halted immediately because workspace membership was removed and this private configuration was retired. No further items were sent; <completedCount> already-completed suggestions were kept.` |
 | Membership removal simultaneous with a non-halting edit (`Q15(a)(i)`) | `403` | `Batch halted immediately because workspace membership was removed while a configuration edit was in progress (both causes recorded). No further items were sent; <completedCount> already-completed suggestions were kept.` |
 | Destination policy denial during batch | `422 OUTBOUND_DESTINATION_DENIED` | `Batch halted immediately because the endpoint destination was denied by outbound security policy. No further items were sent; <completedCount> already-completed suggestions were kept.` |
@@ -420,14 +421,13 @@ Readable **only** by workspace/store owner and admin roles (`part3` B.1 item 1).
 
 ### 10.2 Retired Keyless Metadata View (`11b(ii)`, `Q15(a)–(b)`)
 
-Displays **only `11a(ii)` fields plus opaque IDs** (`Q15(b)`).
+Displays **only `11a(ii)` fields plus opaque IDs** (`Q15(b)` — strictly opaque `Config Ref` and `Owner Ref`, sanitized `Endpoint Origin`, and bounded `Requested Model ID` / `Returned Model ID`, matching `part3` L24). Simultaneous retirement causes (such as workspace membership removal racing a non-halting edit) remain recorded internally per `Q15(a)(i)`, but are **never displayed** in this view — no displayed row reveals membership removal, concurrent edits, retirement cause, or timestamps.
 
 | Element | Placement | Canonical UI Copy |
 |---|---|---|
 | Section heading | Owner & admin audit view | `Retired private configurations (keyless metadata)` |
 | Policy & retention banner (`part3` B.1 items 3–4, `Q15(a)–(b)`) | Above retired table | `Visible only to workspace owners and administrators. Encrypted credentials were wiped immediately on retirement and are never shown or restorable. Only sanitized origin, model ID metadata, and opaque IDs are retained for 90 days before deletion. Rejoining the workspace does not restore wiped keys.` |
-| Allowed column labels (strictly `11a(ii)` fields + opaque IDs) | Retired table header | `Retired At` · `Config Ref` · `Owner Ref` · `Endpoint Origin` · `Last Requested / Returned Model ID` · `Retirement Cause` · `Expires At` |
-| Retirement cause labels (`Q15(a)(i)`) | `Retirement Cause` column | `Revoked by account holder` · `Deleted by account holder` · `Workspace membership removed` · `Workspace membership removed (concurrent configuration edit recorded)` |
+| Allowed column labels (strictly `11a(ii)` fields + opaque IDs) | Retired table header | `Config Ref` · `Owner Ref` · `Endpoint Origin` · `Requested Model ID` · `Returned Model ID` |
 | Empty state | Retired table | `No retired configuration metadata within the last 90 days.` |
 
 ---

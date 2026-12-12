@@ -1,12 +1,19 @@
 # Stage A has no live broker. These reads fail closed until independently
 # approved Windows observations and an active A03 ticket lease are available.
 function Read-StageABrokerContext { throw 'Active broker context unavailable' }
+function Read-StageABrokerPlannedLog([string]$Role) { throw 'Planned broker log unavailable' }
 function Request-StageABrokerLaunch([string]$Role) { throw 'Explorer broker unavailable' }
 function Read-StageABrokerHelper([string]$Role) { throw 'Helper observation unavailable' }
 
 function Confirm-BrokerField($Record, $Name, $Expected) {
     if ($Record -isnot [Collections.IDictionary] -or
         ![object]::Equals($Record[$Name], $Expected)) { throw "Broker mismatch: $Name" }
+}
+
+function Confirm-BrokerLog($Identity, $Existing) {
+    if ($Identity -isnot [string] -or [string]::IsNullOrWhiteSpace($Identity) -or
+        $Identity.Length -ne $Identity.Trim().Length -or $Identity -match '\p{Cc}' -or
+        $Identity -in $Existing) { throw 'Invalid helper log' }
 }
 
 function Test-StageABroker {
@@ -37,6 +44,12 @@ function Test-StageABroker {
     if ([string]::Equals($entries.Supervisor, $entries.Watcher, [StringComparison]::OrdinalIgnoreCase)) {
         throw 'Invalid protected entry path'
     }
+    $plannedLogs = @{}
+    foreach ($role in 'Supervisor','Watcher') {
+        $identity = Read-StageABrokerPlannedLog $role
+        Confirm-BrokerLog $identity $plannedLogs.Values
+        $plannedLogs[$role] = $identity
+    }
     foreach ($role in 'Supervisor','Watcher') {
         $null = Request-StageABrokerLaunch $role
     }
@@ -64,9 +77,10 @@ function Test-StageABroker {
         }
         if ($helper.processId -isnot [int] -or $helper.processId -le 0 -or
             $helper.processId -in $identities) { throw 'Invalid helper identity' }
-        if ($helper.logIdentity -isnot [string] -or [string]::IsNullOrWhiteSpace($helper.logIdentity) -or
-            $helper.logIdentity.Length -ne $helper.logIdentity.Trim().Length -or
-            $helper.logIdentity -match '\p{Cc}' -or $helper.logIdentity -in $logs) { throw 'Invalid helper log' }
+        Confirm-BrokerLog $helper.logIdentity $logs
+        if (![string]::Equals($helper.logIdentity, $plannedLogs[$role], [StringComparison]::Ordinal)) {
+            throw 'Invalid helper log'
+        }
         $identities += $helper.processId
         $logs += $helper.logIdentity
         if ($role -eq 'Watcher') { Confirm-BrokerField $helper 'recoveryWithoutSupervisor' $true }

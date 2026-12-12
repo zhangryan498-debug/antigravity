@@ -11,17 +11,27 @@ export function checkEnvironment(source) {
   };
 }
 
-export function runChecks(npmCli, source = process.env) {
-  const root = fileURLToPath(new URL("../", import.meta.url));
-  const steps = [
-    ["app", "lint"], ["app", "test:tooling"],
-    ["app", "typecheck"], ["server", "typecheck"],
-    ["app", "build:check"], ["server", "build"],
-    ["app", "test"], ["server", "test"], ["app", "test:e2e:check"],
+export const WS1_VISUAL_GATE = "scripts/ws1-visual-check.mjs";
+
+// Ordered plan: [label, argv for process.execPath]. The WS1 drift gate (VS-GOV-01)
+// runs right after lint: zero-network, needs only app/node_modules/typescript.
+export function checkSteps(npmCli, gate = WS1_VISUAL_GATE) {
+  const npm = (folder, script) => [`${folder}: ${script}`, [npmCli, "--prefix", folder, "run", script]];
+  return [
+    npm("app", "lint"),
+    ["ws1: visual drift gate (VS-GOV-01)", [gate]],
+    npm("app", "test:tooling"),
+    npm("app", "typecheck"), npm("server", "typecheck"),
+    npm("app", "build:check"), npm("server", "build"),
+    npm("app", "test"), npm("server", "test"), npm("app", "test:e2e:check"),
   ];
-  for (const [folder, script] of steps) {
-    console.log(`\n[check] ${folder}: ${script}`);
-    const result = spawnSync(process.execPath, [npmCli, "--prefix", folder, "run", script], {
+}
+
+export function runChecks(npmCli, source = process.env, gate = WS1_VISUAL_GATE) {
+  const root = fileURLToPath(new URL("../", import.meta.url));
+  for (const [label, args] of checkSteps(npmCli, gate)) {
+    console.log(`\n[check] ${label}`);
+    const result = spawnSync(process.execPath, args, {
       cwd: root, env: checkEnvironment(source), stdio: "inherit", windowsHide: true,
     });
     if (result.error) console.error(result.error.message);

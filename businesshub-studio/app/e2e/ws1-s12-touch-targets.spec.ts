@@ -145,7 +145,15 @@ test.describe("WS1 S12 button min-height floor (coarse pointer)", () => {
       ).toEqual([true, false]);
       await expect(page.locator(".metric-card").first()).toBeVisible();
       await expectGenericButtonFloor(page);
-      await expectOwnTallerMinHeight(page, "button.metric-card");
+      await expect(page.locator("button.workspace-switcher")).toBeVisible();
+      for (const sel of [
+        ".workspace-switcher",
+        ".metric-card",
+        ".activity-row",
+        ".task-mini",
+      ]) {
+        await expectOwnTallerMinHeight(page, `button${sel}`);
+      }
     });
   });
 
@@ -162,6 +170,10 @@ test.describe("WS1 S12 button min-height floor (coarse pointer)", () => {
     for (const sel of [".metric-card", ".activity-row", ".task-mini"]) {
       await expectOwnTallerMinHeight(page, `button${sel}`);
     }
+
+    await page.getByRole("button", { name: "打开菜单" }).click();
+    await expect(page.locator("button.workspace-switcher")).toBeVisible();
+    await expectOwnTallerMinHeight(page, "button.workspace-switcher");
 
     await openViewThenMobile(page, "站点生成");
     await expect(page.locator(".template-card").first()).toBeVisible();

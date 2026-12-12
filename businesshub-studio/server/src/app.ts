@@ -7,7 +7,7 @@ import { configuredAiRoute, type QualifiedModelList, type AiModelConfiguration, 
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { z } from "zod";
 import { outboundClient, OutboundRequestError, type OutboundClient } from "./modules/outbound.js";
-import { authorizeWorkspaceChange, WorkspaceChangeError } from "./modules/workspace/permissions.js";
+import { legacyRows, authorizeWorkspaceChange, WorkspaceChangeError } from "./modules/workspace/permissions.js";
 import { ShopifyCredentialError, validateCredentialKeys, type CredentialKeys } from "./modules/shopify/credentials.js";
 import {
   backupEnvelopeSchema,
@@ -661,7 +661,7 @@ export function createBusinessHubServer(options: ServerOptions) {
   ): Promise<{ session: SessionContext; role: Role }> {
     const { session } = await requireAuth(req);
     const membership = await repo.getMembership(tenantId, session.user.id);
-    if (!membership) {
+    if (!membership || membership.status !== "active") {
       throw new HttpError(
         403,
         "TENANT_ACCESS_DENIED",
@@ -1082,6 +1082,7 @@ export function createBusinessHubServer(options: ServerOptions) {
           user: session.user,
           tenant: session.tenant,
           role: session.role,
+          siteRoles: await repo.listSiteRoles(session.tenant.id, session.user.id),
           permissions: ROLE_PERMISSIONS[session.role],
         }, traceId);
         return;
@@ -1097,6 +1098,28 @@ export function createBusinessHubServer(options: ServerOptions) {
           typeof req.headers["idempotency-key"] === "string"
             ? req.headers["idempotency-key"].trim()
             : "";
+
+        const siteAccess = async (actorId: string) => {
+          const roles = await repo.listSiteRoles(tenantId, actorId);
+          const permissions = roles.find(row => row.siteId === "site-default")?.permissions ?? [];
+          if (!permissions.includes("workspace:read")) throw new HttpError(403,"PERMISSION_DENIED","Site access denied");
+          return { permissions, visible: new Set(roles.map(row => row.siteId)) };
+        };
+        const grant = /^\/sites\/([^/]+)\/members(?:\/([^/]+)\/role)?$/.exec(subPath);
+        if (grant && (method === "GET" || (grant[2] && (method === "PUT" || method === "DELETE")))) {
+          const {session} = await requireTenantAccess(req,tenantId,"tenant:manage");
+          const body = method === "PUT" ? z.object({role:roleSchema,expectedRevision:z.number().int().safe().positive().optional()}).strict().parse(await readJsonBody(req)) : undefined;
+          const header = req.headers["if-match"];
+          if (header !== undefined && (typeof header !== "string" || !/^"[0-9]+"$/.test(header))) throw new HttpError(400,"INVALID_REVISION","Invalid If-Match");
+          const headerRev = typeof header === "string" ? Number(header.slice(1,-1)) : undefined;
+          if (headerRev !== undefined && (!Number.isSafeInteger(headerRev) || (body?.expectedRevision !== undefined && headerRev !== body.expectedRevision))) throw new HttpError(400,"INVALID_REVISION","Invalid revision");
+          const revision = headerRev ?? body?.expectedRevision;
+          if (method !== "GET" && revision === undefined) throw new HttpError(400,"MISSING_REVISION","Revision required");
+          const result = await repo.siteGrant({tenantId,siteId:decodeURIComponent(grant[1]),actorId:session.user.id,traceId,
+            memberId:grant[2] && decodeURIComponent(grant[2]),method,revision,role:body?.role});
+          sendJson(req,res,200,result,traceId);
+          return;
+        }
 
         // 3.1 Memberships & RBAC Role Management
         if (method === "POST" && subPath === "/memberships") {
@@ -1134,7 +1157,7 @@ export function createBusinessHubServer(options: ServerOptions) {
 
         // 3.2 Workspace Read & Optimistic-Locked Write (G5 409 VERSION_CONFLICT)
         if (method === "GET" && subPath === "/workspace") {
-          const { role } = await requireTenantAccess(
+          const { session, role } = await requireTenantAccess(
             req,
             tenantId,
             "workspace:read",
@@ -1144,7 +1167,7 @@ export function createBusinessHubServer(options: ServerOptions) {
             tenant: await repo.getTenant(tenantId),
             role,
             permissions: ROLE_PERMISSIONS[role],
-            ...workspaceResponse(ws),
+            ...workspaceResponse({...ws,state:legacyRows(ws.state,(await siteAccess(session.user.id)).visible)}),
           }, traceId);
           return;
         }
@@ -1158,7 +1181,16 @@ export function createBusinessHubServer(options: ServerOptions) {
           if (idemKey) {
             const cached = await repo.getIdempotencyRecord(tenantId, idemKey);
             if (cached) {
-              sendJson(req, res, cached.statusCode, replayResponse(cached, tenantId, method, path, true), traceId);
+              const replay = replayResponse(cached, tenantId, method, path, true) as WorkspaceResponse;
+              const access = await siteAccess(session.user.id);
+              const current = await repo.getWorkspace(tenantId);
+              const visibleState = legacyRows(current.state,access.visible);
+              const hiddenIds = new Set([...current.state.tasks,...current.state.runs].map(row => row.id));
+              for (const row of [...visibleState.tasks,...visibleState.runs]) hiddenIds.delete(row.id);
+              const filtered = legacyRows(replay.state,access.visible);
+              filtered.tasks = filtered.tasks.filter(row => !hiddenIds.has(row.id));
+              filtered.runs = filtered.runs.filter(row => !hiddenIds.has(row.id));
+              sendJson(req,res,cached.statusCode,{...workspaceResponse(replay),state:filtered},traceId);
               return;
             }
           }
@@ -1182,14 +1214,17 @@ export function createBusinessHubServer(options: ServerOptions) {
             );
           }
 
-          const currentWs = await repo.getWorkspace(tenantId);
+          if (rawBody.state && typeof rawBody.state === "object" &&
+              ["sites","siteRoles","siteMetadata","activeSiteId"].some(key => Object.hasOwn(rawBody.state as object,key))) {
+            throw new HttpError(403,"PERMISSION_DENIED","Scoped state is read-only");
+          }
           const nextState = stateSchema.parse(rawBody.state);
-          authorizeWorkspaceChange(role, currentWs.state, nextState);
 
           const saved = await repo.saveWorkspace({
             tenantId,
             expectedRevision,
             state: nextState,
+            legacyWrite: true,
             actorId: session.user.id,
             eventType: rawBody.action || "workspace.v1.updated",
             traceId,
@@ -1211,7 +1246,7 @@ export function createBusinessHubServer(options: ServerOptions) {
               releaseCount: saved.state.releases.length,
             },
           });
-          const payload = workspaceResponse(saved);
+          const payload = workspaceResponse({...saved,state:legacyRows(saved.state,(await siteAccess(session.user.id)).visible)});
           if (idemKey) {
             await repo.saveIdempotencyRecord({
               tenantId,
@@ -1264,7 +1299,16 @@ export function createBusinessHubServer(options: ServerOptions) {
           if (idemKey) {
             const cached = await repo.getIdempotencyRecord(tenantId, idemKey);
             if (cached) {
-              sendJson(req, res, cached.statusCode, replayResponse(cached, tenantId, method, path, true), traceId);
+              const replay = replayResponse(cached, tenantId, method, path, true) as WorkspaceResponse;
+              const access = await siteAccess(session.user.id);
+              const current = await repo.getWorkspace(tenantId);
+              const visibleState = legacyRows(current.state,access.visible);
+              const hiddenIds = new Set([...current.state.tasks,...current.state.runs].map(row => row.id));
+              for (const row of [...visibleState.tasks,...visibleState.runs]) hiddenIds.delete(row.id);
+              const filtered = legacyRows(replay.state,access.visible);
+              filtered.tasks = filtered.tasks.filter(row => !hiddenIds.has(row.id));
+              filtered.runs = filtered.runs.filter(row => !hiddenIds.has(row.id));
+              sendJson(req,res,cached.statusCode,{...workspaceResponse(replay),state:filtered},traceId);
               return;
             }
           }
@@ -1309,7 +1353,7 @@ export function createBusinessHubServer(options: ServerOptions) {
               importedReleases: saved.state.releases.length,
             },
           });
-          const payload = workspaceResponse(saved);
+          const payload = workspaceResponse({...saved,state:legacyRows(saved.state,(await siteAccess(session.user.id)).visible)});
           if (idemKey) {
             await repo.saveIdempotencyRecord({
               tenantId,
@@ -1438,18 +1482,27 @@ export function createBusinessHubServer(options: ServerOptions) {
           const { session, role } = await requireTenantAccess(
             req,
             tenantId,
-            "ai:generate",
+            "workspace:read",
           );
+          const authorizeGeneration = async (kind: string) => {
+            if (kind === "site") {
+              const access = await siteAccess(session.user.id);
+              if (access.permissions.includes("site:write") && access.permissions.includes("ai:generate")) return;
+            } else if (kind === "product" && hasPermission(role,"ai:generate")) return;
+            throw new HttpError(403,"PERMISSION_DENIED","Generation denied");
+          };
           if (idemKey) {
             const cached = await repo.getIdempotencyRecord(tenantId, idemKey);
             if (cached) {
-              sendJson(req, res, cached.statusCode, replayResponse(cached, tenantId, method, path), traceId);
+              const replay = replayResponse(cached, tenantId, method, path);
+              const stored = z.object({suggestion:z.object({target:z.object({kind:z.enum(["site","product"])})})}).parse(replay);
+              await authorizeGeneration(stored.suggestion.target.kind);
+              sendJson(req,res,cached.statusCode,replay,traceId);
               return;
             }
           }
-          const input = generateSuggestionInputSchema.parse(
-            await readJsonBody(req),
-          );
+          const input = generateSuggestionInputSchema.parse(await readJsonBody(req));
+          await authorizeGeneration(input.target.kind);
           const tenant = (await repo.getTenant(tenantId))!;
           if (tenant.aiCircuitOpen) {
             throw new HttpError(
@@ -1735,7 +1788,7 @@ export function createBusinessHubServer(options: ServerOptions) {
           const { session, role } = await requireTenantAccess(
             req,
             tenantId,
-            "ai:accept",
+            "workspace:read",
           );
           const suggestion = await repo.getSuggestion(tenantId, suggestionId);
           if (!suggestion) {
@@ -1746,6 +1799,11 @@ export function createBusinessHubServer(options: ServerOptions) {
             );
           }
 
+          if (suggestion.target.kind === "product" && !hasPermission(role,"ai:accept")) throw new HttpError(403,"PERMISSION_DENIED","Product action denied");
+          if (suggestion.target.kind === "site") {
+            const access = await siteAccess(session.user.id);
+            if (!access.permissions.includes("site:write") || !access.permissions.includes("ai:accept")) throw new HttpError(403,"PERMISSION_DENIED","Site action denied");
+          }
           if (action === "reject") {
             if (suggestion.reviewStatus !== "pending") {
               throw new HttpError(

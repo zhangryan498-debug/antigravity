@@ -188,3 +188,53 @@ it("rolls back interrupted pruning, then removes assignments once and invalidate
     expect((await request("PATCH",sibling,{name:"Stale",expectedRevision:b.siteRevision})).status).toBe(409);
     expect(histories(ctx)).toEqual(history);
   }));
+
+function writeSnapshot({repo,tenant}:Fixture) {
+  return ["tenant_workspaces","sites","site_product_flags","audit_logs","outbox_events"].map(table =>
+    repo.db.prepare("SELECT * FROM "+table+" WHERE tenant_id=? ORDER BY rowid").all(tenant.id));
+}
+
+it.each([defaultSite,sibling])("keeps equivalent PATCH on %s unchanged and rejects stale revision", path =>
+  siteWritesFixture(async ctx => {
+    const {request} = ctx;
+    const before = (await request("GET",path)).data;
+    const snapshot = writeSnapshot(ctx);
+    const result = await request("PATCH",path,{expectedRevision:before.siteRevision,name:before.site.name,
+      slug:before.site.slug,draft:before.draft,productFlags:before.productFlags});
+    expect.soft(result.status).toBe(200);
+    expect.soft({...result.data,traceId:before.traceId}).toEqual(before);
+    expect.soft(writeSnapshot(ctx)).toEqual(snapshot);
+    const afterPatch = writeSnapshot(ctx);
+    const stale = await request("PATCH",path,{expectedRevision:before.siteRevision-1,name:before.site.name});
+    expect.soft(stale.status).toBe(409);
+    expect.soft(writeSnapshot(ctx)).toEqual(afterPatch);
+  }));
+
+it.each(["duplicate","non-ready"])("rejects legacy PUT with %s selection atomically", kind =>
+  siteWritesFixture(async ctx => {
+    const {repo,tenant,request} = ctx;
+    const initial = await repo.getWorkspace(tenant.id);
+    initial.state.site.productIds = [];
+    expect((await request("PUT","/workspace",{state:initial.state,expectedRevision:initial.revision})).status).toBe(200);
+    const before = await repo.getWorkspace(tenant.id);
+    const snapshot = writeSnapshot(ctx);
+    const state = structuredClone(before.state);
+    state.site.productIds = kind === "duplicate" ? ["p-tote","p-tote"] : ["p-ceramic"];
+    const result = await request("PUT","/workspace",{state,expectedRevision:before.revision});
+    expect.soft(result.status).toBe(422);
+    expect.soft(await repo.getWorkspace(tenant.id)).toEqual(before);
+    expect.soft(writeSnapshot(ctx)).toEqual(snapshot);
+  }));
+
+it("allows legacy PUT to retain a selected product that is demoted", () =>
+  siteWritesFixture(async ({repo,tenant,request}) => {
+    const before = await repo.getWorkspace(tenant.id);
+    expect(before.state.site.productIds).toContain("p-tote");
+    before.state.products.find(p => p.id === "p-tote")!.status = "review";
+    const result = await request("PUT","/workspace",{state:before.state,expectedRevision:before.revision});
+    expect(result.status).toBe(200);
+    const after = await repo.getWorkspace(tenant.id);
+    expect(after.revision).toBe(before.revision+1);
+    expect(after.state.site.productIds).toContain("p-tote");
+    expect(after.state.products.find(p => p.id === "p-tote")!.status).toBe("review");
+  }));

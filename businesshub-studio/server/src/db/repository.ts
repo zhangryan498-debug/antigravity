@@ -5,6 +5,7 @@ import { mkdirSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { permitsSiteReferences, legacyRows, authorizeWorkspaceChange, siteProjection, WorkspaceChangeError } from "../modules/workspace/permissions.js";
+import { isDeepStrictEqual } from "node:util";
 import pg from "pg";
 import { migrateSqlite } from "./migrations.js";
 import {
@@ -589,6 +590,12 @@ function* registryOperation(input: Omit<RegistryInput,"action"> & {action: Regis
         new Set(productFlags.map(f => f.productId)).size !== productFlags.length ||
         productFlags.some(f => !selected.has(f.productId)))
       throw new WorkspaceChangeError(422,"VALIDATION_FAILED","Invalid site assortment or flags");
+    if ((name ?? row.name) === row.name && (slug ?? row.slug) === row.slug && isDeepStrictEqual(draft, current.draft)) {
+      const detail = yield* project(row, true);
+      const flags = detail.productFlags as NonNullable<PatchSite["productFlags"]>;
+      const byId = new Map(flags.map(flag => [flag.productId, flag]));
+      if (productFlags.every(flag => isDeepStrictEqual(flag, byId.get(flag.productId)))) return detail;
+    }
     revision = current.revision + 1;
     for (const pid of previous) {
       if (!selected.has(pid)) yield ["DELETE FROM site_product_flags WHERE tenant_id=? AND site_id=? AND product_id=?",tenantId,siteId,pid];

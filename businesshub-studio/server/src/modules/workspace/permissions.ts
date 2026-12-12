@@ -28,8 +28,11 @@ export function authorizeWorkspaceChange(role: Role, current: StudioState, next:
   const oldProducts = new Map(current.products.map(product => [product.id, product]));
   const newProducts = new Map(next.products.map(product => [product.id, product]));
   const existingSiteProducts = new Set(current.site.productIds);
-  if (next.site.productIds.some(id => !existingSiteProducts.has(id) && !newProducts.has(id))) {
-    throw new WorkspaceChangeError(422, "VALIDATION_FAILED", "新增的站点商品必须属于当前工作区");
+  if (new Set(next.site.productIds).size !== next.site.productIds.length) {
+    throw new WorkspaceChangeError(422, "VALIDATION_FAILED", "站点商品 ID 不得重复");
+  }
+  if (next.site.productIds.some(id => !existingSiteProducts.has(id) && newProducts.get(id)?.status !== "ready")) {
+    throw new WorkspaceChangeError(422, "VALIDATION_FAILED", "新增的站点商品必须属于当前工作区且已就绪");
   }
   if (current.products.some(product => !newProducts.has(product.id))) required.add("catalog:delete");
   for (const product of next.products) {

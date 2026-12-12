@@ -3,7 +3,7 @@ import { createHash, randomBytes, scryptSync, timingSafeEqual } from "node:crypt
 import { mkdirSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { legacyRows, authorizeWorkspaceChange, siteProjection, WorkspaceChangeError } from "../modules/workspace/permissions.js";
+import { permitsSiteReferences, legacyRows, authorizeWorkspaceChange, siteProjection, WorkspaceChangeError } from "../modules/workspace/permissions.js";
 import pg from "pg";
 import { migrateSqlite } from "./migrations.js";
 import {
@@ -350,7 +350,7 @@ export interface Repository {
   getIdempotencyRecord(
     tenantId: string,
     idemKey: string,
-  ): Promise<{ method: string; path: string; statusCode: number; response: unknown } | null>;
+  ): Promise<{ method: string; path: string; statusCode: number; response: unknown; actorId?: string; digest?: string; sourceSiteId?: string } | null>;
   saveIdempotencyRecord(input: {
     tenantId: string;
     idemKey: string;
@@ -358,6 +358,8 @@ export interface Repository {
     path: string;
     statusCode: number;
     response: unknown;
+    actorId?: string;
+    digest?: string;
   }): Promise<void>;
   appendAudit(entry: Omit<AuditEntry, "id" | "createdAt">): Promise<AuditEntry>;
   listAuditLogs(tenantId: string, limit?: number): Promise<AuditEntry[]>;
@@ -422,7 +424,7 @@ export interface Repository {
     lastError?: string;
     nextRetryAt?: string;
   }): Promise<ShopifyWebhookJob | null>;
-  listShopifyWebhookJobs(tenantId: string, limit?: number): Promise<ShopifyWebhookJob[]>;
+  listShopifyWebhookJobs(tenantId: string, limit?: number, visible?: Set<string>): Promise<ShopifyWebhookJob[]>;
   getShopifyWebhookJobPayload(
     tenantId: string,
     jobId: string,
@@ -915,11 +917,14 @@ export class SqliteRepository implements Repository {
   async getIdempotencyRecord(tenantId: string, idemKey: string) {
     const row = this.db
       .prepare(
-        "SELECT method, path, status_code, response_json FROM idempotency_keys WHERE tenant_id = ? AND idem_key = ?",
+        "SELECT method, path, status_code, response_json,actor_id,request_digest,source_site_id FROM idempotency_keys WHERE tenant_id = ? AND idem_key = ?",
       )
       .get(tenantId, idemKey) as Record<string, unknown> | undefined;
     if (!row) return null;
     return {
+      actorId: row.actor_id ? String(row.actor_id) : undefined,
+      digest: row.request_digest ? String(row.request_digest) : undefined,
+      sourceSiteId: row.source_site_id ? String(row.source_site_id) : undefined,
       method: String(row.method),
       path: String(row.path),
       statusCode: Number(row.status_code),
@@ -934,12 +939,14 @@ export class SqliteRepository implements Repository {
     path: string;
     statusCode: number;
     response: unknown;
+    actorId?: string;
+    digest?: string;
   }) {
     this.db
       .prepare(
         `INSERT OR IGNORE INTO idempotency_keys
-         (tenant_id, idem_key, method, path, status_code, response_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+         (tenant_id, idem_key, method, path, status_code, response_json, created_at, actor_id, request_digest)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         input.tenantId,
@@ -948,7 +955,7 @@ export class SqliteRepository implements Repository {
         input.path,
         input.statusCode,
         JSON.stringify(input.response),
-        new Date().toISOString(),
+        new Date().toISOString(),input.actorId ?? null,input.digest ?? null,
       );
   }
 
@@ -1070,6 +1077,7 @@ export class SqliteRepository implements Repository {
       id: String(r.id),
       tenantId: String(r.tenant_id),
       target,
+      ...(r.target_site_id ? {siteId:String(r.target_site_id)} : {}),
       content: String(r.content),
       ...(r.rationale ? { rationale: String(r.rationale) } : {}),
       generatedBy: String(r.generated_by),
@@ -1429,13 +1437,14 @@ export class SqliteRepository implements Repository {
   async listShopifyWebhookJobs(
     tenantId: string,
     limit = 20,
+    visible?: Set<string>,
   ): Promise<ShopifyWebhookJob[]> {
     const rows = this.db
       .prepare(
         "SELECT * FROM shopify_webhook_jobs WHERE tenant_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
       )
       .all(tenantId, limit) as Array<Record<string, unknown>>;
-    return rows.map((r) => this.mapWebhookJob(r));
+    return rows.filter(r => !visible || permitsSiteReferences(JSON.parse(String(r.payload_json)),visible)).map(r => this.mapWebhookJob(r));
   }
 
   async getShopifyWebhookJobPayload(tenantId: string, jobId: string) {
@@ -1981,11 +1990,11 @@ export class PostgresRepository implements Repository {
 
   async getIdempotencyRecord(tenantId: string, idemKey: string) {
     const res = await this.pool.query(
-      "SELECT method, path, status_code, response_json FROM idempotency_keys WHERE tenant_id = $1 AND idem_key = $2",
+      "SELECT method, path, status_code, response_json,actor_id,request_digest,source_site_id FROM idempotency_keys WHERE tenant_id = $1 AND idem_key = $2",
       [tenantId, idemKey],
     );
     return res.rows[0]
-      ? { method: String(res.rows[0].method), path: String(res.rows[0].path), statusCode: Number(res.rows[0].status_code), response: res.rows[0].response_json }
+      ? { actorId:res.rows[0].actor_id, digest:res.rows[0].request_digest, sourceSiteId:res.rows[0].source_site_id, method: String(res.rows[0].method), path: String(res.rows[0].path), statusCode: Number(res.rows[0].status_code), response: res.rows[0].response_json }
       : null;
   }
 
@@ -1996,11 +2005,13 @@ export class PostgresRepository implements Repository {
     path: string;
     statusCode: number;
     response: unknown;
+    actorId?: string;
+    digest?: string;
   }) {
     await this.pool.query(
-      `INSERT INTO idempotency_keys (tenant_id, idem_key, method, path, status_code, response_json)
-       VALUES ($1, $2, $3, $4, $5, $6::jsonb) ON CONFLICT DO NOTHING`,
-      [input.tenantId, input.idemKey, input.method, input.path, input.statusCode, JSON.stringify(input.response)],
+      `INSERT INTO idempotency_keys (tenant_id, idem_key, method, path, status_code, response_json,actor_id,request_digest)
+       VALUES ($1, $2, $3, $4, $5, $6::jsonb,$7,$8) ON CONFLICT DO NOTHING`,
+      [input.tenantId, input.idemKey, input.method, input.path, input.statusCode, JSON.stringify(input.response),input.actorId ?? null,input.digest ?? null],
     );
   }
 
@@ -2111,6 +2122,7 @@ export class PostgresRepository implements Repository {
       id: String(r.id),
       tenantId: String(r.tenant_id),
       target,
+      ...(r.target_site_id ? {siteId:String(r.target_site_id)} : {}),
       content: String(r.content),
       ...(r.rationale ? { rationale: String(r.rationale) } : {}),
       generatedBy: String(r.generated_by),
@@ -2428,12 +2440,12 @@ export class PostgresRepository implements Repository {
     return res.rows[0] ? this.mapPgWebhookJob(res.rows[0]) : null;
   }
 
-  async listShopifyWebhookJobs(tenantId: string, limit = 20): Promise<ShopifyWebhookJob[]> {
+  async listShopifyWebhookJobs(tenantId: string, limit = 20, visible?: Set<string>): Promise<ShopifyWebhookJob[]> {
     const res = await this.pool.query(
       "SELECT * FROM shopify_webhook_jobs WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT $2",
       [tenantId, limit],
     );
-    return res.rows.map((r) => this.mapPgWebhookJob(r));
+    return res.rows.filter(r => !visible || permitsSiteReferences(r.payload_json,visible)).map(r => this.mapPgWebhookJob(r));
   }
 
   async getShopifyWebhookJobPayload(tenantId: string, jobId: string) {

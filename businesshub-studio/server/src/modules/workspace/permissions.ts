@@ -83,11 +83,11 @@ export function siteProjection(tenantRole: Role, siteId: string, binding?: Role)
   return { siteId, role, permissions: sitePermissions[role] };
 }
 
-type LinkedRow = { id: string; linkedSiteId?: string; dedupeKey?: string; taskIds?: string[] };
+type LinkedRow = { id: string; linkedSiteId?: string; siteId?: string; dedupeKey?: string; taskIds?: string[] };
 
 function scopeOf(row: LinkedRow, tasks: Map<string, string[]>): string[] {
   const keySite = /^(?:readiness|listing):site:(.+)$/.exec(row.dedupeKey ?? "")?.[1];
-  return [row.linkedSiteId, keySite, ...(row.taskIds ?? []).flatMap(id => tasks.get(id) ?? [])]
+  return [row.siteId,row.linkedSiteId, keySite, ...(row.taskIds ?? []).flatMap(id => tasks.get(id) ?? [])]
     .filter((id): id is string => !!id && id !== "site-default");
 }
 
@@ -113,4 +113,13 @@ export function legacyRows(current: StudioState, visible: Set<string>, next?: St
   const state = next ?? current;
   if (next && [...next.releases, ...(next.restoreBackup ? [next.restoreBackup] : [])].some(r => r.siteId && r.siteId !== "site-default")) refuse();
   return { ...state, tasks: rows(current.tasks, next?.tasks), runs: rows(current.runs, next?.runs) };
+}
+
+export function permitsSiteReferences(value: unknown, visible: Set<string>): boolean {
+  if (Array.isArray(value)) return value.every(item => permitsSiteReferences(item,visible));
+  if (!value || typeof value !== "object") return true;
+  return Object.entries(value).every(([key,item]) => {
+    if (["siteId","linkedSiteId","sourceSiteId","targetSiteId","site_id","target_site_id"].includes(key) && typeof item === "string") return visible.has(item);
+    return permitsSiteReferences(item,visible);
+  });
 }

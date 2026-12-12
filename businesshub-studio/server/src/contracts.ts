@@ -92,6 +92,7 @@ export type SiteDraft = z.infer<typeof siteSchema>;
 
 export const taskSchema = z.object({
   linkedSiteId: z.string().optional(),
+  siteId: z.string().optional(),
   id: z.string(),
   title: z.string().min(1).max(150),
   source: z.string(),
@@ -124,6 +125,7 @@ export const workflowSchema = z.object({
 
 export const runSchema = z.object({
   linkedSiteId: z.string().optional(),
+  siteId: z.string().optional(),
   id: z.string(),
   workflowId: z.string(),
   title: z.string(),
@@ -345,6 +347,7 @@ export const reviewStatusSchema = z.enum([
 export type ReviewStatus = z.infer<typeof reviewStatusSchema>;
 
 export const suggestionSchema = z.object({
+  siteId: z.string().optional(),
   id: z.string(),
   tenantId: z.string(),
   target: suggestionTargetSchema,

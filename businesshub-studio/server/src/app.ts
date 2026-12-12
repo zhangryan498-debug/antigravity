@@ -1133,6 +1133,15 @@ export function createBusinessHubServer(options: ServerOptions) {
               [...original.state.tasks,...original.state.runs].some(row => hiddenIds.has(row.id))) return workspaceResponse({...current,state:projected});
           return workspaceResponse({...original,state:filtered});
         };
+        if (method === "GET" && subPath === "/sites/manifest") {
+          const {session} = await requireTenantAccess(req, tenantId, "workspace:read");
+          const manifest = await repo.siteRegistry({tenantId, actorId: session.user.id, traceId, action: {kind: "manifest"}});
+          res.setHeader("Content-Type", "application/json; charset=utf-8");
+          res.setHeader("Cache-Control", "private, no-store");
+          if (url.searchParams.get("download") === "1") res.setHeader("Content-Disposition", 'attachment; filename="sites-index.json"');
+          res.end(JSON.stringify(manifest) + "\n");
+          return;
+        }
         const lifecycle = /^\/sites\/([^/]+)\/(archive|restore)$/.exec(subPath);
         const detail = /^\/sites\/([^/]+)$/.exec(subPath);
         if ((subPath === "/sites" && ["GET","POST"].includes(method)) ||

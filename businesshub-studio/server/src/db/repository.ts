@@ -1,3 +1,4 @@
+import { listingBlockers } from "../modules/workspace/siteReconciler.js";
 import type { ModelPrice } from "../modules/ai/providers.js";
 import { createHash, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
 import { mkdirSync, readFileSync } from "node:fs";
@@ -295,6 +296,7 @@ function* grantOperation(input: GrantInput): Generator<Statement, Record<string,
 }
 type RegistryAction =
   | { kind: "create"; body: CreateSite; key: string; digest: string; path: string }
+  | { kind: "manifest" }
   | { kind: "list"; limit: number; after?: [string,string]; q?: string; listing?: string; lifecycle?: string }
   | { kind: "detail"; siteId: string }
   | { kind: "archive" | "restore"; siteId: string; revision: number };
@@ -348,6 +350,26 @@ function* registryOperation(input: RegistryInput): Generator<Statement, Row, Row
     return {site,draft,siteRevision:revision,effectiveProductIds:ids,capabilities:site.capabilities,
       releases:releases.map(({id,version,createdAt}) => ({id,version,createdAt})),restoreBackup:backup ?? null,
       productFlags:(draft.productIds ?? []).map(productId => ({productId,publicationState:byProduct.get(productId)?.publication_state ?? "assigned",featured:Boolean(byProduct.get(productId)?.featured)}))};
+  }
+  if (action.kind === "manifest") {
+    const [source] = yield ["SELECT sites_json FROM site_listing_sources WHERE tenant_id=?", tenantId];
+    const entries = source ? fromJson<{siteId: string; allowListing: boolean}[]>(source.sites_json) : [];
+    const vetoed = new Set(entries.filter(entry => !entry.allowListing).map(entry => entry.siteId));
+    const rows = yield ["SELECT * FROM sites WHERE tenant_id=? AND listing_state='listed' AND listing_delist_source IS NULL AND auto_maintain_listing=TRUE", tenantId];
+    const sites = [];
+    for (const row of rows) {
+      const siteId = String(row.id);
+      if (!access.get(siteId)?.includes("workspace:read")) continue;
+      const {draft, releases} = siteData(row);
+      const summary = yield* project(row, false);
+      if (listingBlockers(row.lifecycle_status === "archived", draft.generated === true,
+        Number(summary.effectiveReadyProductCount), releases.length, vetoed.has(siteId)).length) continue;
+      const latest = releases.reduce((a, b) => a.version > b.version ? a : b);
+      sites.push({siteId, slug: String(row.slug), name: row.name, releaseId: latest.id, releaseVersion: latest.version});
+    }
+    const ascii = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
+    sites.sort((a, b) => ascii(a.slug, b.slug) || ascii(a.siteId, b.siteId));
+    return {schemaVersion: 1, sites};
   }
   if (action.kind === "detail") return yield* project(yield* readSite(action.siteId),true);
   if (action.kind === "list") {
@@ -1671,15 +1693,15 @@ export class PostgresRepository implements Repository {
   async listSiteRoles(tenantId: string,userId: string) {
     return visibleRoles((await this.pool.query(pgSql(visibleRolesSql),[tenantId,userId])).rows);
   }
-  async siteRegistry(input: RegistryInput) { return this.runSiteOperation(input,registryOperation(input)); }
+  async siteRegistry(input: RegistryInput) { return this.runSiteOperation(input,registryOperation(input),input.action.kind === "manifest"); }
 
   async siteGrant(input: GrantInput) { return this.runSiteOperation(input,grantOperation(input)); }
 
-  private async runSiteOperation(input: {tenantId:string}, operation: Generator<Statement,Row,Row[]>) {
+  private async runSiteOperation(input: {tenantId:string}, operation: Generator<Statement,Row,Row[]>, snapshotRead = false) {
     const client = await this.pool.connect();
     try {
-      await client.query("BEGIN");
-      await client.query("SELECT id FROM tenants WHERE id=$1 FOR UPDATE",[input.tenantId]);
+      await client.query(snapshotRead ? "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" : "BEGIN");
+      if (!snapshotRead) await client.query("SELECT id FROM tenants WHERE id=$1 FOR UPDATE",[input.tenantId]);
       let step = operation.next();
       while (!step.done) {
         const [sql,...params] = step.value;

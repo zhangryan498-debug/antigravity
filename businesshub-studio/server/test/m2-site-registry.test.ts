@@ -250,3 +250,50 @@ it("treats a newly hidden cursor anchor like a nonexistent anchor with a later v
     expect(noPage).toEqual({ids:[],nextCursor:null});
     expect(await page(first.nextCursor)).toEqual(noPage);
   }));
+
+it("exports exact manifest bytes with visibility, holds and highest same-site release", () =>
+  registryFixture(async ({repo, server, tenant, user}) => {
+    const viewer = await repo.upsertMemberRole({tenantId: tenant.id, email: "manifest@example.invalid", role: "viewer", password: "test-password"});
+    const token = await repo.createSession(viewer.userId, tenant.id);
+    const row = repo.db.prepare("SELECT state_json FROM tenant_workspaces WHERE tenant_id=?").get(tenant.id)!;
+    const state = JSON.parse(String(row.state_json));
+    const draft = {...state.site, generated: true, productIds: ["p-tote"]};
+    const release = (siteId: string, id: string, version: number) => ({siteId, id, version, createdAt: "2026-01-01T00:00:00.000Z", site: draft, products: [state.products.find((p: {id: string}) => p.id === "p-tote")]});
+    const insert = repo.db.prepare("INSERT INTO sites (tenant_id,id,slug,name,lifecycle_status,listing_state,listing_delist_source,auto_maintain_listing,draft_json,releases_json,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)");
+    const grant = repo.db.prepare("INSERT INTO site_role_bindings (tenant_id,site_id,user_id,role,created_by,created_at,updated_at) VALUES (?,?,?,'viewer',?,'2026-01-01','2026-01-01')");
+    for (const [id, slug, name, listing, source] of [
+      ["z", "zulu", "Zulu", "listed", null],
+      ["a", "alpha", "示例站点", "listed", null],
+      ["hidden", "hidden", "Hidden", "listed", null],
+      ["held", "held", "Held", "delisted", "manual"],
+    ] as const) {
+      const history = [release(id, `${id}-old`, 2), release(id, `${id}-new`, 10), release("other", "foreign", 99)];
+      insert.run(tenant.id, id, slug, name, "active", listing, source, source ? 0 : 1, JSON.stringify(draft), JSON.stringify(history), "2026-01-01", "2026-01-01");
+      if (id !== "hidden") grant.run(tenant.id, id, viewer.userId, user.id);
+    }
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/v1/tenants/${tenant.id}/sites/manifest`;
+    const fetchManifest = (suffix = "") => fetch(url + suffix, {headers: {Authorization: `Bearer ${token}`}});
+    const expected = Buffer.from('{"schemaVersion":1,"sites":[{"siteId":"a","slug":"alpha","name":"示例站点","releaseId":"a-new","releaseVersion":10},{"siteId":"z","slug":"zulu","name":"Zulu","releaseId":"z-new","releaseVersion":10}]}\n', "utf8");
+    const response = await fetchManifest();
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
+    expect(Buffer.from(await response.arrayBuffer())).toEqual(expected);
+    const download = await fetchManifest("?download=1");
+    expect(download.status).toBe(200);
+    expect(download.headers.get("cache-control")).toBe("private, no-store");
+    expect(download.headers.get("content-disposition")).toMatch(/^attachment\s*;\s*filename="?sites-index\.json"?$/i);
+    expect(Buffer.from(await download.arrayBuffer())).toEqual(expected);
+    repo.db.prepare("INSERT INTO site_listing_sources (tenant_id,revision,sites_json,updated_at,updated_by) VALUES (?,1,?,?,?)")
+      .run(tenant.id, JSON.stringify([{siteId: "a", allowListing: false}]), "2026-01-01", user.id);
+    repo.db.prepare("INSERT INTO site_product_flags (tenant_id,site_id,product_id,publication_state) VALUES (?,?,?,'excluded')")
+      .run(tenant.id, "z", "p-tote");
+    const blocked = await fetchManifest();
+    expect(blocked.status).toBe(200);
+    expect(Buffer.from(await blocked.arrayBuffer())).toEqual(Buffer.from('{"schemaVersion":1,"sites":[]}\n'));
+    repo.db.prepare("UPDATE site_listing_sources SET sites_json='[]' WHERE tenant_id=?").run(tenant.id);
+    repo.db.prepare("UPDATE site_product_flags SET publication_state='assigned' WHERE tenant_id=?").run(tenant.id);
+    repo.db.prepare("DELETE FROM site_role_bindings WHERE tenant_id=? AND user_id=?").run(tenant.id, viewer.userId);
+    const empty = await fetchManifest();
+    expect(empty.status).toBe(200);
+    expect(Buffer.from(await empty.arrayBuffer())).toEqual(Buffer.from('{"schemaVersion":1,"sites":[]}\n', "utf8"));
+  }));

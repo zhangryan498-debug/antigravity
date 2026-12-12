@@ -59,3 +59,33 @@ it("protects read-only and hidden sibling readiness tasks in legacy workspace wr
     await repo.close();
   }
 });
+
+it("publishes and restores a sibling revision without changing default history or catalog", async () => {
+  const repo = new SqliteRepository();
+  try {
+    const {tenant,user} = await repo.registerUserWithTenant({email:"release@example.invalid",password:"test-password",displayName:"Owner",tenantName:"Sites"});
+    const ws = await repo.getWorkspace(tenant.id);
+    const product = ws.state.products.find(p => p.status === "ready")!;
+    const draft = {...ws.state.site,generated:true,productIds:[product.id]};
+    repo.db.prepare("INSERT INTO sites (tenant_id,id,slug,name,draft_json,created_at,updated_at) VALUES (?,'a','a','A',?,'now','now')").run(tenant.id,JSON.stringify(draft));
+    repo.db.prepare("INSERT INTO site_product_flags (tenant_id,site_id,product_id,publication_state,featured) VALUES (?,'a',?,'published',1)").run(tenant.id,product.id);
+    const release = (revision:number,releaseId?:string,actorId=user.id) => repo.siteRegistry({tenantId:tenant.id,actorId,traceId:"test",action:{kind:"release",siteId:"a",revision,releaseId}});
+    const member = await repo.upsertMemberRole({tenantId:tenant.id,email:"reader@example.invalid",password:"test-password",role:"viewer"});
+    repo.db.prepare("INSERT INTO site_role_bindings (tenant_id,site_id,user_id,role,created_by,created_at,updated_at) VALUES (?,'a',?,'viewer',?,'now','now')").run(tenant.id,member.userId,user.id);
+    await expect(release(1,undefined,member.userId)).rejects.toMatchObject({code:"PERMISSION_DENIED"});
+    const first = await release(1);
+    expect(first.siteRevision).toBe(2);
+    const readHistory = () => JSON.parse(String((repo.db.prepare("SELECT releases_json FROM sites WHERE tenant_id=? AND id='a'").get(tenant.id))!.releases_json));
+    const original = JSON.stringify(readHistory()[0]);
+    const id = (first.release as {id:string}).id;
+    await expect(release(1,id)).rejects.toBeInstanceOf(Error);
+    repo.db.prepare("UPDATE sites SET draft_json=? WHERE tenant_id=? AND id='a'").run(JSON.stringify({...draft,headline:"prior draft"}),tenant.id);
+    repo.db.prepare("UPDATE site_product_flags SET featured=0 WHERE tenant_id=? AND site_id='a'").run(tenant.id);
+    const restored = await release(2,id);
+    expect(restored.siteRevision).toBe(3);
+    expect(restored.restoreBackup).toMatchObject({siteId:"a",site:{headline:"prior draft"},productFlags:[{featured:false}]});
+    expect(restored.productFlags).toMatchObject([{featured:true,publicationState:"published"}]);
+    expect(JSON.stringify(readHistory()[1])).toBe(original);
+    expect(await repo.getWorkspace(tenant.id)).toEqual(ws);
+  } finally { await repo.close(); }
+});

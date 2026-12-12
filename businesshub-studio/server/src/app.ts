@@ -270,12 +270,6 @@ export async function executeServerAutomationRun(opts: {
         task.autoResolvedAt = now;
         autoResolvedTasks += 1;
       }
-    } else if (task.dedupeKey === "readiness:site") {
-      if (nextState.site.generated && nextState.site.productIds.length > 0) {
-        task.state = "done";
-        task.autoResolvedAt = now;
-        autoResolvedTasks += 1;
-      }
     }
   }
 
@@ -344,27 +338,29 @@ export async function executeServerAutomationRun(opts: {
         }
       }
     } else if (wf.id === "readiness") {
-      scanned = 1;
-      if (!nextState.site.generated || nextState.site.productIds.length === 0) {
-        const dedupeKey = "readiness:site";
-        const exists = defaultTasks.some(
-          (t) => t.dedupeKey === dedupeKey && t.state !== "done",
-        );
-        if (exists) {
-          deduped += 1;
-        } else {
-          const tid = `t-srv-${randomBytes(4).toString("hex")}`;
-          nextState.tasks.unshift({
-            id: tid,
-            title: "检查独立站门面选品与首版生成状态",
-            source: wf.name,
-            state: "todo",
-            priority: "normal",
-            dedupeKey,
-            linkedView: "site",
-          });
-          newTaskIds.push(tid);
+      const result = await repo.siteRegistry({tenantId,actorId,traceId:"readiness",action:{kind:"readiness",scheduled:triggerSource === "scheduler"}});
+      const sites = result.sites as {id:string;ready:boolean}[];
+      scanned = sites.length;
+      for (const site of sites) {
+        const key = "readiness:site:" + site.id;
+        const open = nextState.tasks.filter(task => task.state !== "done" &&
+          (!task.linkedSiteId || task.linkedSiteId === site.id) && (!task.siteId || task.siteId === site.id) &&
+          (task.dedupeKey === key || (site.id === "site-default" && ["readiness","readiness:site"].includes(task.dedupeKey ?? ""))));
+        for (const [index,task] of open.entries()) {
+          task.dedupeKey = key;
+          task.linkedSiteId = site.id;
+          if (site.ready || index > 0) {
+            task.state = "done";
+            task.autoResolvedAt = now;
+            autoResolvedTasks++;
+          }
         }
+        if (!site.ready && !open.length) {
+          const id = "t-srv-" + randomBytes(4).toString("hex");
+          nextState.tasks.unshift({id,title:"检查独立站门面选品与首版生成状态",source:wf.name,state:"todo",priority:"normal",
+            dedupeKey:key,linkedSiteId:site.id,linkedView:"site"});
+          newTaskIds.push(id);
+        } else if (!site.ready) deduped++;
       }
     }
 
@@ -1152,29 +1148,31 @@ export function createBusinessHubServer(options: ServerOptions) {
           sendJson(req,res,200,{...result,traceId},traceId);
           return;
         }
+        const releaseCommand = /^\/sites\/([^/]+)\/releases(?:\/([^/]+)\/restore)?$/.exec(subPath);
         const siteCommand = /^\/sites\/([^/]+)\/(archive|restore|delist|relist)$/.exec(subPath);
         const detail = /^\/sites\/([^/]+)$/.exec(subPath);
         if ((subPath === "/sites" && ["GET","POST"].includes(method)) ||
-            (detail && ["GET","PATCH"].includes(method) && decodeURIComponent(detail[1]) !== "manifest") || (siteCommand && method === "POST")) {
-          const {session} = await requireTenantAccess(req,tenantId,method === "POST" && !siteCommand ? "site:create" : "workspace:read");
+            (detail && ["GET","PATCH"].includes(method) && decodeURIComponent(detail[1]) !== "manifest") || ((siteCommand || releaseCommand) && method === "POST")) {
+          const {session} = await requireTenantAccess(req,tenantId,method === "POST" && !siteCommand && !releaseCommand ? "site:create" : "workspace:read");
           let action: Parameters<Repository["siteRegistry"]>[0]["action"];
-          if (method === "POST" && !siteCommand) {
+          if (method === "POST" && !siteCommand && !releaseCommand) {
             if (!idemKey) throw new HttpError(400,"MISSING_IDEMPOTENCY_KEY","Idempotency-Key required");
             const body = createSiteSchema.parse(await readJsonBody(req));
             action = {kind:"create",body,key:idemKey,digest:requestDigest(body),path};
-          } else if (siteCommand || (detail && method === "PATCH")) {
+          } else if (releaseCommand || siteCommand || (detail && method === "PATCH")) {
             const kind = siteCommand?.[2] as "archive" | "restore" | "delist" | "relist";
             const revisionBody = z.object({expectedRevision:z.number().int().safe().positive().optional()});
             const schema = kind === "relist" ? revisionBody.extend({confirm:z.literal(true)}) : revisionBody;
             const raw = await readJsonBody(req);
-            const patch = siteCommand ? undefined : patchSiteSchema.parse(raw);
+            const patch = siteCommand || releaseCommand ? undefined : patchSiteSchema.parse(raw);
             const {expectedRevision} = patch ?? schema.strict().parse(raw);
             const header = req.headers["if-match"];
             if (header !== undefined && (typeof header !== "string" || !/^"[0-9]+"$/.test(header))) throw new HttpError(400,"INVALID_REVISION","Invalid If-Match");
             const revision = typeof header === "string" ? Number(header.slice(1,-1)) : expectedRevision;
             if (revision === undefined) throw new HttpError(400,"MISSING_REVISION","Revision required");
             if (!Number.isSafeInteger(revision) || revision < 1 || (expectedRevision !== undefined && revision !== expectedRevision)) throw new HttpError(400,"INVALID_REVISION","Invalid revision");
-            action = patch ? {kind:"patch",siteId:decodeURIComponent(detail![1]),revision,body:patch} :
+            action = releaseCommand ? {kind:"release",siteId:decodeURIComponent(releaseCommand[1]),
+              releaseId:releaseCommand[2] && decodeURIComponent(releaseCommand[2]),revision} : patch ? {kind:"patch",siteId:decodeURIComponent(detail![1]),revision,body:patch} :
               {kind,siteId:decodeURIComponent(siteCommand![1]),revision};
           } else if (detail) {
             action = {kind:"detail",siteId:decodeURIComponent(detail[1])};
@@ -1591,7 +1589,7 @@ export function createBusinessHubServer(options: ServerOptions) {
             }
           }
           const input = generateSuggestionInputSchema.parse(requestBody);
-          await authorizeGeneration(input.target.kind);
+          await authorizeGeneration(input.target.kind, input.target.kind === "site" ? input.target.siteId : undefined);
           const tenant = (await repo.getTenant(tenantId))!;
           if (tenant.aiCircuitOpen) {
             throw new HttpError(
@@ -1610,6 +1608,11 @@ export function createBusinessHubServer(options: ServerOptions) {
           }
 
           const ws = await repo.getWorkspace(tenantId);
+          if (input.target.kind === "site") {
+            const site = await repo.siteRegistry({tenantId,actorId:session.user.id,traceId,action:{kind:"detail",siteId:input.target.siteId ?? "site-default"}});
+            if ((site.site as {lifecycleStatus:string}).lifecycleStatus === "archived") throw new HttpError(403,"PERMISSION_DENIED","Archived site");
+            ws.state.site = site.draft as StudioState["site"];
+          }
           const selected = await prepareAiGeneration(repo, tenantId, session.user.id, generation.order, input, getProviderConfig(), options);
           buildSafePrompts({ target: input.target, state: ws.state, maxChars: 1 });
           const { draft, target } = input;
@@ -1891,10 +1894,10 @@ export function createBusinessHubServer(options: ServerOptions) {
           }
 
           if (suggestion.target.kind === "product" && !hasPermission(role,"ai:accept")) throw new HttpError(403,"PERMISSION_DENIED","Product action denied");
-          if (suggestion.siteId && suggestion.siteId !== "site-default") throw new HttpError(403,"PERMISSION_DENIED","Scoped action required");
           if (suggestion.target.kind === "site") {
-            const access = await siteAccess(session.user.id);
-            if (!access.permissions.includes("site:write") || !access.permissions.includes("ai:accept")) throw new HttpError(403,"PERMISSION_DENIED","Site action denied");
+            const roles = await repo.listSiteRoles(tenantId,session.user.id);
+            const rights = roles.find(r => r.siteId === (suggestion.siteId ?? "site-default"))?.permissions ?? [];
+            if (!rights.includes("site:write") || !rights.includes("ai:accept")) throw new HttpError(403,"PERMISSION_DENIED","Site action denied");
           }
           if (action === "reject") {
             if (suggestion.reviewStatus !== "pending") {
@@ -1929,6 +1932,11 @@ export function createBusinessHubServer(options: ServerOptions) {
             .object({ force: z.boolean().optional() })
             .parse(await readJsonBody(req));
 
+          if (suggestion.target.kind === "site" && suggestion.siteId && suggestion.siteId !== "site-default") {
+            const site = await repo.siteRegistry({tenantId,actorId:session.user.id,traceId,action:{kind:"suggestion",siteId:suggestion.siteId,id:suggestionId,decision:action,force:actionBody.force}});
+            sendJson(req,res,200,{site,suggestion:await repo.getSuggestion(tenantId,suggestionId),workspace:await project(await repo.getWorkspace(tenantId),session.user.id)},traceId);
+            return;
+          }
           const ws = await repo.getWorkspace(tenantId);
           const nextState: StudioState = JSON.parse(JSON.stringify(ws.state));
 

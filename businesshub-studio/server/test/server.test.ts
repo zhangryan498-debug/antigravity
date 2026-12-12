@@ -2,6 +2,8 @@ import { createHmac } from "node:crypto";
 import type { AddressInfo } from "node:net";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createBusinessHubServer } from "../src/app.js";
+import { createDefaultStudioSeed, stateSchema } from "../src/contracts.js";
+import { authorizeWorkspaceChange } from "../src/modules/workspace/permissions.js";
 import { SqliteRepository } from "../src/db/repository.js";
 import { outboundFixture } from "./helpers/outbound-fixture.js";
 
@@ -194,6 +196,79 @@ describe("Stage C & Audit Release Gates: N6/N3 + P0-A + P1-A/B/C", () => {
     expect(() =>
       repo.db.prepare("UPDATE audit_logs SET action = 'tampered'").run(),
     ).toThrow(/immutable/);
+  });
+
+  it("C10 P7: workspace validation rejects site references outside the tenant catalog", () => {
+    const local = createDefaultStudioSeed();
+    const other = createDefaultStudioSeed();
+    other.products[0].id = "c10-other-tenant-product";
+    const foreignId = other.products[0].id;
+    expect(local.products.some(product => product.id === foreignId)).toBe(false);
+    const next = structuredClone(local);
+    next.site.productIds.push(foreignId);
+    expect(() => authorizeWorkspaceChange("owner", local, stateSchema.parse(next))).toThrow();
+  });
+
+  it("C10 P7: permit unrelated changes with a legacy dangling site reference", () => {
+    const current = createDefaultStudioSeed();
+    current.site.productIds.push("legacy-removed-product");
+    const next = structuredClone(current);
+    next.site.brand = "New brand";
+    expect(() => authorizeWorkspaceChange("owner", current, next)).not.toThrow();
+  });
+
+  it("C10 P7: reject an out-of-catalog reference without advancing the workspace revision", async () => {
+    const demo = await (
+      await fetch(`${baseUrl}/api/v1/auth/demo-session`, { method: "POST" })
+    ).json();
+    const url = `${baseUrl}/api/v1/tenants/${demo.tenant.id}/workspace`;
+    const headers = { Authorization: `Bearer ${demo.token}`, "Content-Type": "application/json" };
+    const read = async () => {
+      const response = await fetch(url, { headers });
+      expect(response.status).toBe(200);
+      return response.json();
+    };
+    const { state, revision } = await read();
+    state.site.productIds.push("c10-other-tenant-product");
+    const result = await fetch(url, {
+      method: "PUT", headers, body: JSON.stringify({ expectedRevision: revision, state }),
+    });
+    expect(result.status).toBe(422);
+    expect((await result.json()).error.code).toBe("VALIDATION_FAILED");
+    expect((await read()).revision).toBe(revision);
+  });
+
+  it("C10 P9: product prices use whole cents and product timestamps round-trip in UTC", async () => {
+    const demo = await (
+      await fetch(`${baseUrl}/api/v1/auth/demo-session`, { method: "POST" })
+    ).json();
+    const url = `${baseUrl}/api/v1/tenants/${demo.tenant.id}/workspace`;
+    const headers = { Authorization: `Bearer ${demo.token}`, "Content-Type": "application/json" };
+    const read = async () => {
+      const response = await fetch(url, { headers });
+      expect(response.status).toBe(200);
+      return response.json();
+    };
+    const { state, revision } = await read();
+    const product = state.products[0];
+    const write = () => fetch(url, {
+      method: "PUT", headers, body: JSON.stringify({ expectedRevision: revision, state }),
+    });
+    const price = product.priceCents;
+    product.priceCents = price + 0.5;
+    expect((await write()).status).toBe(422);
+    product.priceCents = price;
+    for (const invalid of ["not-a-date", "2026-01-15T08:00:00", "2026-02-30T00:00:00Z"]) {
+      product.updatedAt = invalid;
+      expect((await write()).status).toBe(422);
+    }
+    product.updatedAt = "2026-01-15T08:00:00-07:00";
+    const response = await write();
+    expect(response.status).toBe(200);
+    const stored = (await read()).state.products[0].updatedAt;
+    expect(stored).toBe("2026-01-15T15:00:00.000Z");
+    expect(Date.parse(stored)).toBe(Date.parse(product.updatedAt));
+    expect(stored).toMatch(/(?:Z|[+]00:00)$/);
   });
 
   it("G5/G6/G7: 乐观锁 409 VERSION_CONFLICT、Idempotency-Key 幂等去重与 O2 备份双向迁移桥", async () => {

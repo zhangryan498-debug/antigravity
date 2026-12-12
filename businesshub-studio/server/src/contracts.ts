@@ -124,6 +124,7 @@ export const workflowSchema = z.object({
 });
 
 export const runSchema = z.object({
+  dedupeKey: z.string().optional(),
   linkedSiteId: z.string().optional(),
   siteId: z.string().optional(),
   id: z.string(),

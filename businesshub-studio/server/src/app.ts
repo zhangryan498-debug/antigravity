@@ -1118,9 +1118,11 @@ export function createBusinessHubServer(options: ServerOptions) {
         };
         const replayWorkspace = async (cached: NonNullable<Awaited<ReturnType<Repository["getIdempotencyRecord"]>>>, actorId: string, body: unknown) => {
           const original = replayResponse(cached,tenantId,method,path,true) as WorkspaceResponse;
+          if (cached.actorId !== actorId || cached.digest !== requestDigest(body)) {
+            throw new HttpError(409, "IDEMPOTENCY_KEY_CONFLICT", "Request differs");
+          }
           const {visible} = await siteAccess(actorId);
           if (cached.sourceSiteId && !visible.has(cached.sourceSiteId)) throw new HttpError(404,"SITE_NOT_FOUND","Site unavailable");
-          if ((cached.actorId && cached.actorId !== actorId) || (cached.digest && cached.digest !== requestDigest(body))) throw new HttpError(409,"IDEMPOTENCY_KEY_CONFLICT","Request differs");
           const current = await repo.getWorkspace(tenantId);
           const projected = legacyRows(current.state,visible);
           const hiddenIds = new Set([...current.state.tasks,...current.state.runs].map(row => row.id));

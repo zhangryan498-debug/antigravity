@@ -1,23 +1,6 @@
 # Synthetic WS3 r8 gate checks for Windows PowerShell 5.1. The temporary tree uses no live inputs.
-param([switch]$SharedPolicyOnly, [switch]$ReconciliationOnly)
-$ErrorActionPreference = 'Stop'
-$scriptPath = Join-Path $PSScriptRoot '..\WS3-Gates.ps1'
-$tokens = $null
-$parseErrors = $null
-[void][System.Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$tokens, [ref]$parseErrors)
-
-$assertions = 0
-function Assert-Check([bool]$Passed, [string]$Case) {
-    $script:assertions++
-    if (-not $Passed) { throw "Failed: $Case" }
-}
-
-Assert-Check ($parseErrors.Count -eq 0) 'PowerShell parser'
-. $scriptPath
-
-function Test-SharedPolicyHelpers {
-    $before = $script:assertions
-    $utf8 = [Text.UTF8Encoding]::new($false, $true)
+param([switch]$SharedPolicyOnly, [switch]$ReconciliationOnly, [switch]$ApprovalInputHelpers)
+function Get-InvalidPolicyFixtures {
     $stamp = '20240229T235959Z'
     $nextStamp = '20240301T000000Z'
     $digest = 'a' * 64
@@ -26,24 +9,6 @@ function Test-SharedPolicyHelpers {
         '","limits":{"maxMarkdownFileBytes":4194304,"maxTeamMemoryBytes":8388608,"maxTotalBytes":134217728,"maxFiles":4096,"maxManifestBytes":4194304},' +
         '"revocations":{"blockedVersions":["' + $stamp + '","' + $nextStamp + '"],"blockedContentSha256":["' + $digest + '","' + $nextDigest + '"]}}'
 
-    $policy = Read-Ws3ApprovalPolicy ($utf8.GetBytes($json))
-    Assert-Check ($policy.schema -eq 2 -and $policy.policyRevision -eq 1 -and
-        $policy.limits.maxTotalBytes -eq 134217728 -and $policy.limits.maxFiles -eq 4096 -and
-        $policy.limits.maxManifestBytes -eq 4194304 -and $policy.revocations.blockedVersions.Count -eq 2 -and
-        $policy.revocations.blockedContentSha256.Count -eq 2) 'F53(b) exact hard maxima and populated revocations'
-    $wideRevision = Read-Ws3ApprovalPolicy ($utf8.GetBytes($json.Replace('"policyRevision":1', '"policyRevision":9223372036854775809')))
-    Assert-Check ($wideRevision.policyRevision.ToString() -ceq '9223372036854775809') 'F53(b) exact wide revision'
-    $emptyPolicy = Read-Ws3ApprovalPolicy ($utf8.GetBytes($json.Replace('["' + $stamp + '","' + $nextStamp + '"]', '[]').Replace('["' + $digest + '","' + $nextDigest + '"]', '[]')))
-    Assert-Check ($emptyPolicy.revocations.blockedVersions.Count -eq 0 -and $emptyPolicy.revocations.blockedContentSha256.Count -eq 0) 'F53(b) empty arrays'
-
-    $tightJson = $json.Replace('"maxMarkdownFileBytes":4194304', '"maxMarkdownFileBytes":1').
-        Replace('"maxTeamMemoryBytes":8388608', '"maxTeamMemoryBytes":2').
-        Replace('"maxTotalBytes":134217728', '"maxTotalBytes":2').
-        Replace('["' + $stamp + '","' + $nextStamp + '"]', '["' + $stamp + '"]')
-    $tightPolicy = Read-Ws3ApprovalPolicy ($utf8.GetBytes($tightJson))
-    Assert-Check ((Get-Ws3ClassMaxBytes -Policy $tightPolicy -Class 'notes') -eq 1 -and
-        (Get-Ws3ClassMaxBytes -Policy $tightPolicy -Class 'team') -eq 2 -and
-        $tightPolicy.revocations.blockedVersions.Count -eq 1) 'F53(b,c) lower limits, equality with total and singleton array'
     $invalid = [ordered]@{
         legacy = $json.Replace('"schema":2', '"schema":1')
         schemaString = $json.Replace('"schema":2', '"schema":"2"')
@@ -106,6 +71,141 @@ function Test-SharedPolicyHelpers {
             $invalid["$name/$badValue"] = $json.Replace($entry + $maxima[$name], $entry + $badValue)
         }
     }
+    return $invalid
+}
+function Initialize-GrowingApprovalFixture {
+    if ("Ws3GrowingApprovalFixture" -as [type]) { return }
+    Add-Type -TypeDefinition @"
+using System.IO;
+
+public sealed class Ws3GrowingApprovalFixture : FileStream {
+    private readonly string path;
+    public static int ReadCalls;
+    public static long BytesRead;
+
+    public Ws3GrowingApprovalFixture(string path)
+        : base(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite) {
+        this.path = path;
+    }
+
+    public override int Read(byte[] buffer, int offset, int count) {
+        int read = base.Read(buffer, offset, count);
+        BytesRead += read;
+        if (++ReadCalls == 1 && read > 0) {
+            using (var tail = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite)) {
+                tail.WriteByte(32);
+                tail.WriteByte(32);
+            }
+        }
+        return read;
+    }
+}
+"@
+}
+
+function Invoke-ApprovalInputCases($Path, $FixtureScript, [scriptblock]$Check) {
+    $encoding = [Text.UTF8Encoding]::new($false)
+    $original = [IO.File]::ReadAllBytes($Path)
+    $pin = (Get-FileHash -LiteralPath $Path).Hash
+    $fixtureBin = Join-Path (Split-Path $Path) 'approval-input-bin'
+    [void][IO.Directory]::CreateDirectory($fixtureBin)
+    $entry = Join-Path $fixtureBin ([IO.Path]::GetFileName($FixtureScript))
+    Copy-Item -LiteralPath $FixtureScript -Destination $entry
+    $gatesPath = Join-Path $fixtureBin 'WS3-Gates.ps1'
+    Copy-Item -LiteralPath (Join-Path (Split-Path $FixtureScript) 'WS3-Gates.ps1') -Destination $gatesPath
+    try {
+        foreach ($case in (Get-InvalidPolicyFixtures).GetEnumerator()) {
+            [IO.File]::WriteAllText($Path,$case.Value,$encoding)
+            & $Check $case.Key (Get-FileHash -LiteralPath $Path).Hash $entry
+        }
+        [IO.File]::WriteAllBytes($Path,$original)
+        & $Check 'pin-mismatch' ('0' * 64) $entry
+        $locked = [IO.File]::Open($Path,'Open','ReadWrite','None')
+        try { & $Check 'unreadable' $pin $entry } finally { $locked.Dispose() }
+        Set-Content -LiteralPath $Path -Stream fixture -Value 'fixture' -NoNewline
+        try { & $Check 'ADS' $pin $entry } finally { Remove-Item -LiteralPath $Path -Stream fixture }
+        [IO.File]::Delete($Path)
+        & $Check 'missing' $pin $entry
+        [void][IO.Directory]::CreateDirectory($Path)
+        try { & $Check 'directory' $pin $entry } finally { [IO.Directory]::Delete($Path) }
+        New-Item -ItemType Junction -Path $Path -Target $fixtureBin | Out-Null
+        try { & $Check 'reparse' $pin $entry } finally { [IO.Directory]::Delete($Path) }
+        $exact = $encoding.GetString($original).PadRight(1048576)
+        [IO.File]::WriteAllText($Path,$exact,$encoding)
+        $exactPin = (Get-FileHash -LiteralPath $Path).Hash
+        & $Check 'exact' $exactPin $entry
+        [IO.File]::AppendAllText($Path,' ',$encoding)
+        & $Check 'oversize' (Get-FileHash -LiteralPath $Path).Hash $entry
+        [IO.File]::WriteAllText($Path,$exact,$encoding)
+        $body = [IO.File]::ReadAllText($gatesPath)
+        $open = '[Ws3RestoreNative]::OpenApproval($Path)'
+        if ($body.Split(@($open),[StringSplitOptions]::None).Count -ne 2) { throw 'Approval opener moved' }
+        Initialize-GrowingApprovalFixture
+        [Ws3GrowingApprovalFixture]::ReadCalls = 0
+        [Ws3GrowingApprovalFixture]::BytesRead = 0
+        [IO.File]::WriteAllText($gatesPath,$body.Replace($open,'[Ws3GrowingApprovalFixture]::new($Path)'),$encoding)
+        & $Check 'mid-read-growth' $exactPin $entry
+        if ([Ws3GrowingApprovalFixture]::BytesRead -ne 1048577 -or ([IO.FileInfo]$Path).Length -ne 1048578) {
+            throw 'Growth sentinel was not exercised'
+        }
+        [IO.File]::WriteAllBytes($Path,$original)
+        [IO.File]::WriteAllBytes(($Path + '.other'),$original)
+        $redirect = '[Ws3RestoreNative]::OpenApproval(($Path + ''.other''))'
+        [IO.File]::WriteAllText($gatesPath,$body.Replace($open,$redirect),$encoding)
+        & $Check 'redirected-handle' $pin $entry
+    } finally {
+        [IO.File]::WriteAllBytes($Path,$original)
+        [IO.File]::Delete(($Path + '.other'))
+        [IO.Directory]::Delete($fixtureBin,$true)
+    }
+}
+if ($ApprovalInputHelpers) { return }
+
+$ErrorActionPreference = 'Stop'
+$scriptPath = Join-Path $PSScriptRoot '..\WS3-Gates.ps1'
+$tokens = $null
+$parseErrors = $null
+[void][System.Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$tokens, [ref]$parseErrors)
+
+$assertions = 0
+function Assert-Check([bool]$Passed, [string]$Case) {
+    $script:assertions++
+    if (-not $Passed) { throw "Failed: $Case" }
+}
+
+Assert-Check ($parseErrors.Count -eq 0) 'PowerShell parser'
+. $scriptPath
+
+function Test-SharedPolicyHelpers {
+    $before = $script:assertions
+    $utf8 = [Text.UTF8Encoding]::new($false, $true)
+    $stamp = '20240229T235959Z'
+    $nextStamp = '20240301T000000Z'
+    $digest = 'a' * 64
+    $nextDigest = 'b' * 64
+    $json = '{"schema":2,"policyRevision":1,"gateProfile":"' + $ws3GateProfile +
+        '","limits":{"maxMarkdownFileBytes":4194304,"maxTeamMemoryBytes":8388608,"maxTotalBytes":134217728,"maxFiles":4096,"maxManifestBytes":4194304},' +
+        '"revocations":{"blockedVersions":["' + $stamp + '","' + $nextStamp + '"],"blockedContentSha256":["' + $digest + '","' + $nextDigest + '"]}}'
+
+    $policy = Read-Ws3ApprovalPolicy ($utf8.GetBytes($json))
+    Assert-Check ($policy.schema -eq 2 -and $policy.policyRevision -eq 1 -and
+        $policy.limits.maxTotalBytes -eq 134217728 -and $policy.limits.maxFiles -eq 4096 -and
+        $policy.limits.maxManifestBytes -eq 4194304 -and $policy.revocations.blockedVersions.Count -eq 2 -and
+        $policy.revocations.blockedContentSha256.Count -eq 2) 'F53(b) exact hard maxima and populated revocations'
+    $wideRevision = Read-Ws3ApprovalPolicy ($utf8.GetBytes($json.Replace('"policyRevision":1', '"policyRevision":9223372036854775809')))
+    Assert-Check ($wideRevision.policyRevision.ToString() -ceq '9223372036854775809') 'F53(b) exact wide revision'
+    $emptyPolicy = Read-Ws3ApprovalPolicy ($utf8.GetBytes($json.Replace('["' + $stamp + '","' + $nextStamp + '"]', '[]').Replace('["' + $digest + '","' + $nextDigest + '"]', '[]')))
+    Assert-Check ($emptyPolicy.revocations.blockedVersions.Count -eq 0 -and $emptyPolicy.revocations.blockedContentSha256.Count -eq 0) 'F53(b) empty arrays'
+
+    $tightJson = $json.Replace('"maxMarkdownFileBytes":4194304', '"maxMarkdownFileBytes":1').
+        Replace('"maxTeamMemoryBytes":8388608', '"maxTeamMemoryBytes":2').
+        Replace('"maxTotalBytes":134217728', '"maxTotalBytes":2').
+        Replace('["' + $stamp + '","' + $nextStamp + '"]', '["' + $stamp + '"]')
+    $tightPolicy = Read-Ws3ApprovalPolicy ($utf8.GetBytes($tightJson))
+    Assert-Check ((Get-Ws3ClassMaxBytes -Policy $tightPolicy -Class 'notes') -eq 1 -and
+        (Get-Ws3ClassMaxBytes -Policy $tightPolicy -Class 'team') -eq 2 -and
+        $tightPolicy.revocations.blockedVersions.Count -eq 1) 'F53(b,c) lower limits, equality with total and singleton array'
+    $invalid = Get-InvalidPolicyFixtures
     foreach ($case in $invalid.GetEnumerator()) {
         $failure = $null
         try { $null = Read-Ws3ApprovalPolicy ($utf8.GetBytes($case.Value)) }
@@ -705,32 +805,7 @@ try {
 
     # Relax sharing only in the fixture opener. Append after the first real read so
     # the length check sees exactly 1 MiB and the sentinel must observe the growth.
-    Add-Type -TypeDefinition @"
-using System.IO;
-
-public sealed class Ws3GrowingApprovalFixture : FileStream {
-    private readonly string path;
-    public static int ReadCalls;
-    public static long BytesRead;
-
-    public Ws3GrowingApprovalFixture(string path)
-        : base(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite) {
-        this.path = path;
-    }
-
-    public override int Read(byte[] buffer, int offset, int count) {
-        int read = base.Read(buffer, offset, count);
-        BytesRead += read;
-        if (++ReadCalls == 1 && read > 0) {
-            using (var tail = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite)) {
-                tail.WriteByte(32);
-                tail.WriteByte(32);
-            }
-        }
-        return read;
-    }
-}
-"@
+    Initialize-GrowingApprovalFixture
     # Swap only the opener in a scoped copy. Keep all checks and the read loop intact.
     $body = (Get-Command Read-Ws3ApprovalSnapshot).ScriptBlock.ToString()
     $nativeOpen = '[Ws3RestoreNative]::OpenApproval($Path)'

@@ -1,4 +1,5 @@
 # Synthetic restore boundary and complete-version checks.
+param([switch]$FixtureOnly)
 $ErrorActionPreference = 'Stop'
 $script = Join-Path (Split-Path $PSScriptRoot -Parent) 'Restore-Drill.ps1'
 $root = Join-Path ([IO.Path]::GetTempPath()) ('ws3-restore-fixture-' + [guid]::NewGuid().ToString('N'))
@@ -34,10 +35,18 @@ function Get-ApprovalRecord($Record) {
     return @{ path=$Record.path; bytes=$Record.bytes; sha256=$Record.sha256 }
 }
 function Assert-Rejected([string]$Counter, [int]$Minimum = 1, [string]$Location = $version, [string]$Fixture = $root, [string[]]$Fallback) {
-    $receipt = Invoke-Drill $Location -Fixture $Fixture -Fallback $Fallback
+    $line = (Select-String -LiteralPath $script -SimpleMatch 'if (-not [Ws3RestoreNative]::CreateNewDirectory($target))').LineNumber
+    $global:Ws3PrewriteTargets = 0
+    $hook = Set-PSBreakpoint -Script $script -Line $line -Action { $global:Ws3PrewriteTargets++ }
+    try {
+    foreach ($validate in $false,$true) {
+    $receipt = Invoke-Drill $Location -Fixture $Fixture -Fallback $Fallback -ValidateOnly:$validate
     Assert-Check ($receipt.exit -eq 9 -and $receipt.phase -ceq 'V' -and $receipt.$Counter -ge $Minimum) "Phase V rejects with $Counter"
     Assert-Check ([IO.File]::ReadAllText($claimsPath) -ceq $initialClaims) 'Phase V failure added no claims'
     Assert-Check (@(Get-ChildItem -LiteralPath (Join-Path $backup 'restore-tests') -Force).Count -eq 0) 'Phase V failure created no target'
+    Assert-Check ($global:Ws3PrewriteTargets -eq 0) "no target creation for $Counter validate=$validate"
+    }
+    } finally { Remove-PSBreakpoint -Breakpoint $hook; Remove-Variable Ws3PrewriteTargets -Scope Global }
 }
 try {
     [void][IO.Directory]::CreateDirectory((Join-Path $backup 'versions'))
@@ -162,9 +171,28 @@ try {
         @(Get-ChildItem (Join-Path $backup 'restore-tests') -Force).Count -eq 0) 'authority refusal leaves scratch and claims untouched'
 
     $originalPolicy = [IO.File]::ReadAllBytes($approvalsPath)
-    $manifest.schema = 3
+    . (Join-Path $PSScriptRoot 'WS3-Gates.checks.ps1') -ApprovalInputHelpers
+    Invoke-ApprovalInputCases $approvalsPath $script {
+        param($label,$casePin,$script)
+        $fault = Invoke-Drill $version -Pin $casePin -ValidateOnly:($label -ceq 'exact')
+        $positive = $label -ceq 'exact'
+        $targets = @(Get-ChildItem (Join-Path $backup 'restore-tests') -Force).Count
+        $unchanged = [IO.File]::ReadAllText($claimsPath) -ceq $initialClaims
+        Assert-Check ($fault.exit -eq $(if ($positive){0}else{9}) -and $fault.phase -ceq 'V' -and
+            $fault.approvalInputInvalid -eq [int](!$positive) -and $fault.admissionFailures -eq [int](!$positive) -and
+            $fault.capExceeded -eq 0 -and $targets -eq 0 -and $unchanged) "V approval input $label"
+        Write-Output "V2 $label exit=$($fault.exit) invalid=$($fault.approvalInputInvalid) admission=$($fault.admissionFailures) cap=$($fault.capExceeded) claimsUnchanged=$unchanged targets=$targets"
+    }
+    foreach ($legacy in 1,2,3) {
+        $manifest.schema = $legacy
+        Write-Json $manifestPath $manifest
+        Assert-Rejected 'missingOrMismatch'
+    }
+    $manifest.schema = 4
+    $manifest.unexpected = 1
     Write-Json $manifestPath $manifest
     Assert-Rejected 'missingOrMismatch'
+    $manifest.Remove('unexpected')
     $manifest.schema = 4
     Write-Json $manifestPath $manifest
 
@@ -181,17 +209,50 @@ try {
     [IO.File]::WriteAllBytes($approvalsPath,$originalPolicy)
 
     $extraVersion = Join-Path $backup 'versions\20260101T000000Z'
-    [void][IO.Directory]::CreateDirectory($extraVersion)
+    Copy-Item -LiteralPath $version -Destination $extraVersion -Recurse
+    $extraManifest = Join-Path $extraVersion 'manifest.json'
+    $extraData = Get-Content $extraManifest -Raw | ConvertFrom-Json
+    $extraData.createdUtc = '20260101T000000Z'
+    Write-Json $extraManifest $extraData
+    $control = Invoke-Drill $extraVersion -ValidateOnly
+    Assert-Check ($control.exit -eq 0 -and $control.verifiedHashes -eq 12) 'independent healthy fallback'
+    $opens = @(Select-String -LiteralPath $script -SimpleMatch '$stream = [IO.File]::OpenRead($Path)')
+    $creates = @(Select-String -LiteralPath $script -SimpleMatch 'if (-not [Ws3RestoreNative]::CreateNewDirectory($target))')
+    Assert-Check ($opens.Count -eq 1 -and $creates.Count -eq 1) 'unique payload and target probes'
+    $hooks = @(Set-PSBreakpoint -Script $script -Line $opens[0].LineNumber -Action {
+        if ($Path -match '[\\/]payload[\\/]') { $global:Ws3PayloadOpens++ }
+    })
+    $hooks += Set-PSBreakpoint -Script $script -Line $creates[0].LineNumber -Action { $global:Ws3ScratchCreates++ }
+    try {
+    foreach ($validate in $true,$false) {
+        $global:Ws3PayloadOpens = 0
+        $global:Ws3ScratchCreates = 0
+        $control = Invoke-Drill $version @($extraVersion) -ValidateOnly:$validate
+        Assert-Check ($control.exit -eq 0 -and $control.verifiedHashes -eq 12 -and $global:Ws3PayloadOpens -ge 12 -and
+            $global:Ws3ScratchCreates -eq [int](!$validate)) 'healthy payload probe calibration'
+        Write-Output "F53d healthy validate=$validate opens=$global:Ws3PayloadOpens creates=$global:Ws3ScratchCreates"
+        [IO.File]::WriteAllText($claimsPath,$initialClaims,$encoding)
     foreach ($stamp in '20260101T000000Z','20261201T000000Z') {
         $approvalData.revocations.blockedVersions = @($stamp)
         Write-Json $approvalsPath $approvalData
-        $heldReceipt = Invoke-Drill $version @($extraVersion)
+        $global:Ws3PayloadOpens = 0
+        $global:Ws3ScratchCreates = 0
+        $heldReceipt = Invoke-Drill $version @($extraVersion) -ValidateOnly:$validate
+        Assert-Check ($heldReceipt.phase -ceq 'V' -and $global:Ws3PayloadOpens -eq 0 -and $global:Ws3ScratchCreates -eq 0 -and
+            [IO.File]::ReadAllText($claimsPath) -ceq $initialClaims) 'held before payload and scratch'
+        Write-Output "F53d held=$stamp validate=$validate opens=$global:Ws3PayloadOpens creates=$global:Ws3ScratchCreates phase=$($heldReceipt.phase) exit=$($heldReceipt.exit) heldCount=$($heldReceipt.versionHeld) invalid=$($heldReceipt.approvalInputInvalid) admission=$($heldReceipt.admissionFailures) cap=$($heldReceipt.capExceeded)"
         Assert-Check ($heldReceipt.exit -eq 9 -and $heldReceipt.versionHeld -eq 1 -and $heldReceipt.admissionFailures -eq 1 -and
             $heldReceipt.approvalInputInvalid -eq 0 -and $heldReceipt.capExceeded -eq 0) 'held primary or unused fallback blocks scratch'
         Assert-Rejected 'versionHeld' -Fallback @($extraVersion)
     }
     $approvalData.revocations.blockedVersions = @()
-    [IO.Directory]::Delete($extraVersion)
+    Write-Json $approvalsPath $approvalData
+    }
+    } finally {
+        Remove-PSBreakpoint -Breakpoint $hooks
+        Remove-Variable Ws3PayloadOpens,Ws3ScratchCreates -Scope Global
+    }
+    [IO.Directory]::Delete($extraVersion,$true)
     [IO.File]::WriteAllBytes($approvalsPath, $originalPolicy)
 
     foreach ($i in 1..15) {
@@ -265,6 +326,144 @@ try {
     [IO.File]::WriteAllBytes($approvalsPath, $originalPolicy)
 
 
+    # Inject directory 32 inside the last accepted directory, before its cursor opens.
+    $logs = @($ids | ForEach-Object { "workspaces/$_/memory/log" })
+    $walkManifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+    $savedManifest = [IO.File]::ReadAllBytes($manifestPath)
+    $walkManifest.dirs = [string[]]@($walkManifest.dirs + $logs)
+    [Array]::Sort($walkManifest.dirs, [StringComparer]::Ordinal)
+    foreach ($logDir in $logs) { [void][IO.Directory]::CreateDirectory((Join-Path $payload $logDir)) }
+    $limits.maxFiles = $files.Count
+    Write-Json $approvalsPath $approvalData
+    Write-Json $manifestPath $walkManifest
+    $enqueue = (Select-String -LiteralPath $script -SimpleMatch '$folders.Enqueue($entry)').LineNumber
+    try {
+        foreach ($stage in 'validate','scratch','output') {
+            foreach ($kind in 'file','dir','root') {
+                if ($stage -ceq 'output' -and $kind -ceq 'root') { continue }
+                $phase = if ($stage -ceq 'output') { 'W' } else { 'V' }
+                $p = @{phase=$phase; kind=$kind; high=-1; hits=0; injected=''; relative="workspaces/$($ids[0])/memory/overflow.md"}
+                $global:Ws3RestoreBound = $p
+                $beforeClaims = [IO.File]::ReadAllLines($claimsPath)
+                $hooks = @()
+                try {
+                    if ($kind -ceq 'root') {
+                        foreach ($i in 1..16) { [IO.File]::WriteAllText((Join-Path $version "surplus-$i"),'') }
+                    } elseif ($kind -ceq 'file') {
+                        $hooks += Set-PSBreakpoint -Script $script -Command Read-VerifiedTree -Action {
+                            $s = $global:Ws3RestoreBound
+                            if ($result.phase -ceq $s.phase) {
+                                $tree = if ($s.phase -ceq 'W') { $data } else { Join-Path $Location.FullName 'payload' }
+                                $s.injected = Join-Path $tree $s.relative
+                                [IO.File]::WriteAllText($s.injected,'extra')
+                            }
+                        }
+                    } else {
+                        $hooks += Set-PSBreakpoint -Script $script -Line $enqueue -Action {
+                            $s = $global:Ws3RestoreBound
+                            if ($result.phase -ceq $s.phase -and $walked.Count -eq 31) {
+                                $s.injected = Join-Path $entry.FullName 'overflow'
+                                [void][IO.Directory]::CreateDirectory($s.injected)
+                            }
+                        }
+                    }
+                    $hooks += Set-PSBreakpoint -Script $script -Command Stop-Drill -Action {
+                        $s = $global:Ws3RestoreBound
+                        $s.hits++
+                        switch ($s.kind) {
+                            'dir'  { $s.high = $walked.Count }
+                            'file' { $s.high = $paths.Count }
+                            'root' { $s.high = $entries.Count }
+                        }
+                    }
+                    $fault = Invoke-Drill $version -ValidateOnly:($stage -ceq 'validate')
+                    $limit = switch ($kind) { file { $files.Count } dir { 31 } root { 16 } }
+                    $label = "F53(c) $stage $kind phase=$($fault.phase) high=$($p.high) exit=$($fault.exit) cap=$($fault.capExceeded) mismatch=$($fault.missingOrMismatch)"
+                    Assert-Check ($fault.exit -eq 9 -and $fault.phase -ceq $phase -and $fault.capExceeded -eq 1 -and
+                        $fault.missingOrMismatch -eq 0 -and $p.high -eq $limit -and $p.hits -eq 1) $label
+                    $claimsNow = [IO.File]::ReadAllLines($claimsPath)
+                    if ($phase -ceq 'V') {
+                        Assert-Check ([IO.File]::ReadAllText($claimsPath) -ceq $initialClaims) "$label claims"
+                    } else {
+                        Assert-Check ($claimsNow.Count -eq $beforeClaims.Count + 2 -and $claimsNow[-2] -cmatch '^claim (d-\S+)$' -and
+                            $claimsNow[-1] -ceq ('release ' + $Matches[1])) "$label release"
+                        $initialClaims = [IO.File]::ReadAllText($claimsPath)
+                    }
+                    Assert-Check (@(Get-ChildItem (Join-Path $backup 'restore-tests') -Force).Count -eq 0) "$label cleanup"
+                    Write-Output "$label cleanup=passed"
+                } finally {
+                    foreach ($hook in $hooks) { Remove-PSBreakpoint $hook }
+                    if ($kind -ceq 'root') {
+                        foreach ($i in 1..16) { [IO.File]::Delete((Join-Path $version "surplus-$i")) }
+                    } elseif ($phase -ceq 'V' -and $p.injected) {
+                        if ($kind -ceq 'dir') { [IO.Directory]::Delete($p.injected) } else { [IO.File]::Delete($p.injected) }
+                    }
+                    Remove-Variable Ws3RestoreBound -Scope Global
+                }
+            }
+        }
+    } finally {
+        foreach ($logDir in $logs) { [IO.Directory]::Delete((Join-Path $payload $logDir)) }
+        [IO.File]::WriteAllBytes($manifestPath,$savedManifest)
+        $limits.maxFiles = $savedLimits.maxFiles
+        [IO.File]::WriteAllBytes($approvalsPath,$originalPolicy)
+    }
+
+    $afterRead = {
+        $s = $global:Ws3ReadProbe
+        if (-not $s.path -or $Stream.Name -ine $s.path) { return }
+        if ($s.reads -eq 0) {
+            $s.first = $read
+            $s.offset = $Stream.Position
+            $s.before = $Stream.Length
+            $s.cap = $MaxBytes
+            try {
+                $writer = [IO.File]::Open($s.path, 'Open', 'Write', 'ReadWrite')
+                $writer.Dispose()
+            } catch {
+                $s.denied = ($_.Exception.GetBaseException().HResult -band 65535) -eq 32
+            }
+            # Keep the validated handle open. Only the next Read consumes the synthetic tail.
+            $s.tail = [IO.MemoryStream]::new([byte[]]::new($MaxBytes + 1 - $s.before))
+            Add-Member -InputObject $Stream -MemberType ScriptMethod -Name Read -Force -Value {
+                param($bytes, $index, $length)
+                $global:Ws3ReadProbe.tail.Read($bytes, $index, $length)
+            }
+            $s.after = $s.before + $s.tail.Length
+        } elseif ($s.reads -eq 1) {
+            $s.next = $read
+            $s.buffered = $buffer.Length
+        }
+        $s.reads++
+    }
+    $gateFile = Join-Path (Split-Path $script -Parent) 'WS3-Gates.ps1'
+    $readLine = (Select-String -LiteralPath $gateFile -SimpleMatch 'if ($read -eq 0) { return @{ ok = $true').LineNumber
+    # Fit the remaining synthetic tail in the second 64 KiB read.
+    $growthPolicy = Get-Content $approvalsPath -Raw | ConvertFrom-Json
+    $growthPolicy.limits.maxManifestBytes = 8192
+    Write-Json $approvalsPath $growthPolicy
+    foreach ($validate in $true,$false) {
+        $s = @{ reads=0; synthetic=$true; denied=$false; path=[IO.Path]::GetFullPath($manifestPath) }
+        $global:Ws3ReadProbe = $s
+        $observe = Set-PSBreakpoint -Script $gateFile -Line $readLine -Action $afterRead
+        try { $row = Invoke-Drill $version -ValidateOnly:$validate }
+        finally {
+            Remove-PSBreakpoint $observe
+            if ($s.tail) { $s.tail.Dispose() }
+            Remove-Variable Ws3ReadProbe -Scope Global
+        }
+        $detail = "F53(c) V syntheticTail validate=$validate first=$($s.first) offset=$($s.offset) before=$($s.before) cap=$($s.cap) after=$($s.after) next=$($s.next) denied=$($s.denied) exit=$($row.exit) capExceeded=$($row.capExceeded)"
+        Assert-Check ($s.reads -eq 2 -and $s.first -gt 0 -and $s.offset -eq $s.first -and
+                    $s.before -eq $s.offset -and $s.before -le $s.cap -and $s.after -eq $s.cap + 1 -and
+                    $s.buffered -eq $s.first -and $s.buffered + $s.next -eq $s.after -and
+                    (-not $s.synthetic -or $s.denied) -and
+            $row.exit -eq 9 -and $row.phase -ceq 'V' -and $row.capExceeded -eq 1 -and
+            [IO.File]::ReadAllText($claimsPath) -ceq $initialClaims -and
+            @(Get-ChildItem (Join-Path $backup 'restore-tests') -Force).Count -eq 0) $detail
+        Write-Host $detail
+    }
+
+    [IO.File]::WriteAllBytes($approvalsPath, $originalPolicy)
     # Review item 3: reject damaged or unwritable journals before creating scratch.
     $journalPending = 'p-20261201T000000Z-abcdef0123456789'
     $activeLine = "claim $journalPending`n"
@@ -373,6 +572,37 @@ try {
             }
         }
     } finally { $held.Dispose() }
+    # Reacquire the same exclusive fixture lease for both pending-manifest boundaries.
+    $held = & $script -FixtureRoot $root -AcquireRunLock
+    $pendingManifest = Join-Path $pending 'manifest.json'
+    $savedManifest = [IO.File]::ReadAllBytes($pendingManifest)
+    $savedPolicy = [IO.File]::ReadAllBytes($approvalsPath)
+    try {
+        $doc = Get-Content $approvalsPath -Raw | ConvertFrom-Json
+        $manifestDoc = Get-Content $pendingManifest -Raw | ConvertFrom-Json
+        $manifestDoc.approvalSha256 = '0' * 64
+        Write-Json $pendingManifest $manifestDoc
+        $length = (Get-Item $pendingManifest).Length
+        foreach ($over in 0,1) {
+            $doc.limits.maxManifestBytes = $length - $over
+            Write-Json $approvalsPath $doc
+            $pin = (Get-FixturePin).ToLowerInvariant()
+            $manifestDoc.approvalSha256 = $pin
+            Write-Json $pendingManifest $manifestDoc
+            $claimsBefore = [IO.File]::ReadAllText($claimsPath)
+            $row = & $script -Version $pending -FixtureRoot $root -FixtureApprovalSha256 $pin -ExpectedParentApprovalSha256 $pin -RunLock $held -ValidateOnly | ConvertFrom-Json
+            $detail = "F53(c) pending manifest bytes=$length cap=$($doc.limits.maxManifestBytes) exit=$($row.exit) capExceeded=$($row.capExceeded)"
+            Assert-Check ($held.IsOpen -and (Get-Item $pendingManifest).Length -eq $length -and
+                $LASTEXITCODE -eq 9*$over -and $row.exit -eq 9*$over -and $row.capExceeded -eq $over -and
+                $row.admissionFailures -eq 0 -and [IO.File]::ReadAllText($claimsPath) -ceq $claimsBefore -and
+                @(Get-ChildItem (Join-Path $backup 'restore-tests') -Force).Count -eq 0) $detail
+            Write-Host $detail
+        }
+    } finally {
+        $held.Dispose()
+        [IO.File]::WriteAllBytes($approvalsPath,$savedPolicy)
+        [IO.File]::WriteAllBytes($pendingManifest,$savedManifest)
+    }
     Assert-Check (-not $held.IsOpen) 'caller closes its lease'
     [IO.File]::WriteAllText($claimsPath, $initialClaims, $encoding)
     Remove-Item -LiteralPath (Split-Path $pending -Parent) -Recurse -Force
@@ -386,6 +616,20 @@ try {
     Write-Json $manifestPath $control
     $receipt = Invoke-Drill $version -ValidateOnly
     Assert-Check ($receipt.exit -eq 0 -and $receipt.skippedInVersion -eq 1) 'valid skipped entry is admitted'
+    $savedPolicyBytes = [IO.File]::ReadAllBytes($approvalsPath)
+    try {
+        $doc = Get-Content -LiteralPath $approvalsPath -Raw | ConvertFrom-Json
+        $combined = $control.files.Count + $control.skipped.Count
+        foreach ($over in 0,1) {
+            $doc.limits.maxFiles = $combined - $over
+            Write-Json $approvalsPath $doc
+            $row = Invoke-Drill $version -ValidateOnly
+            Assert-Check ($row.exit -eq (9 * $over) -and $row.capExceeded -eq $over -and
+                $row.admissionFailures -eq 0 -and $row.approvalInputInvalid -eq 0) "combined files plus skipped over=$over"
+            if ($over) { Assert-Rejected 'capExceeded' }
+            Write-Output "F53(c) files=$($control.files.Count) skipped=$($control.skipped.Count) limit=$($doc.limits.maxFiles) exit=$($row.exit) cap=$($row.capExceeded)"
+        }
+    } finally { [IO.File]::WriteAllBytes($approvalsPath,$savedPolicyBytes) }
     $regressionFailures = [Collections.Generic.List[string]]::new()
     foreach ($case in @('swapped', 'files', 'skipped', 'dirs')) {
         $fixture = $baseManifest | ConvertFrom-Json
@@ -539,12 +783,14 @@ try {
     [IO.File]::WriteAllText($manifestPath, $baseManifest, $encoding)
 
     # F28 and unconfigured entry: reject invalid manifest objects and live setup.
-    $output = @(& $script -Version $version)
-    $receipt = $output[0] | ConvertFrom-Json
-    Assert-Check ($LASTEXITCODE -eq 9 -and $output.Count -eq 1 -and $receipt.exit -eq 9 -and
-        $receipt.phase -ceq 'V' -and $receipt.admissionFailures -eq 1) 'unconfigured entry fails closed'
-    Assert-Check ([IO.File]::ReadAllText($claimsPath) -ceq $initialClaims) 'unconfigured entry adds no claims'
-    Assert-Check (@(Get-ChildItem -LiteralPath (Join-Path $backup 'restore-tests') -Force).Count -eq 0) 'unconfigured entry creates no target'
+    if (-not $FixtureOnly) {
+        $output = @(& $script -Version $version)
+        $receipt = $output[0] | ConvertFrom-Json
+        Assert-Check ($LASTEXITCODE -eq 9 -and $output.Count -eq 1 -and $receipt.exit -eq 9 -and
+            $receipt.phase -ceq 'V' -and $receipt.admissionFailures -eq 1) 'unconfigured entry fails closed'
+        Assert-Check ([IO.File]::ReadAllText($claimsPath) -ceq $initialClaims) 'unconfigured entry adds no claims'
+        Assert-Check (@(Get-ChildItem -LiteralPath (Join-Path $backup 'restore-tests') -Force).Count -eq 0) 'unconfigured entry creates no target'
+    }
     [IO.File]::Delete($manifestPath)
     [void][IO.Directory]::CreateDirectory($manifestPath)
     try { Assert-Rejected 'missingOrMismatch' } finally { [IO.Directory]::Delete($manifestPath, $false) }
@@ -594,6 +840,31 @@ try {
         } finally { [IO.Directory]::Delete($approvalsPath, $false) }
     } finally { [IO.File]::Move($approvalSource, $approvalsPath) }
 
+    $denyDigest = (Get-FileHash $teamFile).Hash.ToLowerInvariant()
+    foreach ($deniedPath in 'team-memory.json',$note) {
+        if ($deniedPath -ceq $note) {
+            [IO.File]::WriteAllText($teamFile,'{"v":1}',$encoding)
+            [IO.File]::WriteAllBytes($noteFile,$teamBytes)
+        }
+        $manifest.files = @(foreach ($entry in $files) { Get-FileRecord $entry.path $payload })
+        Write-Json $manifestPath $manifest
+        foreach ($validate in $true,$false) {
+            $control = Invoke-Drill $version -ValidateOnly:$validate
+            Assert-Check ($control.exit -eq 0 -and $control.verifiedHashes -eq 12) 'coherent replay control'
+            [IO.File]::WriteAllText($claimsPath,$initialClaims,$encoding)
+            $approvalData.revocations.blockedContentSha256 = @($denyDigest)
+            Write-Json $approvalsPath $approvalData
+            $row = Invoke-Drill $version -ValidateOnly:$validate
+            Assert-Check ($row.phase -ceq 'V' -and $row.exit -eq 9 -and $row.admissionFailures -eq 1 -and
+                $row.approvalInputInvalid -eq 0 -and $row.capExceeded -eq 0 -and $row.missingOrMismatch -eq 0) 'digest rejection counters'
+            Assert-Rejected 'admissionFailures'
+            Write-Output "F53d path=$deniedPath digest=$denyDigest validate=$validate healthy=$($control.exit) exit=$($row.exit) phase=V invalid=0 admission=1 cap=0 targetCreates=0 claimsUnchanged=True"
+            $approvalData.revocations.blockedContentSha256 = @()
+            Write-Json $approvalsPath $approvalData
+        }
+    }
+    [IO.File]::WriteAllBytes($teamFile,$teamBytes)
+    [IO.File]::WriteAllBytes($noteFile,$noteBytes)
     foreach ($proseBytes in @($teamBytes, $encoding.GetBytes('Unapproved synthetic prose.'))) {
         [IO.File]::WriteAllBytes($noteFile, $proseBytes)
         $record = Get-FileRecord $note $payload
@@ -695,6 +966,28 @@ try {
             $fault.capExceeded -eq 1 -and $fault.admissionFailures -eq 0) 'composite byte limit before scratch'
     }
     Assert-Rejected 'capExceeded' -Fallback @($fallback)
+    $limits.maxTotalBytes = $total + 1
+    $limits.maxFiles = $files.Count
+    Write-Json $approvalsPath $approvalData
+    foreach ($validate in $true,$false) {
+        $receipt = Invoke-Drill $version @($fallback) -ValidateOnly:$validate
+        Assert-Check ($receipt.exit -eq 0 -and $receipt.fallbackSupplied -eq 1 -and $receipt.verifiedHashes -eq $files.Count) 'composite exact count and bytes'
+    }
+    $initialClaims = [IO.File]::ReadAllText($claimsPath)
+    # Fallbacks replace counted skips. Inject one extra zero-byte buffer after real assembly.
+    $budget = (Select-String -LiteralPath $script -SimpleMatch 'Assert-CompositeBudget $primary.buffers').LineNumber
+    $global:Ws3CompositeInjections = 0
+    $inject = Set-PSBreakpoint -Script $script -Line $budget -Action {
+        if ($result.fallbackSupplied -eq 1 -and $primary.buffers.Count -eq $policy.limits.maxFiles) {
+            $primary.buffers.Add('synthetic-extra', @{bytes=0})
+            $global:Ws3CompositeInjections++
+        }
+    }
+    try {
+        Assert-Rejected 'capExceeded' -Fallback @($fallback)
+        Assert-Check ($global:Ws3CompositeInjections -eq 2) 'one extra buffer in each mode'
+    } finally { Remove-PSBreakpoint -Breakpoint $inject; Remove-Variable Ws3CompositeInjections -Scope Global }
+
     foreach ($key in $savedLimits.Keys) { $limits[$key] = $savedLimits[$key] }
     [IO.File]::WriteAllBytes($approvalsPath, $originalPolicy)
     [IO.File]::WriteAllBytes($noteFile, $noteBytes)
@@ -702,16 +995,39 @@ try {
     Write-Json $manifestPath $manifest
 
     $snapshotPin = Get-FixturePin
+    foreach ($validate in $true, $false) {
+        foreach ($compound in $false, $true) {
+            $fallbackArgs = if ($compound) { @($fallback) } else { @() }
+            foreach ($binding in 'fixture', 'parent') {
+                $pins = @{ FixtureApprovalSha256=$snapshotPin }
+                if ($binding -ceq 'parent') { $pins.ExpectedParentApprovalSha256 = '0' * 64 }
+                else { $pins.FixtureApprovalSha256 = '0' * 64 }
+                $out = @(& $script -FixtureRoot $root -Version $version -FallbackVersions $fallbackArgs -ValidateOnly:$validate @pins)
+                $code = $LASTEXITCODE
+                $fault = $out[0] | ConvertFrom-Json
+                Assert-Check ($out.Count -eq 1 -and $code -eq 9 -and $fault.exit -eq 9 -and $fault.phase -ceq 'V' -and
+                    $fault.approvalInputInvalid -eq 1 -and $fault.admissionFailures -eq 1 -and $fault.capExceeded -eq 0 -and
+                    [IO.File]::ReadAllText($claimsPath) -ceq $initialClaims -and
+                    @(Get-ChildItem (Join-Path $backup 'restore-tests') -Force).Count -eq 0) 'Phase V authority rejection before writes'
+                Write-Output "Phase V validateOnly=$validate fallback=$compound binding=$binding exit=9 invalid=1 admission=1 cap=0 claimDelta=0 targets=0"
+            }
+        }
+    }
     $snapshotBytes = [IO.File]::ReadAllBytes($approvalsPath)
     $script:ws3SnapshotProbe = @{ Hits=0 }
     $afterAdmission = Set-PSBreakpoint -Script $script -Command Get-VersionLocation -Action {
         if ($ws3SnapshotProbe.Hits++ -eq 0) { [IO.File]::WriteAllText($approvalPath, '{}') }
     }
     try {
-        $receipt = Invoke-Drill $version @($fallback) -ValidateOnly -Pin $snapshotPin
-        Assert-Check ($ws3SnapshotProbe.Hits -eq 2 -and $receipt.exit -eq 0 -and $receipt.fallbackSupplied -eq 1 -and
-            $receipt.approvalSha256 -ceq $snapshotPin.ToLowerInvariant() -and
-            [IO.File]::ReadAllText($approvalsPath) -ceq '{}') 'primary and fallback reuse the admitted snapshot'
+        foreach ($validate in $true,$false) {
+            $ws3SnapshotProbe.Hits = 0
+            [IO.File]::WriteAllBytes($approvalsPath,$snapshotBytes)
+            $receipt = Invoke-Drill $version @($fallback) -ValidateOnly:$validate -Pin $snapshotPin
+            Assert-Check ($ws3SnapshotProbe.Hits -eq 2 -and $receipt.exit -eq 0 -and $receipt.fallbackSupplied -eq 1 -and
+                $receipt.approvalSha256 -ceq $snapshotPin.ToLowerInvariant() -and
+                [IO.File]::ReadAllText($approvalsPath) -ceq '{}') 'primary and fallback reuse the admitted snapshot'
+        }
+        $initialClaims = [IO.File]::ReadAllText($claimsPath)
     } finally {
         Remove-PSBreakpoint -Breakpoint $afterAdmission
         Remove-Variable -Scope Script -Name ws3SnapshotProbe

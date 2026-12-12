@@ -1028,3 +1028,35 @@ export function downloadZip(filename: string, bytes: Uint8Array): void {
   anchor.remove();
   URL.revokeObjectURL(url);
 }
+
+// ===== M2-S6b: sites-index.json manifest (OQ-1=B, Q4=A) =====
+
+export const SITES_INDEX_FILENAME = "sites-index.json";
+
+export type SitesIndexEntry = {
+  siteId: string;
+  slug: string;
+  name: string;
+  releaseId: string;
+  releaseVersion: number;
+};
+
+const asciiCompare = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+
+/**
+ * Exact manifest bytes: compact JSON, fixed key order, `slug ASC, siteId ASC`
+ * by code unit, no BOM, one trailing LF, no wall clock. Extra fields on the
+ * input are dropped.
+ */
+export function serializeSitesIndex(entries: readonly SitesIndexEntry[]): string {
+  const sites = entries
+    .map((e) => ({
+      siteId: e.siteId,
+      slug: e.slug,
+      name: e.name,
+      releaseId: e.releaseId,
+      releaseVersion: e.releaseVersion,
+    }))
+    .sort((a, b) => asciiCompare(a.slug, b.slug) || asciiCompare(a.siteId, b.siteId));
+  return JSON.stringify({ schemaVersion: 1, sites }) + "\n";
+}

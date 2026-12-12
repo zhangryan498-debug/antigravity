@@ -129,16 +129,18 @@ function replayResponse(
   return { ...(cached.response as Record<string, unknown>), tenantId };
 }
 
+const AUTH_REQUEST_MAX_BYTES = 6 * 1024 * 1024;
+
 async function readRawBody(
   req: IncomingMessage,
-  maxBytes = 6 * 1024 * 1024,
+  maxBytes: number | undefined,
 ): Promise<Buffer> {
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of req) {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += buf.length;
-    if (total > maxBytes) {
+    if (maxBytes !== undefined && total > maxBytes) {
       throw new HttpError(413, "PAYLOAD_TOO_LARGE", "请求体超过 6MB 上限");
     }
     chunks.push(buf);
@@ -148,7 +150,7 @@ async function readRawBody(
 
 async function readJsonBody(
   req: IncomingMessage,
-  maxBytes = 6 * 1024 * 1024,
+  maxBytes?: number,
 ): Promise<unknown> {
   const rawBuf = await readRawBody(req, maxBytes);
   if (rawBuf.length === 0) return {};
@@ -943,7 +945,7 @@ export function createBusinessHubServer(options: ServerOptions) {
           displayName: z.string().trim().min(1).max(60),
           tenantName: z.string().trim().min(2).max(40),
         });
-        const body = schema.parse(await readJsonBody(req));
+        const body = schema.parse(await readJsonBody(req, AUTH_REQUEST_MAX_BYTES));
         const created = await repo.registerUserWithTenant(body);
         const token = await repo.createSession(created.user.id, created.tenant.id);
         await repo.appendAudit({
@@ -981,7 +983,7 @@ export function createBusinessHubServer(options: ServerOptions) {
           password: z.string().min(1),
           tenantId: z.string().optional(),
         });
-        const body = schema.parse(await readJsonBody(req));
+        const body = schema.parse(await readJsonBody(req, AUTH_REQUEST_MAX_BYTES));
         const auth = await repo.authenticateUser(body.email, body.password);
         if (!auth || auth.memberships.length === 0) {
           throw new HttpError(401, "INVALID_CREDENTIALS", "邮箱或密码错误");
@@ -1340,7 +1342,7 @@ export function createBusinessHubServer(options: ServerOptions) {
               z.object({ provider: z.string().min(1).max(100), region: z.string().min(1).max(100),
                 apiKey: z.string().min(1).max(8192).refine(value => value.trim().length > 0),
                 defaultModel: z.string().min(1).max(200).nullable().optional() }).strict(),
-            ]).safeParse(await readJsonBody(req, 16_384));
+            ]).safeParse(await readJsonBody(req));
             // Do not echo arbitrary request fields or credentials in validation errors.
             if (!parsed.success) throw new HttpError(422, "VALIDATION_FAILED", "Invalid model settings");
             const input = parsed.data;

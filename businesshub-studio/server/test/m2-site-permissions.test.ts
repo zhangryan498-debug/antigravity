@@ -1,5 +1,5 @@
 ﻿import type { AddressInfo } from "node:net";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { createBusinessHubServer } from "../src/app.js";
 import { SqliteRepository } from "../src/db/repository.js";
 import { siteProjection } from "../src/modules/workspace/permissions.js";
@@ -179,6 +179,73 @@ it("authorizes grants and preserves sibling tasks and runs on round-trip, omissi
     repo.db.prepare("UPDATE memberships SET status='inactive' WHERE user_id=?").run(member.userId);
     expect((await call("/api/v1/auth/me")).status).toBe(401);
     expect(repo.db.prepare("SELECT role FROM site_role_bindings WHERE user_id=?").all(member.userId)).toEqual([]);
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await repo.close();
+  }
+});
+
+it("binds generation receipts and checks current permissions on the suggestion site", async () => {
+  const repo = new SqliteRepository();
+  const { tenant, user } = await repo.registerUserWithTenant({
+    email:"owner@example.invalid", password:"test-password", displayName:"Owner", tenantName:"Sites",
+  });
+  const member = await repo.upsertMemberRole({
+    tenantId:tenant.id, email:"member@example.invalid", password:"test-password", role:"editor",
+  });
+  const token = await repo.createSession(member.userId, tenant.id);
+  const ownerToken = await repo.createSession(user.id, tenant.id);
+  const server = createBusinessHubServer({repo, appEnv:"development"});
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const path = "http://127.0.0.1:" + (server.address() as AddressInfo).port + "/api/v1/tenants/" + tenant.id + "/suggestions/generate";
+    const target = {kind:"site", field:"headline"};
+    const body = {target, provider:"mock"};
+    const generate = (data:unknown = body, auth = token) => fetch(path, {
+      method:"POST", headers:{Authorization:"Bearer " + auth, "Content-Type":"application/json", "Idempotency-Key":"generation"},
+      body:JSON.stringify(data),
+    });
+    const created = await generate();
+    expect(created.status).toBe(201);
+    const payload = await created.json();
+    const receipt = await repo.getIdempotencyRecord(tenant.id, "generation");
+    expect(receipt?.actorId).toBe(member.userId);
+    expect(receipt?.digest).toMatch(/^[a-f0-9]{64}$/);
+    const replay = await generate({provider:"mock", target:{field:"headline", kind:"site"}});
+    expect(replay.status).toBe(201);
+    expect(await replay.json()).toEqual(payload);
+
+    const lookup = vi.spyOn(repo, "getSuggestion");
+    const denied = async (response:Response, status:number, code:string) => {
+      expect(response.status).toBe(status);
+      const error = await response.json();
+      expect(error.error.code).toBe(code);
+      expect(JSON.stringify(error)).not.toContain(payload.suggestion.id);
+      expect(JSON.stringify(error)).not.toContain(payload.suggestion.content);
+    };
+    const bind = repo.db.prepare("UPDATE idempotency_keys SET actor_id=?,request_digest=? WHERE tenant_id=? AND idem_key='generation'");
+    for (const [actor,digest] of [[null,receipt!.digest!],[member.userId,null]]) {
+      bind.run(actor,digest,tenant.id);
+      await denied(await generate(),409,"IDEMPOTENCY_KEY_CONFLICT");
+    }
+    bind.run(member.userId,receipt!.digest!,tenant.id);
+    await denied(await generate(body,ownerToken),409,"IDEMPOTENCY_KEY_CONFLICT");
+    await denied(await generate({...body,target:{...target,field:"kicker"}}),409,"IDEMPOTENCY_KEY_CONFLICT");
+    repo.db.prepare("UPDATE idempotency_keys SET source_site_id='hidden' WHERE tenant_id=? AND idem_key='generation'").run(tenant.id);
+    await denied(await generate(),404,"SITE_NOT_FOUND");
+    expect(lookup).not.toHaveBeenCalled();
+
+    repo.db.prepare("INSERT INTO sites (tenant_id,id,slug,name,draft_json,created_at,updated_at) VALUES (?,'visible','visible','Visible','{}','now','now')").run(tenant.id);
+    repo.db.prepare("UPDATE idempotency_keys SET source_site_id='visible' WHERE tenant_id=? AND idem_key='generation'").run(tenant.id);
+    repo.db.prepare("UPDATE suggestions SET target_site_id='visible' WHERE tenant_id=? AND id=?").run(tenant.id,payload.suggestion.id);
+    repo.db.prepare("INSERT INTO site_role_bindings (tenant_id,site_id,user_id,role,created_by,created_at,updated_at) VALUES (?,'visible',?,'editor',?,'now','now')").run(tenant.id,member.userId,user.id);
+    expect((await generate()).status).toBe(201);
+    for (const role of ["viewer","merchandiser"]) {
+      repo.db.prepare("UPDATE site_role_bindings SET role=? WHERE tenant_id=? AND site_id='visible' AND user_id=?").run(role,tenant.id,member.userId);
+      await denied(await generate(),403,"PERMISSION_DENIED");
+    }
+    repo.db.prepare("DELETE FROM site_role_bindings WHERE tenant_id=? AND site_id='visible' AND user_id=?").run(tenant.id,member.userId);
+    await denied(await generate(),404,"SITE_NOT_FOUND");
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()));
     await repo.close();

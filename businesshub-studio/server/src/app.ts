@@ -1498,27 +1498,34 @@ export function createBusinessHubServer(options: ServerOptions) {
             tenantId,
             "workspace:read",
           );
-          const authorizeGeneration = async (kind: string) => {
+          const authorizeGeneration = async (kind: string, targetSiteId = "site-default") => {
             if (kind === "site") {
-              const access = await siteAccess(session.user.id);
-              if (access.permissions.includes("site:write") && access.permissions.includes("ai:generate")) return;
+              const roles = await repo.listSiteRoles(tenantId, session.user.id);
+              const permissions = roles.find(row => row.siteId === targetSiteId)?.permissions ?? [];
+              if (permissions.includes("site:write") && permissions.includes("ai:generate")) return;
             } else if (kind === "product" && hasPermission(role,"ai:generate")) return;
             throw new HttpError(403,"PERMISSION_DENIED","Generation denied");
           };
+          const requestBody = await readJsonBody(req);
           if (idemKey) {
             const cached = await repo.getIdempotencyRecord(tenantId, idemKey);
             if (cached) {
               const replay = replayResponse(cached, tenantId, method, path);
-              const stored = z.object({suggestion:z.object({target:z.object({kind:z.enum(["site","product"])})})}).parse(replay);
+              if (cached.actorId !== session.user.id || cached.digest !== requestDigest(requestBody)) {
+                throw new HttpError(409, "IDEMPOTENCY_KEY_CONFLICT", "Request differs");
+              }
+              if (cached.sourceSiteId && !(await siteAccess(session.user.id)).visible.has(cached.sourceSiteId)) {
+                throw new HttpError(404, "SITE_NOT_FOUND", "Site unavailable");
+              }
               const {suggestion} = z.object({suggestion:z.object({id:z.string()})}).parse(replay);
               const live = await repo.getSuggestion(tenantId,suggestion.id);
               if (!live || (live.siteId && !(await siteAccess(session.user.id)).visible.has(live.siteId))) throw new HttpError(404,"SUGGESTION_NOT_FOUND","Suggestion unavailable");
-              await authorizeGeneration(stored.suggestion.target.kind);
+              await authorizeGeneration(live.target.kind, live.siteId ?? "site-default");
               sendJson(req,res,cached.statusCode,replay,traceId);
               return;
             }
           }
-          const input = generateSuggestionInputSchema.parse(await readJsonBody(req));
+          const input = generateSuggestionInputSchema.parse(requestBody);
           await authorizeGeneration(input.target.kind);
           const tenant = (await repo.getTenant(tenantId))!;
           if (tenant.aiCircuitOpen) {
@@ -1615,6 +1622,8 @@ export function createBusinessHubServer(options: ServerOptions) {
                 path,
                 statusCode: 201,
                 response: payload,
+                actorId: session.user.id,
+                digest: requestDigest(requestBody),
               });
             }
             sendJson(req, res, 201, payload, traceId);

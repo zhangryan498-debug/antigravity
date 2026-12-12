@@ -697,6 +697,28 @@ export function selectProviderAdapter(
   );
 }
 
+export function validateSuggestionOutput(raw: unknown, maxChars: number): ProviderOutput {
+  const parsed = providerOutputSchema.safeParse(raw);
+  if (!parsed.success) {
+    throw new LlmSuggestionError(
+      "OUTPUT_SCHEMA_INVALID",
+      "模型返回结构未通过严格 Schema 校验，已拒绝入库",
+      true,
+      502,
+    );
+  }
+
+  if (parsed.data.content.length > maxChars) {
+    throw new LlmSuggestionError(
+      "OUTPUT_SCHEMA_INVALID",
+      `模型生成字数（${parsed.data.content.length}）超出目标字段上限（${maxChars} 字），已拒绝入库`,
+      true,
+      502,
+    );
+  }
+  return parsed.data;
+}
+
 export async function runValidatedSuggestionGeneration(
   requestedProvider: LlmProviderId | "bailian",
   target: SuggestionTarget,
@@ -739,30 +761,11 @@ export async function runValidatedSuggestionGeneration(
       opts?.fetchImpl,
     );
 
-    const parsed = providerOutputSchema.safeParse(raw.rawObject);
-    if (!parsed.success) {
-      throw new LlmSuggestionError(
-        "OUTPUT_SCHEMA_INVALID",
-        "模型返回结构未通过严格 Schema 校验，已拒绝入库",
-        true,
-        502,
-      );
-    }
-
-    if (parsed.data.content.length > maxChars) {
-      throw new LlmSuggestionError(
-        "OUTPUT_SCHEMA_INVALID",
-        `模型生成字数（${parsed.data.content.length}）超出目标字段上限（${maxChars} 字），已拒绝入库`,
-        true,
-        502,
-      );
-    }
-
     return {
       provider: raw.provider,
       model: raw.model,
       generatedBy: `${raw.provider}:${raw.model}`,
-      output: parsed.data,
+      output: validateSuggestionOutput(raw.rawObject, maxChars),
       inputTokens: raw.inputTokens,
       outputTokens: raw.outputTokens,
       estimatedUsdMicros: raw.estimatedUsdMicros,

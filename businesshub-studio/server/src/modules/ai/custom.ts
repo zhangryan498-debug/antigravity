@@ -1,7 +1,8 @@
 import { isIP } from "node:net";
 import type { LookupAddress } from "node:dns";
-import { customModelSchema, customConfigSchema, customGenerationSchema, type CustomConfig, type CustomProtocol } from "../../contracts.js";
-import { isPublicAddress } from "../outbound.js";
+import { TARGET_FIELD_MAX_LENGTH, customModelSchema, customConfigSchema, customGenerationSchema, type CustomConfig, type CustomProtocol } from "../../contracts.js";
+import { buildSafePrompts, MAX_OUTPUT_TOKENS, validateSuggestionOutput, type GenerationContext } from "./providers.js";
+import { isPublicAddress, type OutboundClient } from "../outbound.js";
 
 export class CustomInputError extends Error {
   constructor(readonly statusCode: number, readonly code: string) { super(code); }
@@ -76,18 +77,12 @@ export interface ModelListFetcher {
 }
 
 // The caller supplies the checked transport and handles persistence after success.
-export async function discoverCustomModels(input: unknown, fetchList: ModelListFetcher, policy: LocalPolicy = {}) {
+export async function discoverCustomModels(input: unknown, fetchList: ModelListFetcher | OutboundClient, policy: LocalPolicy = {}) {
   const config = validateCustomConfig(input, policy);
-  const anthropic = config.protocol === "anthropic-messages";
   const gemini = config.protocol === "gemini-generate-content";
-  const headers: Record<string, string> = { "Accept-Encoding": "identity" };
-  if (anthropic) headers["anthropic-version"] = "2023-06-01";
-  if (config.apiKey) {
-    if (anthropic) headers["x-api-key"] = config.apiKey;
-    else if (gemini) headers["x-goog-api-key"] = config.apiKey;
-    else headers.Authorization = "Bearer " + config.apiKey;
-  }
-  const response = await fetchList({ method: "GET", url: config.baseUrl + (anthropic ? "/v1/models" : "/models"), headers });
+  const response = typeof fetchList === "function"
+    ? await legacyList(config, fetchList)
+    : await checkedOpenAiList(config, fetchList);
   const entries = field(response, gemini ? "models" : "data");
   if (!Array.isArray(entries)) throw new CustomInputError(502, "PROVIDER_MODEL_LIST_INVALID");
   const ids = new Set<string>();
@@ -104,4 +99,84 @@ export async function discoverCustomModels(input: unknown, fetchList: ModelListF
 function field(value: unknown, key: string): unknown {
   return typeof value === "object" && value !== null && Object.hasOwn(value, key)
     ? (value as Record<string, unknown>)[key] : undefined;
+}
+
+function legacyList(config: CustomConfig, fetchList: ModelListFetcher) {
+  const anthropic = config.protocol === "anthropic-messages";
+  const gemini = config.protocol === "gemini-generate-content";
+  const headers: Record<string, string> = { "Accept-Encoding": "identity" };
+  if (anthropic) headers["anthropic-version"] = "2023-06-01";
+  if (config.apiKey) {
+    if (anthropic) headers["x-api-key"] = config.apiKey;
+    else if (gemini) headers["x-goog-api-key"] = config.apiKey;
+    else headers.Authorization = "Bearer " + config.apiKey;
+  }
+  return fetchList({ method: "GET", url: config.baseUrl + (anthropic ? "/v1/models" : "/models"), headers });
+}
+
+async function readCustomJson(response: Response, invalidCode: string): Promise<unknown> {
+  if (!response.ok) throw new CustomInputError(502, "PROVIDER_HTTP_ERROR");
+  try { return await response.json(); }
+  catch { throw new CustomInputError(502, invalidCode); }
+}
+
+async function checkedOpenAiList(config: CustomConfig, client: OutboundClient) {
+  if (config.protocol !== "openai-compatible") return reject();
+  const response = await client.requestCustom({
+    baseUrl: config.baseUrl, path: "models", protocol: config.protocol,
+    action: "discovery", apiKey: config.apiKey ?? null,
+  });
+  return readCustomJson(response, "PROVIDER_MODEL_LIST_INVALID");
+}
+
+function customUsage(value: unknown, config: CustomConfig, model: string) {
+  const input = field(value, "prompt_tokens");
+  const output = field(value, "completion_tokens");
+  if ((value === undefined || (value !== null && typeof value === "object" && !Array.isArray(value))) &&
+      input === undefined && output === undefined) {
+    return { usageStatus: "absent", usageReturned: false, spendCalculated: false };
+  }
+  if (typeof input !== "number" || !Number.isSafeInteger(input) || input < 0 ||
+      typeof output !== "number" || !Number.isSafeInteger(output) || output < 0) {
+    return { usageStatus: "malformed_usage", usageNotice: "malformed usage", spendCalculated: false };
+  }
+  const price = config.prices.find(row => row.model === model);
+  const counts = { usageStatus: "returned", usageReturned: true, inputTokens: input, outputTokens: output };
+  if (price?.inputUsdPerMillion == null || price.outputUsdPerMillion == null) {
+    return { ...counts, spendCalculated: false };
+  }
+  const costUsd = input / 1e6 * price.inputUsdPerMillion + output / 1e6 * price.outputUsdPerMillion;
+  return Number.isFinite(costUsd) ? { ...counts, spendCalculated: true, costUsd } : { ...counts, spendCalculated: false };
+}
+
+export async function generateCustomOpenAi(configInput: unknown, generationInput: unknown,
+  context: Omit<GenerationContext, "maxChars">, client: OutboundClient, policy: LocalPolicy = {}) {
+  const config = validateCustomConfig(configInput, policy);
+  if (config.protocol !== "openai-compatible") return reject();
+  const { model, reasoningEffort } = validateCustomGeneration(generationInput, config);
+  const maxChars = TARGET_FIELD_MAX_LENGTH[context.target.kind + "." + context.target.field];
+  const { systemPrompt, userPrompt } = buildSafePrompts({ ...context, maxChars });
+  const response = await client.requestCustom({
+    baseUrl: config.baseUrl, protocol: config.protocol, apiKey: config.apiKey ?? null,
+    action: "generation", path: "chat/completions", body: JSON.stringify({
+      model, messages: [{ role: "system", content: systemPrompt }, { role: "user", content: userPrompt }],
+      max_tokens: MAX_OUTPUT_TOKENS, ...(reasoningEffort && { reasoning_effort: reasoningEffort }),
+    }),
+  });
+  const data = await readCustomJson(response, "OUTPUT_SCHEMA_INVALID");
+  const returnedModel = field(data, "model");
+  if (typeof returnedModel !== "string" || !returnedModel.trim()) throw new CustomInputError(502, "PROVIDER_IDENTITY_INVALID");
+  const choices = field(data, "choices");
+  const content = field(field(Array.isArray(choices) ? choices[0] : undefined, "message"), "content");
+  let raw: unknown;
+  if (typeof content === "string") {
+    try { raw = JSON.parse(content); }
+    catch { /* The shared validator rejects malformed content. */ }
+  }
+  const output = validateSuggestionOutput(raw, maxChars);
+  return { output, requestedModel: model, returnedModel,
+    identityStatus: model === returnedModel ? "verified" : "unverified_model_identity",
+    ...(model !== returnedModel && { identityNotice: "unverified model identity" }),
+    ...customUsage(field(data, "usage"), config, model),
+  };
 }

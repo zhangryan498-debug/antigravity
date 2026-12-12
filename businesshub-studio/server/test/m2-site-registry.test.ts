@@ -547,3 +547,59 @@ it("isolates a failed tenant and retries only that tenant on the next minute tic
   expect(scan).toHaveBeenCalledTimes(1);
   expect(apply.mock.calls).toEqual([["failed"],["healthy"],["failed"]]);
 });
+
+it("reports ARCHIVED through archive and restore without automatic re-listing", () =>
+  registryFixture(async ctx => {
+    const {repo,tenant,user,request} = ctx;
+    const ws = await repo.getWorkspace(tenant.id);
+    ws.state.site.generated = true;
+    ws.state.site.productIds = ["p-tote"];
+    ws.state.releases = [{id:"r",version:1,createdAt:"2026-01-01T00:00:00.000Z",site:{...ws.state.site},products:ws.state.products.filter(p => p.status === "ready")}];
+    await repo.saveWorkspace({tenantId:tenant.id,actorId:user.id,state:ws.state,eventType:"fixture",traceId:"fixture"});
+    const before = await request("/site-default");
+    expect(before.data.site.listingState).toBe("listed");
+    expect((await request("/site-default/archive",{expectedRevision:before.data.siteRevision})).status).toBe(200);
+    const archived = await request("/site-default");
+    expect(archived.data).toMatchObject({site:{lifecycleStatus:"archived",listingState:"delisted",listingReason:"ARCHIVED"},blockers:["ARCHIVED"],canRelist:false});
+    expect((await request("/site-default/restore",{expectedRevision:archived.data.siteRevision})).status).toBe(200);
+    expect((await request("/site-default")).data).toMatchObject({site:{lifecycleStatus:"active",listingState:"delisted",listingReason:"RELIST_REQUIRED"},blockers:[],canRelist:true});
+  }));
+
+it("reports NO_READY_PRODUCT and keeps the site blocked", () =>
+  registryFixture(async ctx => {
+    const {repo,tenant,user,request} = ctx;
+    const ws = await repo.getWorkspace(tenant.id);
+    ws.state.site.generated = true;
+    ws.state.site.productIds = [];
+    ws.state.releases = [{id:"r",version:1,createdAt:"2026-01-01T00:00:00.000Z",site:{...ws.state.site},products:[]}];
+    await repo.saveWorkspace({tenantId:tenant.id,actorId:user.id,state:ws.state,eventType:"fixture",traceId:"fixture"});
+    expect((await request("/site-default")).data).toMatchObject({site:{listingState:"unlisted",listingReason:"NO_READY_PRODUCT"},blockers:["NO_READY_PRODUCT"],canRelist:false});
+  }));
+
+it("reports NO_SAVED_RELEASE until the first saved release lists the eligible site", () =>
+  registryFixture(async ctx => {
+    const {repo,tenant,user,request} = ctx;
+    const ws = await repo.getWorkspace(tenant.id);
+    ws.state.site.generated = true;
+    ws.state.site.productIds = ["p-tote"];
+    ws.state.releases = [];
+    await repo.saveWorkspace({tenantId:tenant.id,actorId:user.id,state:ws.state,eventType:"fixture",traceId:"fixture"});
+    expect((await request("/site-default")).data).toMatchObject({site:{lifecycleStatus:"draft",listingState:"unlisted",listingReason:"NO_SAVED_RELEASE"},blockers:["NO_SAVED_RELEASE"],canRelist:false});
+    const next = await repo.getWorkspace(tenant.id);
+    next.state.releases = [{id:"first",version:1,createdAt:"2026-01-01T00:00:00.000Z",site:{...next.state.site},products:next.state.products.filter(p => p.status === "ready")}];
+    await repo.saveWorkspace({tenantId:tenant.id,expectedRevision:next.revision,actorId:user.id,state:next.state,eventType:"fixture.release",traceId:"fixture"});
+    expect((await request("/site-default")).data).toMatchObject({site:{lifecycleStatus:"active",listingState:"listed",listingReason:null},blockers:[]});
+  }));
+
+it("rejects blocked re-list with the actual blocker and preserves the hold", () =>
+  registryFixture(async ctx => {
+    const {repo,tenant,request} = ctx;
+    repo.db.prepare("UPDATE sites SET listing_state='delisted',listing_delist_source='auto',auto_maintain_listing=1 WHERE tenant_id=? AND id='site-default'").run(tenant.id);
+    const before = await request("/site-default");
+    expect(before.data).toMatchObject({site:{listingState:"delisted"},canRelist:false});
+    expect(before.data.blockers).toContain("NO_SAVED_RELEASE");
+    const rejected = await request("/site-default/relist",{expectedRevision:before.data.siteRevision,confirm:true});
+    expect(rejected.status).toBe(422);
+    expect(rejected.data).toMatchObject({error:{code:"SITE_NOT_ELIGIBLE_FOR_LISTING",blockers:expect.arrayContaining(["NO_SAVED_RELEASE"])}});
+    expect((await request("/site-default")).data).toMatchObject({site:{listingState:"delisted"},canRelist:false});
+  }));

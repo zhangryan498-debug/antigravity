@@ -1324,14 +1324,16 @@ export function Catalog({
             <thead>
               <tr>
                 <th scope="col" className="col-select">
-                  <input
-                    ref={selectAllRef}
-                    type="checkbox"
-                    className="row-select"
-                    aria-label={`全选本页，已选 ${selectedVisible.length} 件`}
-                    checked={allSelected}
-                    onChange={toggleSelectAll}
-                  />
+                  <label className="row-select-wrap">
+                    <input
+                      ref={selectAllRef}
+                      type="checkbox"
+                      className="row-select"
+                      aria-label={`全选本页，已选 ${selectedVisible.length} 件`}
+                      checked={allSelected}
+                      onChange={toggleSelectAll}
+                    />
+                  </label>
                 </th>
                 <th scope="col">商品</th>
                 <th scope="col">SKU</th>
@@ -1356,13 +1358,15 @@ export function Catalog({
                     className={newIds.has(p.id) ? "row-new" : undefined}
                   >
                     <td className="col-select">
-                      <input
-                        type="checkbox"
-                        className="row-select"
-                        aria-label={`选择 ${p.name}`}
-                        checked={selected.has(p.id)}
-                        onChange={() => toggleSelect(p.id)}
-                      />
+                      <label className="row-select-wrap">
+                        <input
+                          type="checkbox"
+                          className="row-select"
+                          aria-label={`选择 ${p.name}`}
+                          checked={selected.has(p.id)}
+                          onChange={() => toggleSelect(p.id)}
+                        />
+                      </label>
                     </td>
                     <td>
                       <ProductThumbCell

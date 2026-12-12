@@ -6,7 +6,7 @@ import type { Product, Release, StudioState } from "../src/domain/model";
 // dialog/popover semantics, VS-A11Y-05).
 // - 390x844: every visible <button> (six views, shell popovers, shell modals,
 //   toast) is >= 44x44 with no page-level horizontal overflow; row checkbox
-//   wrappers (.row-select) too. 1440x900: compact icon/toolbar buttons
+//   wrappers (.row-select-wrap) too. 1440x900: compact icon/toolbar buttons
 //   >= 32x32, standard buttons >= 36px tall.
 // - 0 buttons without an accessible name.
 // - Every shell popover and shell modal places focus inside on open, closes on
@@ -84,7 +84,7 @@ async function animationsDone(page: Page) {
 
 async function expectTouchTargets(page: Page, where: string, scope = "body") {
   await animationsDone(page);
-  const all = await boxes(page, scope, ".row-select");
+  const all = await boxes(page, scope, ".row-select-wrap");
   expect(all.length, `${where}: buttons found`).toBeGreaterThan(0);
   const small = all.filter((b) => b.w < 44 || b.h < 44);
   expect(small, `${where}: targets below 44x44`).toEqual([]);

@@ -1178,3 +1178,201 @@ describe("M2-S7 R1#5 · Alt+Arrow on the rendered assortment row", () => {
     }
   });
 });
+
+// M2-S7 R1#2 (A1 L35-46): the listing-source file is staged and replaces only
+// on explicit confirmation, validated against the then-current committed state.
+import {
+  LISTING_SOURCE_CONFIRM_COPY,
+  ListingSourceConfirmDialog,
+  createListingSourceImport,
+  type ListingSourceImportView,
+} from "../SiteDirectoryPanel";
+import { LISTING_SOURCE_READ_FAILED_COPY } from "../p14ErrorCopy";
+
+const R2_NOW = "2026-12-12T00:00:00.000Z";
+const r2Source = (revision: number, allowListing = false) => ({
+  schemaVersion: 1,
+  revision,
+  sites: [{ siteId: "site-east", allowListing }],
+});
+const r2Bytes = (body: unknown): ArrayBuffer =>
+  new TextEncoder().encode(JSON.stringify(body)).slice().buffer as ArrayBuffer;
+const r2File = (name: string, body: unknown) => ({
+  name,
+  arrayBuffer: () => Promise.resolve(r2Bytes(body)),
+});
+function r2Deferred(name: string) {
+  let settle!: { resolve: (b: ArrayBuffer) => void; reject: (e: unknown) => void };
+  const promise = new Promise<ArrayBuffer>((resolve, reject) => {
+    settle = { resolve, reject };
+  });
+  return {
+    file: { name, arrayBuffer: () => promise },
+    resolve: (body: unknown) => settle.resolve(r2Bytes(body)),
+    reject: (error: unknown) => settle.reject(error),
+  };
+}
+/** The real controller plus a persist-first commit stand-in that counts writes. */
+function r2Harness(initial: S2State = s2WithSite()) {
+  const views: ListingSourceImportView[] = [];
+  const h = {
+    studio: initial,
+    writes: 0,
+    refuse: false,
+    views,
+    ctrl: createListingSourceImport((view) => views.push(view)),
+    onCommit: (next: S2State): boolean => {
+      if (h.refuse) return false;
+      h.studio = next;
+      h.writes += 1;
+      return true;
+    },
+    confirm: () => h.ctrl.confirm(h.studio, h.onCommit, R2_NOW),
+  };
+  return h;
+}
+
+describe("M2-S7 R1#2 · listing-source staging and confirmation", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("1 · selecting a file only stages it (safe summary) and writes nothing", async () => {
+    const h = r2Harness();
+    const before = h.studio;
+    await h.ctrl.select(r2File("source.json", r2Source(1)));
+    expect(h.ctrl.view().staged).toMatchObject({ name: "source.json", revision: 1, entries: 1 });
+    expect(h.ctrl.view().errorCode).toBeNull();
+    expect(h.writes).toBe(0);
+    expect(h.studio).toBe(before);
+    expect(h.studio.listingSource ?? null).toBeNull();
+  });
+
+  it("2 · Cancel clears the staged file and writes nothing; a later confirm is a no-op", async () => {
+    const h = r2Harness();
+    await h.ctrl.select(r2File("source.json", r2Source(1)));
+    h.ctrl.cancel();
+    expect(h.ctrl.view()).toEqual({ staged: null, errorCode: null });
+    expect(h.confirm()).toBeNull();
+    expect(h.writes).toBe(0);
+  });
+
+  it("3 · a rejected read or undecodable file writes nothing and maps to safe copy", async () => {
+    const h = r2Harness();
+    const failing = { name: "x.json", arrayBuffer: () => Promise.reject(new Error("EACCES C:/secret/path")) };
+    await expect(h.ctrl.select(failing)).resolves.toBeUndefined();
+    expect(h.ctrl.view()).toEqual({ staged: null, errorCode: "READ_FAILED" });
+    const copy = siteCommandErrorCopy("READ_FAILED", { listingSource: true, managerOnly: true });
+    expect(copy).toBe(LISTING_SOURCE_READ_FAILED_COPY);
+    expect(copy).not.toContain("EACCES");
+    await h.ctrl.select({ name: "bad.json", arrayBuffer: () => Promise.resolve(new Uint8Array([0xff, 0xfe]).buffer as ArrayBuffer) });
+    expect(h.ctrl.view()).toEqual({ staged: null, errorCode: "VALIDATION_FAILED" });
+    expect(h.confirm()).toBeNull();
+    expect(h.writes).toBe(0);
+  });
+
+  it("4 · a delayed older read (after a newer pick, Cancel or unmount) is discarded", async () => {
+    const h = r2Harness();
+    const older = r2Deferred("older.json");
+    const olderDone = h.ctrl.select(older.file);
+    await h.ctrl.select(r2File("newer.json", r2Source(1)));
+    older.resolve(r2Source(7, true));
+    await olderDone;
+    expect(h.ctrl.view().staged).toMatchObject({ name: "newer.json", revision: 1 });
+
+    const olderFailing = r2Deferred("older-fail.json");
+    const failDone = h.ctrl.select(olderFailing.file);
+    await h.ctrl.select(r2File("newer.json", r2Source(1)));
+    olderFailing.reject(new Error("late"));
+    await failDone;
+    expect(h.ctrl.view()).toMatchObject({ errorCode: null, staged: { name: "newer.json" } });
+
+    const afterCancel = r2Deferred("after-cancel.json");
+    const cancelDone = h.ctrl.select(afterCancel.file);
+    h.ctrl.cancel();
+    afterCancel.resolve(r2Source(1));
+    await cancelDone;
+    expect(h.ctrl.view().staged).toBeNull();
+
+    const afterUnmount = r2Deferred("after-unmount.json");
+    const unmountDone = h.ctrl.select(afterUnmount.file);
+    const published = h.views.length;
+    h.ctrl.unmount();
+    afterUnmount.resolve(r2Source(1));
+    await unmountDone;
+    expect(h.views.length).toBe(published);
+    expect(h.ctrl.view().staged).toBeNull();
+    expect(h.confirm()).toBeNull();
+    expect(h.writes).toBe(0);
+  });
+
+  it("5 · a rename committed between selection and confirmation survives", async () => {
+    const h = r2Harness();
+    await h.ctrl.select(r2File("source.json", r2Source(1)));
+    expect(h.onCommit(s2Expect(renameLocalSite(h.studio, "site-east", { name: "东区旗舰", slug: "east-store" }, R2_NOW)).state)).toBe(true);
+    expect(h.confirm()).toEqual({ ok: true, name: "source.json" });
+    const east = buildSiteDirectoryRows(h.studio, R2_NOW).find((r) => r.id === "site-east");
+    expect(east).toMatchObject({ slug: "east-store", name: "东区旗舰" });
+    expect(h.studio.listingSource?.revision).toBe(1);
+    expect(h.writes).toBe(2);
+  });
+
+  it("6 · confirmation rejects a stale revision and applies the current valid one once", async () => {
+    const h = r2Harness();
+    await h.ctrl.select(r2File("stale.json", r2Source(1)));
+    // Another replacement lands revision 1 with different contents first.
+    expect(h.onCommit(s2Expect(replaceLocalListingSource(h.studio, r2Source(1, true), R2_NOW)).state)).toBe(true);
+    const committed = h.studio;
+    expect(h.confirm()).toEqual({ ok: false, code: "VERSION_CONFLICT" });
+    expect(h.studio).toBe(committed);
+    expect(h.writes).toBe(1);
+    expect(h.ctrl.view()).toEqual({ staged: null, errorCode: "VERSION_CONFLICT" });
+
+    await h.ctrl.select(r2File("next.json", r2Source(2)));
+    h.refuse = true;
+    expect(h.confirm()).toEqual({ ok: false, code: null });
+    expect(h.studio).toBe(committed);
+    expect(h.ctrl.view().staged).toMatchObject({ name: "next.json", revision: 2 });
+    h.refuse = false;
+    expect(h.confirm()).toEqual({ ok: true, name: "next.json" });
+    expect(h.writes).toBe(2);
+    expect(h.studio.listingSource?.revision).toBe(2);
+    expect(h.confirm()).toBeNull();
+    expect(h.writes).toBe(2);
+  });
+
+  it("the confirmation dialog shows only filename, revision and entry count", () => {
+    vi.stubGlobal("document", { body: {} });
+    const html = renderToStaticMarkup(
+      createElement(ListingSourceConfirmDialog, {
+        staged: { name: "source.json", value: { secret: "RAW-CONTENT-9F" }, revision: 3, entries: 2 },
+        onConfirm: m2Noop,
+        onCancel: m2Noop,
+      }),
+    );
+    const copy = LISTING_SOURCE_CONFIRM_COPY;
+    expect(html).toContain('data-testid="listing-source-confirm"');
+    expect(html).toContain('role="dialog"');
+    for (const line of [copy.fileName("source.json"), copy.revision(3), copy.entries(2)]) expect(html).toContain(line);
+    expect(m2Button(html, copy.confirm)).toBe(true);
+    expect(m2Button(html, copy.cancel)).toBe(true);
+    expect(html).not.toContain("RAW-CONTENT-9F");
+  });
+
+  it("SiteWorkspace stages on file selection and replaces only from the confirmation dialog", async () => {
+    const NODE_FS = "node:fs";
+    const fs = (await import(/* @vite-ignore */ NODE_FS)) as {
+      readFileSync(path: URL, encoding: "utf8"): string;
+    };
+    const features = fs.readFileSync(new URL("../features.tsx", import.meta.url), "utf8");
+    const workspace = /export function SiteWorkspace\([\s\S]*?\n}\r?\n/.exec(features)?.[0] ?? "";
+    expect(workspace).not.toBe("");
+    const onSourceFile = /const onSourceFile = [\s\S]*?\n {2}};/.exec(workspace)?.[0] ?? "";
+    expect(onSourceFile).toMatch(/listingImport\.select\(file\)/);
+    expect(onSourceFile).not.toMatch(/replaceLocalListingSource|onCommit|run\(/);
+    expect(features).not.toMatch(/m2Store\.replaceLocalListingSource\(/);
+    expect(workspace).toMatch(/listingImport\.confirm\(state, onCommit, at\)/);
+    expect(workspace).toMatch(/<ListingSourceConfirmDialog\b[\s\S]*?onConfirm=\{confirmSource\}[\s\S]*?onCancel=\{\(\) => listingImport\.cancel\(\)\}/);
+    expect(workspace).toMatch(/listingImport\.unmount\(\)/);
+  });
+});

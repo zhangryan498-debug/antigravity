@@ -31,6 +31,7 @@ import {
 import {
   readinessTaskSiteId,
   reconcileLocalSites,
+  replaceLocalListingSource,
   siteListingBlockers,
   updateSiteDraft,
   type SiteCommandResult,
@@ -1189,6 +1190,170 @@ export function decodeListingSourceBytes(bytes: Uint8Array): ListingSourceParse 
   } catch {
     return { ok: false, code: "VALIDATION_FAILED" };
   }
+}
+
+/** A selected listing-source file; only its bytes are read, never a path. */
+export type ListingSourceFile = { name: string; arrayBuffer(): Promise<ArrayBuffer> };
+
+/** A decoded file awaiting confirmation; the UI shows only the safe summary. */
+export type StagedListingSource = {
+  name: string;
+  value: unknown;
+  revision: number | null;
+  entries: number | null;
+};
+
+export type ListingSourceImportView = {
+  staged: StagedListingSource | null;
+  /** A mapped code only (READ_FAILED / VALIDATION_FAILED / store codes). */
+  errorCode: string | null;
+};
+
+/** null: nothing staged, so nothing was written. */
+export type ListingSourceConfirmResult =
+  | { ok: true; name: string }
+  | { ok: false; code: string | null }
+  | null;
+
+export const LISTING_SOURCE_IDLE: ListingSourceImportView = { staged: null, errorCode: null };
+
+function summarizeListingSource(value: unknown): Pick<StagedListingSource, "revision" | "entries"> {
+  const body =
+    value !== null && typeof value === "object"
+      ? (value as { revision?: unknown; sites?: unknown })
+      : {};
+  return {
+    revision:
+      typeof body.revision === "number" && Number.isSafeInteger(body.revision)
+        ? body.revision
+        : null,
+    entries: Array.isArray(body.sites) ? body.sites.length : null,
+  };
+}
+
+/**
+ * R1#2 (A1 L35-46): stage a selected listing-source file, then replace only on
+ * explicit confirmation. Each selection takes a new sequence token; a read
+ * that settles after a newer selection, Cancel, confirmation or unmount is
+ * discarded. Confirmation validates against the committed state passed in at
+ * that moment (never the state at selection), writes through the persist-first
+ * onCommit and clears the staged file, so it applies once.
+ */
+export function createListingSourceImport(onChange: (view: ListingSourceImportView) => void) {
+  let seq = 0;
+  let mounted = true;
+  let view = LISTING_SOURCE_IDLE;
+  const publish = (next: ListingSourceImportView) => {
+    view = next;
+    if (mounted) onChange(next);
+  };
+  return {
+    view: (): ListingSourceImportView => view,
+    mount() {
+      mounted = true;
+    },
+    unmount() {
+      mounted = false;
+      seq += 1;
+    },
+    async select(file: ListingSourceFile): Promise<void> {
+      seq += 1;
+      const token = seq;
+      publish(LISTING_SOURCE_IDLE);
+      let bytes: Uint8Array;
+      try {
+        bytes = new Uint8Array(await file.arrayBuffer());
+      } catch {
+        if (mounted && token === seq) publish({ staged: null, errorCode: "READ_FAILED" });
+        return;
+      }
+      if (!mounted || token !== seq) return;
+      const parsed = decodeListingSourceBytes(bytes);
+      publish(
+        parsed.ok
+          ? {
+              staged: { name: file.name, value: parsed.value, ...summarizeListingSource(parsed.value) },
+              errorCode: null,
+            }
+          : { staged: null, errorCode: parsed.code },
+      );
+    },
+    cancel() {
+      seq += 1;
+      publish(LISTING_SOURCE_IDLE);
+    },
+    confirm(
+      current: StudioState,
+      onCommit: (next: StudioState) => boolean,
+      now: string,
+    ): ListingSourceConfirmResult {
+      const staged = view.staged;
+      if (!staged) return null;
+      const result = replaceLocalListingSource(current, staged.value, now);
+      if (!result.ok) {
+        seq += 1;
+        publish({ staged: null, errorCode: result.code });
+        return { ok: false, code: result.code };
+      }
+      // A refused persist-first write leaves studio unchanged and keeps the file staged for a retry.
+      if (!onCommit(result.state)) return { ok: false, code: null };
+      seq += 1;
+      publish(LISTING_SOURCE_IDLE);
+      return { ok: true, name: staged.name };
+    },
+  };
+}
+
+export type ListingSourceImport = ReturnType<typeof createListingSourceImport>;
+
+// Copy gap (not in the S1 spec): A1 L35 "The operator selects a file and confirms replacement."
+export const LISTING_SOURCE_CONFIRM_COPY = {
+  title: "确认替换收录来源文件",
+  body: "确认后将以此文件替换当前收录来源快照；取消则不做任何更改。",
+  fileName: (name: string) => `文件：${name}`,
+  revision: (revision: number | null) => `版本：${revision ?? "未标明"}`,
+  entries: (entries: number | null) => `站点条目：${entries ?? "未标明"}`,
+  confirm: "确认替换",
+  cancel: "取消",
+} as const;
+
+/** Explicit confirmation for a staged listing-source file (summary only, never raw contents). */
+export function ListingSourceConfirmDialog({
+  staged,
+  onConfirm,
+  onCancel,
+}: {
+  staged: StagedListingSource;
+  onConfirm: () => void;
+  onCancel: () => void;
+}) {
+  const copy = LISTING_SOURCE_CONFIRM_COPY;
+  const cancelRef = useRef<HTMLButtonElement>(null);
+  return (
+    <SiteDialog
+      title={copy.title}
+      body={copy.body}
+      onCancel={onCancel}
+      initialFocusRef={cancelRef}
+      testId="listing-source-confirm"
+      actions={
+        <>
+          <button ref={cancelRef} type="button" className="button button-secondary" onClick={onCancel}>
+            {copy.cancel}
+          </button>
+          <button type="button" className="button button-primary" onClick={onConfirm}>
+            {copy.confirm}
+          </button>
+        </>
+      }
+    >
+      <ul>
+        <li>{copy.fileName(staged.name)}</li>
+        <li>{copy.revision(staged.revision)}</li>
+        <li>{copy.entries(staged.entries)}</li>
+      </ul>
+    </SiteDialog>
+  );
 }
 
 export const SITES_INDEX_FILENAME = SITES_INDEX_FILE;

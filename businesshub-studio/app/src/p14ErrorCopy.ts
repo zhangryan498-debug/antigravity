@@ -315,6 +315,9 @@ export const SITE_MANAGER_PERMISSION_DENIED_COPY =
 /** §4: merchant listing source version conflict (409). */
 export const LISTING_SOURCE_VERSION_CONFLICT_COPY =
   "数据源未替换，原有快照已保留。提交的版本与当前内容冲突、版本过旧或跳过了下一版本。请重新加载数据源，核对内容后按下一版本提交。";
+/** Copy gap (not in the S1 spec): the selected listing-source file could not be read. */
+export const LISTING_SOURCE_READ_FAILED_COPY =
+  "数据源未替换，原有快照已保留。所选文件无法读取。请确认文件仍可访问后重新选择。";
 /** §4.1 network unreachable / statusCode 0. */
 export const SITE_NETWORK_ERROR_COPY =
   "站点操作结果未确认，与云端服务连接中断，未保存的本地编辑已保留在当前页面。请检查网络连接后刷新站点状态，再决定是否重试。";
@@ -353,6 +356,7 @@ export function formatSiteError(err: unknown, context: SiteErrorContext = {}): s
   if (context.listingSource && code === "VERSION_CONFLICT") {
     return LISTING_SOURCE_VERSION_CONFLICT_COPY;
   }
+  if (context.listingSource && code === "READ_FAILED") return LISTING_SOURCE_READ_FAILED_COPY;
   if (context.managerOnly && code === "PERMISSION_DENIED") {
     return SITE_MANAGER_PERMISSION_DENIED_COPY;
   }

@@ -7,13 +7,15 @@ import {
   SITE_DIRECTORY_COPY,
   SITE_WORKSPACE_COPY,
   SITES_INDEX_FILENAME,
+  ListingSourceConfirmDialog,
   SiteDialog,
   SiteDirectoryPanel,
   SiteDirtySwitchDialog,
   buildAssortmentItems,
   buildSiteDirectoryRows,
   buildSitesIndexManifest,
-  decodeListingSourceBytes,
+  createListingSourceImport,
+  LISTING_SOURCE_IDLE,
   renameLocalSite,
   saveSiteOrder,
   siteEditFormName,
@@ -5184,6 +5186,8 @@ type SiteFormState =
   | { mode: "create"; name: string; slug: string }
   | { mode: "edit"; siteId: string; name: string; slug: string };
 
+const LISTING_SOURCE_CONTEXT: SiteErrorContext = { listingSource: true, managerOnly: true };
+
 const newLocalSiteId = () =>
   `site-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
 
@@ -5211,6 +5215,20 @@ export function SiteWorkspace({
   const [form, setForm] = useState<SiteFormState | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const [sourceInfo, setSourceInfo] = useState<{ name: string; at: string } | null>(null);
+  const [sourceImport, setSourceImport] = useState(LISTING_SOURCE_IDLE);
+  // R1#2 (A1 L35): a selected file is only staged; replacement waits for an
+  // explicit confirmation validated against the then-current committed state.
+  const [listingImport] = useState(() =>
+    createListingSourceImport((view) => {
+      setSourceImport(view);
+      if (view.errorCode)
+        setActionError(siteCommandErrorCopy(view.errorCode, LISTING_SOURCE_CONTEXT));
+    }),
+  );
+  useEffect(() => {
+    listingImport.mount();
+    return () => listingImport.unmount();
+  }, [listingImport]);
   const sourceInputRef = useRef<HTMLInputElement>(null);
   const formNameRef = useRef<HTMLInputElement>(null);
   const formId = useId();
@@ -5299,20 +5317,21 @@ export function SiteWorkspace({
     setActionError(null);
   };
 
-  const onSourceFile = async (event: ChangeEvent<HTMLInputElement>) => {
+  const onSourceFile = (event: ChangeEvent<HTMLInputElement>) => {
     const input = event.currentTarget;
     const file = input.files?.[0];
     input.value = "";
     if (!file) return;
-    const parsed = decodeListingSourceBytes(new Uint8Array(await file.arrayBuffer()));
-    const context = { listingSource: true, managerOnly: true };
-    if (!parsed.ok) {
-      setActionError(siteCommandErrorCopy(parsed.code, context));
-      return;
-    }
+    void listingImport.select(file);
+  };
+
+  const confirmSource = () => {
     const at = now();
-    if (run(m2Store.replaceLocalListingSource(state, parsed.value, at), context))
-      setSourceInfo({ name: file.name, at: dateLabel(at) });
+    // `state` is this render's committed studio, not the one at file selection.
+    const result = listingImport.confirm(state, onCommit, at);
+    if (!result?.ok) return;
+    setActionError(null);
+    setSourceInfo({ name: result.name, at: dateLabel(at) });
   };
 
   const exportManifest = () => {
@@ -5360,7 +5379,7 @@ export function SiteWorkspace({
           accept="application/json,.json"
           hidden
           data-testid="listing-source-input"
-          onChange={(event) => void onSourceFile(event)}
+          onChange={onSourceFile}
         />
       </div>
       <p className="m2-site-caption">{copy.manifestScope}</p>
@@ -5418,6 +5437,13 @@ export function SiteWorkspace({
           onAdd={onAddProducts}
           onSave={() => void saveOrder()}
           onBackToDirectory={() => requestSwitch(m2Model.DEFAULT_SITE_ID)}
+        />
+      )}
+      {sourceImport.staged && (
+        <ListingSourceConfirmDialog
+          staged={sourceImport.staged}
+          onConfirm={confirmSource}
+          onCancel={() => listingImport.cancel()}
         />
       )}
       {switchTarget && (

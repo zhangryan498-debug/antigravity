@@ -111,7 +111,7 @@ foreach ($case in 'success','effect-throw','effect-output','readback-false','rea
             if ($case -eq 'return') {
                 $fresh = [IO.MemoryStream]::new(); $digest = 'a' * 64; $sealed = $stream.ToArray()
                 $returnChain = New-StageAReturnTimeline $fresh $chain $digest
-                Invoke-StageATransition $returnChain 'check' { [int]0 } { param($code) $true }
+                Invoke-StageATransition $returnChain 'return-health' { [int]0 } { param($code) $true }
                 $returnLines = @(Get-TimelineLines $fresh); $first = $returnLines[0] | ConvertFrom-Json
                 Assert-Timeline ($first.seq -eq 1 -and $first.prevEventSha256 -ceq $head -and $returnLines[0].Contains($digest)) 'Return chain not bound to measurement'
                 Assert-Timeline ([Convert]::ToBase64String($stream.ToArray()) -ceq [Convert]::ToBase64String($sealed)) 'Measurement chain changed'
@@ -121,4 +121,79 @@ foreach ($case in 'success','effect-throw','effect-output','readback-false','rea
     } ([ref]$receipt)
     Assert-BoundaryObservation $receipt
     Write-Output "PASS $case outsideWrites=0 privilegedCalls=0"
+}
+
+foreach ($case in 'probe-exit','check-exit','return-steps','recovery','gate-missing','gate-false','gate-nonboolean','gate-multiple','cleanup-fault') {
+    $receipt = $null
+    Invoke-BoundaryCase {
+        param($request,$root)
+        $script:syncLengths = [Collections.Generic.List[long]]::new()
+        $stream = [IO.MemoryStream]::new()
+        $chain = New-StageATimeline $stream 'fixture-nonce' 'S-1-5-21-1-2-3-1000'
+        $calls = @{ count = 0 }
+        if ($case -in 'probe-exit','check-exit') {
+            $step = if ($case -eq 'probe-exit') { 'probe' } else { 'check' }
+            $err = ''
+            try { Invoke-StageATransition $chain $step { [int]7 } { param($code) $code -eq 7 } } catch { $err = $_.Exception.Message }
+            if ($case -eq 'check-exit') { Assert-Timeline (!$err) 'Non-probe exit rejected'; return }
+            $record = (Get-TimelineLines $stream)[-1] | ConvertFrom-Json
+            Assert-Timeline ($err -ceq 'probe-exit' -and $record.nativeExitCode -eq 7 -and $record.observed -ceq 'verified' -and $record.transitionFault -ceq 'probe-exit' -and $record.failureCategory -ceq 'probe-exit') 'Probe exit not recorded as failure'
+            try { Invoke-StageATransition $chain 'check' { $calls.count++; [int]0 } { $true } } catch { Assert-Timeline ($_.Exception.Message -ceq 'probe-exit') 'Original failure lost' }
+            Assert-Timeline ($calls.count -eq 0) 'Forward check dispatched'
+            return
+        }
+        if ($case -eq 'cleanup-fault') {
+            try { Invoke-StageATransition $chain 'check' { [int]0 } { $false } } catch { }
+            $err = ''
+            try { Invoke-StageATransition $chain 'cleanup' { throw 'RAW_CLEANUP_SECRET' } { $true } } catch { $err = $_.Exception.Message }
+            $lines = @(Get-TimelineLines $stream); $record = $lines[-1] | ConvertFrom-Json
+            Assert-Timeline ($err -ceq 'readback' -and $record.transitionFault -ceq 'effect' -and $record.observed -ceq 'verified' -and $record.failureCategory -ceq 'readback' -and ($lines -join '') -notmatch 'RAW_CLEANUP_SECRET') 'Cleanup fault lost or leaked'
+            return
+        }
+        if ($case -eq 'recovery') {
+            try { Invoke-StageATransition $chain 'check' { [int]0 } { $false } } catch { }
+            foreach ($step in 'containment','cleanup') {
+                $err = ''; try { Invoke-StageATransition $chain $step { $calls.count++; [int]0 } { $true } } catch { $err = $_.Exception.Message }
+                Assert-Timeline ($err -ceq 'readback') 'Measurement recovery lost original failure'
+            }
+            Assert-Timeline ($calls.count -eq 2) 'Measurement recovery not dispatched'
+        } else { Invoke-StageATransition $chain 'check' { [int]0 } { $true } }
+        $null = Close-StageATimeline $chain
+        $returnStream = [IO.MemoryStream]::new()
+        $returnChain = New-StageAReturnTimeline $returnStream $chain ('a' * 64)
+        if ($case -eq 'return-steps') {
+            foreach ($step in 'check','entry','pre-close','quiescence','probe') {
+                $denied = $false
+                try { Invoke-StageATransition $returnChain $step { $calls.count++; [int]0 } { $true } } catch { $denied = $true }
+                Assert-Timeline $denied "Return accepted $step"
+            }
+            Assert-Timeline ($calls.count -eq 0 -and $returnStream.Length -eq 0) 'Return measurement dispatched'
+            return
+        }
+        if ($case -in 'gate-missing','gate-false','gate-nonboolean','gate-multiple') {
+            $denied = $false
+            try {
+                if ($case -eq 'gate-missing') { Invoke-StageATransition $returnChain 'launch' { $calls.count++; [int]0 } { $true } }
+                elseif ($case -eq 'gate-false') { Invoke-StageATransition $returnChain 'launch' { $calls.count++; [int]0 } { $true } { $false } }
+                elseif ($case -eq 'gate-nonboolean') { Invoke-StageATransition $returnChain 'launch' { $calls.count++; [int]0 } { $true } { 'true' } }
+                else { Invoke-StageATransition $returnChain 'launch' { $calls.count++; [int]0 } { $true } { $true; $true } }
+            } catch { $denied = $true }
+            Assert-Timeline ($denied -and $calls.count -eq 0 -and $returnStream.Length -eq 0) 'Launch gate did not deny before effect'
+            return
+        }
+        foreach ($step in 'launch','return-health','containment','cleanup') {
+            $err = ''
+            try { Invoke-StageATransition $returnChain $step { $calls.count++; [int]0 } { $true } { $true } } catch { $err = $_.Exception.Message }
+            Assert-Timeline ($err -ceq 'readback') "Return $step lost original failure"
+        }
+        $lines = @(Get-TimelineLines $returnStream)
+        Assert-Timeline ($calls.count -eq 6 -and $lines.Count -eq 8) 'Return recovery missing paired records'
+        for ($i = 0; $i -lt $lines.Count; $i++) {
+            $record = $lines[$i] | ConvertFrom-Json
+            $event = if ($i % 2) { 'readback' } else { 'intent' }
+            Assert-Timeline ($record.event -ceq $event -and $record.failureCategory -ceq 'readback') 'Return recovery record invalid'
+        }
+    } ([ref]$receipt)
+    Assert-BoundaryObservation $receipt
+    Write-Output "PASS regression-$case outsideWrites=0 privilegedCalls=0"
 }

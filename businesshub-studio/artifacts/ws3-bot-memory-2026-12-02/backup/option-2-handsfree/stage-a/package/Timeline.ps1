@@ -49,12 +49,13 @@ function Assert-StageATimelineBytes($Chain) {
     } finally { $line.Dispose() }
 }
 
-function Write-StageATimelineEvent($Chain,$Step,$Event,$Observed,$Code) {
+function Write-StageATimelineEvent($Chain,$Step,$Event,$Observed,$Code,$TransitionFault) {
     $record = [ordered]@{
         seq=($Chain.seq + 1); utc=[DateTimeOffset]::UtcNow.ToString('o'); elapsedMs=$Chain.timer.ElapsedMilliseconds
         nonce=$Chain.nonce; stage='A'; step=$Step; host='worker1'; sid=$Chain.sid; session=1; privilege='Limited'
         inputPins=$Chain.pins; expected='verified'; observed=$Observed; nativeExitCode=$Code
-        failureCategory=$Chain.firstFailure; hold='HOLD'; recovery=($Step -ceq 'cleanup')
+        failureCategory=$Chain.firstFailure; transitionFault=$TransitionFault
+        hold='HOLD'; recovery=($Step -cin 'cleanup','containment','launch','return-health')
         prevEventSha256=$Chain.head; event=$Event
     }
     if ($Chain.measurementDigest -and !$Chain.seq) { $record.measurementDigest = $Chain.measurementDigest }
@@ -69,16 +70,29 @@ function Write-StageATimelineEvent($Chain,$Step,$Event,$Observed,$Code) {
     $Chain.length += $bytes.Length + 1
 }
 
-function Invoke-StageATransition($Chain,$Step,[scriptblock]$Effect,[scriptblock]$Readback) {
+function Invoke-StageATransition($Chain,$Step,[scriptblock]$Effect,[scriptblock]$Readback,[scriptblock]$LaunchGate) {
     $ErrorActionPreference = 'Stop'
     if ($Step -isnot [string] -or $Step -cnotin 'check','cleanup','entry','pre-close','quiescence','probe','containment','launch','return-health') { throw 'timeline step' }
     if ($Step -cin 'launch','return-health' -and !$Chain.measurementDigest) { throw 'return required' }
+    $recovery = $Step -cin 'cleanup','containment','launch','return-health'
+    if ($Chain.measurementDigest -and !$recovery) { throw 'measurement required' }
     if ($Chain.broken -and $Chain.firstFailure) { throw $Chain.firstFailure }
     if ($Chain.closed -or $Chain.broken -or $Chain.busy) { throw 'timeline unavailable' }
-    if ($Chain.firstFailure -and $Step -cne 'cleanup') { throw $Chain.firstFailure }
+    if ($Chain.firstFailure -and !$recovery) { throw $Chain.firstFailure }
+    $gateDenied = $false
     $Chain.busy = $true
     try {
         Assert-StageATimelineBytes $Chain
+        if ($Step -ceq 'launch') {
+            $eligible = $false
+            if ($null -ne $LaunchGate) {
+                try { $eligible = & $LaunchGate *>&1 } catch { $eligible = $false }
+            }
+            if ($eligible -isnot [bool] -or !$eligible) {
+                $gateDenied = $true
+                throw 'launch-gate'
+            }
+        }
         Write-StageATimelineEvent $Chain $Step 'intent' 'pending' $null
         Assert-StageATimelineBytes $Chain
         $ProgressPreference = 'SilentlyContinue'
@@ -88,6 +102,7 @@ function Invoke-StageATransition($Chain,$Step,[scriptblock]$Effect,[scriptblock]
             $result = & $Effect *>&1
             if ($result -isnot [int]) { throw 'effect' }
             $code = $result
+            if ($Step -ceq 'probe' -and $code -ne 0) { $fault = 'probe-exit' }
         } catch { $fault = 'effect' }
         $verified = $false
         # Even a throwing effect can have changed state. Collect readback on every attempt.
@@ -99,8 +114,12 @@ function Invoke-StageATransition($Chain,$Step,[scriptblock]$Effect,[scriptblock]
         if ($fault -and !$Chain.firstFailure) { $Chain.firstFailure = $fault }
         Assert-StageATimelineBytes $Chain
         $observed = if ($verified) { 'verified' } else { 'readback-failed' }
-        Write-StageATimelineEvent $Chain $Step 'readback' $observed $code
+        Write-StageATimelineEvent $Chain $Step 'readback' $observed $code $fault
     } catch {
+        if ($gateDenied) {
+            if (!$Chain.firstFailure) { $Chain.firstFailure = 'launch-gate' }
+            throw $Chain.firstFailure
+        }
         $Chain.broken = $true
         if (!$Chain.firstFailure) { $Chain.firstFailure = 'timeline' }
         throw $Chain.firstFailure

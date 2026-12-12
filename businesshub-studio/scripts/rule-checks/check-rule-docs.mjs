@@ -6,16 +6,16 @@
 //   section 4 rows C2-C4, exemption list X (L110), section 7 orders 1-3.
 //
 // Usage (from the businesshub-studio directory):
-//   node scripts/rule-checks/check-rule-docs.mjs <c2|c3|c4|c8|c5|c6> [--root <dir>]
+//   node scripts/rule-checks/check-rule-docs.mjs <c2|c3|c4|c8|c5|c6|c9> [--root <dir>]
 //
 // Exit codes: 0 = all checks agree, 1 = mismatch (file:line reported),
 //             2 = usage error or the canonical source could not be parsed.
 //
 // The scan never follows symbolic links (files or directories).
 
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { lstatSync, readFileSync, readdirSync } from 'node:fs';
-import { dirname, join, posix, relative, resolve, sep } from 'node:path';
+import { dirname, join, posix, relative, resolve, sep, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const DEFAULT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -487,7 +487,73 @@ function runC6(root) {
   return media.length ? 1 : 0;
 }
 
-const CHECKS = { c2: runC2, c3: runC3, c4: runC4, c8: runC8, c5: runC5, c6: runC6 };
+const MAP_FILE = 'knowledge-base/02-Architecture/repo-and-branch-map.md';
+const WORKER_REPO = 'D:\\work\\antigravity';
+
+function runC9(root) {
+  try {
+    const lines = readFileSync(join(root, MAP_FILE), 'utf8').split(/\r?\n/);
+    const section = lines.indexOf('## Paths excluded from or outside Git');
+    let header = section + 1;
+    while (lines[header] === '') header++;
+    if (section < 0 || admissionCells(lines[header] ?? '').join('|') !== 'Path|Git status|Purpose and rule' ||
+        !/^\|---\|---\|---\|$/.test(lines[header + 1] ?? '') || !lines[header + 2]?.startsWith('|')) {
+      throw new Error('missing path-status table');
+    }
+    const git = (cwd, args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trimEnd();
+    const checkout = git(root, ['rev-parse', '--show-toplevel']);
+    let count = 0;
+    for (let i = header + 2; lines[i]?.trim(); i++) {
+      const where = MAP_FILE + ':' + (i + 1);
+      const cells = admissionCells(lines[i]);
+      const path = /^`([A-Za-z]:\\[^`]+)`(?:\s|$)/.exec(cells[0])?.[1];
+      if (!path || cells.length !== 3) throw new Error(where + ': invalid table row');
+      const rel = win32.relative(WORKER_REPO, path);
+      const inside = !win32.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..\\');
+      const local = rel.replaceAll('\\', '/');
+      const status = cells[1];
+      const exclusion = /^Excluded locally \(`\.git\\info\\exclude`, line ([1-9]\d*): `([^`]+)`\)$/.exec(status);
+      let problem;
+      if (inside && git(checkout, ['--literal-pathspecs', 'ls-files', '--', local || '.'])) {
+        problem = 'path has tracked entries';
+      } else if (exclusion) {
+        const directory = local.replace(/\/$/, '') + '/';
+        if (!inside || exclusion[2] !== '/' + directory) problem = 'exclude pattern does not name this path';
+        else if (process.platform === 'win32') {
+          const match = spawnSync('git', ['check-ignore', '-v', '--', directory], { cwd: checkout, encoding: 'utf8' });
+          if (match.status === 1) problem = 'path is not ignored';
+          else if (match.status !== 0) throw new Error(where + ': git check-ignore failed');
+          else if (!match.stdout.replaceAll('\\', '/').trimEnd().endsWith('.git/info/exclude:' + exclusion[1] + ':' + exclusion[2] + '\t' + directory)) {
+            problem = 'effective exclude source, line or pattern differs';
+          }
+        } else console.log(where + ': worker-local exclude unavailable; checked path, cited pattern and Git index');
+      } else if (status === 'Outside Git' || status === 'Outside Git (separate volume)') {
+        if (inside) problem = 'path lies inside repository';
+        else if (status.endsWith('(separate volume)') &&
+                 win32.parse(path).root.toLowerCase() === win32.parse(WORKER_REPO).root.toLowerCase()) {
+          problem = 'path uses repository drive';
+        } else if (process.platform === 'win32') {
+          const probe = spawnSync('git', ['rev-parse', '--git-dir'], { cwd: path, encoding: 'utf8', env: { ...process.env, LC_ALL: 'C' } });
+          if (probe.status === 0) problem = 'path belongs to a Git repository';
+          else if (probe.status !== 128 || !probe.stderr.includes('not a git repository')) throw new Error(where + ': cannot verify external directory');
+        } else console.log(where + ': Windows directory unavailable; checked documented repository and drive boundaries');
+      } else problem = 'unknown Git status';
+      if (problem) {
+        console.error(where + ': ' + problem);
+        return 1;
+      }
+      count++;
+    }
+    console.log('C9 OK: ' + count + ' Git status claims checked');
+    return 0;
+  } catch (error) {
+    console.error('C9 ERROR: ' + error.message);
+    return 2;
+  }
+}
+
+
+const CHECKS = { c2: runC2, c3: runC3, c4: runC4, c8: runC8, c5: runC5, c6: runC6, c9: runC9 };
 
 function main(argv) {
   const [name, ...rest] = argv;

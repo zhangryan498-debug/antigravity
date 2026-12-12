@@ -24,7 +24,7 @@ Verified local and remote repository topology for BusinessHub Studio (`businessh
 | Path | Git status | Purpose and rule |
 |---|---|---|
 | `D:\work\antigravity\businesshub-studio\.worktrees\` | Excluded locally (`.git\info\exclude`, line 8: `/businesshub-studio/.worktrees/`) | Isolated per-task git worktrees. |
-| `D:\assets\businesshub-studio\` (`images/`, `copy/`, `video/`) | Outside Git (separate volume) | Canonical archive for art, image, copy, and finished TVC deliverables. Media binaries never enter Git or GitHub. |
+| `D:\assets\businesshub-studio\` (`images/`, `copy/`, `video/`) | Outside Git | Canonical archive for art, image, copy, and finished TVC deliverables. Media binaries never enter Git or GitHub. |
 | `C:\assets\businesshub\tvc\` | Outside Git (separate volume) | Local `gflow` render-queue staging (`queue/`, `done/`, `clips/`, `frames/`, `job.schema.json`, `run-jobs.ps1`). |
 
 ## Worktree isolation conventions

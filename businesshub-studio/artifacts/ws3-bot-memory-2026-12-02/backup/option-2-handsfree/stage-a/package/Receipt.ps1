@@ -33,7 +33,9 @@ function Confirm-StageAProbeAggregate([string]$Stdout, [string]$Stderr) {
     $excluded = 0L
     foreach ($i in 5..11) { $excluded += [int]$walk[$i] }
     $files = [int]$walk[3]
-    if ($excluded -ne [int]$walk[4] -or [int]$walk[2] -lt 21 -or [int]$walk[2] -gt 31 -or
+    $dirs = [int]$walk[2]
+    $minimumSeen = [long]$dirs + $files + [int]$walk[6] + [int]$walk[8] + [int]$walk[10] + [int]$walk[11]
+    if ($minimumSeen -gt 8192 -or [int]$walk[10] -gt 10 -or $excluded -ne [int]$walk[4] -or $dirs -lt 21 -or $dirs -gt 31 -or
         $files -lt 12 -or $files -gt 1024 -or $files+[int]$walk[2]+$excluded -ne [int]$walk[1] -or
         [int]$walk[1] -gt 16384) { throw 'Invalid inventory totals' }
     $pass = Read-Record 'pass=1 admittedFiles=(0|[1-9][0-9]{0,8}) bytes=(0|[1-9][0-9]{0,8})'
@@ -55,6 +57,7 @@ function Confirm-StageAProbeAggregate([string]$Stdout, [string]$Stderr) {
             (!$count -and !$row[0].EndsWith('e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'))) { throw 'Invalid group totals' }
         $groups[$label] = @($count,$size,$max)
     }
+    if ($groups.logs[0] -gt 0 -and $dirs -eq 21) { throw 'Missing log directory' }
     foreach ($column in 0,1,2) {
         $classes = @(foreach ($label in 'root','notes','logs') { $groups[$label][$column] })
         $spaces = @(foreach ($i in 1..10) { $groups["workspace-$i"][$column] })

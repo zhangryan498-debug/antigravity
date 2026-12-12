@@ -70,18 +70,92 @@ Invoke-BoundaryCase {
         catch { return }
         throw 'Invalid receipt reached persistence boundary'
     }
+    function Get-WrongToken([string]$Token) {
+        switch -CaseSensitive -Regex ($Token) {
+            # No independent digest is available for nonempty group payloads.
+            '^sha256=a{64}$' { return 'sha256=invalid' }
+            '^(.*=)([0-9a-fA-F]{40}|[0-9a-fA-F]{64})$' { return ($Matches[1] + ('b' * $Matches[2].Length)) }
+            '^startUtc=' { return 'startUtc=2026-12-13T00:00:00.0000000Z' }
+            '^endUtc=' { return 'endUtc=2026-12-11T00:00:00.0000000Z' }
+            '^maxMs=' { return 'maxMs=2000' }
+            '^max=' { return 'max=4194305' }
+            '^diskTotalBytes=' { return 'diskTotalBytes=1' }
+            '^diskAvailableFreeBytes=' { return 'diskAvailableFreeBytes=2174746623' }
+            '^(.*=)([0-9]+)(.*)$' { return ($Matches[1] + ([long]$Matches[2]+1) + $Matches[3]) }
+            '=True$' { return $Token.Replace('True','False') }
+            '=False$' { return $Token.Replace('False','True') }
+            '^operator=' { return 'operator=OTHER\28030' }
+            '^host=' { return 'host=OTHER' }
+            '^owner=' { return 'owner=S-1-5-19' }
+            '^label=source$' { return 'label=backup' }
+            '^label=backup$' { return 'label=source' }
+            '^(drive|diskDrive)=' { return ($Matches[1] + '=E:\') }
+            '^fs=' { return 'fs=FAT32' }
+            '^driveType=' { return 'driveType=Removable' }
+            '=absent$' { return $Token.Replace('absent','present') }
+            '^pattern=K1$' { return 'pattern=S1' }
+            '^pattern=' { return 'pattern=K1' }
+            '^release=' { return 'release=GO' }
+            '^metadata=' { return 'metadata=changed' }
+            '^writerQuiescence=' { return 'writerQuiescence=unknown' }
+            '^workspace-1$' { return 'workspace-2' }
+            '^workspace-' { return 'workspace-1' }
+            '^(baseline|final)$' { return 'second' }
+            '^second$' { return 'baseline' }
+            '^backupBefore$' { return 'backupAfter' }
+            '^backupAfter$' { return 'backupBefore' }
+            '^(team|notes|logs)$' { return 'root' }
+            '^root$' { return 'logs' }
+            '^rootIdentity$' { return 'backupBefore' }
+            '[0-9]' { return ([regex]'[0-9]').Replace($Token,'9',1) }
+            default { return 'other' }
+        }
+    }
     $fields = 0
+    $syntax = 0
     for ($i=0; $i -lt $fixture.Count; $i++) {
         $original = $fixture[$i]
         $tokens = [regex]::Matches($original,'[^ ]+')
         foreach ($token in $tokens) {
             $fields++
-            foreach ($replacement in '',($token.Value+' '+$token.Value),($token.Value+'!')) {
+            $wrong = Get-WrongToken $token.Value
+            if ($wrong -ceq $token.Value) { throw "Unchanged field: $($token.Value)" }
+            if ($wrong -ceq 'sha256=invalid') { $syntax++ }
+            foreach ($replacement in '',($token.Value+' '+$token.Value),$wrong) {
                 $fixture[$i] = $original.Remove($token.Index,$token.Length).Insert($token.Index,$replacement)
                 Assert-Rejected ($fixture -join $separator) ''
             }
         }
         $fixture[$i] = $original
+    }
+    function New-InventoryCase($Counter,$Count,$WalkEntries) {
+        $stdout.Replace('walkEntries=33',"walkEntries=$WalkEntries").Replace('excludedTotal=0',"excludedTotal=$Count").Replace("$Counter=0","$Counter=$Count")
+    }
+    function Assert-Accepted($Text) {
+        $accepted = Confirm-StageAProbeAggregate $Text ''
+        if (!$accepted.aggregateOnly -or $accepted.stdout -cne $Text) { throw 'Valid boundary receipt lost' }
+    }
+    Assert-Accepted (New-InventoryCase offAllowlist 8159 8192)
+    foreach ($counter in 'offAllowlist','deniedInScope','excludedNestedOther') {
+        Assert-Rejected (New-InventoryCase $counter 8160 8193) ''
+    }
+    $seenWithThread = (New-InventoryCase offAllowlist 8159 8192).Replace('excludedThreads=0','excludedThreads=1').Replace('walkEntries=8192','walkEntries=8193').Replace('excludedTotal=8159','excludedTotal=8160')
+    Assert-Rejected $seenWithThread ''
+    Assert-Rejected (New-InventoryCase offAllowlist 8192 8225) ''
+    Assert-Accepted (New-InventoryCase offScopeOut 16351 16384)
+    Assert-Rejected (New-InventoryCase offScopeOut 16352 16385) ''
+    Assert-Accepted (New-InventoryCase excludedThreads 10 43)
+    Assert-Rejected (New-InventoryCase excludedThreads 11 44) ''
+    $logRows = $fixture.Clone()
+    $logRows[15] = $fixture[16].Replace('logs ','notes ')
+    $logRows[16] = $fixture[15].Replace('notes ','logs ')
+    $logs = $logRows -join $separator
+    Assert-Rejected $logs ''
+    Assert-Accepted $logs.Replace('candidateDirs=21','candidateDirs=22').Replace('walkEntries=33','walkEntries=34')
+    foreach ($observation in $before,$after) {
+        $observation.observations.lastTaskResult = 1
+        Assert-Rejected $stdout ''
+        $observation.observations.lastTaskResult = 0
     }
     foreach ($pair in @(
         @('lastTaskResult=0','lastTaskResult=1'),@('candidateFiles=12','candidateFiles=13'),
@@ -101,7 +175,7 @@ Invoke-BoundaryCase {
     $coverage = 'WatchVerifiedThroughFinalReadback'
     $result.exitCode = 1
     Assert-Rejected $stdout ''
-    "fields=$fields omissions=$fields duplications=$fields inconsistencies=$fields leakageRejected=True"
+    "fields=$fields omissions=$fields duplications=$fields semanticChanges=$($fields-$syntax) syntaxOnly=$syntax leakageRejected=True"
 } ([ref]$boundary)
 Assert-BoundaryObservation $boundary
 "outsideWrites=$($boundary.outsideWrites) privilegedCalls=$($boundary.privilegedCalls)"

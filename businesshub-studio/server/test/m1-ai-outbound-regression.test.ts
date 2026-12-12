@@ -104,20 +104,17 @@ describe("U-04 AI outbound before/after regressions", () => {
     } finally { release(new Response(reply(provider))); await pending; }
   });
 
-  it("shares a fixed-window allowance across providers, resets at 60s, and separates tenants", async () => {
-    vi.useFakeTimers();
+  it("continues requests across providers without a general local AI limit", async () => {
     const tenantId = `rate-${sequence++}`;
     let provider: typeof providers[number] = "openai";
     const transport = vi.fn<typeof fetch>(async () => new Response(reply(provider)));
-    for (let i = 0; i < 60; i++) { provider = providers[i % 3]; await generate(provider, transport, { tenantId }); }
-    await expect(generate(provider, transport, { tenantId })).rejects.toMatchObject({ errorCode: "PROVIDER_RATE_LIMITED", statusCode: 429 });
-    expect(transport).toHaveBeenCalledTimes(60);
+    for (let i = 0; i < 61; i++) { provider = providers[i % 3]; await expect(generate(provider, transport, { tenantId })).resolves.toMatchObject({ provider }); }
+    expect(transport).toHaveBeenCalledTimes(61);
     await expect(generate(provider, transport, { tenantId: tenantId + "-other" })).resolves.toMatchObject({ provider });
-    await vi.advanceTimersByTimeAsync(60_000);
     await expect(generate(provider, transport, { tenantId })).resolves.toMatchObject({ provider });
   });
 
-  it("single/batch HTTP calls share the tenant budget; another SQLite tenant remains usable", async () => {
+  it("single and batch HTTP calls continue beyond the former tenant limit", async () => {
     const repo = new SqliteRepository(":memory:");
     const transport = vi.fn<typeof fetch>(async input => new Response(reply(String(input).includes("anthropic") ? "anthropic" : String(input).includes("gemini") ? "gemini" : "openai")));
     const server = createBusinessHubServer({ repo, appEnv: "development", providerConfig: { ...config, requestTimeoutMs: 25_000 }, fetchImpl: transport });
@@ -139,19 +136,16 @@ describe("U-04 AI outbound before/after regressions", () => {
       }
       const before = await repo.listSuggestions(first.tenant.id, 1000);
       const batch = await request(first, "/suggestions/batch-generate", { provider: "anthropic", fields: ["description", "seoTitle"] });
-      expect(batch.status).toBe(429);
-      expect((await batch.json()).error.code).toBe("PROVIDER_RATE_LIMITED");
-      expect(await repo.listSuggestions(first.tenant.id, 1000)).toHaveLength(before.length + 1);
-      const denied = await request(first, "/suggestions/generate", { provider: "gemini", target });
-      expect(denied.status).toBe(429);
-      expect((await denied.json()).error.code).toBe("PROVIDER_RATE_LIMITED");
-      expect(transport).toHaveBeenCalledTimes(60);
+      expect(batch.status).toBe(201);
+      expect(await repo.listSuggestions(first.tenant.id, 1000)).toHaveLength(before.length + 2);
+      expect((await request(first, "/suggestions/generate", { provider: "gemini", target })).status).toBe(201);
+      expect(transport).toHaveBeenCalledTimes(62);
       expect((await request(second, "/suggestions/generate", { provider: "gemini", target })).status).toBe(201);
       expect((await request(second, "/suggestions/batch-generate", { provider: "anthropic", fields: ["description", "seoTitle"] })).status).toBe(201);
-      expect(transport).toHaveBeenCalledTimes(63);
-      // Offline mock keeps working even when this tenant's outbound allowance is exhausted.
+      expect(transport).toHaveBeenCalledTimes(65);
+      // Offline mock keeps working without sending a provider request.
       expect((await request(first, "/suggestions/generate", { provider: "mock", target })).status).toBe(201);
-      expect(transport).toHaveBeenCalledTimes(63);
+      expect(transport).toHaveBeenCalledTimes(65);
     } finally {
       await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
       await repo.close();

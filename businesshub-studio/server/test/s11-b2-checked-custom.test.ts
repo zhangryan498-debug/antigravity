@@ -2,6 +2,10 @@
 import { OUTBOUND_MAX_BYTES, type CustomRequest } from "../src/modules/outbound.js";
 import { outboundFixture } from "./helpers/outbound-fixture.js";
 
+import { createDefaultStudioSeed } from "../src/contracts.js";
+import { AiRequestBudget, runValidatedSuggestionGeneration } from "../src/modules/ai/providers.js";
+import { syntheticPricedModels } from "./synthetic-model-prices.js";
+
 const base: CustomRequest = { baseUrl: "https://gateway.example:8443/prefix", path: "models",
   action: "discovery", protocol: "openai-compatible", apiKey: "fixture" };
 const denied = { code: "OUTBOUND_DESTINATION_DENIED", statusCode: 422 };
@@ -124,14 +128,39 @@ it.each(["generation", "test", "discovery"] as const)("aborts a stalled %s at it
   expect(f.calls[0].destroyed).toBe(true);
 });
 
-it("custom transport admits 61 same-host sends and 1025 switched hosts including upstream failures", async () => {
-  const f = outboundFixture({ status: 503 });
-  for (let i = 0; i < 1086; i++) {
-    const response = await f.client.requestCustom({ ...base, baseUrl: "https://gateway" + Math.max(0, i - 60) + ".example",
-      action: i % 2 ? "generation" : "discovery" });
-    expect(response.status).toBe(503);
+it("admits checked custom and provider bursts across host, mode and tenant switches", async () => {
+  const custom = outboundFixture({ status: 503 });
+  const transport = vi.fn<typeof fetch>(async () => new Response(null, { status: 429 }));
+  const seed = createDefaultStudioSeed();
+  const [model] = syntheticPricedModels("openai", [{ modelId: "fixture", displayName: "Fixture" }]);
+  const reserve = vi.spyOn(AiRequestBudget.prototype, "reserve");
+  const consume = vi.spyOn(AiRequestBudget.prototype, "consume");
+  const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now());
+  try {
+    // 61 rounds for tenant 0, then one round each for tenants 1..1024.
+    for (let i = 0; i < 1085; i++) {
+      const tenantId = "tenant-" + Math.max(0, i - 60);
+      for (const action of ["generation", "discovery"] as const) {
+        const response = await custom.client.requestCustom({ ...base, action,
+          baseUrl: "https://gateway" + (i % 2) + ".example", path: action === "generation" ? "chat/completions" : "models" });
+        expect(response.status).toBe(503);
+      }
+      for (const official of [true, false]) {
+        const cfg = official ? { modelRegion: "global", modelPrice: model.price } : { openaiBaseUrl: "https://legacy.example" };
+        await expect(runValidatedSuggestionGeneration("openai", { kind: "site", field: "headline" }, seed,
+          { ...cfg, openaiApiKey: "fixture", openaiModel: model.modelId }, { tenantId, fetchImpl: transport }))
+          .rejects.toMatchObject({ errorCode: "PROVIDER_HTTP_ERROR", statusCode: 502, retryable: true });
+      }
+    }
+    expect(custom.calls).toHaveLength(2170);
+    expect(transport).toHaveBeenCalledTimes(2170);
+    expect(reserve).not.toHaveBeenCalled();
+    expect(consume).not.toHaveBeenCalled();
+  } finally {
+    clock.mockRestore();
+    consume.mockRestore();
+    reserve.mockRestore();
   }
-  expect(f.calls).toHaveLength(1086);
 });
 
 it("rejects every ASCII control in the base, path or credential before DNS or transport", async () => {

@@ -41,12 +41,10 @@ operator/official routes. Shopify and notification policies below are unchanged.
   non-identity encoding returns `502 OUTBOUND_ENCODING_DENIED`; deadline expiry
   returns `504 PROVIDER_TIMEOUT`.
 
-Q01(A) plans removal of the general local AI rate counter across custom generation,
-model discovery, official generation and the legacy API. The separate Test-only
-limit is 10 sent tests per configuration per hour, one at a time, enforced at the
-Test action boundary (`429 TEST_RATE_LIMITED`). These are planned caller changes;
-the existing AI rate budget described below remains current until those changes
-are implemented. Existing official pricing and budgets remain separate.
+Custom generation and discovery expose a checked transport. Their application
+callers are pending. Official and legacy generation no longer debit a shared
+AI request counter. Pricing and spend controls still apply. S11-B9 owns the
+separate Test-only throttle of 10 sends per configuration per hour, one at a time.
 
 ## Destination rules
 
@@ -95,8 +93,7 @@ The following are implementation defaults, not newly locked requirements:
 | Request and response body | 6 MiB each | Reuse the server's existing HTTP body ceiling; bound buffered catalog and notification memory. UTF-8 bytes count. |
 | Shopify traffic | 60 requests/minute/tenant | Conservative pilot allowance; each product push and each pull consumes one request. |
 | Notification traffic | 10 requests/minute/tenant | Bound repeated manual/background notification bursts. |
-| AI traffic | 60 requests/minute/tenant | Reuse the Shopify pilot allowance; single/batch generation and all configured providers share one tenant counter. Offline Mock does not consume it. |
-| Active rate buckets | 1024 per process | Bound memory; prune expired entries and fail closed for new buckets at capacity. Never evict an unexpired allowance. |
+| Shopify and notification rate buckets | 1024 per process | Bound memory; prune expired entries and fail closed for new buckets at capacity. Never evict an unexpired allowance. |
 
 Rates use a fixed 60-second window starting on the tenant's first attempt, shared
 across hostnames and manual/background entrypoints, but separate by purpose and
@@ -108,18 +105,13 @@ can stop partway through the existing push loop; per-product checkpoint/recovery
 remains the separately scheduled U-08 work. The policy does not promise rollback
 of remote effects.
 
-AI uses a separate 1024-bucket budget owned by the server instance. The common
-validated-generation entrypoint requires `tenantId` and receives that budget from
-both single and batch routes. Each selected real-provider attempt consumes one
-allowance, including network, schema and size failures. Provider switching cannot
-reset it. In-process direct calls use the module's default budget unless supplied
-their own. Request bodies are checked before Fetch. Response `Content-Length` is
+AI request bodies are checked before Fetch. Response `Content-Length` is
 checked early; actual streamed bytes (including Fetch-decoded data) are always
 counted. Overflow or deadline aborts the request and cancels the reader. Unread
 error and late responses are cancelled too. No unbounded `response.json()` is used
 on a network stream: adapters parse only the bounded, fully received body.
 
-An exhausted AI batch keeps suggestions already saved by that batch, returns the
+A failed AI batch keeps suggestions already saved by that batch, returns the
 existing error envelope, and sends no further provider requests. This retains the
 existing partial-batch error behavior; it does not provide atomic batch rollback.
 
@@ -134,9 +126,8 @@ to serve AI adapters; it is no longer a Shopify/notification transport bypass.
 No schema, SQL, credentials, dependency or lockfile migration is required.
 
 AI successful responses keep their existing shapes. Existing timeout/network
-errors remain `PROVIDER_TIMEOUT` (504) and `PROVIDER_HTTP_ERROR` (502). New safe
-codes are `PROVIDER_BODY_TOO_LARGE` (413 request / 502 response, nonretryable) and
-`PROVIDER_RATE_LIMITED` (429, retryable after window reset). Failed attempts keep
+errors remain `PROVIDER_TIMEOUT` (504) and `PROVIDER_HTTP_ERROR` (502). Oversized requests and responses return
+`PROVIDER_BODY_TOO_LARGE` (413 and 502 respectively). Failed attempts keep
 the existing audit/cost records and never include upstream bodies, URLs or keys
 in these messages.
 
@@ -166,12 +157,10 @@ transports and DNS responses in these tests are synthetic; local server requests
 bind port 0 on loopback. Real Shopify, live public notification delivery and
 PostgreSQL are not implied by these checks.
 
-The same AI regression assertions run on the locked baseline and the repaired
-branch: three real adapters with synthetic Fetch, exact/one-byte-over request and
-response limits, advertised size, stalled headers/body with cancellation, fixed
-windows and tenant independence. SQLite HTTP fixtures exercise the shared
-single/batch allowance, persistence after partial failure, a second tenant and
-offline Mock. Additional tests cover bounded bucket capacity and failed attempts.
+AI regressions cover three adapters, size limits, deadlines, and upstream errors.
+SQLite HTTP fixtures exercise single and batch generation, preference persistence,
+spend, rollback and retry. Burst tests cover host and mode switches and more
+than 1024 tenant IDs without a shared AI debit.
 
 Implementation references: Node's [HTTPS request options](https://nodejs.org/api/https.html#httpsrequestoptions-callback)
 and [IP BlockList](https://nodejs.org/api/net.html#class-netblocklist). These describe

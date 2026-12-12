@@ -1565,9 +1565,7 @@ export function createBusinessHubServer(options: ServerOptions) {
           );
           const authorizeGeneration = async (kind: string, targetSiteId = "site-default") => {
             if (kind === "site") {
-              const roles = await repo.listSiteRoles(tenantId, session.user.id);
-              const permissions = roles.find(row => row.siteId === targetSiteId)?.permissions ?? [];
-              if (permissions.includes("site:write") && permissions.includes("ai:generate")) return;
+              return repo.getSiteGenerationDraft(tenantId, targetSiteId, session.user.id);
             } else if (kind === "product" && hasPermission(role,"ai:generate")) return;
             throw new HttpError(403,"PERMISSION_DENIED","Generation denied");
           };
@@ -1591,7 +1589,7 @@ export function createBusinessHubServer(options: ServerOptions) {
             }
           }
           const input = generateSuggestionInputSchema.parse(requestBody);
-          await authorizeGeneration(input.target.kind, input.target.kind === "site" ? input.target.siteId : undefined);
+          const siteDraft = await authorizeGeneration(input.target.kind, input.target.kind === "site" ? input.target.siteId : undefined);
           const tenant = (await repo.getTenant(tenantId))!;
           if (tenant.aiCircuitOpen) {
             throw new HttpError(
@@ -1610,11 +1608,7 @@ export function createBusinessHubServer(options: ServerOptions) {
           }
 
           const ws = await repo.getWorkspace(tenantId);
-          if (input.target.kind === "site") {
-            const site = await repo.siteRegistry({tenantId,actorId:session.user.id,traceId,action:{kind:"detail",siteId:input.target.siteId ?? "site-default"}});
-            if ((site.site as {lifecycleStatus:string}).lifecycleStatus === "archived") throw new HttpError(403,"PERMISSION_DENIED","Archived site");
-            ws.state.site = site.draft as StudioState["site"];
-          }
+          if (siteDraft) ws.state.site = siteDraft;
           const selected = await prepareAiGeneration(repo, tenantId, session.user.id, generation.order, input, getProviderConfig(), options);
           buildSafePrompts({ target: input.target, state: ws.state, maxChars: 1 });
           const { draft, target } = input;

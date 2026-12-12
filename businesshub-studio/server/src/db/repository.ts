@@ -245,6 +245,20 @@ type Row = Record<string, unknown>;
 const visibleRolesSql = `SELECT s.id, s.lifecycle_status, m.role AS tenant_role, b.role AS binding FROM memberships m
   JOIN sites s ON s.tenant_id=m.tenant_id LEFT JOIN site_role_bindings b ON b.tenant_id=m.tenant_id AND b.site_id=s.id AND b.user_id=m.user_id
   WHERE m.tenant_id=? AND m.user_id=? AND m.status='active' ORDER BY s.id`;
+const generationTargetSql = `SELECT s.id, s.lifecycle_status, s.draft_json, m.role AS tenant_role, b.role AS binding
+  FROM sites s JOIN memberships m ON m.tenant_id=s.tenant_id
+  LEFT JOIN site_role_bindings b ON b.tenant_id=s.tenant_id AND b.site_id=s.id AND b.user_id=m.user_id
+  WHERE s.tenant_id=? AND s.id=? AND m.user_id=? AND m.status='active'`;
+
+function generationDraft(row: Row | undefined): StudioState["site"] | undefined {
+  const permissions = row && siteProjection(row.tenant_role as Role, String(row.id), row.binding as Role | undefined)?.permissions;
+  if (!row || !permissions?.includes("workspace:read")) throw new WorkspaceChangeError(404,"SITE_NOT_FOUND","Site unavailable");
+  if (row.lifecycle_status === "archived" || !permissions.includes("site:write") || !permissions.includes("ai:generate"))
+    throw new WorkspaceChangeError(403,"PERMISSION_DENIED","Generation denied");
+  // The default site's authoritative draft lives in the tenant workspace.
+  return row.id === "site-default" ? undefined : fromJson<StudioState["site"]>(row.draft_json);
+}
+
 function visibleRoles(rows: Row[]): SiteRoleView[] {
   return rows.flatMap(row => siteProjection(row.tenant_role as Role, String(row.id), row.binding as Role | undefined) ?? []);
 }
@@ -754,6 +768,7 @@ async function applyPostgresOperation(client: pg.PoolClient, operation: Generato
 function pgSql(sql: string) { let index = 0; return sql.replace(/\?/g, () => "$" + ++index); }
 
 export interface Repository {
+  getSiteGenerationDraft(tenantId: string, siteId: string, userId: string): Promise<StudioState["site"] | undefined>;
   listSiteRoles(tenantId: string,userId: string): Promise<SiteRoleView[]>;
   siteRegistry(input: RegistryInput): Promise<Row>;
   siteGrant(input: GrantInput): Promise<Record<string, unknown>>;
@@ -909,6 +924,9 @@ export interface Repository {
 export class SqliteRepository implements Repository {
   readonly driver = "sqlite" as const;
   readonly db: DatabaseSync;
+  async getSiteGenerationDraft(tenantId: string, siteId: string, userId: string) {
+    return generationDraft(this.db.prepare(generationTargetSql).get(tenantId,siteId,userId));
+  }
   async listSiteRoles(tenantId: string,userId: string) {
     return visibleRoles(this.db.prepare(visibleRolesSql).all(tenantId,userId));
   }
@@ -2015,6 +2033,9 @@ export class SqliteRepository implements Repository {
 export class PostgresRepository implements Repository {
   readonly driver = "postgres" as const;
   private readonly pool: pg.Pool;
+  async getSiteGenerationDraft(tenantId: string, siteId: string, userId: string) {
+    return generationDraft((await this.pool.query(pgSql(generationTargetSql),[tenantId,siteId,userId])).rows[0]);
+  }
   async listSiteRoles(tenantId: string,userId: string) {
     return visibleRoles((await this.pool.query(pgSql(visibleRolesSql),[tenantId,userId])).rows);
   }

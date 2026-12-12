@@ -307,3 +307,81 @@ it("consolidates readiness aliases and counts recovery once while retaining sibl
     expect((await repo.getWorkspace(tenant.id)).state.tasks.filter(t => t.linkedSiteId === "sibling")).toEqual(siblingTasks);
   } finally { await close(); }
 });
+
+it("keeps default row, catalog and prior release bytes unchanged for sibling AI decisions", async () => {
+  const repo = new SqliteRepository();
+  const {tenant,user} = await repo.registerUserWithTenant({email:"isolation@example.invalid",password:"test-password",displayName:"Owner",tenantName:"Sites"});
+  const token = await repo.createSession(user.id,tenant.id);
+  const server = createBusinessHubServer({repo,appEnv:"development"});
+  await new Promise<void>(resolve => server.listen(0,"127.0.0.1",resolve));
+  try {
+    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/v1/tenants/${tenant.id}`;
+    const post = async (path:string,body:unknown,key?:string) => {
+      const response = await fetch(base+path,{method:"POST",headers:{Authorization:`Bearer ${token}`,"Content-Type":"application/json",...(key ? {"Idempotency-Key":key} : {})},body:JSON.stringify(body)});
+      return {status:response.status,data:await response.json()};
+    };
+    const created = await post("/sites",{name:"Site A"},"create-a");
+    expect(created.status).toBe(201);
+    const siteId = created.data.site.id;
+    const stateRow = repo.db.prepare("SELECT state_json FROM tenant_workspaces WHERE tenant_id=?").get(tenant.id) as {state_json:string};
+    const state = JSON.parse(stateRow.state_json);
+    const release = {id:"prior-release",version:1,createdAt:new Date().toISOString(),site:structuredClone(state.site),products:[state.products[0]]};
+    state.releases = [release];
+    repo.db.prepare("UPDATE tenant_workspaces SET state_json=? WHERE tenant_id=?").run(JSON.stringify(state),tenant.id);
+    repo.db.prepare("UPDATE sites SET releases_json=? WHERE tenant_id=? AND id='site-default'").run(JSON.stringify([release]),tenant.id);
+    const snapshot = () => {
+      const row = repo.db.prepare("SELECT * FROM sites WHERE tenant_id=? AND id='site-default'").get(tenant.id);
+      const stateRow = repo.db.prepare("SELECT state_json FROM tenant_workspaces WHERE tenant_id=?").get(tenant.id) as {state_json:string};
+      const state = JSON.parse(stateRow.state_json);
+      return {row, catalog:JSON.stringify(state.products), releases:JSON.stringify(state.releases)};
+    };
+    const before = snapshot();
+    expect(JSON.parse(before.releases)).toHaveLength(1);
+    const generated = await post("/suggestions/generate",{provider:"mock",target:{kind:"site",siteId,field:"headline"}});
+    expect(generated.status).toBe(201);
+    expect.soft(snapshot()).toEqual(before);
+    const accepted = await post(`/suggestions/${generated.data.suggestion.id}/accept`,{});
+    expect(accepted.status).toBe(200);
+    expect.soft(snapshot()).toEqual(before);
+    const revoked = await post(`/suggestions/${generated.data.suggestion.id}/revoke`,{});
+    expect(revoked.status).toBe(200);
+    expect.soft(snapshot()).toEqual(before);
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await repo.close();
+  }
+});
+
+it("hides absent and inaccessible AI targets while denying visible read-only targets", async () => {
+  const repo = new SqliteRepository();
+  const {tenant,user} = await repo.registerUserWithTenant({email:"targets@example.invalid",password:"test-password",displayName:"Owner",tenantName:"Sites"});
+  const editor = await repo.upsertMemberRole({tenantId:tenant.id,email:"hidden@example.invalid",password:"test-password",role:"editor"});
+  const viewer = await repo.upsertMemberRole({tenantId:tenant.id,email:"viewer@example.invalid",password:"test-password",role:"viewer"});
+  const ownerToken = await repo.createSession(user.id,tenant.id);
+  const editorToken = await repo.createSession(editor.userId,tenant.id);
+  const viewerToken = await repo.createSession(viewer.userId,tenant.id);
+  const server = createBusinessHubServer({repo,appEnv:"development"});
+  await new Promise<void>(resolve => server.listen(0,"127.0.0.1",resolve));
+  try {
+    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/v1/tenants/${tenant.id}`;
+    const post = async (path:string,body:unknown,token:string,key?:string) => {
+      const response = await fetch(base+path,{method:"POST",headers:{Authorization:`Bearer ${token}`,"Content-Type":"application/json",...(key ? {"Idempotency-Key":key} : {})},body:JSON.stringify(body)});
+      return {status:response.status,data:await response.json()};
+    };
+    const created = await post("/sites",{name:"Site A"},ownerToken,"create-a");
+    expect(created.status).toBe(201);
+    const siteId = created.data.site.id;
+    repo.db.prepare("INSERT INTO site_role_bindings (tenant_id,site_id,user_id,role,created_by,created_at,updated_at) VALUES (?,?,?,'viewer',?,'now','now')").run(tenant.id,siteId,viewer.userId,user.id);
+    const count = () => (repo.db.prepare("SELECT count(*) AS n FROM suggestions WHERE tenant_id=?").get(tenant.id) as {n:number}).n;
+    const before = count();
+    for (const [token,target,status,code] of [[editorToken,siteId,404,"SITE_NOT_FOUND"],[ownerToken,"absent-site",404,"SITE_NOT_FOUND"],[viewerToken,siteId,403,"PERMISSION_DENIED"]] as const) {
+      const result = await post("/suggestions/generate",{provider:"mock",target:{kind:"site",siteId:target,field:"headline"}},token);
+      expect.soft(result.status).toBe(status);
+      expect.soft(result.data.error?.code).toBe(code);
+      expect.soft(count()).toBe(before);
+    }
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await repo.close();
+  }
+});

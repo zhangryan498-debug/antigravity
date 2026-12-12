@@ -43,7 +43,7 @@ describe('M2-S2 migration 006', () => {
           const db = repo.db;
           expect(workspaceRows(db)).toEqual(workspaces);
           expect(auditRows(db)).toEqual(audits);
-          expect(db.prepare('SELECT version FROM schema_migrations ORDER BY version').all().map(row => row.version)).toEqual([1, 2, 3, 4, 5, 6]);
+          expect(db.prepare('SELECT version FROM schema_migrations ORDER BY version').all().map(row => row.version)).toEqual([1, 2, 3, 4, 5, 6, 7]);
           const sites = db.prepare('SELECT * FROM sites ORDER BY tenant_id').all();
           expect(sites).toHaveLength(2);
           for (let i = 0; i < 2; i++) {
@@ -108,5 +108,69 @@ describe('M2-S2 migration 006', () => {
       await expect(repo.registerUserWithTenant({ email: 'failure@example.invalid', password: 'fixture-password', displayName: 'Failure', tenantName: 'Failure' })).rejects.toThrow();
       expect(['users', 'tenants', 'memberships', 'tenant_workspaces', 'sites'].map(table => repo.db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get()?.n)).toEqual(counts);
     } finally { await repo.close(); }
+  });
+});
+
+describe('M2-S4 migration 007', () => {
+  function seedV6(db: DatabaseSync) {
+    seedV5(db);
+    migrateSqlite(db, sqliteMigrations.slice(0, 6));
+  }
+  const prior = (db: DatabaseSync) => ({
+    workspaces: workspaceRows(db), audits: auditRows(db),
+    sites: db.prepare('SELECT * FROM sites ORDER BY tenant_id, id').all(),
+    bindings: db.prepare('SELECT * FROM site_role_bindings ORDER BY tenant_id, site_id, user_id').all(),
+    ledger: db.prepare('SELECT * FROM schema_migrations WHERE version <= 6 ORDER BY version').all(),
+  });
+
+  it('upgrades v6 twice preserving prior data and sparse flag defaults', () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      seedV6(db);
+      const before = prior(db);
+      for (let i = 0; i < 2; i++) {
+        migrateSqlite(db);
+        expect(prior(db)).toEqual(before);
+        expect(db.prepare('SELECT version FROM schema_migrations ORDER BY version').all().map(row => row.version)).toEqual([1, 2, 3, 4, 5, 6, 7]);
+        expect(db.prepare('SELECT name FROM schema_migrations WHERE version = 7').get()?.name).toBe('site-listing-and-assortment');
+        expect(db.prepare('SELECT * FROM site_product_flags').all()).toHaveLength(0);
+        expect(db.prepare('SELECT * FROM site_listing_sources').all()).toHaveLength(0);
+      }
+      db.prepare('INSERT INTO site_product_flags (tenant_id, site_id, product_id) VALUES (?, ?, ?)').run('t0', 'site-default', 'p1');
+      expect(db.prepare('SELECT publication_state, featured FROM site_product_flags').get()).toMatchObject({ publication_state: 'assigned', featured: 0 });
+    } finally { db.close(); }
+  });
+
+  it('rejects invalid foreign keys and check values in migration 007 tables', () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      seedV6(db);
+      migrateSqlite(db);
+      const source = db.prepare('INSERT INTO site_listing_sources (tenant_id, revision, sites_json, updated_at, updated_by) VALUES (?, ?, ?, ?, ?)');
+      expect(() => source.run('missing', 1, '[]', stamp, 'u0')).toThrow();
+      expect(() => source.run('t0', 0, '[]', stamp, 'u0')).toThrow();
+      expect(() => source.run('t0', 1, '{}', stamp, 'u0')).toThrow();
+      expect(() => source.run('t0', 1, 'invalid', stamp, 'u0')).toThrow();
+      source.run('t0', 1, '[]', stamp, 'u0');
+      const flag = db.prepare('INSERT INTO site_product_flags (tenant_id, site_id, product_id, publication_state, featured) VALUES (?, ?, ?, ?, ?)');
+      expect(() => flag.run('t0', 'missing', 'p1', 'assigned', 0)).toThrow();
+      expect(() => flag.run('t0', 'site-default', 'p1', 'invalid', 0)).toThrow();
+      expect(() => flag.run('t0', 'site-default', 'p1', 'assigned', 2)).toThrow();
+      flag.run('t0', 'site-default', 'p1', 'published', 1);
+    } finally { db.close(); }
+  });
+
+  it('rolls back injected v7 failure and preserves the v6 baseline', () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      seedV6(db);
+      const before = prior(db);
+      const v7 = sqliteMigrations[6];
+      expect(v7?.version).toBe(7);
+      expect(() => migrateSqlite(db, [...sqliteMigrations.slice(0, 6), { ...v7, sql: `${v7.sql}\nSELECT * FROM fixture_missing;` }])).toThrow();
+      expect(prior(db)).toEqual(before);
+      expect(db.prepare('SELECT version FROM schema_migrations ORDER BY version').all().map(row => row.version)).toEqual([1, 2, 3, 4, 5, 6]);
+      expect(db.prepare("SELECT name FROM sqlite_master WHERE name IN ('site_listing_sources', 'site_product_flags')").all()).toHaveLength(0);
+    } finally { db.close(); }
   });
 });

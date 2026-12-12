@@ -277,7 +277,7 @@ Aligned with `docs/ui-design-system.md` §5, `app/src/EmptyState.tsx` (`role="st
   - `retryCta`: `重新保存`
 - **Assortment Flags, Demotion & Catalog Pruning Microcopy (`OQ-8 = B`, `.field-hint`):**
   - `已分配` (`assigned`): `按既有单站选品规则纳入当前站点，满足已就绪条件时计入有效选品。`
-  - `已标注展示` (`published`): `仅作运营展示标记，计入有效选品，不产生 M3 线上托管发布效果。`
+  - `已标注展示` (`published`): `仅作运营展示标记，商品已就绪时才计入有效选品，不会将站点发布到线上。`
   - `已排除` (`excluded`): `明确移出当前站点有效选品，不参与预览、发布快照与清单收录统计。`
   - `主推` (`featured`): `仅对有效已就绪选品做重点强调标记，不改变原有排序，也不能覆盖已排除状态。`
   - *Demotion (`ready` -> non-`ready`)* (`未就绪·已排除` / `暂不参与当前站点发布`): `商品降为非已就绪后仍保留在草稿与原有选品标记中，但会从预览、就绪巡检、新发布快照与站点清单导出中屏蔽。`
@@ -310,7 +310,7 @@ Aligned with `docs/ui-design-system.md` §5, `app/src/EmptyState.tsx` (`role="st
   - *Identical retry retention*: `重复提交相同版本与内容时返回成功并保留原有更新人、更新时间（UTC）及版本号。`
   - *Empty array clears external vetoes (`sites: []`)*: `上传空数组（sites: []）将清除全部外部禁收限制，但已暂停或已移出收录站点仍需人工确认。`
   - *Sparse veto rule*: `仅显式标为禁收（allowListing: false）触发限收；未列入站点不受限，不隐藏草稿也不改站点内容。`
-  - *15-minute UTC automatic reconciliation (`system:scheduler`)*: `提交时及每 15 分钟（UTC 整刻）由 system:scheduler 自动对账，仅自动移出不再满足条件或被禁收的站点。`
+  - *15-minute UTC automatic reconciliation (`system:scheduler`)*: `数据源替换或站点相关更改提交后立即对账，系统运行期间每 15 分钟再对账一次。未暂停且从未收录的站点首次满足条件时自动收录。已收录站点不再满足条件时自动移出，恢复条件后需人工确认重新收录。`
 
 ### 3.5 Surface 5: 站点清单导出 (`Static Manifest Export` · `/sites/manifest` — `OQ-1 = B`, `Q4 = A`)
 
@@ -356,7 +356,7 @@ Aligned with `docs/ui-design-system.md` §5, `app/src/EmptyState.tsx` (`role="st
   - `skeleton`: Render `<SkeletonRegion>` member rows before bindings arrive; keep grant action buttons fixed-width.
 - **Denied / Read-Only:**
   - *Denied target site (uniform non-disclosure)*: `title` `无法访问所选站点` · `description` `当前账号无法查看或操作该站点，无法查看或变更成员权限。` · `nextStep` `返回站点目录`
-  - *Read-only / non-manager view*: `title` `单站权限当前为只读` · `description` `当前账号仅可查看已授予的站点权限，无法授予或移除成员角色。` · `nextStep` `联系管理员授权`
+  - *Non-manager*: title 单站成员权限管理不可用 · description 仅租户所有者和管理员可查看或更改单站成员角色列表。 · nextStep 联系租户管理员
 - **Retry / Transient Failure:**
   - `title`: `权限列表加载失败`
   - `description`: `暂时无法获取站点成员权限，未保存的角色调整仍保留在当前表单。`
@@ -377,12 +377,12 @@ All confirmation dialogs below MUST reuse the `ReleaseUnsavedModal` focus trap, 
    - `buttons`: `保存并切换` (primary) · `放弃更改并切换` (danger/secondary) · `取消` (ghost)
 2. **Archive Site Confirmation Modal (`OQ-7 = A`, `Q2 = B`, `Q3 = A`):**
    - `title`: `归档所选站点`
-   - `body`: `归档后站点将移出收录并设为只读，发布历史与审计记录完整保留，并释放 1 个非归档站点配额，后续可随时恢复。`
+   - `body`: `归档后站点将设为只读，保留发布历史与审计记录，并释放 1 个非归档站点名额。已收录的站点将移出收录。有空余名额时可恢复站点。`
    - `defaultSiteNote` *(displayed when archiving `默认站点` / `site-default`, `Q3 = A`)*: `默认站点归档后仍可接收共享工作区保存且不改旧路由指向，但其已归档草稿将冻结，禁止直接编辑。`
    - `buttons`: `确认归档` (danger) · `取消` (secondary)
 3. **Restore Archived Site Confirmation Modal (`OQ-7 = A`, `Q2 = B`, `Q5 = B`, `OQ-4 = B`):**
    - `title`: `恢复已归档站点`
-   - `body`: `恢复后若已有发布快照将保持启用中，否则为草稿，但需人工确认重新收录；若非归档站点已达 50 个，本次恢复将整体失败。`
+   - `body`: `非归档站点已达 50 个时，恢复将失败且数据不变。恢复后，有发布快照的站点为启用中，否则为草稿。已移出收录或已手动暂停收录的站点满足条件后需人工确认重新收录。其他站点首次满足条件时自动收录。`
    - `buttons`: `恢复站点` (primary) · `取消` (secondary)
 4. **Manual Delist / Hold Confirmation Modal (`POST /sites/:siteId/delist`, `§2d`):**
    - `title`: `确认手动暂停收录`
@@ -414,15 +414,17 @@ Follows `app/src/p14ErrorCopy.ts` (VS-COPY-05):
 |---|---|---|---|---|---|---|---|
 | 1 | `SLUG_DUPLICATE` | `422` (`POST`/`PATCH /sites`) | `站点信息未保存` | `当前租户下已有相同站点标识（slug），已填表单内容已保留` | `请更换为唯一的英文短横线标识后重新提交` | `站点信息未保存，当前租户下已有相同站点标识（slug），已填表单内容已保留。请更换为唯一的英文短横线标识后重新提交。` | Applies on create & rename/update; keeps user form input intact. |
 | 2 | `SITE_NOT_FOUND` | `404` (`GET`/`PATCH`/actions/`sourceSiteId`/source unknown ID) | `无法访问所选站点` | `当前账号无法查看或操作该站点，原工作区内容未变` | `请返回站点目录选择可访问站点，或联系租户管理员确认授权` | `无法访问所选站点，当前账号无法查看或操作该站点，原工作区内容未变。请返回站点目录选择可访问站点，或联系租户管理员确认授权。` | **Uniform non-disclosure**: identical for nonexistent, cross-tenant, and hidden/unauthorized sites; echoes zero site IDs. |
-| 3 | `PERMISSION_DENIED` | `403` (visible site / legacy `/workspace` / role grants / merchant source) | `本次站点操作未执行` | `当前账号缺少该站点的对应操作权限，本地内容未变` | `请切换至有权限的站点或账号，或联系租户管理员调整单站成员权限` | `本次站点操作未执行，当前账号缺少该站点的对应操作权限，本地内容未变。请切换至有权限的站点或账号，或联系租户管理员调整单站成员权限。` | Used when caller is denied an action on a visible site, restricted legacy `/workspace` write, or manager-only operation. |
-| 4 | `VERSION_CONFLICT` | `409` (`PATCH`/archive/restore/delist/relist/grant/source stale revision) | `站点修改未提交` | `云端站点版本已更新，当前未保存的本地编辑已完整保留在页面中` | `请先重新加载最新版本核对差异，再重新应用并保存` | `站点修改未提交，云端站点版本已更新，当前未保存的本地编辑已完整保留在页面中。请先重新加载最新版本核对差异，再重新应用并保存。` | Confirms local edits are kept and guides reload-before-reapply (`a1-converged.md` §2). |
+| 3 | `PERMISSION_DENIED` | `403` (visible site / legacy `/workspace` / role grants / merchant source) | `本次站点操作未执行` | `当前账号缺少该站点的对应操作权限，本地内容未变` | `请切换至有权限的站点或账号，或联系租户管理员调整单站成员权限` | `本次站点操作未执行，当前账号缺少该站点的对应操作权限，本地内容未变。请切换至有权限的站点或账号，或联系租户管理员调整单站成员权限。` | Used when caller is denied an action on a visible site, restricted legacy `/workspace` write. For manager-only operations use this separate message instead of the site-level guidance — 本次操作未执行，本地内容未变。当前账号没有租户管理权限。请联系租户所有者或管理员处理。 |
+| 4 | `VERSION_CONFLICT` | `409` (`PATCH`/archive/restore/delist/relist/grant) | `站点修改未提交` | `云端站点版本已更新，当前未保存的本地编辑已完整保留在页面中` | `请先重新加载最新版本核对差异，再重新应用并保存` | `站点修改未提交，云端站点版本已更新，当前未保存的本地编辑已完整保留在页面中。请先重新加载最新版本核对差异，再重新应用并保存。` | Confirms local edits are kept and guides reload-before-reapply (`a1-converged.md` §2). |
 | 5 | `IDEMPOTENCY_KEY_CONFLICT` | `409` (`POST /sites` or idempotent write mismatch) | `本次提交已被安全拦截` | `相同提交标识与已有请求内容不一致，未重复创建或改动站点` | `请刷新站点目录核对是否已生成目标站点，再发起新请求` | `本次提交已被安全拦截，相同提交标识与已有请求内容不一致，未重复创建或改动站点。请刷新站点目录核对是否已生成目标站点，再发起新请求。` | Never exposes cached receipt from a different actor or payload. |
 | 6 | `STORAGE_BUDGET_EXCEEDED` | Local `LOCAL_STORAGE_BUDGET_UNITS` refusal only (`M2-S6a`, `app/src/domain/releaseHistory.ts:98-99`) | `本地保存未完成且页面编辑与历史快照已保留` | `当前工作区数据超出本地存储空间预算` | `请先导出工作区备份，或精简未保存草稿后再试` | `本地保存未完成且页面编辑与历史快照已保留，当前工作区数据超出本地存储空间预算。请先导出工作区备份，或精简未保存草稿后再试。` | Preserves existing local-storage refusal only; announces **no** new byte-size ceiling (M2-R1 removed inbound request-size cap). |
-| 7 | `SITE_LIMIT_EXCEEDED` | `422` (`Q2 = B` 50 non-archived cap on create / copy / restore / local import) | `站点创建、恢复或导入未完成且现有数据已保留` | `当前租户非归档站点已达 50 个上限` | `请先归档闲置站点释放名额，或复用现有站点后再试` | `站点创建、恢复或导入未完成且现有数据已保留，当前租户非归档站点已达 50 个上限。请先归档闲置站点释放名额，或复用现有站点后再试。` | `Q2 = B` aligned: archiving frees a slot; restore/import at 50 fails atomically; never suggests physical deletion (`OQ-7 = A`). |
+| 7 | `SITE_LIMIT_EXCEEDED` | `422` (`Q2 = B` 50 non-archived cap on create / copy / restore / local import) | `站点创建、恢复或导入未完成且现有数据已保留` | `本次操作将使租户的非归档站点超过 50 个` | `请先归档闲置站点释放名额，或复用现有站点后再试` | `站点创建、恢复或导入未完成且现有数据已保留，本次操作将使租户的非归档站点超过 50 个。请先归档闲置站点释放名额，或复用现有站点后再试。` | `Q2 = B` aligned: archiving frees a slot; restore/import at 50 fails atomically; never suggests physical deletion (`OQ-7 = A`). |
 | 8 | `VALIDATION_FAILED` | `422` (invalid input / `productFlags` / unready or duplicate product IDs / bad source schema / missing `confirm: true` / invalid role grant or manager anti-lockout) | `本次提交未保存且原有配置与草稿已保留` | `输入字段、选品标记、数据源格式、确认项或角色参数不符合规范` | `请按页面提示核对修正后重新提交` | `本次提交未保存且原有配置与草稿已保留，输入字段、选品标记、数据源格式、确认项或角色参数不符合规范。请按页面提示核对修正后重新提交。` | Pair with field-level `.field-error` (`aria-invalid="true"`) where a specific control failed validation. |
 | 9 | `REVOKE_CONFLICT` | `409` (`§4` L147/L151 — site AI suggestion revoke conflict vs newer revision or already processed suggestion) | `AI 建议撤销未执行且站点当前内容已保留` | `该建议已被处理或站点版本已更新` | `请刷新站点详情核对最新建议状态与版本后再试` | `AI 建议撤销未执行且站点当前内容已保留，该建议已被处理或站点版本已更新。请刷新站点详情核对最新建议状态与版本后再试。` | Ensures operators inspect latest site revision/suggestion state before retrying. |
 | 10 | `SITE_ALREADY_LISTED` | `409` (`§2d` `POST /sites/:siteId/relist` on an already `listed` site) | `重新收录操作未重复执行且站点数据未变` | `该站点当前已处于已收录状态` | `请刷新站点目录查看最新收录状态，无需重复确认` | `重新收录操作未重复执行且站点数据未变，该站点当前已处于已收录状态。请刷新站点目录查看最新收录状态，无需重复确认。` | Idempotent UX guidance without modifying listing state. |
 | 11 | `SITE_NOT_ELIGIBLE_FOR_LISTING` | `422` (`§2d` `POST /sites/:siteId/relist` when unheld or live blockers remain) | `站点暂未转为已收录且当前草稿与历史已保留` | `该站点未处于待确认状态或仍有未解除的收录阻塞项` | `请先按页面展示的实时原因逐项处理后再确认重新收录` | `站点暂未转为已收录且当前草稿与历史已保留，该站点未处于待确认状态或仍有未解除的收录阻塞项。请先按页面展示的实时原因逐项处理后再确认重新收录。` | Render live `Q6 = A` blocker chips & reason sentences directly below the alert banner. |
+
+商户数据源版本冲突（409）：数据源未替换，原有快照已保留。提交的版本与当前内容冲突、版本过旧或跳过了下一版本。请重新加载数据源，核对内容后按下一版本提交。
 
 ### 4.1 Fallback Rule (Unknown / Network / Transient Failure)
 

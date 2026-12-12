@@ -3,10 +3,12 @@ import { createHash, randomBytes, scryptSync, timingSafeEqual } from "node:crypt
 import { mkdirSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { permitsSiteReferences, legacyRows, authorizeWorkspaceChange, siteProjection, WorkspaceChangeError } from "../modules/workspace/permissions.js";
 import pg from "pg";
 import { migrateSqlite } from "./migrations.js";
 import {
   createDefaultStudioSeed,
+  hasPermission,
   memberPasswordSchema,
   stateSchema,
   type ProductStatus,
@@ -231,7 +233,67 @@ function redactMetadata(meta: Record<string, unknown>): Record<string, unknown> 
   return clean;
 }
 
+
+type SiteRoleView = NonNullable<ReturnType<typeof siteProjection>>;
+type GrantInput = { tenantId: string; siteId: string; actorId: string; traceId: string; memberId?: string; method: string; role?: Role; revision?: number };
+type Row = Record<string, unknown>;
+const visibleRolesSql = `SELECT s.id, m.role AS tenant_role, b.role AS binding FROM memberships m
+  JOIN sites s ON s.tenant_id=m.tenant_id LEFT JOIN site_role_bindings b ON b.tenant_id=m.tenant_id AND b.site_id=s.id AND b.user_id=m.user_id
+  WHERE m.tenant_id=? AND m.user_id=? AND m.status='active' ORDER BY s.id`;
+function visibleRoles(rows: Row[]): SiteRoleView[] {
+  return rows.flatMap(row => siteProjection(row.tenant_role as Role, String(row.id), row.binding as Role | undefined) ?? []);
+}
+
+function authorizeLegacySave(rows: Row[], stored: unknown, incoming: StudioState) {
+  const current = stateSchema.parse(stored);
+  const roles = visibleRoles(rows);
+  const site = roles.find(row => row.siteId === "site-default");
+  const role = rows[0]?.tenant_role as Role;
+  if (!site || !hasPermission(role,"workspace:write")) throw new WorkspaceChangeError(403,"PERMISSION_DENIED","Workspace write denied");
+  const merged = legacyRows(current,new Set(roles.map(row => row.siteId)),incoming);
+  authorizeWorkspaceChange(role,current,merged,site.permissions);
+  return merged;
+}
+type Statement = [string, ...(string | number)[]];
+function* grantOperation(input: GrantInput): Generator<Statement, Record<string, unknown>, Row[]> {
+  const { tenantId, siteId, actorId, memberId, method, traceId } = input;
+  const [actor] = yield [`SELECT m.role,u.email FROM memberships m JOIN users u ON u.id=m.user_id
+    WHERE m.tenant_id=? AND m.user_id=? AND m.status='active'`, tenantId, actorId];
+  if (!actor || !["owner","admin"].includes(String(actor.role))) throw new WorkspaceChangeError(403,"PERMISSION_DENIED","Manager required");
+  const [site] = yield ["SELECT site_revision FROM sites WHERE tenant_id=? AND id=?", tenantId, siteId];
+  if (!site) throw new WorkspaceChangeError(404,"SITE_NOT_FOUND","Site unavailable");
+  const revision = Number(site.site_revision);
+  if (!memberId) {
+    const members = yield [`SELECT b.user_id AS "userId",b.role FROM site_role_bindings b JOIN memberships m ON m.tenant_id=b.tenant_id AND m.user_id=b.user_id
+      WHERE b.tenant_id=? AND b.site_id=? AND m.status='active' ORDER BY b.user_id`,tenantId,siteId];
+    return {members,revision};
+  }
+  const [target] = yield ["SELECT role FROM memberships WHERE tenant_id=? AND user_id=? AND status='active'", tenantId,memberId];
+  if (!target) throw new WorkspaceChangeError(404,"MEMBER_NOT_FOUND","Member unavailable");
+  const [existing] = yield ['SELECT user_id AS "userId",role FROM site_role_bindings WHERE tenant_id=? AND site_id=? AND user_id=?',tenantId,siteId,memberId];
+  if (method === "GET") return {binding:existing ?? null,revision};
+  if (["admin","owner"].some(role => target.role === role || input.role === role)) throw new WorkspaceChangeError(422,"VALIDATION_FAILED","Manager roles are protected");
+  if (input.revision !== revision) throw new VersionConflictError(revision);
+  if (input.role === existing?.role) return {binding:existing ?? null,revision};
+  const now = new Date().toISOString();
+  if (input.role) yield [`INSERT INTO site_role_bindings (tenant_id,site_id,user_id,role,created_by,created_at,updated_at) VALUES (?,?,?,?,?,?,?)
+    ON CONFLICT (tenant_id,site_id,user_id) DO UPDATE SET role=excluded.role,updated_at=excluded.updated_at`,tenantId,siteId,memberId,input.role,actorId,now,now];
+  else yield ["DELETE FROM site_role_bindings WHERE tenant_id=? AND site_id=? AND user_id=?",tenantId,siteId,memberId];
+  yield ["UPDATE sites SET site_revision=?,updated_at=? WHERE tenant_id=? AND id=?",revision+1,now,tenantId,siteId];
+  if (siteId === "site-default") yield ["UPDATE tenant_workspaces SET revision=?,updated_by=?,updated_at=? WHERE tenant_id=?",revision+1,actorId,now,tenantId];
+  const action = input.role ? "site.role.upserted" : "site.role.deleted";
+  const metadata = JSON.stringify({siteId,memberId,role:input.role ?? null});
+  yield [`INSERT INTO audit_logs (id,tenant_id,actor_id,actor_email,actor_role,action,resource_type,resource_id,trace_id,metadata_json,created_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?)`,randomBytes(16).toString("hex"),tenantId,actorId,String(actor.email),String(actor.role),action,"site",siteId,traceId,metadata,now];
+  yield [`INSERT INTO outbox_events (event_id,tenant_id,event_type,version,actor_id,trace_id,payload_json,occurred_at) VALUES (?,?,?,?,?,?,?,?)`,
+    randomBytes(16).toString("hex"),tenantId,action,revision+1,actorId,traceId,metadata,now];
+  return {binding:input.role ? {userId:memberId,role:input.role} : null,revision:revision+1};
+}
+function pgSql(sql: string) { let index = 0; return sql.replace(/\?/g, () => "$" + ++index); }
+
 export interface Repository {
+  listSiteRoles(tenantId: string,userId: string): Promise<SiteRoleView[]>;
+  siteGrant(input: GrantInput): Promise<Record<string, unknown>>;
   readonly driver: "sqlite" | "postgres";
   close(): Promise<void>;
   registerUserWithTenant(input: {
@@ -279,6 +341,7 @@ export interface Repository {
   saveWorkspace(input: {
     tenantId: string;
     expectedRevision?: number;
+    legacyWrite?: boolean;
     state: StudioState;
     actorId: string;
     eventType: string;
@@ -287,7 +350,7 @@ export interface Repository {
   getIdempotencyRecord(
     tenantId: string,
     idemKey: string,
-  ): Promise<{ method: string; path: string; statusCode: number; response: unknown } | null>;
+  ): Promise<{ method: string; path: string; statusCode: number; response: unknown; actorId?: string; digest?: string; sourceSiteId?: string } | null>;
   saveIdempotencyRecord(input: {
     tenantId: string;
     idemKey: string;
@@ -295,6 +358,8 @@ export interface Repository {
     path: string;
     statusCode: number;
     response: unknown;
+    actorId?: string;
+    digest?: string;
   }): Promise<void>;
   appendAudit(entry: Omit<AuditEntry, "id" | "createdAt">): Promise<AuditEntry>;
   listAuditLogs(tenantId: string, limit?: number): Promise<AuditEntry[]>;
@@ -359,7 +424,7 @@ export interface Repository {
     lastError?: string;
     nextRetryAt?: string;
   }): Promise<ShopifyWebhookJob | null>;
-  listShopifyWebhookJobs(tenantId: string, limit?: number): Promise<ShopifyWebhookJob[]>;
+  listShopifyWebhookJobs(tenantId: string, limit?: number, visible?: Set<string>): Promise<ShopifyWebhookJob[]>;
   getShopifyWebhookJobPayload(
     tenantId: string,
     jobId: string,
@@ -379,6 +444,22 @@ export interface Repository {
 export class SqliteRepository implements Repository {
   readonly driver = "sqlite" as const;
   readonly db: DatabaseSync;
+  async listSiteRoles(tenantId: string,userId: string) {
+    return visibleRoles(this.db.prepare(visibleRolesSql).all(tenantId,userId));
+  }
+  async siteGrant(input: GrantInput) {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const operation = grantOperation(input);
+      let step = operation.next();
+      while (!step.done) {
+        const [sql,...params] = step.value;
+        step = operation.next(this.db.prepare(sql).all(...params));
+      }
+      this.db.exec("COMMIT");
+      return step.value;
+    } catch (error) { this.db.exec("ROLLBACK"); throw error; }
+  }
 
   constructor(dbPath = ":memory:") {
     if (dbPath !== ":memory:") {
@@ -774,19 +855,21 @@ export class SqliteRepository implements Repository {
   async saveWorkspace(input: {
     tenantId: string;
     expectedRevision?: number;
+    legacyWrite?: boolean;
     state: StudioState;
     actorId: string;
     eventType: string;
     traceId: string;
   }): Promise<WorkspaceSnapshot> {
-    const validated = stateSchema.parse(input.state);
+    let validated = stateSchema.parse(input.state);
     const now = new Date().toISOString();
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const cur = this.db
-        .prepare("SELECT revision FROM tenant_workspaces WHERE tenant_id = ?")
+        .prepare("SELECT revision,state_json FROM tenant_workspaces WHERE tenant_id = ?")
         .get(input.tenantId) as Record<string, unknown> | undefined;
       if (!cur) throw new Error("租户工作区不存在");
+      if (input.legacyWrite) validated = authorizeLegacySave(this.db.prepare(visibleRolesSql).all(input.tenantId,input.actorId), JSON.parse(String(cur.state_json)),validated);
       const currentRev = Number(cur.revision);
       if (
         input.expectedRevision !== undefined &&
@@ -795,6 +878,8 @@ export class SqliteRepository implements Repository {
         throw new VersionConflictError(currentRev);
       }
       const nextRev = currentRev + 1;
+      this.db.prepare("UPDATE sites SET site_revision=?,draft_json=?,releases_json=?,restore_backup_json=?,updated_at=? WHERE tenant_id=? AND id='site-default'")
+        .run(nextRev,JSON.stringify(validated.site),JSON.stringify(validated.releases),validated.restoreBackup ? JSON.stringify(validated.restoreBackup) : null,now,input.tenantId);
       this.db
         .prepare(
           "UPDATE tenant_workspaces SET revision = ?, state_json = ?, updated_by = ?, updated_at = ? WHERE tenant_id = ?",
@@ -832,11 +917,14 @@ export class SqliteRepository implements Repository {
   async getIdempotencyRecord(tenantId: string, idemKey: string) {
     const row = this.db
       .prepare(
-        "SELECT method, path, status_code, response_json FROM idempotency_keys WHERE tenant_id = ? AND idem_key = ?",
+        "SELECT method, path, status_code, response_json,actor_id,request_digest,source_site_id FROM idempotency_keys WHERE tenant_id = ? AND idem_key = ?",
       )
       .get(tenantId, idemKey) as Record<string, unknown> | undefined;
     if (!row) return null;
     return {
+      actorId: row.actor_id ? String(row.actor_id) : undefined,
+      digest: row.request_digest ? String(row.request_digest) : undefined,
+      sourceSiteId: row.source_site_id ? String(row.source_site_id) : undefined,
       method: String(row.method),
       path: String(row.path),
       statusCode: Number(row.status_code),
@@ -851,12 +939,14 @@ export class SqliteRepository implements Repository {
     path: string;
     statusCode: number;
     response: unknown;
+    actorId?: string;
+    digest?: string;
   }) {
     this.db
       .prepare(
         `INSERT OR IGNORE INTO idempotency_keys
-         (tenant_id, idem_key, method, path, status_code, response_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+         (tenant_id, idem_key, method, path, status_code, response_json, created_at, actor_id, request_digest)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         input.tenantId,
@@ -865,7 +955,7 @@ export class SqliteRepository implements Repository {
         input.path,
         input.statusCode,
         JSON.stringify(input.response),
-        new Date().toISOString(),
+        new Date().toISOString(),input.actorId ?? null,input.digest ?? null,
       );
   }
 
@@ -987,6 +1077,7 @@ export class SqliteRepository implements Repository {
       id: String(r.id),
       tenantId: String(r.tenant_id),
       target,
+      ...(r.target_site_id ? {siteId:String(r.target_site_id)} : {}),
       content: String(r.content),
       ...(r.rationale ? { rationale: String(r.rationale) } : {}),
       generatedBy: String(r.generated_by),
@@ -1346,13 +1437,14 @@ export class SqliteRepository implements Repository {
   async listShopifyWebhookJobs(
     tenantId: string,
     limit = 20,
+    visible?: Set<string>,
   ): Promise<ShopifyWebhookJob[]> {
     const rows = this.db
       .prepare(
         "SELECT * FROM shopify_webhook_jobs WHERE tenant_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
       )
       .all(tenantId, limit) as Array<Record<string, unknown>>;
-    return rows.map((r) => this.mapWebhookJob(r));
+    return rows.filter(r => !visible || permitsSiteReferences(JSON.parse(String(r.payload_json)),visible)).map(r => this.mapWebhookJob(r));
   }
 
   async getShopifyWebhookJobPayload(tenantId: string, jobId: string) {
@@ -1443,6 +1535,25 @@ export class SqliteRepository implements Repository {
 export class PostgresRepository implements Repository {
   readonly driver = "postgres" as const;
   private readonly pool: pg.Pool;
+  async listSiteRoles(tenantId: string,userId: string) {
+    return visibleRoles((await this.pool.query(pgSql(visibleRolesSql),[tenantId,userId])).rows);
+  }
+  async siteGrant(input: GrantInput) {
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("SELECT id FROM tenants WHERE id=$1 FOR UPDATE",[input.tenantId]);
+      const operation = grantOperation(input);
+      let step = operation.next();
+      while (!step.done) {
+        const [sql,...params] = step.value;
+        step = operation.next((await client.query(pgSql(sql),params)).rows);
+      }
+      await client.query("COMMIT");
+      return step.value;
+    } catch(error) { await client.query("ROLLBACK"); throw error; }
+    finally { client.release(); }
+  }
 
   private constructor(pool: pg.Pool) {
     this.pool = pool;
@@ -1819,26 +1930,31 @@ export class PostgresRepository implements Repository {
   async saveWorkspace(input: {
     tenantId: string;
     expectedRevision?: number;
+    legacyWrite?: boolean;
     state: StudioState;
     actorId: string;
     eventType: string;
     traceId: string;
   }): Promise<WorkspaceSnapshot> {
-    const validated = stateSchema.parse(input.state);
+    let validated = stateSchema.parse(input.state);
     const client = await this.pool.connect();
     try {
       await client.query("BEGIN");
+      await client.query("SELECT id FROM tenants WHERE id=$1 FOR UPDATE",[input.tenantId]);
       const cur = await client.query(
-        "SELECT revision FROM tenant_workspaces WHERE tenant_id = $1 FOR UPDATE",
+        "SELECT revision,state_json FROM tenant_workspaces WHERE tenant_id = $1 FOR UPDATE",
         [input.tenantId],
       );
       if (!cur.rows[0]) throw new Error("租户工作区不存在");
+      if (input.legacyWrite) validated = authorizeLegacySave((await client.query(pgSql(visibleRolesSql),[input.tenantId,input.actorId])).rows,cur.rows[0].state_json,validated);
       const currentRev = Number(cur.rows[0].revision);
       if (input.expectedRevision !== undefined && input.expectedRevision !== currentRev) {
         throw new VersionConflictError(currentRev);
       }
       const nextRev = currentRev + 1;
       const now = new Date().toISOString();
+      await client.query("UPDATE sites SET site_revision=$1,draft_json=$2,releases_json=$3,restore_backup_json=$4,updated_at=$5 WHERE tenant_id=$6 AND id='site-default'",
+        [nextRev,JSON.stringify(validated.site),JSON.stringify(validated.releases),validated.restoreBackup ? JSON.stringify(validated.restoreBackup) : null,now,input.tenantId]);
       await client.query(
         "UPDATE tenant_workspaces SET revision = $1, state_json = $2::jsonb, updated_by = $3, updated_at = $4 WHERE tenant_id = $5",
         [nextRev, JSON.stringify(validated), input.actorId, now, input.tenantId],
@@ -1874,11 +1990,11 @@ export class PostgresRepository implements Repository {
 
   async getIdempotencyRecord(tenantId: string, idemKey: string) {
     const res = await this.pool.query(
-      "SELECT method, path, status_code, response_json FROM idempotency_keys WHERE tenant_id = $1 AND idem_key = $2",
+      "SELECT method, path, status_code, response_json,actor_id,request_digest,source_site_id FROM idempotency_keys WHERE tenant_id = $1 AND idem_key = $2",
       [tenantId, idemKey],
     );
     return res.rows[0]
-      ? { method: String(res.rows[0].method), path: String(res.rows[0].path), statusCode: Number(res.rows[0].status_code), response: res.rows[0].response_json }
+      ? { actorId:res.rows[0].actor_id, digest:res.rows[0].request_digest, sourceSiteId:res.rows[0].source_site_id, method: String(res.rows[0].method), path: String(res.rows[0].path), statusCode: Number(res.rows[0].status_code), response: res.rows[0].response_json }
       : null;
   }
 
@@ -1889,11 +2005,13 @@ export class PostgresRepository implements Repository {
     path: string;
     statusCode: number;
     response: unknown;
+    actorId?: string;
+    digest?: string;
   }) {
     await this.pool.query(
-      `INSERT INTO idempotency_keys (tenant_id, idem_key, method, path, status_code, response_json)
-       VALUES ($1, $2, $3, $4, $5, $6::jsonb) ON CONFLICT DO NOTHING`,
-      [input.tenantId, input.idemKey, input.method, input.path, input.statusCode, JSON.stringify(input.response)],
+      `INSERT INTO idempotency_keys (tenant_id, idem_key, method, path, status_code, response_json,actor_id,request_digest)
+       VALUES ($1, $2, $3, $4, $5, $6::jsonb,$7,$8) ON CONFLICT DO NOTHING`,
+      [input.tenantId, input.idemKey, input.method, input.path, input.statusCode, JSON.stringify(input.response),input.actorId ?? null,input.digest ?? null],
     );
   }
 
@@ -2004,6 +2122,7 @@ export class PostgresRepository implements Repository {
       id: String(r.id),
       tenantId: String(r.tenant_id),
       target,
+      ...(r.target_site_id ? {siteId:String(r.target_site_id)} : {}),
       content: String(r.content),
       ...(r.rationale ? { rationale: String(r.rationale) } : {}),
       generatedBy: String(r.generated_by),
@@ -2321,12 +2440,12 @@ export class PostgresRepository implements Repository {
     return res.rows[0] ? this.mapPgWebhookJob(res.rows[0]) : null;
   }
 
-  async listShopifyWebhookJobs(tenantId: string, limit = 20): Promise<ShopifyWebhookJob[]> {
+  async listShopifyWebhookJobs(tenantId: string, limit = 20, visible?: Set<string>): Promise<ShopifyWebhookJob[]> {
     const res = await this.pool.query(
       "SELECT * FROM shopify_webhook_jobs WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT $2",
       [tenantId, limit],
     );
-    return res.rows.map((r) => this.mapPgWebhookJob(r));
+    return res.rows.filter(r => !visible || permitsSiteReferences(r.payload_json,visible)).map(r => this.mapPgWebhookJob(r));
   }
 
   async getShopifyWebhookJobPayload(tenantId: string, jobId: string) {

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { randomBytes } from "node:crypto";
 import { getHeapStatistics } from "node:v8";
 import { AiGenerationSelectionError, prepareAiGeneration } from "./modules/ai/acceptance.js";
@@ -7,7 +8,7 @@ import { configuredAiRoute, type QualifiedModelList, type AiModelConfiguration, 
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { z } from "zod";
 import { outboundClient, OutboundRequestError, type OutboundClient } from "./modules/outbound.js";
-import { authorizeWorkspaceChange, WorkspaceChangeError } from "./modules/workspace/permissions.js";
+import { legacyRows, permitsSiteReferences, WorkspaceChangeError } from "./modules/workspace/permissions.js";
 import { ShopifyCredentialError, validateCredentialKeys, type CredentialKeys } from "./modules/shopify/credentials.js";
 import {
   backupEnvelopeSchema,
@@ -100,6 +101,11 @@ class HttpError extends Error {
     this.code = code;
     this.details = details;
   }
+}
+
+function requestDigest(body: unknown) {
+  const canonical = JSON.stringify(body, (_key,value) => value && typeof value === "object" && !Array.isArray(value) ? Object.fromEntries(Object.keys(value).sort().map(key => [key,value[key]])) : value);
+  return createHash("sha256").update(canonical).digest("hex");
 }
 
 function workspaceResponse(snapshot: WorkspaceResponse): WorkspaceResponse {
@@ -237,8 +243,9 @@ export async function executeServerAutomationRun(opts: {
   const threshold =
     stockWorkflow?.config?.lowStockThreshold ?? schedCfg.lowStockThreshold ?? 10;
 
+  const defaultTasks = legacyRows(nextState,new Set()).tasks;
   let autoResolvedTasks = 0;
-  for (const task of nextState.tasks) {
+  for (const task of defaultTasks) {
     if (task.state === "done" || !task.dedupeKey) continue;
     if (task.dedupeKey.startsWith("stock:")) {
       const pid = task.dedupeKey.slice("stock:".length);
@@ -286,7 +293,7 @@ export async function executeServerAutomationRun(opts: {
       for (const p of activeProducts) {
         if (p.stock < threshold) {
           const dedupeKey = `stock:${p.id}`;
-          const exists = nextState.tasks.some(
+          const exists = defaultTasks.some(
             (t) => t.dedupeKey === dedupeKey && t.state !== "done",
           );
           if (exists) {
@@ -312,7 +319,7 @@ export async function executeServerAutomationRun(opts: {
       for (const p of activeProducts) {
         if (!p.description.trim() || !p.seoTitle.trim()) {
           const dedupeKey = `content:${p.id}`;
-          const exists = nextState.tasks.some(
+          const exists = defaultTasks.some(
             (t) => t.dedupeKey === dedupeKey && t.state !== "done",
           );
           if (exists) {
@@ -337,7 +344,7 @@ export async function executeServerAutomationRun(opts: {
       scanned = 1;
       if (!nextState.site.generated || nextState.site.productIds.length === 0) {
         const dedupeKey = "readiness:site";
-        const exists = nextState.tasks.some(
+        const exists = defaultTasks.some(
           (t) => t.dedupeKey === dedupeKey && t.state !== "done",
         );
         if (exists) {
@@ -661,7 +668,7 @@ export function createBusinessHubServer(options: ServerOptions) {
   ): Promise<{ session: SessionContext; role: Role }> {
     const { session } = await requireAuth(req);
     const membership = await repo.getMembership(tenantId, session.user.id);
-    if (!membership) {
+    if (!membership || membership.status !== "active") {
       throw new HttpError(
         403,
         "TENANT_ACCESS_DENIED",
@@ -1082,6 +1089,7 @@ export function createBusinessHubServer(options: ServerOptions) {
           user: session.user,
           tenant: session.tenant,
           role: session.role,
+          siteRoles: await repo.listSiteRoles(session.tenant.id, session.user.id),
           permissions: ROLE_PERMISSIONS[session.role],
         }, traceId);
         return;
@@ -1097,6 +1105,48 @@ export function createBusinessHubServer(options: ServerOptions) {
           typeof req.headers["idempotency-key"] === "string"
             ? req.headers["idempotency-key"].trim()
             : "";
+
+        const siteAccess = async (actorId: string) => {
+          const roles = await repo.listSiteRoles(tenantId, actorId);
+          const permissions = roles.find(row => row.siteId === "site-default")?.permissions ?? [];
+          if (!permissions.includes("workspace:read")) throw new HttpError(403,"PERMISSION_DENIED","Site access denied");
+          return { permissions, visible: new Set(roles.map(row => row.siteId)) };
+        };
+        const project = async (snapshot: WorkspaceResponse, actorId: string) => {
+          const {visible} = await siteAccess(actorId);
+          return workspaceResponse({...snapshot,state:legacyRows(snapshot.state,visible)});
+        };
+        const replayWorkspace = async (cached: NonNullable<Awaited<ReturnType<Repository["getIdempotencyRecord"]>>>, actorId: string, body: unknown) => {
+          const original = replayResponse(cached,tenantId,method,path,true) as WorkspaceResponse;
+          if (cached.actorId !== actorId || cached.digest !== requestDigest(body)) {
+            throw new HttpError(409, "IDEMPOTENCY_KEY_CONFLICT", "Request differs");
+          }
+          const {visible} = await siteAccess(actorId);
+          if (cached.sourceSiteId && !visible.has(cached.sourceSiteId)) throw new HttpError(404,"SITE_NOT_FOUND","Site unavailable");
+          const current = await repo.getWorkspace(tenantId);
+          const projected = legacyRows(current.state,visible);
+          const hiddenIds = new Set([...current.state.tasks,...current.state.runs].map(row => row.id));
+          for (const row of [...projected.tasks,...projected.runs]) hiddenIds.delete(row.id);
+          const filtered = legacyRows(original.state,visible);
+          if (filtered.tasks.length !== original.state.tasks.length || filtered.runs.length !== original.state.runs.length ||
+              [...original.state.tasks,...original.state.runs].some(row => hiddenIds.has(row.id))) return workspaceResponse({...current,state:projected});
+          return workspaceResponse({...original,state:filtered});
+        };
+        const grant = /^\/sites\/([^/]+)\/members(?:\/([^/]+)\/role)?$/.exec(subPath);
+        if (grant && (method === "GET" || (grant[2] && (method === "PUT" || method === "DELETE")))) {
+          const {session} = await requireTenantAccess(req,tenantId,"tenant:manage");
+          const body = method === "PUT" ? z.object({role:roleSchema,expectedRevision:z.number().int().safe().positive().optional()}).strict().parse(await readJsonBody(req)) : undefined;
+          const header = req.headers["if-match"];
+          if (header !== undefined && (typeof header !== "string" || !/^"[0-9]+"$/.test(header))) throw new HttpError(400,"INVALID_REVISION","Invalid If-Match");
+          const headerRev = typeof header === "string" ? Number(header.slice(1,-1)) : undefined;
+          if (headerRev !== undefined && (!Number.isSafeInteger(headerRev) || (body?.expectedRevision !== undefined && headerRev !== body.expectedRevision))) throw new HttpError(400,"INVALID_REVISION","Invalid revision");
+          const revision = headerRev ?? body?.expectedRevision;
+          if (method !== "GET" && revision === undefined) throw new HttpError(400,"MISSING_REVISION","Revision required");
+          const result = await repo.siteGrant({tenantId,siteId:decodeURIComponent(grant[1]),actorId:session.user.id,traceId,
+            memberId:grant[2] && decodeURIComponent(grant[2]),method,revision,role:body?.role});
+          sendJson(req,res,200,result,traceId);
+          return;
+        }
 
         // 3.1 Memberships & RBAC Role Management
         if (method === "POST" && subPath === "/memberships") {
@@ -1134,7 +1184,7 @@ export function createBusinessHubServer(options: ServerOptions) {
 
         // 3.2 Workspace Read & Optimistic-Locked Write (G5 409 VERSION_CONFLICT)
         if (method === "GET" && subPath === "/workspace") {
-          const { role } = await requireTenantAccess(
+          const { session, role } = await requireTenantAccess(
             req,
             tenantId,
             "workspace:read",
@@ -1144,7 +1194,7 @@ export function createBusinessHubServer(options: ServerOptions) {
             tenant: await repo.getTenant(tenantId),
             role,
             permissions: ROLE_PERMISSIONS[role],
-            ...workspaceResponse(ws),
+            ...await project(ws,session.user.id),
           }, traceId);
           return;
         }
@@ -1155,14 +1205,15 @@ export function createBusinessHubServer(options: ServerOptions) {
             tenantId,
             "workspace:write",
           );
+          const requestBody = await readJsonBody(req);
           if (idemKey) {
             const cached = await repo.getIdempotencyRecord(tenantId, idemKey);
             if (cached) {
-              sendJson(req, res, cached.statusCode, replayResponse(cached, tenantId, method, path, true), traceId);
+              sendJson(req,res,cached.statusCode,await replayWorkspace(cached,session.user.id,requestBody),traceId);
               return;
             }
           }
-          const rawBody = (await readJsonBody(req)) as {
+          const rawBody = requestBody as {
             state?: unknown;
             expectedRevision?: number;
             action?: string;
@@ -1182,14 +1233,17 @@ export function createBusinessHubServer(options: ServerOptions) {
             );
           }
 
-          const currentWs = await repo.getWorkspace(tenantId);
+          if (rawBody.state && typeof rawBody.state === "object" &&
+              ["sites","siteRoles","siteMetadata","activeSiteId"].some(key => Object.hasOwn(rawBody.state as object,key))) {
+            throw new HttpError(403,"PERMISSION_DENIED","Scoped state is read-only");
+          }
           const nextState = stateSchema.parse(rawBody.state);
-          authorizeWorkspaceChange(role, currentWs.state, nextState);
 
           const saved = await repo.saveWorkspace({
             tenantId,
             expectedRevision,
             state: nextState,
+            legacyWrite: true,
             actorId: session.user.id,
             eventType: rawBody.action || "workspace.v1.updated",
             traceId,
@@ -1211,7 +1265,7 @@ export function createBusinessHubServer(options: ServerOptions) {
               releaseCount: saved.state.releases.length,
             },
           });
-          const payload = workspaceResponse(saved);
+          const payload = await project(saved,session.user.id);
           if (idemKey) {
             await repo.saveIdempotencyRecord({
               tenantId,
@@ -1219,6 +1273,7 @@ export function createBusinessHubServer(options: ServerOptions) {
               method,
               path,
               statusCode: 200,
+              actorId:session.user.id, digest:requestDigest(requestBody),
               response: payload,
             });
           }
@@ -1240,7 +1295,7 @@ export function createBusinessHubServer(options: ServerOptions) {
             throw new HttpError(422, "PRODUCT_NOT_APPROVABLE", "商品已归档或缺少描述、SEO 标题，不能审核");
           }
           if (product.status === "ready") {
-            sendJson(req, res, 200, workspaceResponse(current), traceId);
+            sendJson(req, res, 200, await project(current,session.user.id), traceId);
             return;
           }
           product.status = "ready";
@@ -1250,7 +1305,7 @@ export function createBusinessHubServer(options: ServerOptions) {
           await repo.appendAudit({ tenantId, actorId: session.user.id, actorEmail: session.user.email,
             actorRole: role, action: "catalog.product.approved", resourceType: "product", resourceId: productId,
             traceId, metadata: { fromRevision: expectedRevision, toRevision: saved.revision } });
-          sendJson(req, res, 200, workspaceResponse(saved), traceId);
+          sendJson(req, res, 200, await project(saved,session.user.id), traceId);
           return;
         }
 
@@ -1261,14 +1316,15 @@ export function createBusinessHubServer(options: ServerOptions) {
             tenantId,
             "tenant:manage",
           );
+          const requestBody = await readJsonBody(req);
           if (idemKey) {
             const cached = await repo.getIdempotencyRecord(tenantId, idemKey);
             if (cached) {
-              sendJson(req, res, cached.statusCode, replayResponse(cached, tenantId, method, path, true), traceId);
+              sendJson(req,res,cached.statusCode,await replayWorkspace(cached,session.user.id,requestBody),traceId);
               return;
             }
           }
-          const raw = await readJsonBody(req);
+          const raw = requestBody;
           let importedState: StudioState;
           const envParsed = backupEnvelopeSchema.safeParse(raw);
           if (envParsed.success) {
@@ -1285,11 +1341,11 @@ export function createBusinessHubServer(options: ServerOptions) {
             importedState = direct.data.state;
           }
           const currentWs = await repo.getWorkspace(tenantId);
-          authorizeWorkspaceChange(role, currentWs.state, importedState);
+
           const saved = await repo.saveWorkspace({
             tenantId,
             expectedRevision: currentWs.revision,
-            state: importedState,
+            state: importedState, legacyWrite: true,
             actorId: session.user.id,
             eventType: "workspace.v1.migrated_from_local",
             traceId,
@@ -1309,7 +1365,7 @@ export function createBusinessHubServer(options: ServerOptions) {
               importedReleases: saved.state.releases.length,
             },
           });
-          const payload = workspaceResponse(saved);
+          const payload = await project(saved,session.user.id);
           if (idemKey) {
             await repo.saveIdempotencyRecord({
               tenantId,
@@ -1317,6 +1373,7 @@ export function createBusinessHubServer(options: ServerOptions) {
               method,
               path,
               statusCode: 200,
+              actorId:session.user.id, digest:requestDigest(requestBody),
               response: payload,
             });
           }
@@ -1325,12 +1382,12 @@ export function createBusinessHubServer(options: ServerOptions) {
         }
 
         if (method === "GET" && subPath === "/migrate/export-backup") {
-          await requireTenantAccess(req, tenantId, "workspace:read");
+          const {session} = await requireTenantAccess(req, tenantId, "workspace:read");
           const ws = await repo.getWorkspace(tenantId);
           sendJson(req, res, 200, {
             format: "businesshub-backup-v1",
             exportedAt: new Date().toISOString(),
-            state: ws.state,
+            state: (await project(ws,session.user.id)).state,
           }, traceId);
           return;
         }
@@ -1376,7 +1433,7 @@ export function createBusinessHubServer(options: ServerOptions) {
 
         // 3.4 AI Budget & Circuit Breaker
         if (method === "GET" && subPath === "/ai-budget") {
-          await requireTenantAccess(req, tenantId, "workspace:read");
+          const {session} = await requireTenantAccess(req, tenantId, "workspace:read");
           const tenant = (await repo.getTenant(tenantId))!;
           const spentTodayMicros = await repo.getTodayAiSpendMicros(tenantId);
           sendJson(req, res, 200, {
@@ -1426,8 +1483,9 @@ export function createBusinessHubServer(options: ServerOptions) {
 
         // 3.5 N3 Suggestions: List / Generate / Batch-Generate / Accept / Reject / Revoke (P0-A)
         if (method === "GET" && subPath === "/suggestions") {
-          await requireTenantAccess(req, tenantId, "workspace:read");
-          const suggestions = await repo.listSuggestions(tenantId, 50);
+          const {session} = await requireTenantAccess(req, tenantId, "workspace:read");
+          const {visible} = await siteAccess(session.user.id);
+          const suggestions = (await repo.listSuggestions(tenantId,50)).filter(item => !item.siteId || visible.has(item.siteId));
           sendJson(req, res, 200, { suggestions }, traceId);
           return;
         }
@@ -1438,18 +1496,37 @@ export function createBusinessHubServer(options: ServerOptions) {
           const { session, role } = await requireTenantAccess(
             req,
             tenantId,
-            "ai:generate",
+            "workspace:read",
           );
+          const authorizeGeneration = async (kind: string, targetSiteId = "site-default") => {
+            if (kind === "site") {
+              const roles = await repo.listSiteRoles(tenantId, session.user.id);
+              const permissions = roles.find(row => row.siteId === targetSiteId)?.permissions ?? [];
+              if (permissions.includes("site:write") && permissions.includes("ai:generate")) return;
+            } else if (kind === "product" && hasPermission(role,"ai:generate")) return;
+            throw new HttpError(403,"PERMISSION_DENIED","Generation denied");
+          };
+          const requestBody = await readJsonBody(req);
           if (idemKey) {
             const cached = await repo.getIdempotencyRecord(tenantId, idemKey);
             if (cached) {
-              sendJson(req, res, cached.statusCode, replayResponse(cached, tenantId, method, path), traceId);
+              const replay = replayResponse(cached, tenantId, method, path);
+              if (cached.actorId !== session.user.id || cached.digest !== requestDigest(requestBody)) {
+                throw new HttpError(409, "IDEMPOTENCY_KEY_CONFLICT", "Request differs");
+              }
+              if (cached.sourceSiteId && !(await siteAccess(session.user.id)).visible.has(cached.sourceSiteId)) {
+                throw new HttpError(404, "SITE_NOT_FOUND", "Site unavailable");
+              }
+              const {suggestion} = z.object({suggestion:z.object({id:z.string()})}).parse(replay);
+              const live = await repo.getSuggestion(tenantId,suggestion.id);
+              if (!live || (live.siteId && !(await siteAccess(session.user.id)).visible.has(live.siteId))) throw new HttpError(404,"SUGGESTION_NOT_FOUND","Suggestion unavailable");
+              await authorizeGeneration(live.target.kind, live.siteId ?? "site-default");
+              sendJson(req,res,cached.statusCode,replay,traceId);
               return;
             }
           }
-          const input = generateSuggestionInputSchema.parse(
-            await readJsonBody(req),
-          );
+          const input = generateSuggestionInputSchema.parse(requestBody);
+          await authorizeGeneration(input.target.kind);
           const tenant = (await repo.getTenant(tenantId))!;
           if (tenant.aiCircuitOpen) {
             throw new HttpError(
@@ -1545,6 +1622,8 @@ export function createBusinessHubServer(options: ServerOptions) {
                 path,
                 statusCode: 201,
                 response: payload,
+                actorId: session.user.id,
+                digest: requestDigest(requestBody),
               });
             }
             sendJson(req, res, 201, payload, traceId);
@@ -1735,10 +1814,10 @@ export function createBusinessHubServer(options: ServerOptions) {
           const { session, role } = await requireTenantAccess(
             req,
             tenantId,
-            "ai:accept",
+            "workspace:read",
           );
           const suggestion = await repo.getSuggestion(tenantId, suggestionId);
-          if (!suggestion) {
+          if (!suggestion || (suggestion.siteId && !(await siteAccess(session.user.id)).visible.has(suggestion.siteId))) {
             throw new HttpError(
               404,
               "SUGGESTION_NOT_FOUND",
@@ -1746,6 +1825,12 @@ export function createBusinessHubServer(options: ServerOptions) {
             );
           }
 
+          if (suggestion.target.kind === "product" && !hasPermission(role,"ai:accept")) throw new HttpError(403,"PERMISSION_DENIED","Product action denied");
+          if (suggestion.siteId && suggestion.siteId !== "site-default") throw new HttpError(403,"PERMISSION_DENIED","Scoped action required");
+          if (suggestion.target.kind === "site") {
+            const access = await siteAccess(session.user.id);
+            if (!access.permissions.includes("site:write") || !access.permissions.includes("ai:accept")) throw new HttpError(403,"PERMISSION_DENIED","Site action denied");
+          }
           if (action === "reject") {
             if (suggestion.reviewStatus !== "pending") {
               throw new HttpError(
@@ -1848,7 +1933,7 @@ export function createBusinessHubServer(options: ServerOptions) {
             });
             sendJson(req, res, 200, {
               suggestion: updatedSug,
-              workspace: workspaceResponse(savedWs),
+              workspace: await project(savedWs,session.user.id),
             }, traceId);
             return;
           }
@@ -1943,7 +2028,7 @@ export function createBusinessHubServer(options: ServerOptions) {
             });
             sendJson(req, res, 200, {
               suggestion: updatedSug,
-              workspace: workspaceResponse(savedWs),
+              workspace: await project(savedWs,session.user.id),
             }, traceId);
             return;
           }
@@ -1951,10 +2036,10 @@ export function createBusinessHubServer(options: ServerOptions) {
 
         // 3.6 P1-A Shopify Connector Endpoints
         if (method === "GET" && subPath === "/shopify/connection") {
-          await requireTenantAccess(req, tenantId, "workspace:read");
+          const {session} = await requireTenantAccess(req, tenantId, "workspace:read");
           const stored = await repo.getShopifyConnection(tenantId);
           const mappings = await repo.listShopifyMappings(tenantId);
-          const webhookJobs = await repo.listShopifyWebhookJobs(tenantId, 20);
+          const webhookJobs = await repo.listShopifyWebhookJobs(tenantId,20,(await siteAccess(session.user.id)).visible);
           sendJson(req, res, 200, {
             connection: toPublicShopifyConnection(stored),
             mappings,
@@ -2122,7 +2207,7 @@ export function createBusinessHubServer(options: ServerOptions) {
             updatedCount: reconciled.updatedCount,
             conflictCount: reconciled.conflictCount,
             mappings: savedMappings,
-            workspace: workspaceResponse(savedWs),
+            workspace: await project(savedWs,session.user.id),
           }, traceId);
           return;
         }
@@ -2371,14 +2456,14 @@ export function createBusinessHubServer(options: ServerOptions) {
           });
           sendJson(req, res, 200, {
             mappings: updatedMappings,
-            workspace: workspaceResponse(savedWs),
+            workspace: await project(savedWs,session.user.id),
           }, traceId);
           return;
         }
 
         if (method === "GET" && subPath === "/shopify/webhooks") {
-          await requireTenantAccess(req, tenantId, "workspace:read");
-          const webhookJobs = await repo.listShopifyWebhookJobs(tenantId, 30);
+          const {session} = await requireTenantAccess(req, tenantId, "workspace:read");
+          const webhookJobs = await repo.listShopifyWebhookJobs(tenantId,30,(await siteAccess(session.user.id)).visible);
           sendJson(req, res, 200, { webhookJobs }, traceId);
           return;
         }
@@ -2397,7 +2482,7 @@ export function createBusinessHubServer(options: ServerOptions) {
             tenantId,
             jobId,
           );
-          if (!storedJob) {
+          if (!storedJob || !permitsSiteReferences(storedJob.payload,(await siteAccess(session.user.id)).visible)) {
             throw new HttpError(404, "WEBHOOK_JOB_NOT_FOUND", "找不到该 Webhook 任务");
           }
           const payloadObj =
@@ -2433,7 +2518,7 @@ export function createBusinessHubServer(options: ServerOptions) {
           const ws = await repo.getWorkspace(tenantId);
           sendJson(req, res, 200, {
             job: updatedJob,
-            workspace: workspaceResponse(ws),
+            workspace: await project(ws,session.user.id),
           }, traceId);
           return;
         }
@@ -2507,15 +2592,16 @@ export function createBusinessHubServer(options: ServerOptions) {
             summary: result.summary,
             createdTasks: result.createdTasks,
             autoResolvedTasks: result.autoResolvedTasks,
-            workspace: workspaceResponse(result),
+            workspace: await project(result,session.user.id),
           }, traceId);
           return;
         }
 
         // 3.8 Audit Logs Read
         if (method === "GET" && subPath === "/audit-logs") {
-          await requireTenantAccess(req, tenantId, "workspace:read");
-          const logs = await repo.listAuditLogs(tenantId, 50);
+          const {session} = await requireTenantAccess(req, tenantId, "workspace:read");
+          const {visible} = await siteAccess(session.user.id);
+          const logs = (await repo.listAuditLogs(tenantId,50)).filter(log => (log.resourceType !== "site" || visible.has(log.resourceId ?? "")) && permitsSiteReferences(log.metadata,visible));
           sendJson(req, res, 200, { logs }, traceId);
           return;
         }

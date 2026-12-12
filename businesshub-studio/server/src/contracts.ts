@@ -91,6 +91,8 @@ export const siteSchema = z.object({
 export type SiteDraft = z.infer<typeof siteSchema>;
 
 export const taskSchema = z.object({
+  linkedSiteId: z.string().optional(),
+  siteId: z.string().optional(),
   id: z.string(),
   title: z.string().min(1).max(150),
   source: z.string(),
@@ -122,6 +124,9 @@ export const workflowSchema = z.object({
 });
 
 export const runSchema = z.object({
+  dedupeKey: z.string().optional(),
+  linkedSiteId: z.string().optional(),
+  siteId: z.string().optional(),
   id: z.string(),
   workflowId: z.string(),
   title: z.string(),
@@ -138,6 +143,7 @@ export const runSchema = z.object({
 });
 
 export const releaseSchema = z.object({
+  siteId: z.string().optional(),
   id: z.string(),
   version: z.number().int().positive(),
   createdAt: z.string(),
@@ -146,6 +152,7 @@ export const releaseSchema = z.object({
 });
 
 export const restoreBackupSchema = z.object({
+  siteId: z.string().optional(),
   savedAt: z.string(),
   targetVersion: z.number().int().positive(),
   site: siteSchema,
@@ -207,6 +214,9 @@ export type Permission =
   | "catalog:write"
   | "catalog:approve"
   | "catalog:delete"
+  | "site:create"
+  | "site:archive"
+  | "site:list_manage"
   | "site:write"
   | "release:publish"
   | "release:rollback"
@@ -231,6 +241,9 @@ export const ROLE_PERMISSIONS: Record<Role, readonly Permission[]> = {
     "ai:accept",
     "channel:sync",
     "tenant:manage",
+    "site:create",
+    "site:archive",
+    "site:list_manage",
   ],
   admin: [
     "workspace:read",
@@ -246,6 +259,9 @@ export const ROLE_PERMISSIONS: Record<Role, readonly Permission[]> = {
     "ai:accept",
     "channel:sync",
     "tenant:manage",
+    "site:create",
+    "site:archive",
+    "site:list_manage",
   ],
   merchandiser: [
     "workspace:read",
@@ -265,6 +281,7 @@ export const ROLE_PERMISSIONS: Record<Role, readonly Permission[]> = {
     "ai:accept",
   ],
   operator: [
+    "site:list_manage",
     "workspace:read",
     "workspace:write",
     "site:write",
@@ -331,6 +348,7 @@ export const reviewStatusSchema = z.enum([
 export type ReviewStatus = z.infer<typeof reviewStatusSchema>;
 
 export const suggestionSchema = z.object({
+  siteId: z.string().optional(),
   id: z.string(),
   tenantId: z.string(),
   target: suggestionTargetSchema,

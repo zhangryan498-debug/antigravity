@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { hasPermission, type Permission, type Role, type StudioState } from "../../contracts.js";
+import { ROLE_PERMISSIONS, hasPermission, type Permission, type Role, type StudioState } from "../../contracts.js";
 
 export class WorkspaceChangeError extends Error {
   constructor(
@@ -11,7 +11,7 @@ export class WorkspaceChangeError extends Error {
 }
 
 /** Authorize parsed state differences; client action labels are audit hints only. */
-export function authorizeWorkspaceChange(role: Role, current: StudioState, next: StudioState): void {
+export function authorizeWorkspaceChange(role: Role, current: StudioState, next: StudioState, sitePermissions: readonly Permission[] = ROLE_PERMISSIONS[role]): void {
   for (const items of [next.products, next.releases]) {
     if (new Set(items.map(item => item.id)).size !== items.length) {
       throw new WorkspaceChangeError(422, "VALIDATION_FAILED", "商品与发布快照 ID 不得重复");
@@ -59,8 +59,67 @@ export function authorizeWorkspaceChange(role: Role, current: StudioState, next:
   if (!isDeepStrictEqual(current.workflows, next.workflows) || !isDeepStrictEqual(current.runs, next.runs)) {
     required.add("automation:run");
   }
-  const deniedAreas = [...required].filter(permission => !hasPermission(role, permission));
+  const deniedAreas = [...required].filter(permission => ["site:write", "release:publish", "release:rollback"].includes(permission)
+    ? !sitePermissions.includes(permission) : !hasPermission(role, permission));
   if (deniedAreas.length) {
     throw new WorkspaceChangeError(403, "PERMISSION_DENIED", "当前角色不能执行这些工作区变更", deniedAreas);
   }
+}
+
+const sitePermissions: Record<Exclude<Role, "owner" | "admin">, readonly Permission[]> = {
+  viewer: ["workspace:read"],
+  reviewer: ["workspace:read"],
+  merchandiser: ["workspace:read"],
+  editor: ["workspace:read", "site:write", "ai:generate", "ai:accept"],
+  operator: ["workspace:read", "site:write", "site:list_manage", "release:publish", "ai:generate"],
+};
+
+export function siteProjection(tenantRole: Role, siteId: string, binding?: Role) {
+  if (tenantRole === "owner" || tenantRole === "admin") {
+    return { siteId, role: tenantRole, permissions: ROLE_PERMISSIONS[tenantRole] };
+  }
+  const role = binding ?? (siteId === "site-default" ? tenantRole : undefined);
+  if (!role || role === "admin" || role === "owner") return undefined;
+  return { siteId, role, permissions: sitePermissions[role] };
+}
+
+type LinkedRow = { id: string; linkedSiteId?: string; siteId?: string; dedupeKey?: string; taskIds?: string[] };
+
+function scopeOf(row: LinkedRow, tasks: Map<string, string[]>): string[] {
+  const keySite = /^(?:readiness|listing):site:(.+)$/.exec(row.dedupeKey ?? "")?.[1];
+  return [row.siteId,row.linkedSiteId, keySite, ...(row.taskIds ?? []).flatMap(id => tasks.get(id) ?? [])]
+    .filter((id): id is string => !!id && id !== "site-default");
+}
+
+export function legacyRows(current: StudioState, visible: Set<string>, next?: StudioState): StudioState {
+  const refuse = () => { throw new WorkspaceChangeError(403, "PERMISSION_DENIED", "Scoped records are read-only"); };
+  const tasks = new Map(current.tasks.map(t => [t.id, scopeOf(t, new Map())]));
+  function rows<T extends LinkedRow>(stored: T[], supplied?: T[]): T[] {
+    const protectedRows = new Map(stored.filter(row => scopeOf(row, tasks).length).map(row => [row.id, row]));
+    const readable = (row: T) => scopeOf(row, tasks).every(id => visible.has(id));
+    if (!supplied) return stored.filter(readable);
+    const seen = new Set<string>();
+    for (const row of supplied) {
+      const original = protectedRows.get(row.id);
+      if (seen.has(row.id) || (original ? !readable(original) || !isDeepStrictEqual(original, row) : scopeOf(row, tasks).length > 0)) refuse();
+      seen.add(row.id);
+    }
+    // Keep persisted sibling positions and order while replacing the editable rows in client order.
+    const editable = supplied.filter(row => !protectedRows.has(row.id));
+    let i = 0;
+    return stored.flatMap(row => protectedRows.has(row.id) ? [row] : i < editable.length ? [editable[i++]] : [])
+      .concat(editable.slice(i));
+  }
+  const state = next ?? current;
+  if (next && [...next.releases, ...(next.restoreBackup ? [next.restoreBackup] : [])].some(r => r.siteId && r.siteId !== "site-default")) refuse();
+  return { ...state, tasks: rows(current.tasks, next?.tasks), runs: rows(current.runs, next?.runs) };
+}
+
+export function permitsSiteReferences(value: unknown, visible: Set<string>): boolean {
+  if (Array.isArray(value)) return value.every(item => permitsSiteReferences(item,visible));
+  if (!value || typeof value !== "object") return true;
+  return Object.entries(value).every(([key,item]) => {
+    if (["siteId","linkedSiteId","sourceSiteId","targetSiteId","site_id","target_site_id"].includes(key) && typeof item === "string") return visible.has(item);
+    return permitsSiteReferences(item,visible);
+  });
 }

@@ -5,10 +5,21 @@ import {
   LOCAL_STORAGE_BUDGET_UNITS,
   RELEASES_STORAGE_LIMIT,
   releaseSaveOutcome,
+  budgetSaveOutcome,
+  LOCAL_BUDGET_REFUSED_ERROR,
+  siteMaxVersion,
   type ReleaseHistoryMode,
 } from "./releaseHistory";
 import type { SaveOutcome } from "./saveOutcome";
 import {
+  DEFAULT_SITE_ID,
+  findSite,
+  isSiteReady,
+  listActiveSites,
+  normalizeLocalState,
+  pendingSiteSaveSchema,
+  resolveSiteId,
+  type PendingSiteSave,
   onboardingSchema,
   productInputSchema,
   siteSchema,
@@ -36,15 +47,23 @@ export function loadState(): StudioState {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) return createSeed();
     const parsed = stateSchema.safeParse(JSON.parse(raw));
-    return parsed.success ? parsed.data : createSeed();
+    return parsed.success ? normalizeLocalState(parsed.data) : createSeed();
   } catch {
     return createSeed();
   }
 }
 
+/**
+ * M2-S6a: checks the serialized size against LOCAL_STORAGE_BUDGET_UNITS before
+ * writing. Over budget it throws LOCAL_BUDGET_REFUSED_ERROR without writing, so
+ * attemptSave callers keep the stored copy and the in-memory edit.
+ */
 export function saveState(state: StudioState): void {
   if (typeof window === "undefined") return;
-  window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  const serialized = JSON.stringify(state);
+  if (serialized.length > LOCAL_STORAGE_BUDGET_UNITS)
+    throw new Error(LOCAL_BUDGET_REFUSED_ERROR);
+  window.localStorage.setItem(STORAGE_KEY, serialized);
 }
 
 export function clearState(): StudioState {
@@ -114,11 +133,10 @@ export function autoResolveTasks(state: StudioState): {
       ) {
         shouldResolve = true;
       }
-    } else if (
-      task.dedupeKey === "readiness" ||
-      task.dedupeKey === "readiness:site"
-    ) {
-      if (state.site.generated && state.site.productIds.length > 0) {
+    } else if (readinessTaskSiteId(task.dedupeKey) !== undefined) {
+      // M2-S6a: legacy "readiness" / "readiness:site" alias site-default.
+      const site = findSite(state, readinessTaskSiteId(task.dedupeKey));
+      if (!site || site.archived || isSiteReady(site.draft)) {
         shouldResolve = true;
       }
     }
@@ -341,7 +359,9 @@ export function runWorkflow(
   const now = new Date().toISOString();
   const threshold = getLowStockThreshold(next);
   const activeProducts = next.products.filter((p) => p.status !== "archived");
-  const scannedCount = id === "readiness" ? 1 : activeProducts.length;
+  const readinessSites = listActiveSites(next);
+  const scannedCount =
+    id === "readiness" ? readinessSites.length : activeProducts.length;
   let createdTasks = 0;
   let dedupedCount = 0;
   const taskIds: string[] = [];
@@ -407,30 +427,41 @@ export function runWorkflow(
           });
         });
     }
-    if (
-      id === "readiness" &&
-      (!next.site.generated || !next.site.productIds.length)
-    ) {
-      if (
-        next.tasks.some(
-          (task) =>
-            (task.dedupeKey === "readiness" ||
-              task.dedupeKey === "readiness:site") &&
-            task.state !== "done",
-        )
-      ) {
-        dedupedCount += 1;
-      } else {
-        pushTask({
-          id: crypto.randomUUID(),
-          title: "生成站点草稿并关联已审核商品",
-          source: flow.name,
-          state: "todo",
-          priority: "high",
-          dedupeKey: "readiness",
-          linkedView: "site",
+    if (id === "readiness") {
+      // M2-S6a §3.6: one inspection per active site. Every new task, including
+      // on a pure v1 workspace, uses the canonical "readiness:site:<siteId>"
+      // key; legacy "readiness" / "readiness:site" tasks still dedupe and
+      // auto-resolve as aliases of site-default.
+      const multiSite = next.sites !== undefined;
+      readinessSites
+        .filter((site) => !isSiteReady(site.draft))
+        .forEach((site) => {
+          const aliases = readinessDedupeKeys(site.id);
+          if (
+            next.tasks.some(
+              (task) =>
+                task.dedupeKey !== undefined &&
+                aliases.includes(task.dedupeKey) &&
+                task.state !== "done",
+            )
+          ) {
+            dedupedCount += 1;
+            return;
+          }
+          const singleSiteTitle = !multiSite && site.id === DEFAULT_SITE_ID;
+          pushTask({
+            id: crypto.randomUUID(),
+            title: singleSiteTitle
+              ? "生成站点草稿并关联已审核商品"
+              : `生成站点草稿并关联已审核商品（${site.slug}）`,
+            source: flow.name,
+            state: "todo",
+            priority: "high",
+            dedupeKey: readinessSiteKey(site.id),
+            linkedSiteId: site.id,
+            linkedView: "site",
+          });
         });
-      }
     }
   } catch {
     return recordFailedRun(
@@ -479,11 +510,7 @@ export function createReleaseWithOutcome(
   )
     throw new Error("关联商品已变更，请重新审核或生成草稿");
   const next = clone(state);
-  const maxVersion = next.releases.reduce(
-    (max, r) => (r.version > max ? r.version : max),
-    0,
-  );
-  const version = maxVersion + 1;
+  const version = siteMaxVersion(next.releases, DEFAULT_SITE_ID) + 1;
   next.releases.unshift({
     id: `release-${crypto.randomUUID?.() ?? `${Date.now()}-${version}`}`,
     version,
@@ -624,4 +651,229 @@ export function updateTaskMeta(
   if (description === undefined) delete target.description;
   else target.description = description;
   return next;
+}
+
+// ===== M2-S6a local multi-site: readiness keys, partitions, budget-checked saves =====
+
+/** Legacy local ("readiness") and server ("readiness:site") keys alias "readiness:site:site-default". */
+export const LEGACY_READINESS_KEYS: readonly string[] = [
+  "readiness",
+  "readiness:site",
+];
+export const READINESS_SITE_PREFIX = "readiness:site:";
+
+export function readinessSiteKey(siteId: string): string {
+  return `${READINESS_SITE_PREFIX}${resolveSiteId(siteId)}`;
+}
+
+/** Every open key that counts as this site's readiness task. */
+export function readinessDedupeKeys(siteId: string): string[] {
+  const id = resolveSiteId(siteId);
+  return id === DEFAULT_SITE_ID
+    ? [readinessSiteKey(id), ...LEGACY_READINESS_KEYS]
+    : [readinessSiteKey(id)];
+}
+
+/** The site a readiness task tracks, or undefined for any other task. */
+export function readinessTaskSiteId(dedupeKey: string): string | undefined {
+  if (LEGACY_READINESS_KEYS.includes(dedupeKey)) return DEFAULT_SITE_ID;
+  if (dedupeKey.startsWith(READINESS_SITE_PREFIX))
+    return resolveSiteId(dedupeKey.slice(READINESS_SITE_PREFIX.length));
+  return undefined;
+}
+
+/** Replace one site's draft; a sibling write never touches `state.site`. */
+export function updateSiteDraft(
+  state: StudioState,
+  siteId: string,
+  draft: SiteDraft,
+): StudioState {
+  const id = resolveSiteId(siteId);
+  const parsed = siteSchema.parse(draft);
+  const next = clone(state);
+  if (id === DEFAULT_SITE_ID) {
+    next.site = parsed;
+    return next;
+  }
+  const entry = next.sites?.find((site) => site.id === id);
+  if (!entry) throw new Error("找不到该站点");
+  entry.draft = parsed;
+  return next;
+}
+
+export type KeyValueStorage = Pick<Storage, "getItem" | "setItem" | "removeItem">;
+export type TenantScope = { accountId: string; tenantId: string };
+export type SiteScope = TenantScope & { siteId: string };
+
+function browserStorage(): KeyValueStorage | null {
+  try {
+    return typeof window === "undefined" ? null : window.localStorage;
+  } catch {
+    return null;
+  }
+}
+
+/** Encoded so separators inside ids can never make two scopes share a key. */
+function scopePart(value: string): string {
+  return encodeURIComponent(value);
+}
+
+export function activeSiteStorageKey(scope: TenantScope): string {
+  return `${STORAGE_KEY}:active-site:${scopePart(scope.accountId)}:${scopePart(scope.tenantId)}`;
+}
+
+function siteScopeSuffix(scope: SiteScope): string {
+  return `${scopePart(scope.accountId)}:${scopePart(scope.tenantId)}:${scopePart(resolveSiteId(scope.siteId))}`;
+}
+
+export function offlineDraftStorageKey(scope: SiteScope): string {
+  return `${STORAGE_KEY}:offline-draft:${siteScopeSuffix(scope)}`;
+}
+
+export function pendingSavesStorageKey(scope: SiteScope): string {
+  return `${STORAGE_KEY}:pending-saves:${siteScopeSuffix(scope)}`;
+}
+
+export const LOCAL_STORAGE_UNAVAILABLE_ERROR =
+  "保存失败：浏览器本地存储不可用，本次修改仍保留在当前页面";
+export const PENDING_QUEUE_UNREADABLE_ERROR =
+  "待同步队列无法读取，已保留原数据，本次修改未入队";
+
+/** Absent key → { ok: true, value: null }; unavailable storage or a throwing read → { ok: false }. */
+function readItemResult(
+  storage: KeyValueStorage | null,
+  key: string,
+): { ok: true; value: string | null } | { ok: false } {
+  if (!storage) return { ok: false };
+  try {
+    return { ok: true, value: storage.getItem(key) };
+  } catch {
+    return { ok: false };
+  }
+}
+
+function readItem(storage: KeyValueStorage | null, key: string): string | null {
+  const read = readItemResult(storage, key);
+  return read.ok ? read.value : null;
+}
+
+function writeItem(
+  storage: KeyValueStorage | null,
+  key: string,
+  value: string,
+): SaveOutcome {
+  if (value.length > LOCAL_STORAGE_BUDGET_UNITS)
+    return { ok: false, error: LOCAL_BUDGET_REFUSED_ERROR };
+  if (!storage) return { ok: false, error: LOCAL_STORAGE_UNAVAILABLE_ERROR };
+  try {
+    storage.setItem(key, value);
+    return { ok: true };
+  } catch {
+    return { ok: false, error: LOCAL_BUDGET_REFUSED_ERROR };
+  }
+}
+
+/** User-local active site for (accountId, tenantId); never written into workspace state. */
+export function readActiveSiteId(
+  scope: TenantScope,
+  storage = browserStorage(),
+): string {
+  return resolveSiteId(readItem(storage, activeSiteStorageKey(scope)) ?? undefined);
+}
+
+export function writeActiveSiteId(
+  scope: TenantScope,
+  siteId: string,
+  storage = browserStorage(),
+): SaveOutcome {
+  return writeItem(storage, activeSiteStorageKey(scope), resolveSiteId(siteId));
+}
+
+export function saveOfflineDraft(
+  scope: SiteScope,
+  draft: SiteDraft,
+  storage = browserStorage(),
+): SaveOutcome {
+  return writeItem(
+    storage,
+    offlineDraftStorageKey(scope),
+    JSON.stringify(siteSchema.parse(draft)),
+  );
+}
+
+export function loadOfflineDraft(
+  scope: SiteScope,
+  storage = browserStorage(),
+): SiteDraft | null {
+  const raw = readItem(storage, offlineDraftStorageKey(scope));
+  if (!raw) return null;
+  try {
+    const parsed = siteSchema.safeParse(JSON.parse(raw));
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+
+/** null = a stored queue exists but is unreadable (never overwritten). */
+function parsePendingSaves(raw: string | null): PendingSiteSave[] | null {
+  if (raw === null) return [];
+  try {
+    const parsed = pendingSiteSaveSchema.array().safeParse(JSON.parse(raw));
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+
+export function readPendingSaves(
+  scope: SiteScope,
+  storage = browserStorage(),
+): PendingSiteSave[] {
+  return parsePendingSaves(readItem(storage, pendingSavesStorageKey(scope))) ?? [];
+}
+
+export function enqueuePendingSave(
+  scope: SiteScope,
+  entry: PendingSiteSave,
+  storage = browserStorage(),
+): SaveOutcome {
+  if (!storage) return { ok: false, error: LOCAL_STORAGE_UNAVAILABLE_ERROR };
+  const key = pendingSavesStorageKey(scope);
+  // A failed read or unparseable stored text aborts with zero writes.
+  const read = readItemResult(storage, key);
+  if (!read.ok) return { ok: false, error: PENDING_QUEUE_UNREADABLE_ERROR };
+  const queue = parsePendingSaves(read.value);
+  if (queue === null) return { ok: false, error: PENDING_QUEUE_UNREADABLE_ERROR };
+  return writeItem(
+    storage,
+    key,
+    JSON.stringify([...queue, pendingSiteSaveSchema.parse(entry)]),
+  );
+}
+
+export function clearPendingSaves(
+  scope: SiteScope,
+  storage = browserStorage(),
+): void {
+  if (!storage) return;
+  try {
+    storage.removeItem(pendingSavesStorageKey(scope));
+  } catch {
+    /* Memory-only mode. */
+  }
+}
+
+/**
+ * M2-S6a: save that checks the actual serialized size against
+ * LOCAL_STORAGE_BUDGET_UNITS first. Over budget it refuses loudly: nothing is
+ * written, no snapshot is dropped and the caller keeps its in-memory edit.
+ */
+export function saveStateWithOutcome(
+  state: StudioState,
+  storage = browserStorage(),
+): SaveOutcome {
+  const outcome = budgetSaveOutcome(state);
+  if (!outcome.ok) return outcome;
+  return writeItem(storage, STORAGE_KEY, JSON.stringify(state));
 }

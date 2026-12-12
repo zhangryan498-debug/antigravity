@@ -60,7 +60,7 @@ describe("O6 三类规则与计数（F1/F3/F4，AC-O6-5）", () => {
     expect(
       next.tasks.some(
         (t) =>
-          t.dedupeKey === "readiness" &&
+          t.dedupeKey === "readiness:site:site-default" && t.linkedSiteId === "site-default" &&
           t.title === "生成站点草稿并关联已审核商品",
       ),
     ).toBe(true);

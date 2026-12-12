@@ -48,7 +48,7 @@ describe("BusinessHub domain operations", () => {
     expect(runWorkflow(seed, 'readiness')).toBe(seed);
     const enabled = toggleWorkflow(seed, 'readiness');
     const run = runWorkflow(runWorkflow(enabled, 'readiness'), 'readiness');
-    expect(run.tasks.filter(t => t.dedupeKey === 'readiness')).toHaveLength(1);
+    expect(run.tasks.filter(t => t.dedupeKey === 'readiness:site:site-default' && t.linkedSiteId === 'site-default')).toHaveLength(1);
   });
   it("validates product input and normalizes the sku", () => {
     expect(productInputSchema.parse(input).sku).toBe("TRAY-001");

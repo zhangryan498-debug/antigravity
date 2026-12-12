@@ -63,3 +63,88 @@ export class CloudRequestGuard {
 
 /** The app-wide guard: App notes every session change, CloudWorkbench checks it. */
 export const cloudRequestGuard = new CloudRequestGuard();
+
+/** M2-S6a: the (account, tenant, site) a site fetch or save was started for. */
+export type SiteRequestScope = {
+  accountId: string;
+  tenantId: string;
+  siteId: string;
+} | null;
+
+export type SiteRequestTicket = {
+  readonly generation: number;
+  readonly siteGeneration: number;
+};
+
+export function siteScopeKey(scope: SiteRequestScope): string {
+  return scope
+    ? [scope.accountId, scope.tenantId, scope.siteId]
+        .map(encodeURIComponent)
+        .join("\u0000")
+    : "";
+}
+
+/**
+ * M2-S6a: fences site fetches and saves. A ticket stays current only while
+ * both the session generation (logout, token or tenant change) and the site
+ * scope (account, tenant or site switch, sign-out) are unchanged; a late
+ * response or late failure is discarded instead of touching the active draft.
+ */
+export class SiteRequestFence {
+  private readonly session: CloudRequestGuard;
+  private key: string;
+  private siteGeneration = 0;
+
+  constructor(session: CloudRequestGuard, initial: SiteRequestScope = null) {
+    this.session = session;
+    this.key = siteScopeKey(initial);
+  }
+
+  /** Call synchronously on every account, tenant or site switch and on sign-out (null). */
+  noteScope(scope: SiteRequestScope): void {
+    const next = siteScopeKey(scope);
+    if (next !== this.key) {
+      this.key = next;
+      this.siteGeneration += 1;
+    }
+  }
+
+  invalidate(): void {
+    this.siteGeneration += 1;
+  }
+
+  begin(): SiteRequestTicket {
+    return {
+      generation: this.session.begin().generation,
+      siteGeneration: this.siteGeneration,
+    };
+  }
+
+  isCurrent(ticket: SiteRequestTicket): boolean {
+    return (
+      this.session.isCurrent({ generation: ticket.generation }) &&
+      ticket.siteGeneration === this.siteGeneration
+    );
+  }
+
+  /** Runs a request and applies its value only if the ticket is still current. */
+  async run<T>(
+    request: () => Promise<T>,
+    apply: (value: T) => void,
+  ): Promise<"applied" | "discarded"> {
+    const ticket = this.begin();
+    let value: T;
+    try {
+      value = await request();
+    } catch (error) {
+      if (!this.isCurrent(ticket)) return "discarded";
+      throw error;
+    }
+    if (!this.isCurrent(ticket)) return "discarded";
+    apply(value);
+    return "applied";
+  }
+}
+
+/** The app-wide site fence, chained to the session guard. */
+export const siteRequestFence = new SiteRequestFence(cloudRequestGuard);

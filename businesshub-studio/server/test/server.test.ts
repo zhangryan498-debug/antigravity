@@ -1,6 +1,6 @@
 import { createHmac } from "node:crypto";
 import type { AddressInfo } from "node:net";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createBusinessHubServer } from "../src/app.js";
 import { createDefaultStudioSeed, stateSchema } from "../src/contracts.js";
 import { authorizeWorkspaceChange } from "../src/modules/workspace/permissions.js";
@@ -104,6 +104,52 @@ describe("Stage C & Audit Release Gates: N6/N3 + P0-A + P1-A/B/C", () => {
 
   afterEach(async () => {
     await closeServer();
+  });
+
+  it("shares body memory across concurrent requests and releases it after rejection", async () => {
+    const memory = vi.spyOn(process, "availableMemory").mockReturnValue(8 * 1024 * 1024 + 18 * 1024);
+    let entered!: () => void;
+    let resume!: () => void;
+    const readingConnection = new Promise<void>(resolve => { entered = resolve; });
+    const paused = new Promise<void>(resolve => { resume = resolve; });
+    const lookup = vi.spyOn(repo, "getShopifyConnection").mockImplementationOnce(async () => {
+      entered();
+      await paused;
+      return null;
+    });
+    const options = { method: "POST", body: "{}".padEnd(1024) };
+    const first = fetch(baseUrl + "/api/v1/webhooks/shopify/ten_missing", options);
+    try {
+      await Promise.race([readingConnection, first.then(() => { throw new Error("Webhook did not reach lookup"); })]);
+      const busy = await fetch(baseUrl + "/api/v1/auth/register", options);
+      expect(busy.status).toBe(503);
+      expect((await busy.json()).error.code).toBe("SERVER_BUSY");
+      resume();
+      expect((await first).status).toBe(401);
+      expect((await fetch(baseUrl + "/api/v1/auth/register", options)).status).toBe(422);
+    } finally {
+      resume();
+      memory.mockRestore();
+      lookup.mockRestore();
+      await first;
+    }
+  });
+
+  it.each([
+    ["registration", "/api/v1/auth/register", 6 * 1024 * 1024, { email: "invalid", password: "Password123!", displayName: "Test", tenantName: "Test" }, 422, "VALIDATION_FAILED"],
+    ["login", "/api/v1/auth/login", 6 * 1024 * 1024, { email: "missing@example.com", password: "Password123!" }, 401, "INVALID_CREDENTIALS"],
+    ["webhook", "/api/v1/webhooks/shopify/ten_missing", 2 * 1024 * 1024, { id: 999 }, 401, "WEBHOOK_SECRET_NOT_CONFIGURED"],
+  ])("accepts JSON beyond the previous %s request limit", async (_name, path, limit, payload, status, code) => {
+    const json = JSON.stringify(payload);
+    const body = json + " ".repeat(limit + 1 - Buffer.byteLength(json));
+    expect(Buffer.byteLength(body)).toBe(limit + 1);
+    const response = await fetch(baseUrl + path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body,
+    });
+    expect(response.status).toBe(status);
+    expect((await response.json()).error.code).toBe(code);
   });
 
   it("G1/G2/G3/G4: 强制会话认证、跨租户严格隔离拒绝、RBAC 权限拦截与不可变审计日志", async () => {

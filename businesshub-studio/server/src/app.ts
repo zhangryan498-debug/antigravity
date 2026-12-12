@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { getHeapStatistics } from "node:v8";
 import { AiGenerationSelectionError, prepareAiGeneration } from "./modules/ai/acceptance.js";
 import { readAiModels, selectableAiModels, type TenantAiModelContext } from "./modules/ai/models.js";
 import { AiSettingsError, maskedAiCredential, readTenantAiContext, sealAiCredential } from "./modules/ai/settings.js";
@@ -129,30 +130,36 @@ function replayResponse(
   return { ...(cached.response as Record<string, unknown>), tenantId };
 }
 
-const AUTH_REQUEST_MAX_BYTES = 6 * 1024 * 1024;
+// Reserve headroom across handlers for concatenation, UTF-8 decoding and parsed
+// objects. Actual JSON expansion varies with its shape; this is an estimate.
+let reservedBodyMemory = 0;
+const bodyReservations = new WeakMap<IncomingMessage, number>();
 
-async function readRawBody(
-  req: IncomingMessage,
-  maxBytes: number | undefined,
-): Promise<Buffer> {
+function checkBodyMemory(additional = 0): void {
+  const available = Math.min(process.availableMemory(), getHeapStatistics().total_available_size);
+  if (available < reservedBodyMemory + additional + 8 * 1024 * 1024) {
+    throw new HttpError(503, "SERVER_BUSY", "Insufficient memory to process requests");
+  }
+}
+
+async function readRawBody(req: IncomingMessage): Promise<Buffer> {
   const chunks: Buffer[] = [];
-  let total = 0;
   for await (const chunk of req) {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    total += buf.length;
-    if (maxBytes !== undefined && total > maxBytes) {
-      throw new HttpError(413, "PAYLOAD_TOO_LARGE", "请求体超过 6MB 上限");
-    }
+    const estimate = 256 + 12 * buf.length;
+    checkBodyMemory(estimate);
+    reservedBodyMemory += estimate;
+    bodyReservations.set(req, (bodyReservations.get(req) ?? 0) + estimate);
     chunks.push(buf);
   }
-  return chunks.length === 0 ? Buffer.alloc(0) : Buffer.concat(chunks);
+  checkBodyMemory();
+  return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
 }
 
 async function readJsonBody(
   req: IncomingMessage,
-  maxBytes?: number,
 ): Promise<unknown> {
-  const rawBuf = await readRawBody(req, maxBytes);
+  const rawBuf = await readRawBody(req);
   if (rawBuf.length === 0) return {};
   const raw = rawBuf.toString("utf-8").trim();
   if (!raw) return {};
@@ -826,7 +833,7 @@ export function createBusinessHubServer(options: ServerOptions) {
       const webhookMatch = path.match(/^\/api\/v1\/webhooks\/shopify\/([^/]+)$/);
       if (method === "POST" && webhookMatch) {
         const tenantId = decodeURIComponent(webhookMatch[1]);
-        const rawBuf = await readRawBody(req, 2 * 1024 * 1024);
+        const rawBuf = await readRawBody(req);
         const conn = await repo.getShopifyConnection(tenantId);
         if (!conn || !conn.encryptedWebhookSecret) {
           throw new HttpError(
@@ -853,6 +860,7 @@ export function createBusinessHubServer(options: ServerOptions) {
         }
 
         let parsedPayload: Record<string, unknown> = {};
+        checkBodyMemory();
         try {
           parsedPayload = JSON.parse(rawBuf.toString("utf-8")) as Record<
             string,
@@ -945,7 +953,7 @@ export function createBusinessHubServer(options: ServerOptions) {
           displayName: z.string().trim().min(1).max(60),
           tenantName: z.string().trim().min(2).max(40),
         });
-        const body = schema.parse(await readJsonBody(req, AUTH_REQUEST_MAX_BYTES));
+        const body = schema.parse(await readJsonBody(req));
         const created = await repo.registerUserWithTenant(body);
         const token = await repo.createSession(created.user.id, created.tenant.id);
         await repo.appendAudit({
@@ -983,7 +991,7 @@ export function createBusinessHubServer(options: ServerOptions) {
           password: z.string().min(1),
           tenantId: z.string().optional(),
         });
-        const body = schema.parse(await readJsonBody(req, AUTH_REQUEST_MAX_BYTES));
+        const body = schema.parse(await readJsonBody(req));
         const auth = await repo.authenticateUser(body.email, body.password);
         if (!auth || auth.memberships.length === 0) {
           throw new HttpError(401, "INVALID_CREDENTIALS", "邮箱或密码错误");
@@ -2583,6 +2591,8 @@ export function createBusinessHubServer(options: ServerOptions) {
         error: { code: "INTERNAL_ERROR", message },
       }, traceId);
     } finally {
+      reservedBodyMemory -= bodyReservations.get(req) ?? 0;
+      bodyReservations.delete(req);
       finishAiModelGeneration?.();
     }
   });

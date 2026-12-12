@@ -99,6 +99,7 @@ export class LlmSuggestionError extends Error {
     | "OUTPUT_SCHEMA_INVALID"
     | "TARGET_NOT_FOUND"
     | "BUDGET_EXCEEDED";
+  get code() { return this.errorCode; }
   attempt?: { provider: AdapterProviderId; model: string };
   readonly retryable: boolean;
   readonly statusCode: number;

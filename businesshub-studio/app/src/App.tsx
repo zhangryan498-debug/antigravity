@@ -1602,13 +1602,9 @@ const createTask = (input: TaskInput) => {
           )}
           {view === "site" && (
             <>
-            <SiteWorkspace
-              state={studio}
-              focus={siteFocus}
-              onCommit={commit}
-              onToast={showToast}
-              onAddProducts={() => openProductsWithPreset({ status: "ready" })}
-            />
+            {/* Builder first: its product checkboxes must precede the
+                site-directory/assortment controls in DOM and tab order
+                (site-selection.spec.ts:118 uses getByRole("checkbox").first()). */}
             <Builder
               state={studio}
               mediaVersion={mediaVersion}
@@ -1617,6 +1613,13 @@ const createTask = (input: TaskInput) => {
               onRestoreRelease={onRestoreReleaseById}
               onRevertBackup={onRevertRestore}
               onNavigateProducts={openProductsWithPreset}
+            />
+            <SiteWorkspace
+              state={studio}
+              focus={siteFocus}
+              onCommit={commit}
+              onToast={showToast}
+              onAddProducts={() => openProductsWithPreset({ status: "ready" })}
             />
             </>
           )}

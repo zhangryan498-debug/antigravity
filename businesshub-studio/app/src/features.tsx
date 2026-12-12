@@ -5245,9 +5245,14 @@ export function SiteWorkspace({
     else if (decision === "prompt") setSwitchTarget(targetId);
   };
 
+  const sectionRef = useRef<HTMLElement>(null);
   const focusNonce = focus?.nonce;
   useEffect(() => {
-    if (focus) requestSwitch(focus.id);
+    if (!focus) return;
+    requestSwitch(focus.id);
+    // The workspace renders below <Builder>, so bring a jump target into view
+    // (optional-call guarded: jsdom has no scrollIntoView).
+    sectionRef.current?.scrollIntoView?.({ block: "start" });
     // Only a new jump request (nonce) re-targets the active site.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [focusNonce]);
@@ -5342,7 +5347,7 @@ export function SiteWorkspace({
   };
 
   return (
-    <section className="m2-site-workspace" data-testid="site-workspace">
+    <section ref={sectionRef} className="m2-site-workspace" data-testid="site-workspace">
       <div className="m2-site-toolbar">
         <button type="button" className="button button-secondary" onClick={exportManifest}>
           {copy.exportManifest}

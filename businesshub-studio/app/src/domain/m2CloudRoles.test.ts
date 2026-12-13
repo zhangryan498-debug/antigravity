@@ -2701,6 +2701,71 @@ describe("M2-S8b Slice 1d: listing source, delist/relist reconcile, pull preserv
     expect(merged.listingSource).toEqual(source);
   });
 
+  it("Role 1 r2 item 1: a default-only pull keeps sibling backups/releases; revert after detail refresh", async () => {
+    const f = await import("../features");
+    const rh = await import("./releaseHistory");
+    const own = (st: StudioState, id: string) =>
+      st.releases.filter((r) => (r.siteId || "site-default") === id);
+    const draftOf = (st: StudioState, id: string) => (st.sites ?? []).find((e) => e.id === id)?.draft;
+    let state = rh.createSiteRelease(fixture(), "site-b", { id: "rel-b1", version: 1, createdAt: at }).state;
+    const relB1 = own(state, "site-b").find((r) => r.id === "rel-b1");
+    const draftA = draftOf(state, "site-a");
+    if (!relB1 || !draftA) throw new Error("fixture lacks site-a/site-b");
+    state = {
+      ...state,
+      releases: [...state.releases, { ...structuredClone(relB1), id: "rel-a1", siteId: "site-a" }],
+      restoreBackupsBySite: {
+        "site-a": { savedAt: at, targetVersion: 1, site: { ...structuredClone(draftA), headline: "A 备份" }, siteId: "site-a" },
+      },
+      sites: (state.sites ?? []).map((e) =>
+        e.id === "site-b" ? { ...e, draft: { ...e.draft, headline: "B edited" } } : e,
+      ),
+    } as StudioState;
+    const preB = structuredClone(draftOf(state, "site-b"));
+    state = rh.restoreSiteRelease(state, "site-b", "rel-b1", { id: "rel-b2", version: 2, createdAt: at }).state;
+    const backupB = structuredClone(state.restoreBackupsBySite?.["site-b"]);
+    expect(backupB?.site).toEqual(preB);
+    const siteA = () => [draftOf(state, "site-a"), state.restoreBackupsBySite?.["site-a"], own(state, "site-a")];
+    const snapA = structuredClone(siteA());
+    // GET /workspace: site-default only (no sites, metadata or sibling backups), new master products.
+    const pulled = structuredClone(state) as StudioState;
+    delete pulled.sites;
+    delete pulled.siteMetadata;
+    delete pulled.restoreBackupsBySite;
+    pulled.site = { ...pulled.site, brand: "Pulled" };
+    pulled.releases = own(state, "site-default");
+    const merged = f.preserveCloudSites(state, pulled);
+    expect(own(merged, "site-b").map((r) => r.id)).toEqual(["rel-b2", "rel-b1"]);
+    expect(merged.restoreBackupsBySite?.["site-b"]).toEqual(backupB);
+    expect(own(merged, "site-default")).toEqual(own(pulled, "site-default"));
+    expect(merged.restoreBackup).toEqual(pulled.restoreBackup);
+    expect(merged.products).toBe(pulled.products);
+    state = merged;
+    expect(siteA()).toEqual(snapA);
+    // Detail refresh for site-b, then revert its restore backup.
+    const refreshed = applyServerSite(
+      merged,
+      {
+        ...detail("site-b", draftOf(merged, "site-b"), 7),
+        releases: [
+          { id: "rel-b2", version: 2, createdAt: at },
+          { id: "rel-b1", version: 1, createdAt: at },
+        ],
+      } as never,
+      at,
+    );
+    state = rh.revertSiteRestoreBackup(refreshed, "site-b");
+    expect(draftOf(state, "site-b")).toEqual(preB);
+    if (backupB?.productFlags !== undefined)
+      expect(findSiteMetadata(state, "site-b")?.productFlags).toEqual(backupB.productFlags);
+    expect(state.restoreBackupsBySite?.["site-b"]).toBeUndefined();
+    expect(own(state, "site-b").map((r) => r.id)).toEqual(["rel-b2", "rel-b1"]);
+    expect(state.site.brand).toBe("Pulled");
+    expect(own(state, "site-default")).toEqual(own(pulled, "site-default"));
+    expect(state.products).toEqual(pulled.products);
+    expect(siteA()).toEqual(snapA);
+  });
+
   it("Slice 2b: applyServerSite injects no tasks and keeps other sites' metadata and revisions", () => {
     const seed = createSeed();
     const base = applyServerSite(seed, detail("site-x", { ...structuredClone(seed.site), productIds: [] }, 4) as never, at);

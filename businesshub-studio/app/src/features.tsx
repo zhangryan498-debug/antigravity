@@ -3073,11 +3073,43 @@ export function preserveCloudSites(prev: StudioState, next: StudioState): Studio
     ...(next.siteMetadata ?? []),
     ...(prev.siteMetadata ?? []).filter((meta) => !metaIds.has(meta.siteId)),
   ];
+  // Role 1 r2 item 1: GET /workspace carries site-default history and backup only, so a
+  // retained sibling keeps its prior releases (by siteId + id) and restore backup. Incoming
+  // entries win; site-default history, backup and master products stay as pulled.
+  const own = (id?: string) => id || m2Model.DEFAULT_SITE_ID;
+  const retained = new Set(
+    sites.map((entry) => entry.id).filter((id) => id !== m2Model.DEFAULT_SITE_ID),
+  );
+  const releaseKey = (r: { siteId?: string; id: string }) => `${own(r.siteId)}\u0000${r.id}`;
+  const incoming = new Set(next.releases.map(releaseKey));
+  const carried = prev.releases.filter(
+    (r) => retained.has(own(r.siteId)) && !incoming.has(releaseKey(r)),
+  );
+  let releases = next.releases;
+  if (carried.length) {
+    const touched = new Set(carried.map((r) => own(r.siteId)));
+    const kept = next.releases.filter((r) => !touched.has(own(r.siteId)));
+    const merged = [...touched].flatMap((id) =>
+      [...next.releases, ...carried]
+        .filter((r) => own(r.siteId) === id)
+        .sort((a, b) => b.version - a.version),
+    );
+    releases = [...kept, ...merged];
+  }
+  const incomingBackups = next.restoreBackupsBySite ?? {};
+  const carriedBackups = Object.entries(prev.restoreBackupsBySite ?? {}).filter(
+    ([id]) => retained.has(id) && !(id in incomingBackups),
+  );
+  const restoreBackupsBySite = carriedBackups.length
+    ? { ...Object.fromEntries(carriedBackups), ...incomingBackups }
+    : next.restoreBackupsBySite;
   return {
     ...next,
     sites: sites.length ? sites : next.sites,
     siteMetadata: siteMetadata.length ? siteMetadata : next.siteMetadata,
     listingSource: next.listingSource ?? prev.listingSource,
+    releases,
+    ...(restoreBackupsBySite !== undefined ? { restoreBackupsBySite } : {}),
   };
 }
 

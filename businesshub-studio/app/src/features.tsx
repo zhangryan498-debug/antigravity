@@ -5339,8 +5339,8 @@ export function Flows({
         <div>
           <div className="eyebrow">运营流程 · 可控规则引擎</div>
           <h1>运营自动化</h1>
-          <p>覆盖 {siteCount} 个启用站点</p>
           <p>
+            <span>覆盖 {siteCount} 个启用站点</span><br />
             手动试运行即实际执行，将创建任务；同时支持自定义阈值、变更自动巡检、修复后自动核销与云端后台定时轮询。
           </p>
         </div>

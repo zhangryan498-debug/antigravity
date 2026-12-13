@@ -1107,14 +1107,15 @@ const createTask = (input: TaskInput) => {
     const started = cloudSessionRef.current;
     if (!started) return;
     const key = cloudSiteViewKey(started);
-    setSourceLoad({ key, status: "loading" });
-    await runAppCloudHydration({
-      onSourceLoad: (status) => setSourceLoad({ key, status }),
+    const loading = { key, status: "loading" } as const;
+    setSourceLoad(loading);
+    const accepted = await runAppCloudHydration({
       gate: hydrationGateRef.current,
       started,
       read: () => studioRef.current,
       now: new Date().toISOString(),
-      currentSession: () => cloudSessionRef.current,\n      onSourceLoad: (status) => setSourceLoad({ key, status }),
+      currentSession: () => cloudSessionRef.current,
+      onSourceLoad: (status) => setSourceLoad({ key, status }),
       // M2-S8b Slice 1d: managers also hydrate the listing source; its failure keeps the sites.
       extend: (sites) => hydrateCloudListingSource(started, sites),
       accept: (next) => {
@@ -1136,6 +1137,10 @@ const createTask = (input: TaskInput) => {
         if (explicit) showToast(formatSiteError(err));
       },
     });
+    if (!accepted) {
+      // A workspace upload can supersede this load. Leave newer loads and explicit failures alone.
+      setSourceLoad((current) => current === loading ? { key, status: "ready" } : current);
+    }
   };
   hydrateSitesRef.current = hydrateCloudSiteState;
   /** M2-S8b Slice 2b: explicit Refresh in Sites/Builder re-reads access and re-hydrates. */

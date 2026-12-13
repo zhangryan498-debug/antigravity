@@ -255,6 +255,7 @@ vi.mock("./cloudClient", async (importOriginal) => {
     "restoreSiteOnServer",
     "fetchListingSourceOnServer",
     "putListingSourceOnServer",
+    "migrateLocalBackupToServer",
   ];
   const real = actual as unknown as Record<string, (...args: unknown[]) => unknown>;
   return {
@@ -3978,5 +3979,62 @@ describe("Role 1 r3 Item 2: a discarded hydration never publishes or evicts clou
     expect(await requestA).toBe(false);
     expect(cloudSiteView(cloudSiteViewKey(s), "site-b")).toBeUndefined();
     expect(shell.studio()).toBe(base);
+  });
+});
+
+describe("DEF-COPY-02: default site upload copy uses 默认站点 and preserves protocol DEFAULT_SITE_ID", () => {
+  it("confirm, success toast, and 409 conflict banner show 默认站点 without site-default while keeping protocol params", async () => {
+    const c = await import("./cloudClient");
+    const s = cloud("owner");
+    const onToast = vi.fn();
+    const confirmSpy = vi.fn((_message?: string) => true);
+    vi.stubGlobal("window", { confirm: confirmSpy });
+    try {
+      m(fetchSiteDetail).mockResolvedValue({
+        site: { id: "site-default", name: "默认站点", slug: "default" },
+        draft: structuredClone(fixture().site),
+        siteRevision: 7,
+        releases: [],
+      });
+      m(c.migrateLocalBackupToServer).mockResolvedValueOnce({
+        revision: 8,
+        siteRevision: 8,
+      });
+
+      const h = await mountWorkbench(s, { onToast });
+      click(buttonIn(h, "将当前本地数据迁入服务端"));
+      await h.settle();
+
+      expect(m(fetchSiteDetail)).toHaveBeenCalledWith(s, "site-default");
+      expect(confirmSpy).toHaveBeenCalledTimes(1);
+      const confirmMsg = confirmSpy.mock.calls[0]?.[0] ?? "";
+      expect(confirmMsg).toContain("默认站点");
+      expect(confirmMsg).toContain("r7");
+      expect(confirmMsg).not.toContain("site-default");
+
+      expect(m(c.migrateLocalBackupToServer)).toHaveBeenCalledWith(
+        s,
+        expect.anything(),
+        undefined,
+        undefined,
+        { destinationSiteId: "site-default", expectedRevision: 7, confirmed: true },
+      );
+
+      const toastMsg = String(onToast.mock.calls[onToast.mock.calls.length - 1]?.[0] ?? "");
+      expect(toastMsg).toContain("默认站点");
+      expect(toastMsg).toContain("r8");
+      expect(toastMsg).not.toContain("site-default");
+
+      m(c.migrateLocalBackupToServer).mockRejectedValueOnce(apiError(409, "VERSION_CONFLICT"));
+      click(buttonIn(h, "将当前本地数据迁入服务端"));
+      await h.settle();
+
+      const banner = find(h, (el) => el.props["data-testid"] === "cloud-error-banner", "error banner");
+      const conflictMsg = textOf(banner.props.children);
+      expect(conflictMsg).toContain("默认站点");
+      expect(conflictMsg).not.toContain("site-default");
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

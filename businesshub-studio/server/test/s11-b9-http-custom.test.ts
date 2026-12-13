@@ -146,6 +146,37 @@ it("does not debit the shared IP limiter for Test POST", async () => {
   } finally { await f.close(); }
 });
 
+it("does not debit the shared IP limiter for Test GET with query rejection", async () => {
+  const f = await fixture(1);
+  try {
+    expect(await f.send("GET")).toMatchObject({ status: 200, body: { lastResult: null } });
+    expect((await fetch(`${f.root}/api/v1/health`)).status).toBe(200);
+    const rejected = await fetch(`${f.root}/api/v1/tenants/${f.tenant.id}/ai/custom-configs/${f.ref}/1/test?userId=other`,
+      { headers: { Authorization: `Bearer ${f.token}` } });
+    expect(rejected.status).toBe(422);
+    expect((await rejected.json()).error.code).toBe("INVALID_AI_CONTEXT");
+    expect(f.wire.calls).toHaveLength(0);
+  } finally { await f.close(); }
+});
+
+it("does not consume Test allowance for pre-send denials", async () => {
+  const f = await fixture();
+  try {
+    expect(await f.send("POST", f.ref, { model: "alpha", confirmed: false })).toMatchObject({ status: 422, body: { error: { code: "VALIDATION_FAILED" } } });
+    await f.policy(false);
+    expect(await f.send("POST")).toMatchObject({ status: 403, body: { error: { code: "PERMISSION_DENIED" } } });
+    await f.policy(true);
+    f.wire.lookup.mockResolvedValueOnce([{ address: "10.0.0.1", family: 4 }]);
+    expect(await f.send("POST")).toMatchObject({ status: 422, body: { error: { code: "OUTBOUND_DESTINATION_DENIED" } } });
+    expect(f.wire.calls).toHaveLength(0);
+    for (let i = 0; i < 10; i++) {
+      expect((await f.send("POST")).status).toBe(200);
+      expect(f.wire.calls).toHaveLength(i + 1);
+    }
+    expect(await f.send("POST")).toMatchObject({ status: 429, body: { error: { code: "TEST_RATE_LIMITED" } } });
+    expect(f.wire.calls).toHaveLength(10);
+  } finally { await f.close(); }
+});
 it.each(["openai-compatible", "anthropic-messages", "gemini-generate-content"] as const)(
   "returns bounded Test and audit results for %s", async protocol => {
     const f = await fixture(600, protocol);

@@ -3,6 +3,7 @@
 // radio group, so it never collides with the D4 generation selector's
 // listbox locators on the same page.
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { CustomEndpointSettings } from "./CustomEndpointSettings";
 import type { CloudSession } from "./domain/cloudClient";
 import {
   D4_SETTINGS_COPY as d4,
@@ -167,9 +168,17 @@ export function DefaultModelSettings({
  * save is tracked by its own token, so an older save for the same context cannot clear it.
  * A context change remounts cleanly.
  */
-export function ApiSettingsSection({ session, client }: { session: CloudSession; client?: AiSettingsClient }) {
+export function ApiSettingsSection({
+  session,
+  client,
+  defaultOpen = false,
+}: {
+  session: CloudSession;
+  client?: AiSettingsClient;
+  defaultOpen?: boolean;
+}) {
   const contextKey = contextKeyOf(session);
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(defaultOpen);
   const [saving, setSaving] = useState<RequestToken | null>(null);
   const id = useId();
   const toggle = () => setOpen((v) => !v);
@@ -189,6 +198,7 @@ export function ApiSettingsSection({ session, client }: { session: CloudSession;
         {settingsBodyMounted(open, saving, contextKey) && (
           <DefaultModelSettings key={contextKey} session={session} client={client} onSaveTracking={onSaveTracking} />
         )}
+        {open && <CustomEndpointSettings key={`custom-endpoints:${contextKey}`} session={session} />}
       </div>
     </section>
   );

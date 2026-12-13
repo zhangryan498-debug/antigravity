@@ -2712,3 +2712,15 @@ textarea {
   gap: 0.5rem;
   min-height: 44px;
 }
+
+/* S11-F1: private custom endpoint settings (existing tokens only, no new colors) */
+.custom-endpoints { display: grid; gap: 16px; margin-top: 20px; }
+.custom-endpoints__configs, .custom-endpoints__form, .custom-endpoints__field { display: grid; gap: 8px; }
+.custom-endpoints__list { display: grid; gap: 12px; margin: 0; padding: 0; list-style: none; }
+.custom-endpoints__card { padding: 12px; border: 1px solid var(--blue-border); border-radius: 8px; }
+.custom-endpoints__actions, .custom-endpoints__row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.custom-endpoints__helper { margin: 0; color: var(--ink-placeholder); font-size: var(--text-sm); }
+.custom-endpoints__error { margin: 0; color: var(--red-ink); }
+.custom-endpoints__notice { margin: 0; color: var(--amber-ink); }
+.custom-endpoints__scroll { overflow-x: auto; }
+.custom-endpoints__prices { width: 100%; border-collapse: collapse; }

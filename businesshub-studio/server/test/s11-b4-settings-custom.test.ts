@@ -257,7 +257,9 @@ it("enforces owner scope and revision retirement through authenticated HTTP save
       expect(await request("GET", policyPath, 200, undefined, token)).toMatchObject(policy);
       await request("GET", auditPath + "?userId=other", 422, undefined, token);
       const audit = await request("GET", auditPath, 200, undefined, token);
-      expect(audit.rows).toHaveLength(2);
+      expect(audit.rows).toHaveLength(9);
+      expect(audit.rows.map((row: {endpoint_origin: string}) => row.endpoint_origin).sort())
+        .toEqual([heldUrl, ...Array(8).fill(input.baseUrl)].sort());
       for (const row of audit.rows) {
         expect(row).toEqual({audit_ref: expect.stringMatching(/^[a-f0-9]{32}$/), config_ref: expect.stringMatching(/^[a-f0-9]{32}$/),
           endpoint_origin: expect.any(String), requested_id: null, returned_id: null, identity_status: null});

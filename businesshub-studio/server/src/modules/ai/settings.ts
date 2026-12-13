@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import { customConfigSchema } from "../../contracts.js";
+import { customConfigSchema, customProtocolSchema } from "../../contracts.js";
 import { CustomInputError, validateCustomConfig } from "./custom.js";
 import { heldCustomHost, listModelsForCustomSave } from "./models.js";
 import { OutboundRequestError, type OutboundClient } from "../outbound.js";
@@ -123,34 +123,47 @@ export async function privateSettings(repo: Repository, tenantId: string, userId
     const {model, inputUsdPerMillion: input, outputUsdPerMillion: output} = price.data.price;
     return withSettingsWrite(target.configRef, () => run({kind: "price", ...target, model, input, output}));
   }
+  const raw = body && typeof body === "object" ? body as Record<string, unknown> : {};
   const parsed = privateEdit.safeParse(body);
-  if (!parsed.success) throw new CustomInputError(422, "VALIDATION_FAILED");
-  const input = parsed.data;
-  const baseUrl = input.baseUrl ?? old?.baseUrl;
-  const protocol = input.protocol ?? old?.protocol;
+  const candidate = parsed.success ? parsed.data : raw;
+  const baseUrl = candidate.baseUrl === undefined ? old?.baseUrl : candidate.baseUrl;
+  const protocol = candidate.protocol === undefined ? old?.protocol : candidate.protocol;
   const changed = !!old && (baseUrl !== old.baseUrl || protocol !== old.protocol);
+  const discover = !old || changed || candidate.reconnect === true || candidate.apiKey !== undefined;
+  async function recordFailure(error: CustomInputError) {
+    if (!discover) return;
+    const url = typeof baseUrl === "string" && URL.canParse(baseUrl) ? new URL(baseUrl) : null;
+    const origin = url && ["http:", "https:"].includes(url.protocol) ? url.origin : "";
+    const known = customProtocolSchema.safeParse(protocol ?? "openai-compatible");
+    await run({kind: "failedDiscovery", ...target, origin, protocol: known.success ? known.data : "unknown", errorCode: error.code});
+  }
+  if (!parsed.success) {
+    const error = new CustomInputError(422, "VALIDATION_FAILED");
+    await recordFailure(error);
+    throw error;
+  }
+  const input = parsed.data;
   if (changed && input.apiKey === undefined) throw new AiSettingsError("CREDENTIAL_REENTRY_REQUIRED");
-  const discover = !old || changed || !!input.reconnect || input.apiKey !== undefined;
   const saved = target && input.apiKey === undefined && old?.hasCredential
     ? await run({kind: "resolve", ...target}) : undefined;
-  const config = validateCustomConfig({
-    configName: input.configName ?? old?.name, baseUrl, protocol,
-    apiKey: input.apiKey === undefined ? saved?.apiKey : input.apiKey ?? undefined,
-    defaultModelId: input.defaultModelId ?? old?.defaultModelId ?? undefined,
-    supportsReasoningEffort: input.supportsReasoningEffort ?? old?.supportsReasoningEffort,
-    reasoningEffort: input.reasoningEffort ?? (input.supportsReasoningEffort === false ? undefined : old?.reasoningEffort ?? undefined),
-    presetModels: changed ? [] : input.presetModels ?? old?.presetModels,
-  });
-  let models: string[] | null = config.presetModels;
-  if (discover) {
-    try { models = await listModelsForCustomSave(config, client, changed); }
-    catch (error) {
-      if (error instanceof OutboundRequestError) {
-        const retryable = error.code === "PROVIDER_TIMEOUT" || error.code === "OUTBOUND_NETWORK_ERROR";
-        throw new CustomInputError(error.statusCode, error.code, retryable);
-      }
-      throw error;
-    }
+  let config: ReturnType<typeof validateCustomConfig>;
+  let models: string[] | null;
+  try {
+    config = validateCustomConfig({
+      configName: input.configName ?? old?.name, baseUrl, protocol,
+      apiKey: input.apiKey === undefined ? saved?.apiKey : input.apiKey ?? undefined,
+      defaultModelId: input.defaultModelId ?? old?.defaultModelId ?? undefined,
+      supportsReasoningEffort: input.supportsReasoningEffort ?? old?.supportsReasoningEffort,
+      reasoningEffort: input.reasoningEffort ?? (input.supportsReasoningEffort === false ? undefined : old?.reasoningEffort ?? undefined),
+      presetModels: changed ? [] : input.presetModels ?? old?.presetModels,
+    });
+    models = discover ? await listModelsForCustomSave(config, client, changed) : config.presetModels;
+  } catch (cause) {
+    const error = cause instanceof OutboundRequestError
+      ? new CustomInputError(cause.statusCode, cause.code, cause.code === "PROVIDER_TIMEOUT" || cause.code === "OUTBOUND_NETWORK_ERROR")
+      : cause;
+    if (error instanceof CustomInputError) await recordFailure(error);
+    throw error;
   }
   if (target && input.apiKey !== undefined && models === null) throw new AiSettingsError("CONFIG_UNAVAILABLE");
   const save = () => run({kind: target ? "edit" : "create", ...target, name: config.configName,

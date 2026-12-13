@@ -1320,11 +1320,13 @@ export function addReadyProductsToSession(
   const allowed = unassignedReadyProductIds(state, site.id, base.productIds);
   const added = productIds.filter((id, index) => allowed.includes(id) && productIds.indexOf(id) === index);
   if (!added.length) return { ok: false, code: "VALIDATION_FAILED" };
+  // R1 r4: a deselected product can still sit in the pending order; keep each ID once.
+  const order = session.order;
   return {
     ok: true,
     session: {
       builder: { ...base, productIds: [...base.productIds, ...added] },
-      order: session.order ? [...session.order, ...added] : null,
+      order: order ? [...order, ...added.filter((id) => !order.includes(id))] : null,
     },
   };
 }

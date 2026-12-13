@@ -1677,6 +1677,73 @@ describe("M2-S7 R1 r3 #4.1/#4.3 · Add keeps B's pending heading; cancel returns
     expect(resolveSiteSwitch("save", ctx(r4Committer(false).onCommit))).toEqual({ ok: false, errorCode: null });
   });
 
+  it("R1 r4: reorder → deselect → re-add under a pending order keeps each product once through Save and reload", () => {
+    const withB = r4WithB();
+    const stored = findSite(withB, "site-b")?.draft;
+    if (!stored) throw new Error("missing site-b");
+    const s = r4UpdateSiteDraft(withB, "site-b", { ...stored, productIds: ["p-tote", "p-ceramic"] }, R4_NOW);
+    const bDraft = findSite(s, "site-b")?.draft;
+    if (!bDraft) throw new Error("missing site-b");
+    expect(bDraft.productIds).toEqual(["p-tote", "p-ceramic"]);
+
+    // Reorder (non-null pending order), then edit B's heading and deselect p-ceramic in Builder.
+    const pending: SiteEditSession = {
+      builder: { ...bDraft, headline: R5_HEADING, productIds: ["p-tote"] },
+      order: ["p-ceramic", "p-tote"],
+    };
+    expect(unassignedReadyProductIds(s, "site-b", pending.builder?.productIds)).toContain("p-ceramic");
+
+    // Re-add p-ceramic via Add: the pending order keeps it once, the heading survives.
+    const readded = addReadyProductsToSession(s, "site-b", pending, ["p-ceramic"]);
+    expect(readded.ok).toBe(true);
+    if (!readded.ok) return;
+    const session = readded.session;
+    expect(session.builder?.headline).toBe(R5_HEADING);
+    expect(session.builder?.productIds).toEqual(["p-tote", "p-ceramic"]);
+    expect(session.order).toEqual(["p-ceramic", "p-tote"]);
+    const rows = buildAssortmentItems(s, "site-b", session.order ?? undefined).map((i) => i.productId);
+    expect(rows).toEqual(["p-ceramic", "p-tote"]);
+    expect(new Set(rows).size).toBe(rows.length);
+
+    // Control: a genuinely new ready product is appended once at the end of the pending order.
+    const withShirt = addReadyProductsToSession(s, "site-b", session, ["p-shirt", "p-shirt"]);
+    expect(withShirt.ok && withShirt.session.order).toEqual(["p-ceramic", "p-tote", "p-shirt"]);
+
+    // Switch Save: one write, B unique with its heading, A unchanged.
+    const saver = r4Committer(true);
+    expect(
+      resolveSiteSwitch("save", {
+        state: s,
+        activeSiteId: "site-b",
+        session,
+        prompt: { target: S2_DEFAULT_ID, origin: SITE_SWITCH_FROM_DIRECTORY },
+        onCommit: saver.onCommit,
+        now: R4_NOW,
+        buildDefault: r4BuildDefault,
+      }),
+    ).toEqual({ ok: true, activeSiteId: S2_DEFAULT_ID, session: R5_CLEAN, returnToOverview: null });
+    expect(saver.writes).toHaveLength(1);
+    const saved = saver.writes[0];
+    const savedB = findSite(saved, "site-b")?.draft;
+    expect(savedB?.headline).toBe(R5_HEADING);
+    expect(savedB?.productIds).toEqual(["p-ceramic", "p-tote"]);
+    expect(saved.site).toEqual(s.site);
+
+    // saveState/loadState reload keeps B unique and A unchanged.
+    vi.stubGlobal("window", { localStorage: r3MemoryStorage() });
+    try {
+      saveState(saved, R4_NOW);
+      const loaded = loadState();
+      const loadedB = findSite(loaded, "site-b")?.draft;
+      expect(loadedB?.productIds).toEqual(["p-ceramic", "p-tote"]);
+      expect(loadedB?.headline).toBe(R5_HEADING);
+      expect(loaded.site.productIds).toEqual(s.site.productIds);
+      expect(loaded.site.headline).toBe(s.site.headline);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("Overview renders a stable opener identity on every open-site control", () => {
     const s = r4WithB();
     const html = renderToStaticMarkup(createElement(SiteOverviewSummary, { state: s, onOpenSite: vi.fn() }));

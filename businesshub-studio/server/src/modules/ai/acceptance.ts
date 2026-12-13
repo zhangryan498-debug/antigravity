@@ -1,6 +1,6 @@
 import { request as httpRequest, type RequestOptions, type IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
-import { OutboundClient, OutboundRequestError } from "../outbound.js";
+import { OUTBOUND_MAX_BYTES, OutboundClient, OutboundRequestError } from "../outbound.js";
 import { customTestRequestSchema, customTestResponseSchema, customGenerationSchema } from "../../contracts.js";
 import { CustomInputError, generateCustomAnthropic, generateCustomGemini, generateCustomOpenAi,
   sendCustomTest, qualifyCustomAction, validateCustomConfig, validateCustomGeneration } from "./custom.js";
@@ -76,17 +76,25 @@ export async function runAcceptedCustomGeneration(repo: Repository, actor: { ten
   const selected = validateCustomGeneration(parsed.data, config);
   let replyObserved = false;
   const client = "requestCustom" in transport ? transport : new OutboundClient(transport);
-  if (parsed.data.model !== undefined || parsed.data.reasoningEffort !== undefined) {
-    await repo.customAi({ ...actor, action: { kind: "pin", configRef, revision,
-      model: selected.model, effort: selected.reasoningEffort ?? null } });
-  }
+  // Each protocol passes its final serialized body to this boundary.
+  const acceptedClient = new class extends OutboundClient {
+    override async requestCustom(request: Parameters<OutboundClient["requestCustom"]>[0]) {
+      if (Buffer.byteLength(request.body ?? "", "utf8") > OUTBOUND_MAX_BYTES) {
+        throw new CustomInputError(413, "PROVIDER_BODY_TOO_LARGE");
+      }
+      await repo.customAi({ ...actor, action: parsed.data.model !== undefined || parsed.data.reasoningEffort !== undefined
+        ? { kind: "pin", configRef, revision, model: selected.model, effort: selected.reasoningEffort ?? null }
+        : { kind: "clearPin", configRef, revision } });
+      return client.requestCustom(request);
+    }
+  }();
   let returned: string | null = null;
   let inputTokens: number | null = null;
   let outputTokens: number | null = null;
   const attempt = { kind: "attempt", configRef, revision, requested: selected.model } as const;
   let result: Awaited<ReturnType<typeof generate>>;
   try {
-    result = await generate(config, parsed.data, context, client, policy, (id, usage) => {
+    result = await generate(config, parsed.data, context, acceptedClient, policy, (id, usage) => {
       replyObserved = true;
       returned = id?.slice(0, 256) ?? null;
       inputTokens = usage.inputTokens ?? null;

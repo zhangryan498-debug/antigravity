@@ -11,7 +11,7 @@ import { outboundFixture } from "./helpers/outbound-fixture.js";
 const repos: SqliteRepository[] = [];
 afterEach(async () => { for (const repo of repos.splice(0)) await repo.close(); });
 
-async function fixture(baseUrl = "https://gateway.example") {
+async function fixture(baseUrl = "https://gateway.example", protocol = "openai-compatible", defaultModelId?: string) {
   const repo = new SqliteRepository();
   repos.push(repo);
   const keys = { activeVersion: "1", keys: { "1": randomUUID() } };
@@ -20,7 +20,7 @@ async function fixture(baseUrl = "https://gateway.example") {
   const actor = { tenantId: owner.tenant.id, userId: owner.user.id };
   const call = (action: Parameters<typeof repo.customAi>[0]["action"]) => repo.customAi({ ...actor, action }, keys);
   await call({ kind: "policy", enabled: true, ceilingMicros: 5, timezone: "UTC" });
-  const config = { name: "Gateway", protocol: "openai-compatible", baseUrl, apiKey: randomUUID() };
+  const config = { name: "Gateway", protocol, baseUrl, defaultModelId, supportsReasoningEffort: true, apiKey: randomUUID() };
   const ref = { configRef: String((await call({ ...config, kind: "create" })).configRef), revision: 1 };
   await call({ kind: "consent", ...ref, category: "site" });
   await call({ kind: "price", ...ref, model: "alpha", input: 1, output: 2 });
@@ -139,4 +139,74 @@ it.each(["client", "options"])("excludes pre-send selection and destination deni
   expect(fake.lookup).toHaveBeenCalledTimes(1);
   expect(fake.calls).toHaveLength(0);
   expect((await f.call({ kind: "audit" })).rows).toEqual([]);
+});
+
+it.each(["openai-compatible", "anthropic-messages", "gemini-generate-content"])(
+  "checks %s selection and serialized UTF-8 size before any mutation", async protocol => {
+    const f = await fixture(undefined, protocol, "saved");
+    const other = await f.call({ ...f.config, kind: "create", name: "Without consent" });
+    await f.call({ ...f.ref, kind: "pin", model: "prior", effort: null });
+    const operations = vi.spyOn(f.repo, "customAi");
+    const fake = outboundFixture();
+    const request = vi.spyOn(fake.client, "requestCustom");
+    for (const choice of [{ model: "explicit" }, {}]) {
+      await expect(f.sendWith(fake.client, { ...f.ref, ...choice, unexpected: true })).rejects.toMatchObject({ statusCode: 422 });
+      await expect(f.sendWith(fake.client, { ...f.ref, ...choice, configRef: other.configRef })).rejects.toMatchObject({ statusCode: 403 });
+      await expect(f.sendWith(fake.client, { ...f.ref, ...choice, revision: 2 })).rejects.toMatchObject({ code: "CONFIG_UNAVAILABLE" });
+      f.context.state.site.brand = "\u754c".repeat(Math.ceil(OUTBOUND_MAX_BYTES / 3));
+      await expect(f.sendWith(fake.client, { ...f.ref, ...choice })).rejects.toMatchObject({ statusCode: 413, code: "PROVIDER_BODY_TOO_LARGE" });
+    }
+    expect(operations.mock.calls.some(([{ action }]) => action.kind === "pin" || action.kind === "clearPin")).toBe(false);
+    expect((await f.call({ ...f.ref, kind: "settings" })).pin).toMatchObject({ model_id: "prior" });
+    expect((await f.call({ kind: "audit" })).rows).toEqual([]);
+    expect(request).not.toHaveBeenCalled();
+    expect(fake.calls).toHaveLength(0);
+  });
+
+it.each(["PROVIDER_HTTP_ERROR", "PROVIDER_TIMEOUT", "PROVIDER_IDENTITY_INVALID", "OUTPUT_SCHEMA_INVALID"])(
+  "retains the committed pin or reset after %s", async code => {
+    const f = await fixture(undefined, undefined, "saved");
+    for (const choice of [{ model: "explicit" }, {}]) {
+      const fake = outboundFixture({ status: code === "PROVIDER_HTTP_ERROR" ? 503 : 200,
+        hang: code === "PROVIDER_TIMEOUT" ? "body" : undefined,
+        chunks: [Buffer.from(code === "OUTPUT_SCHEMA_INVALID" ? '{"model":"saved"}' : '{}')] });
+      if (code === "PROVIDER_TIMEOUT") vi.useFakeTimers();
+      try {
+        const failed = expect(f.send(fake, { ...f.ref, ...choice })).rejects.toMatchObject({ code });
+        if (code === "PROVIDER_TIMEOUT") await vi.advanceTimersByTimeAsync(25_001);
+        await failed;
+      } finally { vi.useRealTimers(); }
+      expect(fake.calls).toHaveLength(1);
+      const { pin } = await f.call({ kind: "settings", ...f.ref });
+      if (choice.model) expect(pin).toMatchObject({ model_id: choice.model });
+      else expect(pin).toBeNull();
+    }
+  });
+
+it("clears only the caller's selected tuple", async () => {
+  const f = await fixture(undefined, undefined, "saved");
+  const other = await f.repo.registerUserWithTenant({ email: "other@example.invalid", password: randomUUID(),
+    displayName: "Other", tenantName: "Other" });
+  const callOther = (action: Parameters<typeof f.call>[0]) =>
+    f.repo.customAi({ tenantId: other.tenant.id, userId: other.user.id, action });
+  await callOther({ kind: "policy", enabled: true, ceilingMicros: null, timezone: "UTC" });
+  const local = { name: "Other", protocol: "openai-compatible", baseUrl: "http://localhost", apiKey: null };
+  const created = await callOther({ kind: "create", ...local });
+  const otherRef = { configRef: String(created.configRef), revision: 2 };
+  await callOther({ kind: "edit", ...local, ...otherRef, revision: 1, name: "Revised" });
+  await callOther({ kind: "pin", ...otherRef, model: "other", effort: null });
+  const sibling = await f.call({ ...f.config, kind: "create", name: "Sibling" });
+  const siblingRef = { configRef: String(sibling.configRef), revision: 1 };
+  await f.call({ kind: "pin", ...siblingRef, model: "sibling", effort: null });
+  f.repo.db.prepare("INSERT INTO ai_model_preferences (tenant_id,user_id,provider,region,model_id,display_name) VALUES (?,?,?,?,?,?)")
+    .run(f.actor.tenantId, f.actor.userId, "openai", "global", "official", "Official");
+  const wire = { model: "saved", choices: [{ message: { content: '{"content":"Copy"}' } }] };
+  const fake = outboundFixture({ chunks: [Buffer.from(JSON.stringify(wire))] });
+  await f.send(fake, { ...f.ref, reasoningEffort: "high" });
+  expect((await f.call({ kind: "settings", ...f.ref })).pin).toMatchObject({ model_id: "saved", reasoning_effort: "high" });
+  await f.send(fake, f.ref);
+  expect((await f.call({ kind: "settings", ...f.ref })).pin).toBeNull();
+  expect((await f.call({ kind: "settings", ...siblingRef })).pin).toMatchObject({ model_id: "sibling" });
+  expect((await callOther({ kind: "settings", ...otherRef })).pin).toMatchObject({ model_id: "other" });
+  expect(f.repo.db.prepare("SELECT model_id FROM ai_model_preferences").all()).toEqual([{ model_id: "official" }]);
 });

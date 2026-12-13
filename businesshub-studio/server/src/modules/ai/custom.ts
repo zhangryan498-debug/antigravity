@@ -156,7 +156,17 @@ async function checkedCustomList(config: CustomConfig, client: OutboundClient) {
   return readCustomJson(response, "discovery");
 }
 
-function customUsage(value: unknown, config: CustomConfig, model: string) {
+interface CustomUsage {
+  usageStatus: "absent" | "malformed_usage" | "returned";
+  spendCalculated: boolean;
+  usageReturned?: boolean;
+  usageNotice?: string;
+  inputTokens?: number;
+  outputTokens?: number;
+  costUsd?: number;
+}
+
+function customUsage(value: unknown, config: CustomConfig, model: string): CustomUsage {
   const countFields = {
     "openai-compatible": ["prompt_tokens", "completion_tokens"],
     "anthropic-messages": ["input_tokens", "output_tokens"],
@@ -173,7 +183,7 @@ function customUsage(value: unknown, config: CustomConfig, model: string) {
     return { usageStatus: "malformed_usage", usageNotice: "malformed usage", spendCalculated: false };
   }
   const price = config.prices.find(row => row.model === model);
-  const counts = { usageStatus: "returned", usageReturned: true, inputTokens: input, outputTokens: output };
+  const counts = { usageStatus: "returned" as const, usageReturned: true, inputTokens: input, outputTokens: output };
   if (price?.inputUsdPerMillion == null || price.outputUsdPerMillion == null) {
     return { ...counts, spendCalculated: false };
   }

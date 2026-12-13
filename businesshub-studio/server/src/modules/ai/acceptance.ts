@@ -70,5 +70,21 @@ export async function runAcceptedCustomGeneration(repo: Repository, actor: { ten
     prices: settings.prices, presetModels: settings.presetModels }, policy);
   const generate = { "openai-compatible": generateCustomOpenAi, "anthropic-messages": generateCustomAnthropic,
     "gemini-generate-content": generateCustomGemini }[config.protocol];
-  return generate(config, parsed.data, context, client, policy);
+  const result = await generate(config, parsed.data, context, client, policy);
+  const receipt = await repo.customAi({ ...actor, action: { kind: "attempt", configRef, revision,
+    requested: result.requestedModel, returned: result.returnedModel,
+    inputTokens: result.inputTokens ?? null, outputTokens: result.outputTokens ?? null } });
+  // A price can change during generation. Return the cost committed by the repository.
+  const { costUsd: _estimate, ...output } = result;
+  return typeof receipt.spendMicros === "number"
+    ? { ...output, spendCalculated: true, costUsd: receipt.spendMicros / 1e6 }
+    : { ...output, spendCalculated: false };
+}
+
+/** Both manager-facing surfaces consume the same durable threshold events. */
+export async function readCustomSpendAlerts(repo: Repository, actor: { tenantId: string; userId: string }) {
+  const { rows } = await repo.customAi({ ...actor, action: { kind: "alerts" } });
+  if (!Array.isArray(rows)) throw new Error("Invalid spend alert receipt");
+  return rows.map(row => ({ localDay: String(row.local_day), threshold: Number(row.threshold),
+    totalSpendUsd: Number(row.total_usd_micros) / 1e6, channels: ["in-app", "modal"] as const }));
 }

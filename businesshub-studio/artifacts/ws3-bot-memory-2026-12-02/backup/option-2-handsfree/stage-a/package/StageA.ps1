@@ -29,6 +29,16 @@ function Invoke-StageAMatrixRun {
     [CmdletBinding()] param()
     $ErrorActionPreference='Stop'
     $latches=@{manualOK=$false;drillOK=$false;fixturesOK=$false;captureOK=$false}
+    $launchBroker=(Get-Command Request-StageABrokerLaunch -CommandType Function).ScriptBlock
+    $closeRoot=(Get-Command Request-StageAGracefulRootClose -CommandType Function).ScriptBlock
+    function Request-StageABrokerLaunch([string]$Role) {
+        Assert-StageAWindow
+        & $launchBroker $Role
+    }
+    function Request-StageAGracefulRootClose([int]$ProcessId,[long]$CreationTicks) {
+        Assert-StageAWindow
+        & $closeRoot $ProcessId $CreationTicks
+    }
     # Keep the A10/A11 decision intact and guard its last watch read before stdin.
     $readInterval=(Get-Command Read-StageAWatchInterval -CommandType Function).ScriptBlock
     $checkHold=(Get-Command Invoke-StageAHoldCheck -CommandType Function).ScriptBlock

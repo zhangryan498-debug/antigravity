@@ -158,9 +158,13 @@ function Read-StageAWindow {
     foreach ($key in 'manualOK','drillOK','fixturesOK','captureOK') {
         if (![object]::Equals($latches[$key],$false)) { throw 'Unsafe latch' }
     }
-    @{authorized=$true;cancelled=($step -eq 'probe' -and ($variant -eq 'cancelled' -or ($variant -eq 'settle-cancelled' -and $actions.Contains('settle'))))
-      expired=($step -eq 'probe' -and ($variant -eq 'expired' -or ($variant -eq 'settle-expired' -and $actions.Contains('settle'))))
-      witness= !($step -eq 'probe' -and ($variant -eq 'lostWitness' -or ($variant -eq 'settle-lostWitness' -and $actions.Contains('settle'))))}
+    $change=switch -Wildcard ($variant) {
+        'supervisor-*' { if ($actions.Contains('broker-Supervisor')) { $variant.Substring(11) } }
+        'wait-*' { if ($actions.Contains('wait')) { $variant.Substring(5) } }
+        'settle-*' { if ($step -eq 'probe' -and $actions.Contains('settle')) { $variant.Substring(7) } }
+        default { if ($step -eq 'probe') { $variant } }
+    }
+    @{authorized=$true;cancelled=($change -eq 'cancelled');expired=($change -eq 'expired');witness=($change -ne 'lostWitness')}
 }
 function Read-StageABrokerContext { Trace-Action broker; $ticket }
 function Read-StageABrokerPlannedLog($Role) { "$Role.log" }
@@ -467,6 +471,8 @@ $counts = 'appProcesses','providerProcesses','backupProcesses','writers','newWor
             '*receipt-last' { 'Inconsistent aggregate record' }
             'reported-*' { 'Invalid aggregate record' }
             'raw-*' { 'Raw mismatch: '+$variant.Substring(4) }
+            'supervisor-*' { 'Stage A window closed' }
+            'wait-*' { 'Stage A window closed' }
             'settle-*' { 'Stage A window closed' }
             { $_ -in 'cancelled','expired','lostWitness' } { 'Stage A window closed' }
             { $_ -in 'tray','helpers','providers' } { "Drain mismatch: $variant" }
@@ -474,6 +480,13 @@ $counts = 'appProcesses','providerProcesses','backupProcesses','writers','newWor
         }
         if ($failedStep -and $result.failure -cne @($cause)[0]) { throw "$variant unexpected cause: $($result.failure)" }
         if ($variant -like 'settle-*' -and !$actions.Contains('settle')) { throw 'Missing settle event' }
+        if ($variant -like 'supervisor-*' -or $variant -like 'wait-*') {
+            $expected='window-entry,pending,window-broker,broker,window-broker,broker-Supervisor,window-broker'
+            if ($failedStep -ceq 'drain') { $expected+=',broker-Watcher,window-drain,wait,window-drain' }
+            if (($actions -join ',') -cne "$expected,incident" -or $incidents[0].step -cne $failedStep) {
+                throw "$variant unexpected dispatch trace: $($actions -join ',')"
+            }
+        }
         if ($variant -like 'drift-*') {
             $phase=$variant.Substring(6)
             $null=Invoke-StageASeal $null $watcher $run A $plan -VerifyOnly
@@ -530,6 +543,11 @@ foreach ($variant in 'tray','helpers','providers') { Test-MatrixCase $variant dr
 foreach ($variant in 'gap','unknown','beforeAttestation','drift-Before','missing-Before','null-Before','cancelled','expired','lostWitness','settle-cancelled','settle-expired','settle-lostWitness') { Test-MatrixCase $variant probe 0 }
 foreach ($variant in 'during','finalReadback','drift-After','missing-After','null-After','missing-receipt-first','null-receipt-first','missing-receipt-last','null-receipt-last','reported-gateBlobSha256','reported-backupBlobSha256') { Test-MatrixCase $variant probe 1 }
 foreach ($variant in 'raw-gateBlobSha256','raw-backupBlobSha256') { Test-MatrixCase $variant entry 0 }
+
+foreach ($change in 'cancelled','expired','lostWitness') {
+    Test-MatrixCase "supervisor-$change" broker 0
+    Test-MatrixCase "wait-$change" drain 0
+}
 
 Test-MatrixCase clean $null 1
 Test-MatrixCase expectedLiveApp $null 1

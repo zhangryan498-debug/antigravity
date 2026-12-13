@@ -1073,7 +1073,9 @@ describe("M2-S7 R1#3 · persist-first SiteWorkspace commits", () => {
     };
     const app = fs.readFileSync(new URL("../App.tsx", import.meta.url), "utf8");
     const workspace = /<SiteWorkspace\b[\s\S]*?\/>/.exec(app)?.[0] ?? "";
-    expect(workspace).toMatch(/onCommit=\{commitPersistFirst\}/);
+    // Role 2 r1 R2: the SiteWorkspace commit persists first (commitPersistFirst), then syncs the revision.
+    expect(workspace).toMatch(/onCommit=\{commitSiteWorkspace\}/);
+    expect(app).toMatch(/const commitSiteWorkspace = \(next: StudioState\): boolean => \{\s+if \(!commitPersistFirst\(next\)\) return false;/);
     expect(workspace).not.toMatch(/onCommit=\{commit\}/);
     const body = /const commitPersistFirst = [\s\S]*?\n {2}(?:const |\/\/)/.exec(app)?.[0] ?? "";
     expect(body).toMatch(/persistThenApply\(/);

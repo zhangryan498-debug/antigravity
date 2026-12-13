@@ -36,6 +36,7 @@ import {
   putSiteMemberRoleOnServer,
   relistSiteOnServer,
   restoreSiteReleaseOnServer,
+  patchSiteOnServer,
   type CloudSession,
   type Role,
   type SuggestionRecord,
@@ -44,11 +45,13 @@ import { CloudWorkbench, SiteRoleGrantsPanel } from "../cloudFeatures";
 import {
   applyServerSite,
   Builder,
+  cloudDefaultRevisionBump,
   cloudSiteViewKey,
   createCloudSite,
   editPatchBody,
   hydrateCloudSites,
   patchCloudSiteDraft,
+  runCloudSiteRestore,
   serverListingFields,
   SiteOverviewSummary,
   SiteWorkspace,
@@ -2758,7 +2761,7 @@ describe("M2-S8b Slice 1d: listing source, delist/relist reconcile, pull preserv
     const ws = features.slice(features.indexOf("export function SiteWorkspace("));
     // Cloud listing commands fold the server answer; local mode keeps the local command.
     expect(ws).toMatch(/answer\.site && answer\.draft \? answer : fetchSiteDetail\(session, siteId\)/);
-    expect(ws).toMatch(/if \(epoch !== scopeEpoch\.current\) return;\s+if \(!onCommit\(applyServerSite\(stateRef\.current, answer/);
+    expect(ws).toMatch(/if \(epoch !== scopeEpoch\.current\) return;\s+const folded = applyServerSite\(stateRef\.current, answer[^\n]*\s+if \(!onCommit\(folded\)\) return;/);
     // confirmSource: manager-only, PUT first, fold, then hydrateCloudSites under scopeEpoch.
     expect(ws).toMatch(/const confirmSource = \(\) => \{\s+if \(!canManageTenant\) return;/);
     expect(ws).toMatch(/\.putListingSourceOnServer\(session, source\)/);
@@ -3293,5 +3296,237 @@ describe("M2-S8b Slice 1e: SiteWorkspace F1 cloud flows (hook harness)", () => {
     expect(m(held.props.onCommit), `relist: ${String(directoryPanel(held).props.actionError)}`).toHaveBeenCalledTimes(1);
     for (const fn of siteApis()) expect(m(fn)).not.toHaveBeenCalled();
     expect(transport).not.toHaveBeenCalled();
+  });
+});
+
+// ===== Role 2 r1 (M2-S8b) remediation R1-R5 =====
+
+describe("Role 2 r1 R1: a cloud restore after reload / on Client B stores the server's restored draft", () => {
+  it("R1 site-b rel-2 takes the server draft H1, not the synthesized H2; export is site-b v2", async () => {
+    const { restoreSiteRelease } = await import("./releaseHistory");
+    const { buildStaticSite } = await import("./staticExport");
+    const base: StudioState = { ...fixture(), releases: [] as Release[] };
+    const priorDefault = structuredClone(base.site);
+    const priorProducts = structuredClone(base.products);
+    const siteB = (base.sites ?? []).find((e) => e.id === "site-b");
+    if (!siteB) throw new Error("fixture has no site-b");
+    const H1 = { ...structuredClone(siteB.draft), headline: "H1" };
+    const H2 = { ...structuredClone(siteB.draft), headline: "H2" };
+    const record = { id: "site-b", slug: "b-store", name: "B 店", lifecycleStatus: "draft" };
+    // Reload / Client B: GET /sites/:id synthesizes rel-1 from the current (H2) draft.
+    let state = applyServerSite(
+      base,
+      { site: record, draft: H2, siteRevision: 3, releases: [{ id: "rel-1", version: 1, createdAt: NOW }] } as never,
+      NOW,
+    );
+    expect(state.releases.find((r) => r.id === "rel-1")?.site.headline).toBe("H2");
+    m(fetchSiteDetail).mockResolvedValue({
+      site: record,
+      draft: H1,
+      siteRevision: 4,
+      releases: [
+        { id: "rel-2", version: 2, createdAt: NOW },
+        { id: "rel-1", version: 1, createdAt: NOW },
+      ],
+    });
+    m(restoreSiteReleaseOnServer).mockResolvedValue({
+      siteRevision: 4,
+      release: { id: "rel-2", version: 2, createdAt: NOW },
+      draft: H1,
+    });
+    const outcome = await runCloudSiteRestore(cloud("owner"), "site-b", "rel-1", {
+      isCurrent: () => true,
+      restore: (release) => {
+        const res = restoreSiteRelease(state, "site-b", "rel-1", release);
+        state = res.state;
+        return res.outcome.ok;
+      },
+      applyDetail: (answer) => {
+        state = applyServerSite(state, answer, NOW);
+      },
+    });
+    expect(outcome).toBe("applied");
+    expect((state.sites ?? []).find((e) => e.id === "site-b")?.draft.headline).toBe("H1");
+    expect(state.releases.find((r) => r.id === "rel-2")?.site.headline).toBe("H1");
+    const built = buildStaticSite(state, "", undefined, "site-b");
+    expect(built.isDraft).toBe(false);
+    expect(built.version).toBe(2);
+    expect(state.site).toEqual(priorDefault);
+    expect(state.products).toEqual(priorProducts);
+  });
+});
+
+describe("Role 2 r1 R2: site-default's siteRevision raises session.revision monotonically", () => {
+  const withRev = (state: StudioState, siteId: string, rev: number): StudioState => ({
+    ...state,
+    siteMetadata: (state.siteMetadata ?? []).map((meta) =>
+      meta.siteId === siteId ? { ...meta, siteRevision: rev } : meta,
+    ),
+  });
+  it("R2 bumps for site-default only, never lowers, and ignores sibling revisions", () => {
+    const s = cloud("owner");
+    expect(s.revision).toBe(1);
+    const base = fixture();
+    expect(findSiteMetadata(base, "site-default")).toBeDefined();
+    expect(cloudDefaultRevisionBump(s, withRev(base, "site-default", 5))?.revision).toBe(5);
+    expect(cloudDefaultRevisionBump({ ...s, revision: 6 }, withRev(base, "site-default", 5))).toBeNull();
+    expect(cloudDefaultRevisionBump({ ...s, revision: 5 }, withRev(base, "site-default", 5))).toBeNull();
+    expect(
+      cloudDefaultRevisionBump(s, withRev(withRev(base, "site-default", 1), "site-b", 9)),
+    ).toBeNull();
+  });
+});
+
+describe("Role 2 r1 R3: a late cloud Save answer after a scope switch is dropped", () => {
+  for (const outcome of ["resolve", "reject"] as const) {
+    for (const change of ["siteId", "cloudSession"] as const) {
+      it(`R3 late ${outcome} after a ${change} switch runs no after() and shows no builder-cloud-error`, async () => {
+        let settleSave: (v: boolean) => void = () => undefined;
+        let failSave: (e: unknown) => void = () => undefined;
+        const onCloudSave = vi.fn(
+          () =>
+            new Promise<boolean>((resolve, reject) => {
+              settleSave = resolve;
+              failSave = reject;
+            }),
+        );
+        const onPendingChange = vi.fn();
+        const h = mount(
+          Builder,
+          builderProps(fixture(), "site-b", cloud("owner"), { onCloudSave, onPendingChange }),
+        );
+        click(buttonIn(h, "生成并保存草稿"));
+        h.flush();
+        expect(onCloudSave).toHaveBeenCalledTimes(1);
+        if (change === "siteId") h.props.siteId = "site-a";
+        else h.props.cloudSession = { ...cloud("owner"), token: "other-token" };
+        h.rerender();
+        onPendingChange.mockClear();
+        if (outcome === "resolve") settleSave(true);
+        else failSave(apiError(0, "NETWORK_UNREACHABLE"));
+        await h.settle();
+        expect(onPendingChange).not.toHaveBeenCalled();
+        expect(h.html()).not.toContain('data-testid="builder-cloud-error"');
+      });
+    }
+  }
+});
+
+describe("Role 2 r1 R4: cloud backup revert PATCHes the server before the local commit", () => {
+  const withBackupB = (): StudioState => {
+    const base = fixture();
+    const siteB = (base.sites ?? []).find((e) => e.id === "site-b");
+    if (!siteB) throw new Error("fixture has no site-b");
+    const flags = findSiteMetadata(base, "site-b")?.productFlags;
+    return {
+      ...base,
+      restoreBackupsBySite: {
+        "site-b": {
+          savedAt: NOW,
+          targetVersion: 1,
+          site: { ...structuredClone(siteB.draft), headline: "备份草稿" },
+          siteId: "site-b",
+          ...(flags !== undefined ? { productFlags: structuredClone(flags) } : {}),
+        },
+      },
+    } as StudioState;
+  };
+
+  it("R4 cloud: PATCH at the live revision with the backup draft/flags, then App gets the answer", async () => {
+    m(patchSiteOnServer).mockClear();
+    const state = withBackupB();
+    const backup = state.restoreBackupsBySite?.["site-b"];
+    const s = cloud("owner");
+    m(fetchSiteDetail).mockResolvedValue({ siteRevision: SERVER_REVISION });
+    const answer = { site: { id: "site-b" }, draft: backup?.site, siteRevision: SERVER_REVISION + 1 };
+    m(patchSiteOnServer).mockResolvedValueOnce(answer as never);
+    const h = mount(Builder, builderProps(state, "site-b", s));
+    click(buttonIn(h, "回退到恢复前草稿"));
+    await h.settle();
+    expect(m(patchSiteOnServer)).toHaveBeenCalledTimes(1);
+    const [, siteArg, body] = m(patchSiteOnServer).mock.calls[0] as [
+      unknown,
+      string,
+      { draft: unknown; productFlags?: unknown; expectedRevision: number },
+    ];
+    expect(siteArg).toBe("site-b");
+    expect(body.expectedRevision).toBe(SERVER_REVISION);
+    expect(body.draft).toEqual(backup?.site);
+    expect(body.productFlags).toEqual(backup?.productFlags);
+    expect(m(h.props.onRevertBackup)).toHaveBeenCalledWith({ session: s, answer });
+    expect(m(h.props.onRevertBackup).mock.invocationCallOrder[0]).toBeGreaterThan(
+      m(patchSiteOnServer).mock.invocationCallOrder[0],
+    );
+  });
+
+  it("R4 cloud: an answer that lands after a site switch is dropped (no revert, no error)", async () => {
+    m(patchSiteOnServer).mockClear();
+    const state = withBackupB();
+    m(fetchSiteDetail).mockResolvedValue({ siteRevision: SERVER_REVISION });
+    let resolvePatch: (v: unknown) => void = () => undefined;
+    m(patchSiteOnServer).mockImplementationOnce(
+      () => new Promise((resolve) => (resolvePatch = resolve)) as never,
+    );
+    const h = mount(Builder, builderProps(state, "site-b", cloud("owner")));
+    click(buttonIn(h, "回退到恢复前草稿"));
+    await h.settle();
+    expect(m(patchSiteOnServer)).toHaveBeenCalledTimes(1);
+    h.props.siteId = "site-a";
+    h.rerender();
+    resolvePatch({ site: { id: "site-b" }, siteRevision: SERVER_REVISION + 1 });
+    await h.settle();
+    expect(m(h.props.onRevertBackup)).not.toHaveBeenCalled();
+    expect(h.html()).not.toContain('data-testid="builder-cloud-error"');
+  });
+
+  it("R4 local: the revert stays local-only with zero server calls", async () => {
+    m(patchSiteOnServer).mockClear();
+    const h = mount(Builder, builderProps(withBackupB(), "site-b", null));
+    click(buttonIn(h, "回退到恢复前草稿"));
+    await h.settle();
+    expect(m(h.props.onRevertBackup)).toHaveBeenCalledTimes(1);
+    expect(m(h.props.onRevertBackup).mock.calls[0]).toEqual([]);
+    expect(m(fetchSiteDetail)).not.toHaveBeenCalled();
+    expect(m(patchSiteOnServer)).not.toHaveBeenCalled();
+  });
+});
+
+describe("Role 2 r1 R5: the mounted cloud restore hands the server release + draft to App", () => {
+  it("R5 onRestoreRelease gets releaseId and the ServerReleaseRef; onApplyCloudSiteDetail gets the refresh", async () => {
+    const state = fixture();
+    const s = cloud("owner");
+    const restoredDraft = { ...structuredClone(state.site), headline: "服务端恢复" };
+    m(fetchSiteDetail).mockResolvedValue({
+      site: { id: "site-default" },
+      draft: restoredDraft,
+      siteRevision: SERVER_REVISION,
+      releases: [],
+    });
+    m(restoreSiteReleaseOnServer).mockResolvedValue({
+      siteRevision: SERVER_REVISION + 1,
+      release: { id: "rel-2", version: 2, createdAt: NOW },
+      draft: restoredDraft,
+    });
+    const onApplyCloudSiteDetail = vi.fn();
+    const h = mount(
+      Builder,
+      builderProps(state, "site-default", s, {
+        onRestoreRelease: vi.fn(() => ({ ok: true as const, version: 2, trimmedTotal: 0, nearQuota: false })),
+        onApplyCloudSiteDetail,
+      }),
+    );
+    click(buttonIn(h, "恢复版本 #1"));
+    h.flush();
+    const confirm = find(h, (el) => typeof el.props.onConfirm === "function" && "target" in el.props, "restore confirm");
+    (confirm.props.onConfirm as () => void)();
+    await h.settle();
+    expect(m(restoreSiteReleaseOnServer).mock.calls[0]?.[3]).toBe(SERVER_REVISION);
+    expect(m(h.props.onRestoreRelease)).toHaveBeenCalledWith("rel-1", {
+      id: "rel-2",
+      version: 2,
+      createdAt: NOW,
+      draft: restoredDraft,
+    });
+    expect(onApplyCloudSiteDetail).toHaveBeenCalledWith(s, expect.objectContaining({ draft: restoredDraft }));
   });
 });

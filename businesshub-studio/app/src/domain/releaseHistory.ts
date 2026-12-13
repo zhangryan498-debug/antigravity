@@ -657,7 +657,14 @@ export function createSiteRelease(
  * M2-S8b Slice 2c: the server's own identity for a release it saved
  * (POST /sites/:id/releases) or appended on restore (POST .../restore).
  */
-export type ServerReleaseRef = { id: string; version: number; createdAt?: string };
+export type ServerReleaseRef = {
+  id: string;
+  version: number;
+  createdAt?: string;
+  /** Role 2 r1 R1: the server's restored draft and flags (POST .../restore), in memory only. */
+  draft?: SiteDraft;
+  productFlags?: SiteProductFlag[];
+};
 
 /** Slice 2c: one entry per release id within a site; other sites' entries are never touched. */
 function dropSiteRelease(
@@ -694,10 +701,13 @@ export function restoreSiteRelease(
   // OQ-8=B: the prior draft's flags go into the restore backup; the restored
   // selection takes the snapshot's flags (legacy snapshot = assigned/false).
   const priorFlags = snapshotProductFlags(state, site.id, site.draft.productIds);
+  // Role 2 r1 R1: a cloud restore takes the server's restored draft/flags, never a
+  // synthesized (post-reload / other-client) snapshot's stale local draft.
+  const serverDraft = serverRelease?.draft;
   const restoredFlags = findSiteMetadata(state, site.id)
     ? pruneProductFlags(
-        target.productFlags,
-        target.site.productIds,
+        serverDraft && serverRelease?.productFlags ? serverRelease.productFlags : target.productFlags,
+        serverDraft ? serverDraft.productIds : target.site.productIds,
         state.products.map((p) => p.id),
       )
     : undefined;
@@ -712,7 +722,7 @@ export function restoreSiteRelease(
     const meta = next.siteMetadata?.find((m) => m.siteId === site.id);
     if (meta) meta.productFlags = clone(restoredFlags);
   }
-  const restored: SiteDraft = { ...clone(target.site), generated: true };
+  const restored: SiteDraft = { ...clone(serverDraft ?? target.site), generated: true };
   if (site.id === DEFAULT_SITE_ID) {
     next.restoreBackup = backup;
     next.site = restored;
@@ -724,6 +734,9 @@ export function restoreSiteRelease(
     const entry = next.sites?.find((s) => s.id === site.id);
     if (entry) entry.draft = restored;
   }
+  const restoredPool = serverDraft
+    ? state.products.filter((p) => p.status === "ready" && restored.productIds.includes(p.id))
+    : check.readyProducts;
   // OQ-8=B: like createSiteRelease, a flagged snapshot holds only the effective ready assortment.
   const effective =
     restoredFlags !== undefined
@@ -736,8 +749,8 @@ export function restoreSiteRelease(
     site: clone(restored),
     products: clone(
       effective
-        ? check.readyProducts.filter((p) => effective.has(p.id))
-        : check.readyProducts,
+        ? restoredPool.filter((p) => effective.has(p.id))
+        : restoredPool,
     ),
     siteId: site.id,
     ...(restoredFlags !== undefined ? { productFlags: clone(restoredFlags) } : {}),

@@ -15,6 +15,7 @@ import {
   hydrateCloudSites,
   preserveCloudSites,
   patchCloudSiteDraft,
+  cloudDefaultRevisionBump,
 } from "./features";
 import { CloudWorkbench, mergeAuthMeIntoSession } from "./cloudFeatures";
 import { ApiSettingsSection } from "./DefaultModelSettings";
@@ -1082,6 +1083,17 @@ const createTask = (input: TaskInput) => {
   // M2-S8b Slice 1c: cloud sites hydrate from the server on login, on reload with a saved
   // session, after refreshCloudAccess and when an unhydrated site is selected. An answer that
   // lands after a session, tenant, user or sign-out change (or a newer hydration) is dropped.
+  /**
+   * Role 2 r1 R2: every site-default write (PATCH, release, restore, archive, restore) bumps the
+   * workspace revision on the server; raise the session revision monotonically for the same
+   * session so later CloudWorkbench pushes never send a stale one. Siblings never count.
+   */
+  const syncCloudDefaultRevision = (started: CloudSession, nextState: StudioState) => {
+    const current = cloudSessionRef.current;
+    if (!current || !isSameCloudSession(started, current)) return;
+    const bumped = cloudDefaultRevisionBump(current, nextState);
+    if (bumped) handleCloudSessionChange(bumped);
+  };
   const hydrateSeq = useRef(0);
   const hydrateCloudSiteState = async (explicit = false): Promise<void> => {
     const started = cloudSessionRef.current;
@@ -1096,10 +1108,7 @@ const createTask = (input: TaskInput) => {
       if (seq !== hydrateSeq.current || !current || !isSameCloudSession(started, current)) return;
       // M2-S8b Slice 2b: site-default's server revision is the workspace revision (GET /sites
       // may reconcile and bump it), so later CloudWorkbench pushes never send a stale one.
-      const defaultRev =
-        next.siteMetadata?.find((meta) => meta.siteId === DEFAULT_SITE_ID)?.siteRevision ?? 0;
-      if (defaultRev > (current.revision ?? 1))
-        handleCloudSessionChange({ ...current, revision: Math.max(current.revision ?? 1, defaultRev) });
+      syncCloudDefaultRevision(started, next);
       if (next === studioRef.current) return;
       if (explicit) {
         commitPersistFirst(next);
@@ -1149,9 +1158,10 @@ const createTask = (input: TaskInput) => {
     const answer = await patchCloudSiteDraft(started, siteActiveId, draft);
     const current = cloudSessionRef.current;
     if (!current || !isSameCloudSession(started, current)) return false;
-    return commitPersistFirst(
-      applyServerSite(studioRef.current, answer, new Date().toISOString(), cloudSiteViewKey(started)),
-    );
+    const next = applyServerSite(studioRef.current, answer, new Date().toISOString(), cloudSiteViewKey(started));
+    if (!commitPersistFirst(next)) return false;
+    syncCloudDefaultRevision(started, next);
+    return true;
   };
   /** R1#4: Builder's own Save, bound to the active site (default keeps the legacy path). */
   const onSaveActiveSite = (draft: SiteDraft): boolean => {
@@ -1326,15 +1336,51 @@ const createTask = (input: TaskInput) => {
     const current = cloudSessionRef.current;
     if (!current || !isSameCloudSession(started, current)) return;
     const next = applyServerSite(studioRef.current, answer, new Date().toISOString(), cloudSiteViewKey(started));
-    if (next !== studioRef.current) commitPersistFirst(next);
+    if (next !== studioRef.current && commitPersistFirst(next)) syncCloudDefaultRevision(started, next);
   };
-  const onRevertActiveSiteRestore = () => {
+  /** Role 2 r1 R2: SiteWorkspace's commits also raise the session revision for site-default. */
+  const commitSiteWorkspace = (next: StudioState): boolean => {
+    if (!commitPersistFirst(next)) return false;
+    const session = cloudSessionRef.current;
+    if (session) syncCloudDefaultRevision(session, next);
+    return true;
+  };
+  /**
+   * Role 2 r1 R4: with `cloud`, Builder already PATCHed the backup draft/flags at the live
+   * revision; revert on the latest studio and fold the server answer (a replaced session is
+   * dropped). Without it, local mode stays local-only.
+   */
+  const onRevertActiveSiteRestore = (cloud?: {
+    session: CloudSession;
+    answer: Parameters<typeof applyServerSite>[1];
+  }) => {
+    if (cloud) {
+      const current = cloudSessionRef.current;
+      if (!current || !isSameCloudSession(cloud.session, current)) return;
+      const base = studioRef.current;
+      let reverted;
+      try {
+        reverted =
+          siteActiveId === DEFAULT_SITE_ID
+            ? revertRestoreBackup(base)
+            : revertSiteRestoreBackup(base, siteActiveId);
+      } catch (error) {
+        showErrorToast(error instanceof Error ? error.message : "恢复失败");
+        return;
+      }
+      const next = applyServerSite(reverted, cloud.answer, new Date().toISOString(), cloudSiteViewKey(cloud.session));
+      if (!commitPersistFirst(next)) return;
+      studioRef.current = next;
+      syncCloudDefaultRevision(cloud.session, next);
+      showToast("已回退到恢复前自动保存的站点草稿");
+      return;
+    }
     if (siteActiveId === DEFAULT_SITE_ID) return onRevertRestore();
     let next;
     try {
       next = revertSiteRestoreBackup(studio, siteActiveId);
     } catch (error) {
-      showErrorToast(error instanceof Error ? error.message : "回退失败");
+      showErrorToast(error instanceof Error ? error.message : "恢复失败");
       return;
     }
     if (next === studio) return;
@@ -1945,7 +1991,7 @@ const createTask = (input: TaskInput) => {
               onRefreshCloudAccess={refreshCloudSites}
               onCloudSiteRevoked={handleCloudSiteRevoked}
               focus={siteFocus}
-              onCommit={commitPersistFirst}
+              onCommit={commitSiteWorkspace}
               onToast={showToast}
               onAddProducts={() => openProductsWithPreset({ status: "ready" })}
               activeSiteId={siteActiveId}

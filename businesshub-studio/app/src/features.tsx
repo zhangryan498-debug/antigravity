@@ -3082,7 +3082,14 @@ export function preserveCloudSites(prev: StudioState, next: StudioState): Studio
 }
 
 /** M2-S8b Slice 2c: a release identity as the server sends it (POST answers and GET /sites/:id). */
-type ServerReleaseRef = { id: string; version: number; createdAt?: string };
+type ServerReleaseRef = {
+  id: string;
+  version: number;
+  createdAt?: string;
+  /** Role 2 r1 R1: the restored draft/flags from POST .../restore (mirrors releaseHistory.ts). */
+  draft?: SiteDraft;
+  productFlags?: m2Model.SiteProductFlag[];
+};
 
 function readServerRelease(value: unknown): ServerReleaseRef | null {
   const raw = value as { id?: unknown; version?: unknown; createdAt?: unknown } | null;
@@ -3208,9 +3215,33 @@ export async function runCloudSiteRestore(
       : Promise.resolve(null),
   );
   if (!res || !hooks.isCurrent()) return "dropped";
-  const restored = hooks.restore(readServerRelease(res.release) ?? undefined);
+  // Role 2 r1 R1: carry the server's restored draft/flags so a reloaded or second client never
+  // stores its synthesized (stale) local draft on the newly appended release.
+  const ref = readServerRelease(res.release);
+  const body = res as { draft?: unknown; productFlags?: unknown };
+  const draft = body.draft && typeof body.draft === "object" ? (body.draft as SiteDraft) : undefined;
+  const flags = Array.isArray(body.productFlags)
+    ? (body.productFlags as m2Model.SiteProductFlag[])
+    : undefined;
+  const restored = hooks.restore(
+    ref ? { ...ref, ...(draft ? { draft } : {}), ...(flags ? { productFlags: flags } : {}) } : undefined,
+  );
   await refreshCloudSiteDetail(session, siteId, hooks);
   return restored ? "applied" : "failed";
+}
+
+/**
+ * Role 2 r1 R2: site-default's server revision is the workspace revision (PATCH, release,
+ * restore, archive and restore on site-default all bump it). Returns the session with its
+ * revision raised monotonically, or null when no raise is due; sibling sites never count.
+ */
+export function cloudDefaultRevisionBump(
+  session: CloudSession,
+  state: StudioState,
+): CloudSession | null {
+  const rev = m2Model.findSiteMetadata(state, m2Model.DEFAULT_SITE_ID)?.siteRevision ?? 0;
+  const current = session.revision ?? 1;
+  return rev > current ? { ...session, revision: rev } : null;
 }
 
 /** M2-S8b F2: the state as if `draft` were saved for `siteId` (export right after Save). */
@@ -3254,7 +3285,8 @@ export function Builder({
     | { ok: false; error: string };
   /** Slice 2d: folds a refreshed GET /sites/:id for this site; App drops a stale session. */
   onApplyCloudSiteDetail?: (session: CloudSession, answer: ServerSiteAnswer) => void;
-  onRevertBackup?: () => void;
+  /** Role 2 r1 R4: in cloud mode called with the server's PATCH answer (backup draft/flags). */
+  onRevertBackup?: (cloud?: { session: CloudSession; answer: ServerSiteAnswer }) => void;
   onNavigateProducts?: (preset: { status?: string; query?: string }) => void;
   /** R1#4: the active site Builder edits (default: the legacy state.site). */
   siteId?: string;
@@ -3308,6 +3340,8 @@ export function Builder({
   useEffect(() => {
     cloudScopeRef.current = cloudScopeKey;
     cloudEpochRef.current += 1;
+    // Role 2 r1 R3: a dropped in-flight write never leaves the new scope busy.
+    setCloudBusy(false);
     return () => {
       cloudEpochRef.current += 1;
     };
@@ -3333,7 +3367,9 @@ export function Builder({
         .catch((err: unknown) => {
           if (isCurrent()) cloudFail(err, attempt);
         })
-        .finally(() => setCloudBusy(false));
+        .finally(() => {
+          if (isCurrent()) setCloudBusy(false);
+        });
     };
     attempt();
   };
@@ -3343,15 +3379,58 @@ export function Builder({
   const cloudSave = (savedSite: SiteDraft, after: () => void) => {
     const save = onCloudSave;
     if (!save) return;
+    // Role 2 r1 R3: an answer that lands after a site or session switch is dropped
+    // (no after(), no error, no busy flip on the new scope).
+    const isCurrent = captureCloudScope();
     const attempt = () => {
       setCloudBusy(true);
       setCloudError(null);
       save(savedSite)
         .then((committed) => {
-          if (committed) after();
+          if (committed && isCurrent()) after();
         })
-        .catch((err: unknown) => cloudFail(err, attempt))
-        .finally(() => setCloudBusy(false));
+        .catch((err: unknown) => {
+          if (isCurrent()) cloudFail(err, attempt);
+        })
+        .finally(() => {
+          if (isCurrent()) setCloudBusy(false);
+        });
+    };
+    attempt();
+  };
+  // Role 2 r1 R4: in cloud mode the backup revert PATCHes the server first (live revision,
+  // backup draft and flags); App reverts locally and folds the answer only after that.
+  // Local mode stays local-only with zero server calls.
+  const revertBackup = () => {
+    if (!onRevertBackup) return;
+    const session = cloudSession;
+    const backup = siteRestoreBackup;
+    if (!session || !backup) {
+      onRevertBackup();
+      return;
+    }
+    const isCurrent = captureCloudScope();
+    const attempt = () => {
+      setCloudBusy(true);
+      setCloudError(null);
+      withServerSiteRevision(session, siteId, (expectedRevision) =>
+        isCurrent()
+          ? cloudSites.patchSiteOnServer(session, siteId, {
+              draft: backup.site,
+              ...(backup.productFlags !== undefined ? { productFlags: backup.productFlags } : {}),
+              expectedRevision,
+            })
+          : Promise.resolve(null),
+      )
+        .then((answer) => {
+          if (answer && isCurrent()) onRevertBackup({ session, answer });
+        })
+        .catch((err: unknown) => {
+          if (isCurrent()) cloudFail(err, attempt);
+        })
+        .finally(() => {
+          if (isCurrent()) setCloudBusy(false);
+        });
     };
     attempt();
   };
@@ -3892,7 +3971,7 @@ export function Builder({
             <button
               type="button"
               className="button button-secondary"
-              onClick={onRevertBackup}
+              onClick={() => revertBackup()}
             >
               回退到恢复前草稿
             </button>
@@ -4690,14 +4769,14 @@ export function Builder({
             if (cloudSaving) {
               cloudSave(savedSite, () => {
                 setDraft(savedSite);
-                initiateRestore(target, { ...state, site: savedSite });
+                initiateRestore(target, withSiteDraft(state, siteId, savedSite));
               });
               return;
             }
             // U-11：保存失败（错误已由 App 提示）时不继续恢复流程。
             if (!onSave(savedSite)) return;
             setDraft(savedSite);
-            initiateRestore(target, { ...state, site: savedSite });
+            initiateRestore(target, withSiteDraft(state, siteId, savedSite));
           }}
         />
       )}
@@ -6207,7 +6286,10 @@ export function SiteWorkspace({
       call(session)
         .then((answer) => {
           if (epoch !== scopeEpoch.current) return;
-          if (!onCommit(applyServerSite(stateRef.current, answer, now(), cloudSiteViewKey(session)))) return;
+          const folded = applyServerSite(stateRef.current, answer, now(), cloudSiteViewKey(session));
+          if (!onCommit(folded)) return;
+          // Role 2 r1 R5: a second write before the parent re-renders folds onto this answer.
+          stateRef.current = folded;
           setActionError(null);
           handlers.onApplied?.();
         })
@@ -6257,8 +6339,9 @@ export function SiteWorkspace({
         )
         .then((answer) => {
           if (epoch !== scopeEpoch.current) return;
-          if (!onCommit(applyServerSite(stateRef.current, answer, now(), cloudSiteViewKey(session))))
-            return;
+          const folded = applyServerSite(stateRef.current, answer, now(), cloudSiteViewKey(session));
+          if (!onCommit(folded)) return;
+          stateRef.current = folded;
           setActionError(null);
         })
         .catch((err: unknown) => {
@@ -6524,7 +6607,9 @@ export function SiteWorkspace({
           .putListingSourceOnServer(session, source)
           .then((answer) => {
             if (epoch !== scopeEpoch.current) return;
-            if (!onCommit(applyServerListingSource(stateRef.current, answer, source))) return;
+            const folded = applyServerListingSource(stateRef.current, answer, source);
+            if (!onCommit(folded)) return;
+            stateRef.current = folded;
             setActionError(null);
             setSourceInfo({ name: parsed.name, at: dateLabel(at) });
             return hydrateCloudSites(session, () => stateRef.current, now()).then((next) => {

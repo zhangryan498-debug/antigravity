@@ -1644,9 +1644,11 @@ export function customSettingsClient(session: CloudSession, signal: AbortSignal,
   const root = "/api/v1/tenants/" + encodeURIComponent(session.tenant.id) + "/ai/custom-";
   const manage = session.permissions.includes("tenant:manage");
   const generate = session.permissions.includes("ai:generate");
-  function request<T>(path: string, method = "GET", body?: unknown) {
+  async function request<T>(path: string, method = "GET", body?: unknown) {
     signal.throwIfAborted();
-    if (!(path === "audit" || method === "PUT" ? manage : generate)) throw { code: "PERMISSION_DENIED" };
+    const allowed = path === "policy" ? manage || (method === "GET" && generate)
+      : path === "audit" ? manage : generate;
+    if (!allowed) throw new CloudApiError({ code: "PERMISSION_DENIED", statusCode: 403, message: connectionCopy.denied });
     return requestJson<T>(root + path, { token: session.token, method, body, signal, fetchImpl });
   }
   function path({ configRef, revision }: ConfigTarget) {
@@ -1708,7 +1710,7 @@ export function customSettingsClient(session: CloudSession, signal: AbortSignal,
     list, save,
     policy: () => request<CustomPolicy>("policy"),
     updatePolicy: (value: CustomPolicy) => request<CustomPolicy>("policy", "PUT", value),
-    audit: async () => manage ? (await request<{ rows: CustomAuditRecord[] }>("audit")).rows : [],
+    audit: async () => (await request<{ rows: CustomAuditRecord[] }>("audit")).rows,
     revoke: (config: StoredCustomConfig) => request(path(configTarget(config)), "DELETE"),
     async consent(config: StoredCustomConfig, category: DataCategory) {
       const result = await request<{ consentCategories: string[] }>(path(configTarget(config)) + "/consent", "POST", { category });
@@ -1716,7 +1718,7 @@ export function customSettingsClient(session: CloudSession, signal: AbortSignal,
     },
     async last(config: StoredCustomConfig) {
       const { lastResult } = await request<{ lastResult: unknown }>(path(configTarget(config)) + "/test");
-      return lastResult == null ? null : testDisplay(lastResult);
+      return lastResult == null ? null : testDisplay(lastResult, undefined, config.defaultModelId ?? "");
     },
     async test(config: StoredCustomConfig, model: string, confirmed: boolean) {
       const checked = validateModelId(model, config.protocol);

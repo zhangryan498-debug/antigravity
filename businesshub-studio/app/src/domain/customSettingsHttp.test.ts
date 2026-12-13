@@ -1,10 +1,11 @@
-import { describe, expect, it, vi } from "vitest";
+import { Children, createElement, isValidElement, type FunctionComponent, type ReactElement, type ReactNode } from "react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { customSettingsClient, type CloudSession } from "./cloudClient";
 import {
   connectionCopy as copy, connectionError, CUSTOM_ENDPOINT_COPY, draftFromConfig, projectMaskedCustomConfig,
   testDisplay, validateDraft, type MaskedConfig,
 } from "./customEndpoint";
-import { editDraftState, startEditState, type CustomEndpointPanelState } from "../CustomEndpointSettings";
+import { CustomEndpointSettings, editDraftState, startEditState, type CustomEndpointPanelState } from "../CustomEndpointSettings";
 
 const target = { configRef: "a".repeat(32), revision: 4 };
 const raw: MaskedConfig = {
@@ -48,6 +49,20 @@ describe("locked private settings HTTP", () => {
       else Object.values(value as object).forEach(check);
     }
     check([copy, CUSTOM_ENDPOINT_COPY]);
+    const ts = await import("typescript");
+    const source = readFileSync(new URL("../CustomEndpointSettings.tsx", import.meta.url), "utf8");
+    const file = ts.createSourceFile("panel.tsx", source, ts.ScriptTarget.Latest, true);
+    const inline: string[] = [];
+    function scan(node: import("typescript").Node) {
+      if (ts.isJsxText(node) && /[a-z0-9]/i.test(node.text)) inline.push(node.text);
+      if (ts.isJsxExpression(node) && node.expression && ts.isStringLiteral(node.expression)
+        && node.expression.text.trim()) inline.push(node.expression.text);
+      if (ts.isJsxAttribute(node) && ["aria-label", "title", "placeholder", "alt"].includes(node.name.getText(file))
+        && node.initializer && ts.isStringLiteral(node.initializer)) inline.push(node.initializer.text);
+      ts.forEachChild(node, scan);
+    }
+    scan(file);
+    expect(inline).toEqual([]);
   });
 
   it.each([true, false])("reads redacted member policy enabled=%s without management or discovery", async enabled => {
@@ -55,7 +70,8 @@ describe("locked private settings HTTP", () => {
     const { client, calls } = harness([policy, { rows: [{ config_ref: saved.id, revision: 4, name: raw.name }] }, raw]);
     const current = await client.policy();
     expect(current).toEqual(policy);
-    expect(await client.audit()).toEqual([]);
+    await expect(client.audit()).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+    await expect(client.updatePolicy(policy)).rejects.toMatchObject({ statusCode: 403 });
     expect(await client.list(current.enabled)).toEqual(enabled ? [saved] : []);
     expect(calls.map(c => c.path)).toEqual(enabled ? [root + "policy", root + "configs", url] : [root + "policy"]);
     expect(calls.every(c => c.method === "GET")).toBe(true);
@@ -193,5 +209,330 @@ describe("confirmed Test", () => {
       expect(calls[2].path).toContain("/5/test");
       expect(calls.every(c => c.method === "GET")).toBe(true);
     } finally { clock.mockRestore(); }
+  });
+});
+
+describe("policy and passive result boundaries", () => {
+  it.each(["reviewer", "viewer"])("denies %s with 403 before any HTTP", async role => {
+    const fetcher = vi.fn();
+    const session = { tenant: { id: "workspace" }, role, permissions: ["store:read"] } as CloudSession;
+    const client = customSettingsClient(session, new AbortController().signal, fetcher);
+    const denied = { statusCode: 403, code: "PERMISSION_DENIED" };
+    await expect(client.policy()).rejects.toMatchObject(denied);
+    await expect(client.audit()).rejects.toMatchObject(denied);
+    await expect(client.last(saved)).rejects.toMatchObject(denied);
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it("propagates an HTTP 403 when the server no longer grants access", async () => {
+    const denied = () => Response.json({ error: { code: "PERMISSION_DENIED" } }, { status: 403 });
+    const { client, calls } = harness([denied(), denied()], true);
+    for (const read of [client.policy, client.audit]) {
+      await expect(read()).rejects.toMatchObject({ code: "PERMISSION_DENIED", statusCode: 403 });
+    }
+    expect(calls.map(c => c.path)).toEqual([root + "policy", root + "audit"]);
+  });
+
+  it("reads missing policy defaults and audit for manage alone", async () => {
+    const policy = { enabled: false, ceilingMicros: null, timezone: null };
+    const fetcher = vi.fn().mockResolvedValueOnce(Response.json(policy)).mockResolvedValueOnce(Response.json({ rows: [] }));
+    const session = { tenant: { id: "workspace" }, permissions: ["tenant:manage"] } as CloudSession;
+    const client = customSettingsClient(session, new AbortController().signal, fetcher);
+    expect(await client.policy()).toEqual(policy);
+    expect(await client.audit()).toEqual([]);
+    expect(await client.list(true)).toEqual([]);
+    await expect(client.last(saved)).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+    expect(fetcher.mock.calls.map(([path, init]) => [path, init.method])).toEqual([[root + "policy", "GET"], [root + "audit", "GET"]]);
+  });
+
+  it("restores failures with requested, default or unavailable model without overriding a successful explicit choice", async () => {
+    const lastResult = { testPassed: false, code: "PROVIDER_MODEL_NOT_FOUND" };
+    const { client } = harness([{ lastResult }, { lastResult }, { lastResult: { ...lastResult, requestedModel: "alpha" } }, { lastResult: success }]);
+    const withDefault = { ...saved, defaultModelId: "beta" };
+    expect(testDisplay(lastResult, undefined, "invalid\nmodel").message).toContain('"unavailable"');
+    expect((await client.last(saved))?.message).toContain('"unavailable"');
+    expect((await client.last(withDefault))?.message).toContain('"beta"');
+    expect((await client.last(withDefault))?.message).toContain('"alpha"');
+    expect((await client.last(withDefault))?.warning).toBe(false);
+  });
+});
+
+// The unit suite has no DOM. Drive the panel's React elements and their actual
+// handlers, keeping hook slots per keyed component across renders.
+const hooks = vi.hoisted(() => {
+  type Slot = { value?: unknown; deps?: unknown[]; cleanup?: () => void };
+  const frames = new Map<string, Slot[]>();
+  let index = 0;
+  let frame: Slot[];
+  const effects: (() => void)[] = [];
+  const slot = () => frame[index++] ??= {};
+  function drop(id: string) {
+    frames.get(id)?.forEach(s => s.cleanup?.());
+    frames.delete(id);
+  }
+  return {
+    enter(id: string) {
+      frame = frames.get(id) ?? [];
+      frames.set(id, frame);
+      index = 0;
+    },
+    commit(seen: Set<string>) {
+      for (const id of frames.keys()) if (!seen.has(id)) drop(id);
+      effects.splice(0).forEach(run => run());
+    },
+    useId: () => "panel",
+    useRef(initial: unknown) {
+      return slot().value ??= { current: initial };
+    },
+    useState(initial: unknown) {
+      const s = slot();
+      if (!("value" in s)) s.value = typeof initial === "function" ? initial() : initial;
+      return [s.value, (next: unknown) => { s.value = typeof next === "function" ? next(s.value) : next; }];
+    },
+    useEffect(effect: () => (() => void) | undefined, deps?: unknown[]) {
+      const s = slot();
+      if (deps && s.deps && deps.every((v, i) => Object.is(v, s.deps?.[i]))) return;
+      s.deps = deps;
+      effects.push(() => { s.cleanup?.(); s.cleanup = effect(); });
+    },
+  };
+});
+vi.mock("react", async original => ({ ...await original<typeof import("react")>(), ...hooks }));
+
+const writes = vi.fn();
+afterEach(() => {
+  hooks.commit(new Set());
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  expect(writes).not.toHaveBeenCalled();
+  writes.mockClear();
+});
+
+async function mount(config = raw, lastResult: unknown = null, permissions = ["ai:generate"]) {
+  vi.useFakeTimers();
+  vi.stubGlobal("window", globalThis);
+  vi.stubGlobal("addEventListener", vi.fn());
+  vi.stubGlobal("removeEventListener", vi.fn());
+  for (const name of ["localStorage", "sessionStorage"]) {
+    vi.stubGlobal(name, { setItem: writes, removeItem: writes, clear: writes });
+  }
+  const session = { tenant: { id: "workspace" }, user: { id: "member" }, permissions } as CloudSession;
+  const requests: { method: string; path: string; body: unknown }[] = [];
+  const replies: unknown[] = [
+    { enabled: true, ceilingMicros: null, timezone: null },
+    ...(permissions.includes("ai:generate") ? [{ rows: [{ config_ref: saved.id, revision: 4 }] }, config, { lastResult }] : [{ rows: [] }]),
+  ];
+  vi.stubGlobal("fetch", async (path: string, init: RequestInit) => {
+    requests.push({ path, method: init.method!, body: init.body && JSON.parse(String(init.body)) });
+    const reply = replies.shift();
+    return reply instanceof Response ? reply : Response.json(reply);
+  });
+
+  type Element = ReactElement<{
+    children?: ReactNode; disabled?: boolean; checked?: boolean; value?: string; role?: string;
+    type?: string; list?: string; className?: string; "aria-label"?: string;
+    onClick?: () => void; onChange?: (event: { target: { value: string; checked: boolean } }) => void;
+    onSubmit?: (event: { preventDefault: () => void }) => void;
+  }>;
+  const nodes: Element[] = [];
+  function render() {
+    nodes.length = 0;
+    const seen = new Set<string>();
+    function visit(child: ReactNode, path: string) {
+      if (Array.isArray(child)) return child.forEach(item => visit(item, path));
+      if (!isValidElement(child)) return;
+      if (typeof child.type === "function") {
+        const id = path + "/" + child.type.name + (child.key ?? "");
+        seen.add(id);
+        hooks.enter(id);
+        visit((child.type as FunctionComponent)(child.props), id);
+      } else {
+        nodes.push(child as Element);
+        visit(child.props.children, path);
+      }
+    }
+    visit(createElement(CustomEndpointSettings, { session: { ...session }, allowLoopback: true }), "");
+    hooks.commit(seen);
+  }
+  async function flush() {
+    render();
+    await vi.advanceTimersByTimeAsync(0);
+    render();
+  }
+  function text(node: ReactNode): string {
+    if (Array.isArray(node)) return node.map(text).join("");
+    return isValidElement(node) ? text(node.props.children) : typeof node === "string" ? node : "";
+  }
+  const find = (tag: string, label: string) => nodes.find(n => n.type === tag && text(n).trim() === label);
+  const button = (label: string) => find("button", label)!.props;
+  function click(label: string) {
+    expect(button(label).disabled).toBeFalsy();
+    button(label).onClick!();
+    render();
+  }
+  function box(label: string) {
+    const children = Children.toArray(find("label", label)!.props.children);
+    return (children.find(c => isValidElement(c) && c.type === "input") as Element).props;
+  }
+  function change(node: Element, value: string) {
+    node.props.onChange!({ target: { value, checked: false } });
+    render();
+  }
+  function check(label: string) {
+    expect(box(label).disabled).toBeFalsy();
+    box(label).onChange!({ target: { value: "", checked: true } });
+    render();
+  }
+  async function save() {
+    nodes.find(n => n.props.className === "custom-endpoints__form")!.props.onSubmit!({ preventDefault: vi.fn() });
+    await flush();
+  }
+  await flush();
+  await flush();
+  return { requests, replies, nodes, text, find, button, click, check, box, change, save, flush,
+    posts: () => requests.filter(r => r.method === "POST") };
+}
+
+describe("settings component with HTTP", () => {
+  it("loads manager-only policy and audit without private configs", async () => {
+    const ui = await mount(raw, null, ["tenant:manage"]);
+    expect(ui.requests.map(r => r.path)).toEqual([root + "policy", root + "audit"]);
+    expect(ui.find("h4", CUSTOM_ENDPOINT_COPY.audit.heading)).toBeDefined();
+    expect(ui.find("button", CUSTOM_ENDPOINT_COPY.actions.addConfig)).toBeUndefined();
+    expect(ui.nodes.find(n => n.type === "fieldset")?.props.disabled).toBe(false);
+  });
+
+  it("blocks malformed destinations without rendering a Test or consent", async () => {
+    const ui = await mount({ ...raw, baseUrl: "garbage" });
+    expect(ui.find("p", CUSTOM_ENDPOINT_COPY.errors.baseUrl)?.props.role).toBe("alert");
+    expect(ui.find("button", copy.test)).toBeUndefined();
+    expect(ui.requests).toHaveLength(3);
+  });
+
+  it.each(["site", "products"] as const)("requires fresh explicit approval for %s and reflects server categories", async category => {
+    const ui = await mount();
+    const label = "I confirm that approved product and site hero copy fields may be sent to https://example.com.";
+    ui.check(copy[category]);
+    expect(ui.box(label).checked).toBe(false);
+    expect(ui.button(copy.confirm).disabled).toBe(true);
+    ui.button(copy.confirm).onClick!();
+    ui.check(label);
+    ui.click(CUSTOM_ENDPOINT_COPY.actions.cancel);
+    ui.check(copy[category]);
+    expect(ui.box(label).checked).toBe(false);
+    ui.check(label);
+    ui.check(copy[category === "site" ? "products" : "site"]);
+    expect(ui.button(copy.confirm).disabled).toBe(true);
+    ui.check(copy[category]);
+    ui.check(label);
+    expect(ui.posts()).toEqual([]);
+    ui.replies.push({ consentCategories: ["products", "site"] });
+    ui.click(copy.confirm);
+    expect(ui.box(label).checked).toBe(false);
+    await ui.flush();
+    expect(ui.posts()).toEqual([{ path: url + "/consent", method: "POST", body: { category } }]);
+    expect(ui.box(copy.site)).toMatchObject({ disabled: true, checked: true });
+    expect(ui.box(copy.products)).toMatchObject({ disabled: true, checked: true });
+    expect(ui.requests).toHaveLength(5);
+  });
+
+  it.each([true, false])("Q17(a-c) prompts and sends exactly once after confirmation, keyless=%s", async keyless => {
+    const origin = keyless ? "http://localhost:8080" : "https://example.com";
+    const ui = await mount({ ...raw, hasCredential: !keyless, baseUrl: origin + "/gateway" });
+    ui.click(copy.test);
+    expect(ui.find("p", copy.prompt)).toBeDefined();
+    expect(ui.button(copy.send).disabled).toBe(true);
+    expect(ui.find("p", "Sends one short made-up message to " + origin +
+      " using your key. None of your store data is sent. The provider may charge for about 200 tokens.")).toBeDefined();
+    expect(!!ui.find("p", "Keyless local loopback mode is enabled for this configuration: no API key header will be sent with this test.")).toBe(keyless);
+    ui.change(ui.nodes.find(n => n.props.list)!, "alpha");
+    expect(ui.posts()).toEqual([]);
+    ui.click(CUSTOM_ENDPOINT_COPY.actions.cancel);
+    ui.click(copy.test);
+    ui.change(ui.nodes.find(n => n.props.list)!, "alpha");
+    expect(ui.posts()).toEqual([]);
+    ui.replies.push(success);
+    ui.click(copy.send);
+    await ui.flush();
+    expect(ui.posts()).toEqual([{ path: url + "/test", method: "POST", body: { confirmed: true, model: "alpha" } }]);
+    expect(ui.find("p", copy.lifetime)).toBeDefined();
+  });
+
+  it.each(["INVALID_AI_CONTEXT", "VALIDATION_FAILED", "TEST_RATE_LIMITED", "CONFIG_UNAVAILABLE", "PERMISSION_DENIED"])(
+    "alerts on %s without replacing the prior result", async code => {
+      const ui = await mount({ ...raw, defaultModelId: "alpha" }, success);
+      ui.click(copy.test);
+      ui.replies.push(Response.json({ error: { code } }, { status: 400 }));
+      ui.click(copy.send);
+      await ui.flush();
+      expect(ui.text(ui.nodes.find(n => n.props.role === "alert"))).toContain(connectionError({ code }, true));
+      expect(ui.text(ui.nodes)).toContain(testDisplay(success).message);
+      expect(ui.posts()).toHaveLength(1);
+    });
+
+  it("Q07(c) and Q08(d) disclose setup only and retain active state after failed rotation without browser storage", async () => {
+    const ui = await mount(raw, success);
+    const disclosure = CUSTOM_ENDPOINT_COPY.form.connectionDisclosure;
+    expect(ui.find("p", disclosure)).toBeUndefined();
+    ui.click(CUSTOM_ENDPOINT_COPY.actions.addConfig);
+    expect(ui.find("p", disclosure)).toBeDefined();
+    ui.click(CUSTOM_ENDPOINT_COPY.actions.cancel);
+    ui.click(CUSTOM_ENDPOINT_COPY.actions.editConfig);
+    expect(ui.find("p", disclosure)).toBeUndefined();
+    const password = () => ui.nodes.find(n => n.props.type === "password")!;
+    const candidate = crypto.randomUUID();
+    ui.change(password(), candidate);
+    expect(ui.find("p", disclosure)).toBeDefined();
+    ui.replies.push(Response.json({ error: { code: "PROVIDER_TIMEOUT", message: candidate } }, { status: 502 }));
+    await ui.save();
+    expect(password().props.value).toBe("");
+    expect(ui.text(ui.nodes)).not.toContain(candidate);
+    expect(ui.text(ui.nodes)).toContain(copy.discovery.PROVIDER_TIMEOUT);
+    expect(ui.text(ui.nodes)).toContain(testDisplay(success).message);
+    expect(ui.find("h4", raw.name)).toBeDefined();
+    expect(ui.find("p", CUSTOM_ENDPOINT_COPY.ownership.credentialConfigured)).toBeDefined();
+    expect(ui.requests.map(r => r.method)).toEqual(["GET", "GET", "GET", "GET", "PATCH"]);
+    expect(writes).not.toHaveBeenCalled();
+  });
+
+  it("Q17(d)(ii) preserves the original 24h deadline across preset and price saves", async () => {
+    const ui = await mount(raw, success);
+    const { actions, form } = CUSTOM_ENDPOINT_COPY;
+    await vi.advanceTimersByTimeAsync(3600000);
+    ui.click(actions.editConfig);
+    ui.change(ui.nodes.find(n => n.props["aria-label"] === form.presetLabel)!, "beta");
+    const edited = { ...raw, presetModels: ["beta"] };
+    ui.replies.push(target, edited);
+    await ui.save();
+    expect(ui.text(ui.nodes)).toContain(testDisplay(success).message);
+    ui.click(actions.editConfig);
+    ui.click(actions.addPriceRow);
+    const price = { model: "alpha", inputUsdPerMillion: 1, outputUsdPerMillion: 2 };
+    for (const [label, value] of Object.entries({ [form.priceColumns.model]: "alpha", [form.priceColumns.input]: "1", [form.priceColumns.output]: "2" })) {
+      ui.change(ui.nodes.find(n => n.props["aria-label"] === label)!, value);
+    }
+    ui.replies.push({}, { ...edited, prices: [price] });
+    await ui.save();
+    expect(ui.requests.slice(4).map(r => r.method)).toEqual(["PATCH", "GET", "PATCH", "GET"]);
+    await vi.advanceTimersByTimeAsync(23 * 3600000 - 1);
+    await ui.flush();
+    expect(ui.text(ui.nodes)).toContain(testDisplay(success).message);
+    await vi.advanceTimersByTimeAsync(1);
+    await ui.flush();
+    expect(ui.find("div", copy.expired)).toBeDefined();
+    expect(ui.find("p", copy.lifetime)).toBeUndefined();
+  });
+
+  it("Q17(d)(ii) drops the result on a retiring name change", async () => {
+    const ui = await mount(raw, success);
+    expect(ui.find("p", copy.lifetime)).toBeDefined();
+    ui.click(CUSTOM_ENDPOINT_COPY.actions.editConfig);
+    ui.change(ui.nodes.find(n => n.type === "input" && n.props.value === raw.name)!, "Renamed");
+    ui.replies.push({ ...target, revision: 5 }, { ...raw, revision: 5, name: "Renamed" }, { lastResult: null });
+    await ui.save();
+    await ui.flush();
+    expect(ui.requests[ui.requests.length - 1]?.path).toBe(url.replace("/4", "/5") + "/test");
+    expect(ui.find("p", copy.lifetime)).toBeUndefined();
+    expect(ui.find("div", copy.expired)).toBeDefined();
   });
 });

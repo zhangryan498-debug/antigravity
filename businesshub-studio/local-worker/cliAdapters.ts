@@ -49,10 +49,11 @@ export function decodeQuota(value: unknown, started: number, now = Date.now()): 
   if (!closed(value, ["refreshedAt", "windows"]) || !isoTimestamp(value.refreshedAt) || !Array.isArray(value.windows)
       || !value.windows.length || Date.parse(value.refreshedAt) < started || Date.parse(value.refreshedAt) > now)
     return unavailable("parse_error");
-  const windows = value.windows.map(windowResult);
-  if (!windows[0] || windows.some(item => !item)) return unavailable("parse_error");
+  // An unidentified fragment cannot be labeled without inventing a window.
+  const [first, ...rest] = value.windows.map(windowResult).filter((item): item is WindowResult => item !== undefined);
+  if (!first) return unavailable("parse_error");
   return { submissionBlocked: false, outputSource: "native_structured", refreshedAt: value.refreshedAt,
-    windows: windows as [WindowResult, ...WindowResult[]] };
+    windows: [first, ...rest] };
 }
 
 export function outboundPrompt({ prompt }: Invoke): string {

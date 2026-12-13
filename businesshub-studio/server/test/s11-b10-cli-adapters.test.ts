@@ -359,3 +359,15 @@ describe("bridge lifetime and concurrency", () => {
     bridge.revoke(token);
   });
 });
+
+it("retains identifiable quota windows when an unrelated fragment has no official label", () => {
+  const refreshedAt = "2026-12-01T01:02:03.000Z";
+  const stamp = Date.parse(refreshedAt);
+  const known = { status: "ok", window: "day", usage: { value: 0, unit: "credits" }, remaining: { value: 3, unit: "credits" } };
+  expect(decodeQuota({ refreshedAt, windows: [null, known] }, stamp, stamp)).toEqual({
+    submissionBlocked: false, outputSource: "native_structured", refreshedAt, windows: [known],
+  });
+  expect(decodeQuota({ refreshedAt, windows: [null] }, stamp, stamp)).toMatchObject({
+    submissionBlocked: false, outputSource: "none", unreadableReason: "parse_error",
+  });
+});

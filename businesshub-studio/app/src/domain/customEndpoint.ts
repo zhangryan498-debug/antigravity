@@ -121,6 +121,7 @@ export const CUSTOM_ENDPOINT_COPY = {
     localSaved: "Saved locally. No endpoint request was sent, and your active revision was not changed.",
   },
   pricing: {
+    badgeSeparator: ": ",
     freeBadge: "$0.00 (Free · user-entered)",
     freeText: "Priced at $0.00 (user-entered free rate). Spend is recorded as $0.00.",
     pricedBadge: "User-entered rate",
@@ -655,7 +656,7 @@ export function credentialStatusCopy(status: CredentialStatus): string {
 }
 
 // ---------------------------------------------------------------------------
-// S11-C1 07190C66, sections 2–5, 7 and 9.
+// S11-C1b 4222E1CF, sections 2–5, 7, 9 and 15.
 const staleConfiguration = "This configuration was updated in another session. Reload the latest configuration before saving your changes.";
 export const connectionCopy = {
   reload: "Reload the latest configuration",
@@ -696,7 +697,10 @@ export const connectionCopy = {
   malformed: "Malformed usage: the endpoint returned invalid token counts (partial, negative, non-integer, or non-numeric). Output was accepted, but cost was not estimated or calculated and was not added to your daily total.",
   denied: "Only the account holder who owns this private configuration can view its credential status, replace, or revoke it.",
   stale: staleConfiguration,
-  postCommitSync: { readback: staleConfiguration, pricePatch: staleConfiguration },
+  postCommitSync: {
+    readback: "Your configuration change was saved on the server, but the latest configuration could not be reloaded yet. Reload the latest configuration to view the active revision.",
+    pricePatch: "Your configuration change was saved on the server, but one or more unit-price updates could not be finished. Reload the latest configuration to check status and re-apply any unsaved unit prices.",
+  },
   context: "Request rejected because workspace or user context cannot be overridden in the URL.",
   unsent: "No request was sent, and this attempt does not count toward your hourly test limit.",
   discovery: {

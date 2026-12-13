@@ -44,7 +44,13 @@ describe("locked private settings HTTP", () => {
     const { readFileSync } = await import(fsModule);
     const doc = readFileSync(new URL("../../../docs/copy/sweep11-custom-endpoint.md", import.meta.url), "utf8");
     const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(doc.replace(/\r?\n/g, "\r\n")));
-    expect(Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("").toUpperCase()).toBe("07190C660F28C785D293BF1854470026B960A83DEB74DABC6E70C3AF2D7818C1");
+    expect(Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("").toUpperCase()).toBe("4222E1CF5EB613C639C0EBDF7888B0E6BEE08BD5396933F1536CC7B12DF4E646");
+    const lines = doc.split(/\r?\n/);
+    const canonical = (line: number) => lines[line - 1].match(/`([^`]+)` \|$/)?.[1];
+    expect(copy.postCommitSync.readback).not.toBe(copy.postCommitSync.pricePatch);
+    expect(copy.postCommitSync.readback).toBe(canonical(646));
+    expect(copy.postCommitSync.pricePatch).toBe(canonical(647));
+    expect(copy.reload).toBe(canonical(648));
     function check(value: unknown) {
       if (typeof value === "string") expect(doc.includes(value), value).toBe(true);
       else Object.values(value as object).forEach(check);
@@ -55,8 +61,8 @@ describe("locked private settings HTTP", () => {
     const file = ts.createSourceFile("panel.tsx", source, ts.ScriptTarget.Latest, true);
     const inline: string[] = [];
     function scan(node: import("typescript").Node) {
-      if (ts.isJsxText(node) && /[a-z0-9]/i.test(node.text)) inline.push(node.text);
-      if (ts.isJsxExpression(node) && node.expression && ts.isStringLiteral(node.expression)
+      if (ts.isJsxText(node) && node.text.trim()) inline.push(node.text);
+      if (ts.isJsxExpression(node) && node.expression && ts.isStringLiteralLike(node.expression)
         && node.expression.text.trim()) inline.push(node.expression.text);
       if (ts.isJsxAttribute(node) && ["aria-label", "title", "placeholder", "alt"].includes(node.name.getText(file))
         && node.initializer && ts.isStringLiteral(node.initializer)) inline.push(node.initializer.text);
@@ -610,7 +616,9 @@ describe("settings component with HTTP", () => {
     expect(password()?.props.value).toBe("");
     await ui.flush();
     const alert = ui.text(ui.nodes.find(n => n.props.role === "alert"));
-    expect(alert).toContain(stage === "price_patch" ? copy.postCommitSync.pricePatch : copy.postCommitSync.readback);
+    const banner = stage === "price_patch" ? copy.postCommitSync.pricePatch : copy.postCommitSync.readback;
+    expect(alert).toBe(`${banner} ${copy.reload}`);
+    expect(ui.find("button", copy.reload)?.props.type).toBe("button");
     expect(alert).not.toMatch(/Save blocked|kept unchanged|no candidate credential was stored/i);
     expect(ui.text(ui.nodes)).not.toContain(candidate);
     expect(password()).toBeUndefined();
@@ -619,12 +627,12 @@ describe("settings component with HTTP", () => {
     expect(ui.requests.slice(4).map(r => r.method)).toEqual(["PATCH", stage === "price_patch" ? "PATCH" : "GET"]);
 
     ui.replies.push({ enabled: true, timezone: null, ceilingMicros: null },
-      { rows: [{ config_ref: saved.id, revision: 5 }] }, { ...raw, revision: 5 },
+      { rows: [{ config_ref: saved.id, revision: 5 }] }, { ...raw, revision: 5, name: "Updated gateway" },
       { lastResult: null, expiresAt: null, expiresInMs: null });
     ui.click(copy.reload);
     await ui.flush();
     await ui.flush();
-    expect(ui.find("h4", raw.name)).toBeDefined();
+    expect(ui.find("h4", "Updated gateway")).toBeDefined();
     expect(ui.find("button", copy.reload)).toBeUndefined();
     const updated = url.replace("/4", "/5");
     expect(ui.requests.slice(6).map(r => r.path)).toEqual([root + "policy", root + "configs", updated, updated + "/test"]);

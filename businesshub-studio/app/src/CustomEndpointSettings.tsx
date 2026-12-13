@@ -497,7 +497,7 @@ function ConfigCard(props: {
         <ul>
           {config.prices.map((row) => (
             <li key={row.model}>
-              {row.model}: {pricingCopy(pricingStatus(row)).badge}
+              {row.model}{copy.pricing.badgeSeparator}{pricingCopy(pricingStatus(row)).badge}
             </li>
           ))}
         </ul>

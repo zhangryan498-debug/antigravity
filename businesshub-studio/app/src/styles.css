@@ -2569,7 +2569,7 @@ textarea {
      wrappers (.global-search, .inline-search, .button-input) keep their own >= 36px box. */
   input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="hidden"]):not(.global-search input):not(.inline-search input):not(.button-input input),
   select,
-  textarea { min-height: 36px !important; box-sizing: border-box; }
+  textarea { min-height: var(--control-floor, 36px) !important; box-sizing: border-box; }
 }
 @media (max-width: 800px), (pointer: coarse) {
   /* ── WS1 P1-9 touch floor (VS-SPACE-03): buttons and row checkbox wrappers.
@@ -2696,6 +2696,33 @@ textarea {
 .m2-site-overview-list li > span { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
 .m2-site-form { display: grid; gap: 12px; }
 .m2-site-form label { display: grid; gap: 4px; }
+.m2-site-form input,
+.m2-site-form select {
+  min-height: 36px;
+  padding: 0 var(--space-3);
+  border: 1px solid var(--line-control);
+  border-radius: var(--radius-sm);
+  color: var(--ink-900);
+  background: var(--surface);
+  font-size: 13px;
+  box-sizing: border-box;
+}
+@media (max-width: 800px), (pointer: coarse) {
+  .m2-site-form input,
+  .m2-site-form select,
+  [data-testid^="site-role-row-"] .suggestion-actions select {
+    --control-floor: 44px;
+    min-height: 44px;
+    box-sizing: border-box;
+    padding: 8px 10px;
+  }
+  .cloud-form-grid input,
+  .cloud-form-grid select {
+    --control-floor: 44px;
+    min-height: 44px;
+    box-sizing: border-box;
+  }
+}
 
 /* M2-S7 R1#4: add ready products to the active site */
 .m2-site-add-list {

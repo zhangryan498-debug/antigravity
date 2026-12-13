@@ -103,9 +103,11 @@ export async function runAcceptedCustomGeneration(repo: Repository, actor: { ten
   } catch (err) {
     // DNS, connection and timeout failures are auditable attempts even without an HTTP reply.
     const transportFailure = err instanceof OutboundRequestError && (err.statusCode === 502 || err.statusCode === 504);
-    if (transportFailure || (err instanceof CustomInputError && err.statusCode === 502) ||
+    const destinationDenied = err instanceof OutboundRequestError && err.statusCode === 422 && err.code === "OUTBOUND_DESTINATION_DENIED";
+    if (destinationDenied || transportFailure || (err instanceof CustomInputError && err.statusCode === 502) ||
         (replyObserved && err instanceof LlmSuggestionError)) {
-      await repo.customAi({ ...actor, action: { ...attempt, returned, inputTokens, outputTokens,
+      await repo.customAi({ ...actor, action: { ...attempt, returned,
+        inputTokens: destinationDenied ? 0 : inputTokens, outputTokens: destinationDenied ? 0 : outputTokens,
         status: "failed", errorCode: err.code } });
     }
     throw err;

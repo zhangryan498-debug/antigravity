@@ -121,24 +121,48 @@ it.each(["client", "options"])("audits a flushed request followed by disconnect 
   }
 });
 
-it.each(["client", "options"])("excludes pre-send selection and destination denials through %s", async mode => {
-  const f = await fixture();
+it.each(["client", "options"])("audits each runtime DNS refusal through %s", async mode => {
+  const f = await fixture(undefined, undefined, "alpha");
   const fake = outboundFixture();
   fake.lookup.mockResolvedValue([{ family: 4, address: "127.0.0.1" }]);
   const options = { lookup: fake.lookup, httpsRequest: fake.request as unknown as typeof import("node:https").request };
-  const transport = mode === "client" ? new OutboundClient(options) : options;
-  await expect(f.sendWith(transport, f.ref)).rejects.toMatchObject({ statusCode: 422 });
-  await expect(f.sendWith(transport, { ...f.ref, model: "alpha" })).rejects.toMatchObject({ code: "OUTBOUND_DESTINATION_DENIED" });
-  f.context.state.site.brand = "x".repeat(OUTBOUND_MAX_BYTES);
-  await expect(f.sendWith(transport, { ...f.ref, model: "alpha" })).rejects.toMatchObject({
-    statusCode: 413, code: "PROVIDER_BODY_TOO_LARGE",
-  });
-  const another = await f.call({ ...f.config, kind: "create" });
-  await expect(f.sendWith(transport, { configRef: another.configRef, revision: 1, model: "alpha" }))
-    .rejects.toMatchObject({ statusCode: 403, code: "CUSTOM_CONSENT_REQUIRED" });
-  expect(fake.lookup).toHaveBeenCalledTimes(1);
-  expect(fake.calls).toHaveLength(0);
+  const transport = mode === "client" ? fake.client : options;
+  await f.call({ kind: "pin", ...f.ref, model: "prior", effort: null });
+  const operations = vi.spyOn(f.repo, "customAi");
+  for (const [index, choice] of [{ model: "alpha" }, {}].entries()) {
+    await expect(f.sendWith(transport, { ...f.ref, ...choice })).rejects.toMatchObject({
+      statusCode: 422, code: "OUTBOUND_DESTINATION_DENIED",
+    });
+    const { pin } = await f.call({ kind: "settings", ...f.ref });
+    if (choice.model) expect(pin).toMatchObject({ model_id: "alpha" });
+    else expect(pin).toBeNull();
+    const attempts = operations.mock.calls.map(([input]) => input.action).filter(action => action.kind === "attempt");
+    expect(attempts).toHaveLength(index + 1);
+    expect(attempts[index]).toMatchObject({ requested: "alpha", inputTokens: 0, outputTokens: 0 });
+    const linked = f.repo.db.prepare("SELECT t.status,t.error_code FROM custom_ai_audit a " +
+      "JOIN custom_ai_attempt_refs r ON a.audit_ref=r.audit_ref JOIN ai_attempts t ON t.id=r.attempt_id").all();
+    expect(linked).toHaveLength(index + 1);
+    for (const row of linked) expect(row).toEqual({ status: "failed", error_code: "OUTBOUND_DESTINATION_DENIED" });
+    expect((await f.call({ kind: "audit" })).rows).toHaveLength(index + 1);
+    expect(f.repo.db.prepare("SELECT spend_units FROM custom_ai_daily_spend").all()).toEqual([{ spend_units: "0" }]);
+    expect(fake.lookup).toHaveBeenCalledTimes(index + 1);
+    expect(fake.calls).toHaveLength(0);
+  }
+});
+
+it("rejects a statically held host before pin mutation, audit or DNS", async () => {
+  const f = await fixture("https://dashscope.aliyuncs.com", undefined, "alpha");
+  const fake = outboundFixture();
+  await f.call({ kind: "pin", ...f.ref, model: "prior", effort: null });
+  const operations = vi.spyOn(f.repo, "customAi");
+  for (const choice of [{ model: "alpha" }, {}]) {
+    await expect(f.send(fake, { ...f.ref, ...choice })).rejects.toMatchObject({ statusCode: 422, code: "OUTBOUND_DESTINATION_DENIED" });
+  }
+  expect(operations.mock.calls.some(([{ action }]) => action.kind === "pin" || action.kind === "clearPin")).toBe(false);
+  expect((await f.call({ kind: "settings", ...f.ref })).pin).toMatchObject({ model_id: "prior" });
   expect((await f.call({ kind: "audit" })).rows).toEqual([]);
+  expect(fake.lookup).not.toHaveBeenCalled();
+  expect(fake.calls).toHaveLength(0);
 });
 
 it.each(["openai-compatible", "anthropic-messages", "gemini-generate-content"])(

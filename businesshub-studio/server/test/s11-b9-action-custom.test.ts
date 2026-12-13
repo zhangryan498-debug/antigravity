@@ -1,3 +1,5 @@
+import { EventEmitter } from "node:events";
+import type { ClientRequest } from "node:http";
 import { randomUUID } from "node:crypto";
 import type { request } from "node:https";
 import { afterEach, expect, it, vi } from "vitest";
@@ -36,17 +38,17 @@ async function setup(protocol: CustomProtocol = "openai-compatible", host = "htt
   const payload: Parameters<typeof outboundFixture>[0] = { chunks };
   const fake = outboundFixture(payload);
   // Model a flushed request even when the upstream never responds.
-  const native: typeof request = ((...args: Parameters<typeof fake.request>) => {
+  const native = vi.fn((...args: Parameters<typeof fake.request>) => {
     const req = fake.request(...args);
     queueMicrotask(() => req.emit("finish"));
     return req;
-  }) as typeof request;
+  });
   let now = Date.now();
-  const service = new CustomTestAction(repo, { lookup: fake.lookup, httpsRequest: native, httpRequest: native,
+  const service = new CustomTestAction(repo, { lookup: fake.lookup, httpsRequest: native as unknown as typeof request, httpRequest: native as unknown as typeof request,
     allowCustomLoopback: keyless }, () => now);
   const send = (input: unknown = selection) => service.run(actor, input, keys, { allowLoopback: keyless });
   const set = (v: unknown) => { chunks[0] = Buffer.from(JSON.stringify(v)); };
-  return { repo, actor, keys, call, config, policy, ref, create, selection, fake, service, send, set, payload,
+  return { repo, actor, keys, call, config, policy, ref, create, selection, fake, native, service, send, set, payload,
     advance: (ms: number) => { now += ms; } };
 }
 
@@ -168,6 +170,9 @@ it("rejects missing or blank identities, and exposes only bounded failed checks"
 
 it("times out at 15 seconds with ambiguous billing and one upstream call", async () => {
   const f = await setup();
+  await f.call({ ...f.policy, ceilingMicros: 10 });
+  await f.call({ kind: "price", ...f.ref, model: "alpha", input: 1, output: 2 });
+  const writes = vi.spyOn(f.repo, "customAi");
   f.payload.hang = "headers";
   vi.useFakeTimers();
   const pending = expect(f.send()).rejects.toMatchObject({ code: "PROVIDER_TIMEOUT", statusCode: 504 });
@@ -178,6 +183,9 @@ it("times out at 15 seconds with ambiguous billing and one upstream call", async
   await pending;
   expect(f.fake.calls).toHaveLength(1);
   expect(await f.service.lastResult(f.actor, f.ref.configRef, 1)).toEqual({ testPassed: false, code: "PROVIDER_TIMEOUT", billing: "unknown" });
+  expect(writes.mock.calls.map(([input]) => input.action)).toContainEqual(expect.objectContaining({
+    kind: "attempt", status: "failed", errorCode: "PROVIDER_TIMEOUT", inputTokens: null, outputTokens: null }));
+  expect((await f.call({ kind: "alerts" })).rows).toEqual([]);
 });
 
 it("enforces the transport body caps for Test with zero sends on oversized input", async () => {
@@ -206,4 +214,32 @@ it("keeps the restricted audit visible for 90 days, without preference or sugges
   expect((await f.call({ kind: "audit" })).rows).toEqual(expect.arrayContaining([expect.objectContaining({ requested_id: "alpha" })]));
   vi.setSystemTime(now + 90 * 86400000);
   expect((await f.call({ kind: "audit" })).rows).toEqual([]);
+});
+
+it.each(["dns-policy", "tls"] as const)("audits %s failure before flush without consuming an allowance", async fault => {
+  const f = await setup();
+  await f.send();
+  const writes = vi.spyOn(f.repo, "customAi");
+  const code = fault === "dns-policy" ? "OUTBOUND_DESTINATION_DENIED" : "OUTBOUND_NETWORK_ERROR";
+  if (fault === "dns-policy") {
+    f.fake.lookup.mockResolvedValueOnce([{ address: "10.0.0.1", family: 4 }]);
+  } else {
+    f.native.mockImplementationOnce(() => {
+      const req = new EventEmitter() as ClientRequest;
+      req.end = (() => {
+        queueMicrotask(() => req.emit("error", new Error("TLS connection failed")));
+        return req;
+      }) as ClientRequest["end"];
+      return req;
+    });
+  }
+  await expect(f.send()).rejects.toMatchObject({ code, retryable: fault === "tls" });
+  expect(writes.mock.calls.map(([input]) => input.action)).toContainEqual(expect.objectContaining({
+    kind: "attempt", status: "failed", errorCode: code, inputTokens: fault === "dns-policy" ? 0 : null,
+    outputTokens: fault === "dns-policy" ? 0 : null }));
+  expect((await f.call({ kind: "audit" })).rows).toHaveLength(2);
+  expect(await f.service.lastResult(f.actor, f.ref.configRef, 1)).toEqual({ testPassed: false, code });
+  for (let i = 1; i < 10; i++) await f.send();
+  await expect(f.send()).rejects.toThrow("TEST_RATE_LIMITED");
+  expect(f.fake.calls).toHaveLength(10);
 });

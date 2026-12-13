@@ -176,13 +176,20 @@ export class CustomTestAction {
       const requested = request.data.model ?? config.defaultModelId;
       if (!requested) throw new CustomInputError(422, "VALIDATION_FAILED");
       let returned: string | null = null;
+      let inputTokens: number | null = null;
+      let outputTokens: number | null = null;
       let wire: Awaited<ReturnType<typeof sendCustomTest>>;
       try {
-        wire = await sendCustomTest(config, request.data, client, id => { returned = id; });
+        wire = await sendCustomTest(config, request.data, client, (id, usage) => {
+          returned = id;
+          inputTokens = usage.inputTokens ?? null;
+          outputTokens = usage.outputTokens ?? null;
+        });
       } catch (err) {
-        if (sent && (err instanceof OutboundRequestError || err instanceof CustomInputError)) {
+        if (err instanceof OutboundRequestError || (sent && err instanceof CustomInputError)) {
+          const deniedBeforeSend = !sent && err.code === "OUTBOUND_DESTINATION_DENIED";
           await this.repo.customAi({ ...actor, action: { kind: "attempt", configRef, revision, requested, returned, status: "failed",
-            errorCode: err.code, inputTokens: null, outputTokens: null } });
+            errorCode: err.code, inputTokens: deniedBeforeSend ? 0 : inputTokens, outputTokens: deniedBeforeSend ? 0 : outputTokens } });
           remember({ testPassed: false, code: err.code, ...(err instanceof CustomInputError && err.failedCheck && { failedCheck: err.failedCheck }),
             ...(err.code === "PROVIDER_TIMEOUT" && { billing: "unknown" as const }) });
         }

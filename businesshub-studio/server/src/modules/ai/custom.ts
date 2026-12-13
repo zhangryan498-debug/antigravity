@@ -252,7 +252,7 @@ async function generateCustom(protocol: CustomProtocol, configInput: unknown, ge
 
 /** One synthetic operation. The caller owns authorization, accounting and the Test allowance. */
 export async function sendCustomTest(config: CustomConfig, selection: unknown, client: OutboundClient,
-  recordIdentity: (id: string | null) => void) {
+  recordReply: (id: string | null, usage: CustomUsage) => void) {
   const parsed = customTestRequestSchema.safeParse(selection);
   if (!parsed.success) return reject();
   const { confirmed: _confirmed, ...input } = parsed.data;
@@ -270,13 +270,14 @@ export async function sendCustomTest(config: CustomConfig, selection: unknown, c
     action: "test", path, body: JSON.stringify(body) });
   const data = await readCustomJson(response, "test");
   const returnedModel = field(data, gemini ? "modelVersion" : "model");
-  recordIdentity(typeof returnedModel === "string" ? returnedModel : null);
+  const usage = customUsage(field(data, gemini ? "usageMetadata" : "usage"), config, model);
+  recordReply(typeof returnedModel === "string" ? returnedModel : null, usage);
   if (typeof returnedModel !== "string" || !returnedModel.trim()) throw new CustomInputError(502, "PROVIDER_IDENTITY_INVALID");
   const content = parseCustomContent(data, protocol);
   if (content === null || typeof content !== "object" || Array.isArray(content))
     throw new CustomInputError(502, "TEST_RESPONSE_INVALID", false, "json_parse");
   if (field(content, "ok") !== true) throw new CustomInputError(502, "TEST_RESPONSE_INVALID", false, "ok_field_mismatch");
-  return { requestedModel: model, returnedModel, ...customUsage(field(data, gemini ? "usageMetadata" : "usage"), config, model) };
+  return { requestedModel: model, returnedModel, ...usage };
 }
 
 function parseCustomContent(data: unknown, protocol: CustomProtocol): unknown {

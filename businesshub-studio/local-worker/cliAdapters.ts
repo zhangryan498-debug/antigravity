@@ -1,4 +1,4 @@
-import { closed, decodeSuggestion, type Amount, type CliId, type Invoke, type Limits,
+import { closed, decodeSuggestion, isoTimestamp, type Amount, type CliId, type Invoke, type Limits,
   type Reading, type Reason, type Reply, type Request, type WindowResult } from "./cliContract";
 import type { CatalogEntry } from "./cliCatalog";
 
@@ -6,14 +6,6 @@ export const privatePorts = Object.freeze({
   codex: null, antigravity: null, "claude-code": null, workbuddy: null, qoder: null,
   "kimi-code": null, opencode: null, "command-code": null, hermes: null,
 } satisfies Record<CliId, null>);
-
-function iso(value: unknown): value is string {
-  if (typeof value !== "string" || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?Z$/.test(value)) return false;
-  const time = Date.parse(value);
-  if (!Number.isFinite(time)) return false;
-  const canonical = new Date(time).toISOString();
-  return canonical.slice(0, 19) === value.slice(0, 19);
-}
 
 function label(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0 &&
@@ -31,7 +23,7 @@ const reasons: readonly Reason[] = ["cli_not_installed", "cli_not_authenticated"
 function windowResult(value: unknown): WindowResult | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
   const window = "window" in value && label(value.window) ? value.window : undefined;
-  const resets = "resetsAt" in value && iso(value.resetsAt) ? { resetsAt: value.resetsAt } : {};
+  const resets = "resetsAt" in value && isoTimestamp(value.resetsAt) ? { resetsAt: value.resetsAt } : {};
   if (closed(value, ["status"], ["window", "resetsAt"]) && value.status === "exhausted"
       && (!("window" in value) || window) && (!("resetsAt" in value) || resets.resetsAt))
     return { status: "exhausted", ...(window ? { window } : {}), ...resets };
@@ -54,7 +46,7 @@ function unavailable(reason: Reason): Reading {
 }
 
 export function decodeQuota(value: unknown, started: number, now = Date.now()): Reading {
-  if (!closed(value, ["refreshedAt", "windows"]) || !iso(value.refreshedAt) || !Array.isArray(value.windows)
+  if (!closed(value, ["refreshedAt", "windows"]) || !isoTimestamp(value.refreshedAt) || !Array.isArray(value.windows)
       || !value.windows.length || Date.parse(value.refreshedAt) < started || Date.parse(value.refreshedAt) > now)
     return unavailable("parse_error");
   const windows = value.windows.map(windowResult);

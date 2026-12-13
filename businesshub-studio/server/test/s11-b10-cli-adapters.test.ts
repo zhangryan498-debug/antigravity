@@ -1,4 +1,69 @@
-import { describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
+const p6 = await vi.hoisted(async () => {
+  const { createRequire, syncBuiltinESMExports } = await import('node:module');
+  const require = createRequire(import.meta.url);
+  const attempts: string[] = [];
+  const blocked = (name: string) => function () { attempts.push(name); throw new Error(`P6 blocked: ${name}`); };
+  const originals: Array<() => void> = [];
+  const guard = (object: Record<string, any>, name: string, label = name) => {
+    if (typeof object[name] !== 'function') return;
+    const original = object[name];
+    object[name] = new Proxy(original, { apply: blocked(label), construct: blocked(label) });
+    originals.push(() => { object[name] = original; });
+  };
+  const child = require('node:child_process');
+  for (const name of ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execFileSync', 'fork']) guard(child, name, `child_process.${name}`);
+  for (const moduleName of ['http', 'https']) {
+    const mod = require(`node:${moduleName}`);
+    for (const name of ['request', 'get', 'createServer']) guard(mod, name, `${moduleName}.${name}`);
+    guard(mod.Server.prototype, 'listen', `${moduleName}.listen`);
+  }
+  const dns = require('node:dns');
+  for (const name of Object.keys(dns)) {
+    if (/^(lookup|resolve|reverse)/.test(name)) {
+      guard(dns, name, `dns.${name}`);
+      guard(dns.promises, name, `dns.promises.${name}`);
+    }
+  }
+  for (const resolver of [dns.Resolver, dns.promises.Resolver]) {
+    for (const name of Object.getOwnPropertyNames(resolver.prototype)) {
+      if (/^(resolve|reverse)/.test(name)) guard(resolver.prototype, name, `resolver.${name}`);
+    }
+  }
+  const net = require('node:net');
+  for (const name of ['connect', 'createConnection', 'createServer']) guard(net, name, `net.${name}`);
+  guard(net.Socket.prototype, 'connect', 'socket.connect');
+  guard(net.Server.prototype, 'listen', 'server.listen');
+  guard(require('node:tls'), 'connect', 'tls.connect');
+  const dgram = require('node:dgram');
+  guard(dgram, 'createSocket', 'dgram.createSocket');
+  for (const name of ['bind', 'connect', 'send']) guard(dgram.Socket.prototype, name, `dgram.${name}`);
+  for (const [moduleName, names] of [
+    ['net', ['Socket', 'Server']], ['tls', ['TLSSocket', 'Server', 'createServer']],
+    ['dgram', ['Socket']], ['http', ['ClientRequest']], ['child_process', ['ChildProcess']],
+  ] as const) {
+    const api = require('node:' + moduleName);
+    for (const name of names) guard(api, name, moduleName + '.' + name);
+  }
+  const fetch = globalThis.fetch;
+  const WebSocket = globalThis.WebSocket;
+  globalThis.fetch = blocked('fetch') as typeof fetch;
+  globalThis.WebSocket = blocked('WebSocket') as unknown as typeof WebSocket;
+  syncBuiltinESMExports();
+  return { require, attempts, restore: () => {
+    for (const restore of originals.reverse()) restore();
+    globalThis.fetch = fetch;
+    globalThis.WebSocket = WebSocket;
+    syncBuiltinESMExports();
+  } };
+});
+
+afterAll(() => {
+  try { expect(p6.attempts).toEqual([]); }
+  finally { p6.restore(); }
+});
+
+
 import { cliCatalog } from "../../local-worker/cliCatalog";
 import { decodeSuggestion, parseLimits, validRequest } from "../../local-worker/cliContract";
 
@@ -64,7 +129,7 @@ describe("worker request validation", () => {
 });
 
 import { createBridge, type HostSession } from "../../local-worker/cliBridge";
-import { vi } from "vitest";
+
 
 function localBridge() {
   const session: HostSession = { origin: "local", sessionEpoch: "one", userId: "u", tenantId: "t",
@@ -166,5 +231,25 @@ describe("offline native port", () => {
       .toMatchObject({ windows: [healthy, { window: "week", status: "exhausted" },
         { window: "month", status: "unreadable", unreadableReason: "parse_error" }] });
     expect(decodeQuota({ refreshedAt, windows: [healthy] }, stamp + 1, stamp + 2)).toMatchObject({ outputSource: "none" });
+  });
+});
+
+import { validReply, type ReadQuota } from "../../local-worker/cliContract";
+
+describe("received quota envelope", () => {
+  const query: ReadQuota = { cli: "codex", requestId: "one", op: "readQuota", trigger: "manual" };
+  const reading = { submissionBlocked: false, refreshedAt: "2024-02-29T00:00:00Z", outputSource: "native_structured",
+    windows: [{ status: "exhausted", window: "week" }] };
+  const reply = { cli: "codex", requestId: "one", op: "readQuota", ok: true, reading };
+  it("requires closed variants, valid dates, and exact correlation", () => {
+    expect(validReply(reply, query, limits)).toBe(true);
+    for (const bad of [
+      { ...reply, requestId: "old" }, { ...reply, extra: true },
+      { ...reply, reading: { ...reading, refreshedAt: "2025-02-29T00:00:00Z" } },
+      { ...reply, reading: { ...reading, windows: [] } },
+      { ...reply, reading: { ...reading, windows: [{ ...reading.windows[0], usage: 5 }] } },
+      { ...reply, reading: { ...reading, windows: [{ status: "ok", window: "week",
+        usage: { unit: "%", value: -1 }, remaining: { unit: "%", value: 101 } }] } },
+    ]) expect(validReply(bad, query, limits)).toBe(false);
   });
 });

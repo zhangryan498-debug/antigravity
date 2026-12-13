@@ -214,3 +214,63 @@ export const ingressFailure = Object.freeze({
   400: "INVALID_REQUEST", 401: "ACCESS_DENIED", 403: "ACCESS_DENIED",
   404: "INVALID_REQUEST", 405: "INVALID_REQUEST", 413: "BRIDGE_BODY_TOO_LARGE", 415: "INVALID_REQUEST",
 } as const);
+
+export function isoTimestamp(value: unknown): value is string {
+  if (typeof value !== "string" || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?Z$/.test(value)) return false;
+  const time = Date.parse(value);
+  return Number.isFinite(time) && new Date(time).toISOString().slice(0, 19) === value.slice(0, 19);
+}
+
+const quotaReasons: readonly Reason[] = ["cli_not_installed", "cli_not_authenticated", "native_quota_unsupported",
+  "timeout", "parse_error", "process_error", "output_too_large", "missing_data"];
+
+function readableLabel(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0 && !controls(value);
+}
+function validAmount(value: unknown): value is Amount {
+  return closed(value, ["unit", "value"]) && readableLabel(value.unit) && typeof value.value === "number"
+    && Number.isFinite(value.value) && value.value >= 0 && (!["%", "percent"].includes(value.unit) || value.value <= 100);
+}
+function validWindow(value: unknown): boolean {
+  if (closed(value, ["status", "window", "unreadableReason"]))
+    return value.status === "unreadable" && readableLabel(value.window) && quotaReasons.includes(value.unreadableReason as Reason);
+  if (closed(value, ["status"], ["window", "resetsAt"]))
+    return value.status === "exhausted" && (!("window" in value) || readableLabel(value.window))
+      && (!("resetsAt" in value) || isoTimestamp(value.resetsAt));
+  return closed(value, ["status", "window", "usage", "remaining"], ["resetsAt"]) && value.status === "ok"
+    && readableLabel(value.window) && validAmount(value.usage) && validAmount(value.remaining)
+    && value.usage.unit === value.remaining.unit && value.remaining.value > 0
+    && (!("resetsAt" in value) || isoTimestamp(value.resetsAt));
+}
+
+export function validReply(value: unknown, request: Request, limits: Limits): value is Reply {
+  const base = ["requestId", "op", "cli", "ok"];
+  if (!closed(value, base, ["error", "reading", "modelResolution", "requestedModel", "outputSource", "suggestion", "effectiveModel"])
+      || value.requestId !== request.requestId || value.cli !== request.cli || value.op !== request.op) return false;
+  if (value.ok === false) {
+    if (!closed(value, [...base, "error"])) return false;
+    const error = value.error;
+    if (closed(error, ["code", "failedCheck"])) return request.op === "invoke" && error.code === "CLI_OUTPUT_SCHEMA_INVALID"
+      && typeof error.failedCheck === "string" && ["json_parse", "output_schema", "max_length"].includes(error.failedCheck);
+    return closed(error, ["code"]) && typeof error.code === "string" && Object.hasOwn(failureHttpStatus, error.code)
+      && error.code !== "CLI_OUTPUT_SCHEMA_INVALID" && (request.op === "invoke" ||
+        ["INVALID_REQUEST", "ACCESS_DENIED", "BRIDGE_BODY_TOO_LARGE", "CLI_CONCURRENCY_LIMITED", "CLI_CANCELLED"].includes(error.code));
+  }
+  if (request.op === "readQuota") {
+    if (!closed(value, [...base, "reading"]) || value.ok !== true) return false;
+    const r = value.reading;
+    const keys = ["submissionBlocked", "refreshedAt", "outputSource"];
+    if (closed(r, [...keys, "windows"])) return r.submissionBlocked === false && isoTimestamp(r.refreshedAt)
+      && r.outputSource === "native_structured" && Array.isArray(r.windows) && r.windows.length > 0 && r.windows.every(validWindow);
+    return closed(r, [...keys, "status", "unreadableReason"]) && r.submissionBlocked === false && isoTimestamp(r.refreshedAt)
+      && r.status === "unreadable" && r.outputSource === "none" && quotaReasons.includes(r.unreadableReason as Reason);
+  }
+  if (!closed(value, [...base, "modelResolution", "requestedModel", "outputSource", "suggestion"], ["effectiveModel"])
+      || value.ok !== true || value.outputSource !== "native_structured" || value.requestedModel !== (request.model ?? null)
+      || value.modelResolution !== (request.model === undefined ? "cli_default" : "explicit_static")
+      || ("effectiveModel" in value && !identifier(value.effectiveModel, limits.maxIdentifierChars))) return false;
+  try {
+    decodeSuggestion(value.suggestion, request.prompt.maxChars);
+    return true;
+  } catch { return false; }
+}

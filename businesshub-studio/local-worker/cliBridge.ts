@@ -1,6 +1,6 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { cliCatalog, type CatalogEntry } from "./cliCatalog";
-import { parseLimits, validRequest, type CliId, type Limits, type Request, type Reply,
+import { parseLimits, validReply, validRequest, type CliId, type Limits, type Request, type Reply,
   type Target, type Refusal, type InvokeFailure } from "./cliContract";
 
 export interface HostSession {
@@ -135,7 +135,7 @@ export function createBridge(host: TrustedHost, settings: unknown = {}, hostFami
       const fresh = host.currentSession();
       if (!fresh || !sameSession(bound.session, fresh)) invalidate();
       if (controller.signal.aborted || active() !== bound) throw new BridgeFault("CLI_CANCELLED", 499);
-      if (reply.cli !== cli || reply.op !== op || reply.requestId !== requestId)
+      if (!validReply(reply, body, limits))
         throw new BridgeFault("CLI_PROCESS_ERROR", 502);
       return reply;
     } finally {

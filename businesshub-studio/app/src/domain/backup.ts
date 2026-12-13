@@ -1,8 +1,60 @@
 import {
+  DEFAULT_SITE_ID,
+  checkSiteCapacity,
   normalizeLocalState,
   stateSchema,
   type StudioState,
 } from "./model";
+import { pruneSiteMetadataReferences, reconcileLocalSites } from "./store";
+
+export type SiteBackupImportResult = BackupParseResult;
+
+type SiteGuardRefusal = {
+  ok: false;
+  reason: string;
+  code: "SITE_LIMIT_EXCEEDED" | "DUPLICATE_SITE_ID";
+};
+
+/**
+ * Q2=B raw identity and capacity guard shared by parseBackup and
+ * importBackupForSites. It reads the backup as written, before
+ * normalizeLocalState drops duplicates, so nothing is silently truncated.
+ */
+function checkBackupSites(raw: unknown, state: StudioState): SiteGuardRefusal | null {
+  const sites = (raw as { sites?: unknown }).sites;
+  const ids = Array.isArray(sites)
+    ? sites.map((entry: unknown) => (entry as { id?: unknown } | null)?.id)
+    : [];
+  if (ids.includes(DEFAULT_SITE_ID) || new Set(ids).size !== ids.length)
+    return {
+      ok: false,
+      code: "DUPLICATE_SITE_ID",
+      reason: "备份包含重复或保留的站点 ID，已拒绝导入",
+    };
+  const capacity = checkSiteCapacity(state, 0);
+  if (!capacity.ok)
+    return {
+      ok: false,
+      code: capacity.code,
+      reason: `备份包含 ${capacity.count} 个未归档站点，超过上限 ${capacity.limit}`,
+    };
+  return null;
+}
+
+/**
+ * M2-S6b import path (Q2=B). parseBackup already refuses duplicate or reserved
+ * sibling ids and more than SITE_LIMIT non-archived sites, with zero
+ * truncation; the caller's current state is untouched on refusal. Accepted
+ * imports always run local reconciliation.
+ */
+export function importBackupForSites(
+  text: string,
+  now: string = new Date().toISOString(),
+): SiteBackupImportResult {
+  const parsed = parseBackup(text, now);
+  if (!parsed.ok) return parsed;
+  return { ok: true, state: reconcileLocalSites(parsed.state, now) };
+}
 
 /**
  * O2 数据安全：全量 JSON 导出/导入与损坏/旧版数据的显式保护。
@@ -121,15 +173,24 @@ export function inspectStorage(): StorageInspection {
 
 /** 全量备份序列化（包含 schemaVersion 与全部状态）。 */
 export function serializeBackup(state: StudioState): string {
-  return JSON.stringify(state, null, 2);
+  // Orphaned flags would fail stateSchema reference checks on re-import.
+  return JSON.stringify(pruneSiteMetadataReferences(state), null, 2);
 }
 
 export type BackupParseResult =
   | { ok: true; state: StudioState }
-  | { ok: false; reason: string };
+  | { ok: false; reason: string; code?: "SITE_LIMIT_EXCEEDED" | "DUPLICATE_SITE_ID" };
 
-/** 导入解析：先 JSON.parse 再 Zod 校验，绝不 eval；非法备份拒绝并给出原因。 */
-export function parseBackup(text: string): BackupParseResult {
+/**
+ * 导入解析：先 JSON.parse 再 Zod 校验，绝不 eval；非法备份拒绝并给出原因。
+ * M2-S6b Q2=B: raw site identity and the 50-site cap are checked before
+ * normalization. A pure v1 single-site backup comes back byte-identical; one
+ * that carries siteMetadata or listingSource is reconciled at `now`.
+ */
+export function parseBackup(
+  text: string,
+  now: string = new Date().toISOString(),
+): BackupParseResult {
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
@@ -151,7 +212,12 @@ export function parseBackup(text: string): BackupParseResult {
       reason: `备份内容校验失败：${issue ? `${issue.path.join(".") || "根节点"} ${issue.message}` : "未知错误"}`,
     };
   }
-  return { ok: true, state: normalizeLocalState(result.data) };
+  const refusal = checkBackupSites(parsed, result.data);
+  if (refusal) return refusal;
+  const state = normalizeLocalState(result.data);
+  if (state.siteMetadata === undefined && state.listingSource === undefined)
+    return { ok: true, state };
+  return { ok: true, state: reconcileLocalSites(state, now) };
 }
 
 /** 浏览器端文本下载（导出备份/导出原始数据共用）。 */

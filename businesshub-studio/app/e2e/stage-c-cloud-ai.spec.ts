@@ -42,8 +42,8 @@ test.describe("Stage C: N6 双轨模块化单体与 N3 多模型 AI 文案建议
     await expect(page.locator(".demo-banner")).toContainText("Noma Cloud E2E");
     await expect(page.getByTestId("cloud-revision-badge")).toHaveText("r1");
 
-    // 将当前本地种子数据迁入服务端（r1 -> r2）
-    await page.getByRole("button", { name: "将当前本地数据迁入服务端" }).click();
+    // 将当前本地种子数据同步到服务端（r1 -> r2，带 expectedRevision 的乐观并发写入）
+    await page.getByRole("button", { name: "同步当前改动到服务端" }).click();
     await expect(page.getByTestId("cloud-revision-badge")).toHaveText("r2");
 
     // 选择缺描述商品 Noma Linen Shirt 生成 AI 文案建议（使用内置离线规则引擎确保确定性）

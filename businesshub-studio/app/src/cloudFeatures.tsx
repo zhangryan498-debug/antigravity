@@ -10,9 +10,11 @@ import {
   fetchHealth,
   fetchSchedulerConfigApi,
   fetchShopifyState,
+  fetchSiteDetail,
   fetchWorkspace,
   formatUsdFromMicros,
   generateSuggestion,
+  isVersionConflict,
   listAuditLogs,
   listSuggestions,
   loginTenant,
@@ -52,7 +54,7 @@ import {
   buildMemberUpsertInput,
   memberPasswordErrorFromApi,
 } from "./domain/memberForm";
-import { dateLabel, money, type StudioState } from "./domain/model";
+import { DEFAULT_SITE_ID, dateLabel, money, type StudioState } from "./domain/model";
 import { WorkspaceRejectedError } from "./domain/serverWorkspace";
 import {
   cloudRequestGuard,
@@ -501,20 +503,46 @@ export function CloudWorkbench({
     setConflictState(null);
     const ticket = beginRequest();
     try {
-      const res = await migrateLocalBackupToServer(session, localState);
+      // He Option B (A1 L93/L152): every local upload names its destination
+      // site and the live revision the operator confirmed. Declining sends no
+      // write; a stale revision comes back as 409 VERSION_CONFLICT.
+      const detail = await fetchSiteDetail(session, DEFAULT_SITE_ID);
+      ensureLive(ticket);
+      const expectedRevision = detail.siteRevision;
+      const approved = window.confirm(
+        `确认将当前本地站点数据上传到云端站点 ${DEFAULT_SITE_ID}（预期站点版本 r${expectedRevision}）？`,
+      );
+      ensureLive(ticket);
+      if (!approved) return;
+      const uploaded = await migrateLocalBackupToServer(session, localState, undefined, undefined, {
+        destinationSiteId: DEFAULT_SITE_ID,
+        expectedRevision,
+        confirmed: true,
+      });
+      ensureLive(ticket);
+      const res = await fetchWorkspace(session);
       ensureLive(ticket);
       const nextSession = { ...session, revision: res.revision };
       onSessionChange(nextSession);
       onServerSnapshot(res.state);
-      onApplyServerState(
-        res.state,
-        res.revision,
-        `已将本地工作区迁入服务端（最新服务端版本 r${res.revision}）`,
-      );
+      // Role 1 R3 item 1: the confirmed upload only wrote site-default's draft,
+      // so local sibling drafts, siteMetadata and catalog edits stay untouched;
+      // only the session revision and the server snapshot follow the server.
       await refreshTenantResources(nextSession);
+      ensureLive(ticket);
+      onToast(
+        `已将本地站点数据上传到云端站点 ${DEFAULT_SITE_ID}` +
+          (uploaded.siteRevision !== undefined ? `（站点版本 r${uploaded.siteRevision}）` : ""),
+      );
     } catch (err) {
       if (!isLive(ticket)) return;
-      setErrorBanner(err instanceof Error ? err.message : "本地数据迁入失败");
+      if (isVersionConflict(err)) {
+        setErrorBanner(
+          `云端站点 ${DEFAULT_SITE_ID} 的版本已变化，本次未上传任何内容；请重新确认最新版本后再上传`,
+        );
+      } else {
+        setErrorBanner(err instanceof Error ? err.message : "本地数据迁入失败");
+      }
     } finally {
       releaseBusy(busyLock);
     }

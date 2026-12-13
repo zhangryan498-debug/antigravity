@@ -190,7 +190,8 @@ test.describe("WS1 P0-1 (3): control boundary contrast >= 3.0", () => {
     await page.getByLabel("新商家租户名称").fill("WS1 Contrast Tenant");
     await page.getByRole("button", { name: "创建租户并登录" }).click();
     await expect(page.locator(".demo-banner")).toContainText("双轨云端模式");
-    await page.getByRole("button", { name: "将当前本地数据迁入服务端" }).click();
+    await expect(page.getByTestId("cloud-revision-badge")).toHaveText("r1");
+    await page.getByRole("button", { name: "同步当前改动到服务端" }).click();
     await expect(page.getByTestId("cloud-revision-badge")).toHaveText("r2");
 
     const select = page.locator(".cloud-form-grid select").first();

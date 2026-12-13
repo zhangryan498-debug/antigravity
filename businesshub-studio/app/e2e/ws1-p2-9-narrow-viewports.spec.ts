@@ -543,7 +543,7 @@ test.describe("WS1 P2-9 narrow viewports (VS-SPACE-04)", () => {
   }
 });
 
-// 74 chars (<= 80): an unbroken run still overflows 390px while F3 is open.
+// 74 chars (<= 80): an unbroken run that overflowed 390px before the M2-S8c F3 fix.
 const LONG_SITE_NAME = "站点" + "LONGSITENAME".repeat(6);
 const LONG_SITE_SLUG = "long-site-name";
 
@@ -660,11 +660,8 @@ test.describe("M2-S9 site surfaces at 390px", () => {
   });
 
   test("long-name site site-overview fits 390px", async ({ page }) => {
-    // Product CSS defect: [data-testid="site-overview"] .m2-site-overview-list li > span
-    // lacks overflow-wrap: anywhere / min-width: 0 (src/features.tsx:7315, src/styles.css:2695),
-    // causing document.documentElement.scrollWidth = 674 (span@674) at 390px.
-    test.fail();
-
+    // Regression guard for M2-S8c F3: the site-overview list must wrap an unbroken
+    // long site name at 390px (no page scroll, no descendant past 390.5px).
     await openViewNarrow(page, "站点生成");
     const dirCreateBtn = page.getByTestId("site-directory").getByRole("button", { name: "新建站点" });
     await dirCreateBtn.click();

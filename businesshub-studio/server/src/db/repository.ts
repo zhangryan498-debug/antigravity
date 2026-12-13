@@ -774,8 +774,10 @@ type CustomAction =
   | { kind: "audit" }
   | { kind: "alerts" }
   | { kind: "list" }
-  | { kind: "create" | "edit"; name: string; protocol: string; baseUrl: string; apiKey?: string | null; configRef?: string; revision?: number }
-  | { kind: "revoke" | "resolve" | "beginEdit" | "cancelEdit"; configRef: string; revision: number }
+  | { kind: "create" | "edit"; name: string; protocol: string; baseUrl: string; apiKey?: string | null;
+      defaultModelId?: string | null; supportsReasoningEffort?: boolean; reasoningEffort?: "low" | "medium" | "high" | null;
+      presetModels?: string[]; configRef?: string; revision?: number }
+  | { kind: "revoke" | "settings" | "resolve" | "beginEdit" | "cancelEdit"; configRef: string; revision: number }
   | { kind: "price"; configRef: string; revision: number; model: string; input: number | null; output: number | null }
   | { kind: "pin"; configRef: string; revision: number; model: string; effort: "low" | "medium" | "high" | null }
   | { kind: "consent"; configRef: string; revision: number; category: string }
@@ -783,6 +785,14 @@ type CustomAction =
       inputTokens: number | null; outputTokens: number | null; batch?: { ref: string; index: number } };
 
 type CustomInput = { tenantId: string; userId: string; action: CustomAction };
+
+// Scale the decimal price to the smallest decimal place a finite JS number
+// can represent. Integer accumulation keeps thresholds exact on both drivers.
+function customPriceUnits(price: number): bigint {
+  const [mantissa, exponent = "0"] = price.toString().split("e");
+  const [whole, fraction = ""] = mantissa.split(".");
+  return BigInt(whole + fraction) * 10n ** BigInt(324 + Number(exponent) - fraction.length);
+}
 
 function* customOperation({ tenantId, userId, action }: CustomInput, keys?: CredentialKeys): Generator<Statement, Row, Row[]> {
   const now = new Date();
@@ -793,7 +803,6 @@ function* customOperation({ tenantId, userId, action }: CustomInput, keys?: Cred
   if (!actor || ((action.kind === "policy" || action.kind === "audit" || action.kind === "alerts") ? !manager : !hasPermission(actor.role as Role,"ai:generate"))) {
     throw new AiSettingsError("PERMISSION_DENIED");
   }
-  yield ["DELETE FROM custom_ai_audit WHERE expires_at<=?", now.toISOString()];
   if (action.kind === "alerts") {
     const rows = yield ["SELECT local_day,threshold,total_usd_micros FROM custom_ai_threshold_alerts WHERE tenant_id=? ORDER BY local_day,threshold",tenantId];
     return { rows };
@@ -804,7 +813,7 @@ function* customOperation({ tenantId, userId, action }: CustomInput, keys?: Cred
   }
   if (action.kind === "audit") {
     const rows = yield [`SELECT audit_ref, config_ref, endpoint_origin, requested_id, returned_id, identity_status
-      FROM custom_ai_audit WHERE tenant_id=? ORDER BY audit_ref`, tenantId];
+      FROM custom_ai_audit WHERE tenant_id=? AND expires_at>? ORDER BY audit_ref`, tenantId,now.toISOString()];
     return { rows };
   }
   if (action.kind === "policy") {
@@ -828,6 +837,16 @@ function* customOperation({ tenantId, userId, action }: CustomInput, keys?: Cred
     if (!["http:","https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash ||
         !["openai-compatible","anthropic-messages","gemini-generate-content"].includes(action.protocol) || !action.name.trim()) throw new AiSettingsError("VALIDATION_FAILED");
     const recipientChanged = config && (action.baseUrl !== context.baseUrl || action.protocol !== context.protocol);
+    const model = action.defaultModelId === undefined ? config?.default_model_id ?? null : action.defaultModelId;
+    const supports = action.supportsReasoningEffort ?? Boolean(config?.supports_reasoning_effort);
+    const effort = action.reasoningEffort === undefined ? (supports ? config?.reasoning_effort ?? null : null) : action.reasoningEffort;
+    if (effort !== null && !supports) throw new AiSettingsError("VALIDATION_FAILED");
+    const presets = action.presetModels === undefined && !recipientChanged ? String(config?.preset_models_json ?? "[]") : JSON.stringify(action.presetModels ?? []);
+    if (config && !recipientChanged && action.apiKey === undefined && action.name === config.name &&
+        model === config.default_model_id && supports === Boolean(config.supports_reasoning_effort) && effort === config.reasoning_effort) {
+      yield ["UPDATE custom_ai_configs SET preset_models_json=?, edit_pending=0 WHERE config_ref=?",presets,configRef];
+      return { configRef, revision };
+    }
     let candidate = action.apiKey;
     if (candidate === undefined) {
       if (!config || recipientChanged) throw new AiSettingsError("CREDENTIAL_REENTRY_REQUIRED");
@@ -846,11 +865,23 @@ function* customOperation({ tenantId, userId, action }: CustomInput, keys?: Cred
     } else {
       yield ["INSERT INTO custom_ai_configs (config_ref,tenant_id,user_id,name,revision,protocol,base_url,endpoint_origin,encrypted_credential) VALUES (?,?,?,?,?,?,?,?,?)",configRef,tenantId,userId,action.name,1,action.protocol,action.baseUrl,url.origin,encrypted];
     }
+    yield ["UPDATE custom_ai_configs SET default_model_id=?,supports_reasoning_effort=?,reasoning_effort=?,preset_models_json=? WHERE config_ref=?",
+      model as string | null,Number(supports),effort as string | null,presets,configRef];
     return { configRef, revision: revision + 1 };
   }
   if (action.kind === "beginEdit" || action.kind === "cancelEdit") {
     yield ["UPDATE custom_ai_configs SET edit_pending=? WHERE config_ref=?", Number(action.kind === "beginEdit"),configRef];
     return {};
+  }
+  if (action.kind === "settings") {
+    const [pin] = yield ["SELECT model_id,reasoning_effort FROM custom_ai_pins WHERE config_ref=? AND revision=?",configRef,revision];
+    const consents = yield ["SELECT category FROM custom_ai_consents WHERE config_ref=? AND recipient=? ORDER BY category",configRef,context.baseUrl];
+    const prices = yield ["SELECT model_id,input_usd_per_million,output_usd_per_million FROM custom_ai_prices WHERE config_ref=? ORDER BY model_id",configRef];
+    return { ...context, name:config.name, hasCredential:config.encrypted_credential !== null,
+      defaultModelId:config.default_model_id, supportsReasoningEffort:Boolean(config.supports_reasoning_effort),
+      reasoningEffort:config.reasoning_effort, presetModels:JSON.parse(String(config.preset_models_json)), pin:pin ?? null,
+      prices:prices.map(p => ({model:p.model_id,inputUsdPerMillion:p.input_usd_per_million,outputUsdPerMillion:p.output_usd_per_million})),
+      consentCategories:consents.map(c => c.category) };
   }
   if (action.kind === "resolve") {
     return { ...context, apiKey: config.encrypted_credential === null ? null : openCustomCredential(context,String(config.encrypted_credential),keys) };
@@ -881,22 +912,28 @@ function* customOperation({ tenantId, userId, action }: CustomInput, keys?: Cred
     const status = action.returned?.trim() && action.requested !== action.returned ? "unverified model identity" : null;
     yield [`INSERT INTO custom_ai_audit (audit_ref,tenant_id,config_ref,revision,endpoint_origin,requested_id,returned_id,identity_status,expires_at)
       VALUES (?,?,?,?,?,?,?,?,?)`,auditRef,tenantId,configRef,revision,String(config.endpoint_origin),action.requested,action.returned,status,expires];
-    yield [`INSERT INTO ai_attempts (id, tenant_id, provider, model, status, created_at) VALUES (?,?,'custom','custom',?,?)`,
-      attemptId,tenantId,action.returned?.trim() ? "succeeded" : "failed",now.toISOString()];
+    yield [`INSERT INTO ai_attempts (id, tenant_id, provider, model, status, created_at) VALUES (?,?,?,'custom',?,?)`,
+      attemptId,tenantId,`custom:${context.protocol}`,action.returned?.trim() ? "succeeded" : "failed",now.toISOString()];
     yield ["INSERT INTO custom_ai_attempt_refs VALUES (?,?)",attemptId,auditRef];
     if (action.batch) yield ["INSERT INTO custom_ai_batch_entries VALUES (?,?,?)",action.batch.ref,action.batch.index,auditRef];
     const [price] = yield ["SELECT * FROM custom_ai_prices WHERE config_ref=? AND model_id=?",configRef,action.requested];
     const validTokens = (n: number | null): n is number => n !== null && Number.isSafeInteger(n) && n >= 0;
     if (price?.input_usd_per_million == null || price.output_usd_per_million == null || !validTokens(action.inputTokens) || !validTokens(action.outputTokens)) return { auditRef, spendMicros:null };
-    const spendMicros = Math.round(action.inputTokens * Number(price.input_usd_per_million) + action.outputTokens * Number(price.output_usd_per_million));
-    if (!Number.isSafeInteger(spendMicros)) throw new AiSettingsError("VALIDATION_FAILED");
+    const units = BigInt(action.inputTokens) * customPriceUnits(Number(price.input_usd_per_million)) +
+      BigInt(action.outputTokens) * customPriceUnits(Number(price.output_usd_per_million));
+    const spendMicros = Number(`${units}e-324`);
+    if (spendMicros > Number.MAX_SAFE_INTEGER) throw new AiSettingsError("VALIDATION_FAILED");
     const day = new Intl.DateTimeFormat("en-CA",{timeZone:String(policy.timezone),year:"numeric",month:"2-digit",day:"2-digit"}).format(now);
+    // Workspace writes serialize within the owning repository transaction.
+    const balances = yield ["SELECT user_id,spend_units FROM custom_ai_daily_spend WHERE tenant_id=? AND local_day=?",tenantId,day];
+    const previous = balances.find(row => row.user_id === userId);
+    const userUnits = BigInt(String(previous?.spend_units ?? "0")) + units;
     yield [`INSERT INTO custom_ai_daily_spend VALUES (?,?,?,?) ON CONFLICT (tenant_id,local_day,user_id)
-      DO UPDATE SET usd_micros=custom_ai_daily_spend.usd_micros+excluded.usd_micros`,tenantId,userId,day,spendMicros];
-    const [sum] = yield ["SELECT SUM(usd_micros) AS total FROM custom_ai_daily_spend WHERE tenant_id=? AND local_day=?",tenantId,day];
+      DO UPDATE SET spend_units=excluded.spend_units`,tenantId,userId,day,userUnits.toString()];
+    const total = balances.reduce((sum,row) => sum + BigInt(String(row.spend_units)),units);
     for (const threshold of [80,100]) {
-      if (policy.ceiling_usd_micros != null && Number(sum.total) >= Number(policy.ceiling_usd_micros)*threshold/100) {
-        yield ["INSERT INTO custom_ai_threshold_alerts VALUES (?,?,?,?) ON CONFLICT DO NOTHING",tenantId,day,threshold,Number(sum.total)];
+      if (policy.ceiling_usd_micros != null && total * 100n >= customPriceUnits(Number(policy.ceiling_usd_micros)) * BigInt(threshold)) {
+        yield ["INSERT INTO custom_ai_threshold_alerts VALUES (?,?,?,?) ON CONFLICT DO NOTHING",tenantId,day,threshold,Number(`${total}e-324`)];
       }
     }
     return { auditRef, spendMicros };

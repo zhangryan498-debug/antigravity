@@ -52,6 +52,46 @@ describe('private custom settings', () => {
     expect(repo.db.prepare('SELECT * FROM custom_ai_consents').all()).toHaveLength(0);
   });
 
+  it('round-trips owner settings and retires only revision-changing edits', async () => {
+    await call(policy);
+    const configRef = String((await call({ ...create, defaultModelId:'default', supportsReasoningEffort:true,
+      reasoningEffort:'high', presetModels:['first'] })).configRef);
+    const ref = { configRef, revision:1 };
+    const edit = { ...create, ...ref, kind:'edit', apiKey:undefined } as const;
+    const settings = { ...ref, kind:'settings' } as const;
+    await expect(call(settings, memberId)).rejects.toThrow('CONFIG_UNAVAILABLE');
+    await call({ ...ref, kind:'pin', model:'selected', effort:'low' });
+    await call({ ...ref, kind:'consent', category:'products' });
+    await call({ ...ref, kind:'price', model:'default', input:0, output:null });
+    expect(await call({ ...edit, presetModels:['second'] })).toEqual(ref);
+    const saved = await call(settings);
+    expect(saved).toMatchObject({ name:create.name, defaultModelId:'default', supportsReasoningEffort:true,
+      reasoningEffort:'high', presetModels:['second'], pin:{model_id:'selected', reasoning_effort:'low'},
+      consentCategories:['products'], prices:[{model:'default',inputUsdPerMillion:0,outputUsdPerMillion:null}], hasCredential:true });
+    expect(saved).not.toHaveProperty('apiKey');
+    expect(saved).not.toHaveProperty('encrypted_credential');
+    expect((await call({ ...edit, defaultModelId:'new' })).revision).toBe(2);
+    await expect(call(settings)).rejects.toThrow('CONFIG_UNAVAILABLE');
+    expect(await call({ ...settings, revision:2 })).toMatchObject({ defaultModelId:'new', pin:null, consentCategories:['products'] });
+    expect((await call({ ...edit, revision:2, reasoningEffort:'medium' })).revision).toBe(3);
+    expect(await call({ ...settings, revision:3 })).toMatchObject({ reasoningEffort:'medium' });
+    await call({ ...edit, revision:3, baseUrl:'https://replacement.invalid', apiKey:create.apiKey });
+    expect(await call({ ...settings, revision:4 })).toMatchObject({ prices:[], presetModels:[], consentCategories:[] });
+  });
+
+  it('crosses fractional spend thresholds at eight and ten tokens', async () => {
+    await call({ ...policy, ceilingMicros:1 });
+    const configRef = String((await call(create)).configRef);
+    const ref = { configRef, revision:1 };
+    await call({ ...ref, kind:'price', model:'fraction', input:0.1, output:0 });
+    for (let i=1; i<=11; i++) {
+      const result = await call({ ...ref, kind:'attempt', requested:'fraction', returned:'fraction', inputTokens:1, outputTokens:0 });
+      expect(result.spendMicros).toBe(0.1);
+      const expected = [{ threshold:80, total_usd_micros:0.8 }, { threshold:100, total_usd_micros:1 }].filter(a => i >= a.threshold/10);
+      expect((await call({kind:'alerts'})).rows).toMatchObject(expected);
+    }
+  });
+
   it('retires pending edits and keyless configs on removal and prevents restoration', async () => {
     await call(policy);
     const configRef = String((await call(create, memberId)).configRef);

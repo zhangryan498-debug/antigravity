@@ -313,6 +313,10 @@ CREATE TABLE IF NOT EXISTS custom_ai_configs (
   base_url TEXT NOT NULL,
   endpoint_origin TEXT NOT NULL,
   encrypted_credential TEXT,
+  default_model_id TEXT,
+  supports_reasoning_effort INTEGER NOT NULL DEFAULT 0 CHECK (supports_reasoning_effort IN (0,1)),
+  reasoning_effort TEXT CHECK (reasoning_effort IS NULL OR (supports_reasoning_effort=1 AND reasoning_effort IN ('low','medium','high'))),
+  preset_models_json TEXT NOT NULL DEFAULT '[]',
   edit_pending INTEGER NOT NULL DEFAULT 0 CHECK (edit_pending IN (0,1)),
   UNIQUE (tenant_id, user_id, config_ref, revision),
   FOREIGN KEY (tenant_id, user_id) REFERENCES memberships(tenant_id, user_id) ON DELETE CASCADE
@@ -350,7 +354,7 @@ CREATE TABLE IF NOT EXISTS custom_ai_daily_spend (
   tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
   user_id TEXT NOT NULL,
   local_day TEXT NOT NULL,
-  usd_micros BIGINT NOT NULL CHECK (usd_micros >= 0),
+  spend_units TEXT NOT NULL,
   PRIMARY KEY (tenant_id, local_day, user_id)
 );
 
@@ -358,7 +362,7 @@ CREATE TABLE IF NOT EXISTS custom_ai_threshold_alerts (
   tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
   local_day TEXT NOT NULL,
   threshold INTEGER NOT NULL CHECK (threshold IN (80,100)),
-  total_usd_micros BIGINT NOT NULL,
+  total_usd_micros DOUBLE PRECISION NOT NULL,
   PRIMARY KEY (tenant_id, local_day, threshold)
 );
 

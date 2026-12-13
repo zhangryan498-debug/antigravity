@@ -1,4 +1,7 @@
-﻿import { randomUUID } from "node:crypto";
+﻿import { createServer } from "node:http";
+import { once } from "node:events";
+import { OUTBOUND_MAX_BYTES, OutboundClient } from "../src/modules/outbound.js";
+import { randomUUID } from "node:crypto";
 import { afterEach, expect, it, vi } from "vitest";
 import { createDefaultStudioSeed } from "../src/contracts.js";
 import { SqliteRepository } from "../src/db/repository.js";
@@ -8,7 +11,7 @@ import { outboundFixture } from "./helpers/outbound-fixture.js";
 const repos: SqliteRepository[] = [];
 afterEach(async () => { for (const repo of repos.splice(0)) await repo.close(); });
 
-async function fixture() {
+async function fixture(baseUrl = "https://gateway.example") {
   const repo = new SqliteRepository();
   repos.push(repo);
   const keys = { activeVersion: "1", keys: { "1": randomUUID() } };
@@ -17,14 +20,15 @@ async function fixture() {
   const actor = { tenantId: owner.tenant.id, userId: owner.user.id };
   const call = (action: Parameters<typeof repo.customAi>[0]["action"]) => repo.customAi({ ...actor, action }, keys);
   await call({ kind: "policy", enabled: true, ceilingMicros: 5, timezone: "UTC" });
-  const config = { name: "Gateway", protocol: "openai-compatible", baseUrl: "https://gateway.example", apiKey: randomUUID() };
+  const config = { name: "Gateway", protocol: "openai-compatible", baseUrl, apiKey: randomUUID() };
   const ref = { configRef: String((await call({ ...config, kind: "create" })).configRef), revision: 1 };
   await call({ kind: "consent", ...ref, category: "site" });
   await call({ kind: "price", ...ref, model: "alpha", input: 1, output: 2 });
   const context = { target: { kind: "site", field: "headline" } as const, state: createDefaultStudioSeed() };
-  return { repo, actor, ref, call, config, send: (fake: ReturnType<typeof outboundFixture>, selection: unknown, caller = actor) =>
-    runAcceptedCustomGeneration(repo, caller, selection, context,
-      { lookup: fake.lookup, httpsRequest: fake.request as unknown as typeof import("node:https").request }, keys) };
+  const sendWith = (transport: Parameters<typeof runAcceptedCustomGeneration>[4], selection: unknown, caller = actor) =>
+    runAcceptedCustomGeneration(repo, caller, selection, context, transport, keys, { allowLoopback: true });
+  return { repo, actor, ref, call, config, context, sendWith, send: (fake: ReturnType<typeof outboundFixture>, selection: unknown, caller = actor) =>
+    sendWith({ lookup: fake.lookup, httpsRequest: fake.request as unknown as typeof import("node:https").request }, selection, caller) };
 }
 
 it.each([
@@ -63,12 +67,13 @@ it("rejects invalid selections and foreign, stale or revoked references before d
   expect(fake.calls).toHaveLength(0);
 });
 
-it("records only a dispatched timeout and leaves spend uncounted", async () => {
+it.each(["client", "options"])("records a dispatched timeout through %s and leaves spend uncounted", async mode => {
   const f = await fixture();
   const fake = outboundFixture({ hang: "body" });
   vi.useFakeTimers();
   try {
-    const failed = expect(f.send(fake, { ...f.ref, model: "alpha" })).rejects.toMatchObject({ code: "PROVIDER_TIMEOUT" });
+    const transport = mode === "client" ? fake.client : { lookup: fake.lookup, httpsRequest: fake.request as unknown as typeof import("node:https").request };
+    const failed = expect(f.sendWith(transport, { ...f.ref, model: "alpha" })).rejects.toMatchObject({ code: "PROVIDER_TIMEOUT" });
     await vi.advanceTimersByTimeAsync(25_001);
     await failed;
     expect(fake.calls).toHaveLength(1);
@@ -90,4 +95,48 @@ it("revalidates an explicit selection against the edited revision", async () => 
   await f.send(fake, { ...revised, model: "alpha" });
   expect((await f.call({ kind: "settings", ...revised })).pin).toMatchObject({ model_id: "alpha" });
   expect(fake.calls).toHaveLength(2);
+});
+
+it.each(["client", "options"])("audits a flushed request followed by disconnect through %s", async mode => {
+  let received = "";
+  const server = createServer((req, res) => {
+    req.setEncoding("utf8");
+    req.on("data", chunk => { received += chunk; });
+    req.on("end", () => res.destroy());
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  try {
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Missing loopback port");
+    const f = await fixture("http://127.0.0.1:" + address.port);
+    const options = { allowCustomLoopback: true };
+    const transport = mode === "client" ? new OutboundClient(options) : options;
+    await expect(f.sendWith(transport, { ...f.ref, model: "alpha" })).rejects.toMatchObject({ code: "OUTBOUND_NETWORK_ERROR" });
+    expect(JSON.parse(received)).toMatchObject({ model: "alpha" });
+    expect((await f.call({ kind: "audit" })).rows).toMatchObject([{ requested_id: "alpha", returned_id: null }]);
+    expect((await f.call({ kind: "alerts" })).rows).toEqual([]);
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+  }
+});
+
+it.each(["client", "options"])("excludes pre-send selection and destination denials through %s", async mode => {
+  const f = await fixture();
+  const fake = outboundFixture();
+  fake.lookup.mockResolvedValue([{ family: 4, address: "127.0.0.1" }]);
+  const options = { lookup: fake.lookup, httpsRequest: fake.request as unknown as typeof import("node:https").request };
+  const transport = mode === "client" ? new OutboundClient(options) : options;
+  await expect(f.sendWith(transport, f.ref)).rejects.toMatchObject({ statusCode: 422 });
+  await expect(f.sendWith(transport, { ...f.ref, model: "alpha" })).rejects.toMatchObject({ code: "OUTBOUND_DESTINATION_DENIED" });
+  f.context.state.site.brand = "x".repeat(OUTBOUND_MAX_BYTES);
+  await expect(f.sendWith(transport, { ...f.ref, model: "alpha" })).rejects.toMatchObject({
+    statusCode: 413, code: "PROVIDER_BODY_TOO_LARGE",
+  });
+  const another = await f.call({ ...f.config, kind: "create" });
+  await expect(f.sendWith(transport, { configRef: another.configRef, revision: 1, model: "alpha" }))
+    .rejects.toMatchObject({ statusCode: 403, code: "CUSTOM_CONSENT_REQUIRED" });
+  expect(fake.lookup).toHaveBeenCalledTimes(1);
+  expect(fake.calls).toHaveLength(0);
+  expect((await f.call({ kind: "audit" })).rows).toEqual([]);
 });

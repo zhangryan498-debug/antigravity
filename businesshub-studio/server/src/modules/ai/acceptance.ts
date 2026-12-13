@@ -74,8 +74,8 @@ export async function runAcceptedCustomGeneration(repo: Repository, actor: { ten
   const generate = { "openai-compatible": generateCustomOpenAi, "anthropic-messages": generateCustomAnthropic,
     "gemini-generate-content": generateCustomGemini }[config.protocol];
   const selected = validateCustomGeneration(parsed.data, config);
-  let sent = false;
-  const client = "requestCustom" in transport ? transport : observedClient(transport, () => { sent = true; });
+  let replyObserved = false;
+  const client = "requestCustom" in transport ? transport : new OutboundClient(transport);
   if (parsed.data.model !== undefined || parsed.data.reasoningEffort !== undefined) {
     await repo.customAi({ ...actor, action: { kind: "pin", configRef, revision,
       model: selected.model, effort: selected.reasoningEffort ?? null } });
@@ -87,15 +87,16 @@ export async function runAcceptedCustomGeneration(repo: Repository, actor: { ten
   let result: Awaited<ReturnType<typeof generate>>;
   try {
     result = await generate(config, parsed.data, context, client, policy, (id, usage) => {
-      sent = true;
+      replyObserved = true;
       returned = id?.slice(0, 256) ?? null;
       inputTokens = usage.inputTokens ?? null;
       outputTokens = usage.outputTokens ?? null;
     });
   } catch (err) {
-    const responseReceived = err instanceof CustomInputError && err.statusCode === 502;
-    if ((sent || responseReceived) &&
-        (err instanceof CustomInputError || err instanceof OutboundRequestError || err instanceof LlmSuggestionError)) {
+    // DNS, connection and timeout failures are auditable attempts even without an HTTP reply.
+    const transportFailure = err instanceof OutboundRequestError && (err.statusCode === 502 || err.statusCode === 504);
+    if (transportFailure || (err instanceof CustomInputError && err.statusCode === 502) ||
+        (replyObserved && err instanceof LlmSuggestionError)) {
       await repo.customAi({ ...actor, action: { ...attempt, returned, inputTokens, outputTokens,
         status: "failed", errorCode: err.code } });
     }
@@ -116,14 +117,14 @@ type SpendAlertRoute = { tenantId: string; userId: string; localDay: string; thr
 export type SpendAlertSinks = Record<SpendAlertChannel,
   (route: SpendAlertRoute, display: { totalSpendUsd: number }) => Promise<void>>;
 
-const alertDeliveries = new WeakMap<SpendAlertSinks, Map<string, Promise<void>>>();
+const alertDeliveries = new WeakMap<Repository, Map<string, Promise<void>>>();
 
 export async function dispatchCustomSpendAlerts(repo: Repository, actor: { tenantId: string; userId: string },
   sinks: SpendAlertSinks) {
   const { rows } = await repo.customAi({ ...actor, action: { kind: "alerts" } });
   if (!Array.isArray(rows)) throw new Error("Invalid spend alert receipt");
-  const deliveries = alertDeliveries.get(sinks) ?? new Map<string, Promise<void>>();
-  alertDeliveries.set(sinks, deliveries);
+  const deliveries = alertDeliveries.get(repo) ?? new Map<string, Promise<void>>();
+  alertDeliveries.set(repo, deliveries);
   for (const row of rows) {
     const route = { tenantId: actor.tenantId, userId: actor.userId, localDay: String(row.local_day), threshold: Number(row.threshold) };
     const display = { totalSpendUsd: Number(row.total_usd_micros) / 1e6 };

@@ -1,6 +1,8 @@
+import { isSameCloudSession } from "./domain/cloudApproval";
 import { useEffect, useId, useMemo, useRef, useState, type ChangeEvent, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import * as m2Model from "./domain/model";
 import * as m2Store from "./domain/store";
+import * as cloudSites from "./domain/cloudClient";
 import type { SiteErrorContext } from "./p14ErrorCopy";
 import { SiteAssortmentPanel } from "./SiteAssortmentPanel";
 import {
@@ -13,6 +15,8 @@ import {
   SiteStatusChip,
   SiteDirtySwitchDialog,
   buildAssortmentItems,
+  cloudSiteView,
+  rememberCloudSiteView,
   buildSiteDirectoryRows,
   buildSitesIndexManifest,
   createListingSourceImport,
@@ -33,7 +37,6 @@ import {
   SITE_SWITCH_FROM_DIRECTORY,
   addReadyProductsToSession,
   resolveSiteSwitch,
-  siteHasDefaultOnlyActions,
   type SiteSwitchChoice,
   type SiteSwitchPrompt,
 } from "./SiteDirectoryPanel";
@@ -101,6 +104,8 @@ import {
   diffStateMeta,
   findStaleDraftProducts,
   RELEASES_STORAGE_LIMIT,
+  releasesForSite,
+  restoreBackupForSite,
   type BlockingProductIssue,
 } from "./domain/releaseHistory";
 import {
@@ -152,6 +157,7 @@ import {
   normalizeSiteUrl,
   packageStaticSite,
   resolveExportProducts,
+  siteExportFilename,
   STOREFRONT_THEME_TOKENS,
   type StaticSiteResult,
 } from "./domain/staticExport";
@@ -2791,6 +2797,632 @@ function withServerSiteRevision<T>(
   return fetchSiteDetail(session, siteId).then((detail) => call(detail.siteRevision));
 }
 
+type ServerSiteAnswer = cloudSites.SiteWriteResponse;
+
+/** M2-S8b Slice 1c fix B: the in-memory server view of a site is scoped to one session identity. */
+export function cloudSiteViewKey(session: CloudSession): string {
+  return [session.tenant?.id ?? "", session.user?.id ?? "", session.token].join("|");
+}
+
+/**
+ * M2-S8b Slice 1c fix A: the server sends flat listingState / listingReason; a nested
+ * listing object is read only when the flat fields are absent.
+ */
+export function serverListingFields(
+  record: Record<string, unknown>,
+  prior: m2Model.SiteLocalMetadata["listing"] | undefined,
+  now: string,
+): unknown {
+  if (record.listingState === undefined && record.listing !== undefined) return record.listing;
+  const state = record.listingState;
+  if (state !== "listed" && state !== "unlisted" && state !== "delisted") return undefined;
+  const reason = typeof record.listingReason === "string" ? record.listingReason : null;
+  return {
+    state,
+    source: state === "delisted" ? (reason === "MANUAL_HOLD" ? "manual" : "auto") : null,
+    automatic: state === "listed",
+    reason,
+    listedAt: state === "listed" ? (prior?.listedAt ?? now) : null,
+  };
+}
+
+/** M2-S8b Slice 1c fix D: PATCH the name, plus the slug only when it is non-empty and changed. */
+export function editPatchBody(
+  state: StudioState,
+  siteId: string,
+  name: string,
+  slug: string,
+): { name: string; slug?: string } {
+  const current = m2Model.listSites(state).find((site) => site.id === siteId)?.slug;
+  return slug && slug !== current ? { name, slug } : { name };
+}
+
+/** M2-S8b Slice 1c: cloud Builder save / saveOrder PATCH the draft at the live server revision. */
+export function patchCloudSiteDraft(
+  session: CloudSession,
+  siteId: string,
+  draft: SiteDraft,
+): Promise<ServerSiteAnswer> {
+  return withServerSiteRevision(session, siteId, (expectedRevision) =>
+    cloudSites.patchSiteOnServer(session, siteId, {
+      draft: cloudSites.toServerSiteDraft(draft),
+      expectedRevision,
+    }),
+  );
+}
+
+/** M2-S8b Slice 1c fix C: keeps site-default and the siblings the server listed. */
+export function pruneCloudSiblings(state: StudioState, ids: readonly string[]): StudioState {
+  const keep = (id: string) => id === m2Model.DEFAULT_SITE_ID || ids.includes(id);
+  const sites = (state.sites ?? []).filter((entry) => keep(entry.id));
+  const siteMetadata = (state.siteMetadata ?? []).filter((meta) => keep(meta.siteId));
+  if (
+    sites.length === (state.sites ?? []).length &&
+    siteMetadata.length === (state.siteMetadata ?? []).length
+  )
+    return state;
+  return { ...state, sites, siteMetadata };
+}
+
+type CloudSiteViewInput = Parameters<typeof rememberCloudSiteView>[2];
+/** Role 1 r3 Item 2: one site view a hydration staged until its caller accepts the answer. */
+export type StagedCloudSiteView = { siteId: string; view: CloudSiteViewInput };
+/** Role 1 r3 Item 2: hydrateCloudSites writes nothing to cloudSiteViews before publishViews. */
+export type CloudSiteHydration = { state: StudioState; publishViews: () => void };
+
+/**
+ * Role 1 r4 Item 2: one ticket counter shared by App and SiteWorkspace, which hydrate the same
+ * studio state and cloudSiteViews map; only the newest hydration from either caller may publish.
+ */
+export type CloudHydrationGate = { issue(): number; isLatest(ticket: number): boolean };
+export function createCloudHydrationGate(): CloudHydrationGate {
+  let latest = 0;
+  return {
+    issue: () => {
+      latest += 1;
+      return latest;
+    },
+    isLatest: (ticket) => ticket === latest,
+  };
+}
+
+/**
+ * Role 1 r4 Item 2: App's cloud site hydration. An answer is accepted only while its ticket is
+ * still the newest on the shared gate and the started session is current; views publish for the
+ * same view key, then accept runs in the same tick. A failure reaches fail only when accepted.
+ */
+export async function runAppCloudHydration({
+  gate,
+  started,
+  read,
+  now,
+  currentSession,
+  extend,
+  accept,
+  fail,
+}: {
+  gate: CloudHydrationGate;
+  started: CloudSession;
+  read: () => StudioState;
+  now: string;
+  currentSession: () => CloudSession | null;
+  extend?: (sites: StudioState) => Promise<StudioState>;
+  accept: (next: StudioState) => void;
+  fail?: (error: unknown) => void;
+}): Promise<boolean> {
+  const ticket = gate.issue();
+  const live = (): CloudSession | null => {
+    const current = currentSession();
+    return gate.isLatest(ticket) && current && isSameCloudSession(started, current) ? current : null;
+  };
+  try {
+    const hydrated = await hydrateCloudSites(started, read, now);
+    const sites = hydrated.state;
+    const next = extend ? await extend(sites).catch(() => sites) : sites;
+    const current = live();
+    if (!current) return false;
+    if (cloudSiteViewKey(current) === cloudSiteViewKey(started)) hydrated.publishViews();
+    accept(next);
+    return true;
+  } catch (err) {
+    if (live()) fail?.(err);
+    return false;
+  }
+}
+
+/** A view without a releases array keeps the rows published for this site at publish time. */
+function publishCloudSiteView(viewKey: string, siteId: string, view: CloudSiteViewInput): void {
+  rememberCloudSiteView(
+    viewKey,
+    siteId,
+    view.releases ? view : { ...view, releases: cloudSiteView(viewKey, siteId)?.releases ?? [] },
+  );
+}
+
+/**
+ * M2-S8b F1: folds one server site answer (GET detail or a write response) into the
+ * local projection: draft, name/slug, lifecycle, live revision, listing and flags.
+ * An answer without a site record or a draft leaves the state untouched.
+ */
+export function applyServerSite(
+  state: StudioState,
+  answer: ServerSiteAnswer,
+  now: string,
+  viewKey: string | null = null,
+  stage: StagedCloudSiteView[] | null = null,
+): StudioState {
+  const record = answer.site;
+  const id = typeof record?.id === "string" ? record.id : "";
+  if (!record || !id) return state;
+  const draft = (answer.draft as SiteDraft | undefined) ?? m2Model.findSite(state, id)?.draft;
+  if (!draft) return state;
+  const lifecycle = m2Model.siteLifecycleSchema.safeParse(record.lifecycleStatus);
+  const archived = lifecycle.success ? lifecycle.data === "archived" : undefined;
+  const slug = typeof record.slug === "string" && record.slug ? record.slug : undefined;
+  const name = typeof record.name === "string" ? record.name.slice(0, 80) : undefined;
+  const next: StudioState = { ...state };
+  if (id === m2Model.DEFAULT_SITE_ID) {
+    next.site = structuredClone(draft);
+  } else {
+    const prior = (state.sites ?? []).find((entry) => entry.id === id);
+    const entry: m2Model.SiteEntry = {
+      ...prior,
+      id,
+      slug: slug ?? prior?.slug ?? id,
+      name: name ?? prior?.name,
+      archived: archived ?? prior?.archived,
+      draft: structuredClone(draft),
+    };
+    next.sites = prior
+      ? (state.sites ?? []).map((e) => (e.id === id ? entry : e))
+      : [...(state.sites ?? []), entry];
+  }
+  // M2-S8b Slice 2b: no reconcileLocalSites here. It injected a synthetic local listing task
+  // (rejected by PUT /workspace) and re-derived every site; only this site's metadata row
+  // is upserted below, and tasks, runs and products stay untouched.
+  // M2-S8b Slice 2c: GET /sites/:id releases ([{ id, version, createdAt }]) sync this site only.
+  // Role 1 r2 Item 2: only genuine local snapshots stay in state.releases; the server's
+  // { id, version, createdAt } rows live in the session-scoped site view below.
+  if (Array.isArray(answer.releases)) {
+    next.releases = syncServerSiteReleases(state, id, answer.releases, now);
+  }
+  const selected = new Set(draft.productIds);
+  const priorMeta = m2Model.findSiteMetadata(state, id);
+  const priorListing = priorMeta?.listing;
+  const listing = m2Model.listingFieldsSchema.safeParse(
+    serverListingFields(record, priorListing, now),
+  );
+  if (viewKey) {
+    const view: CloudSiteViewInput = {
+      blockers: Array.isArray(answer.blockers)
+        ? answer.blockers.filter((b): b is string => typeof b === "string")
+        : [],
+      lifecycle: lifecycle.success ? lifecycle.data : null,
+      releaseCount: Array.isArray(answer.releases) ? answer.releases.length : null,
+      // Role 1 r3 Item 2: no releases array keeps the published rows, read at publish time.
+      releases: Array.isArray(answer.releases) ? serverReleaseMetadata(answer.releases, now) : undefined,
+    };
+    // Role 1 r3 Item 2: a hydration stages its views; its caller publishes them only after
+    // the sequence and session (or scope epoch) checks accept the answer.
+    if (stage) stage.push({ siteId: id, view });
+    else publishCloudSiteView(viewKey, id, view);
+  }
+  const revision = answer.siteRevision;
+  // Only this site's row changes; every other site's metadata (and revision) is kept as is.
+  const meta: m2Model.SiteLocalMetadata = {
+    siteId: id,
+    name: name ?? priorMeta?.name ?? next.sites?.find((e) => e.id === id)?.name ?? "",
+    slug: slug ?? priorMeta?.slug ?? id,
+    lifecycleStatus: lifecycle.success
+      ? lifecycle.data
+      : (priorMeta?.lifecycleStatus ?? (archived ? "archived" : "draft")),
+    siteRevision: cloudSites.isPositiveRevision(revision) ? revision : (priorMeta?.siteRevision ?? 0),
+    listing: listing.success
+      ? listing.data
+      : (priorMeta?.listing ?? {
+          state: "unlisted",
+          source: null,
+          automatic: false,
+          reason: null,
+          listedAt: null,
+        }),
+    productFlags: Array.isArray(answer.productFlags)
+      ? answer.productFlags
+          .filter((flag) => selected.has(flag.productId))
+          .map(({ productId, publicationState, featured }) => ({
+            productId,
+            publicationState,
+            featured,
+          }))
+      : (priorMeta?.productFlags ?? []),
+  };
+  const metas = state.siteMetadata ?? [];
+  return {
+    ...next,
+    siteMetadata: priorMeta ? metas.map((m) => (m.siteId === id ? meta : m)) : [...metas, meta],
+  };
+}
+
+/**
+ * M2-S8b F1: every visible page of GET /sites (limit 50), then GET /sites/:id per listed
+ * site. Slice 1c fix C: after a complete listing, non-default siblings the server did not
+ * return (stale, revoked or hidden) are dropped. state may be a getter, so the answers fold
+ * into the latest local state once every request has settled.
+ */
+export async function hydrateCloudSites(
+  session: CloudSession,
+  state: StudioState | (() => StudioState),
+  now: string,
+  options: cloudSites.SiteRequestOptions = {},
+): Promise<CloudSiteHydration> {
+  const ids: string[] = [];
+  let cursor: string | undefined;
+  let complete = false;
+  for (let page = 0; page < 50; page += 1) {
+    const answer = await cloudSites.listSitesOnServer(
+      session,
+      cursor ? { limit: 50, cursor } : { limit: 50 },
+      options,
+    );
+    for (const site of answer.sites ?? []) {
+      if (typeof site.id === "string" && site.id && !ids.includes(site.id)) ids.push(site.id);
+    }
+    cursor =
+      typeof answer.nextCursor === "string" && answer.nextCursor ? answer.nextCursor : undefined;
+    if (!cursor) {
+      complete = true;
+      break;
+    }
+  }
+  const answers: ServerSiteAnswer[] = [];
+  for (const id of ids) answers.push(await cloudSites.fetchSiteDetail(session, id, options));
+  let next = typeof state === "function" ? state() : state;
+  if (complete) next = pruneCloudSiblings(next, ids);
+  const viewKey = cloudSiteViewKey(session);
+  // Role 1 r3 Item 2: side-effect-free on cloudSiteViews. A late or out-of-session answer the
+  // caller discards can neither overwrite current rows nor evict another session's views.
+  const staged: StagedCloudSiteView[] = [];
+  for (const answer of answers) next = applyServerSite(next, answer, now, viewKey, staged);
+  let published = false;
+  const publishViews = () => {
+    if (published) return;
+    published = true;
+    for (const { siteId, view } of staged) publishCloudSiteView(viewKey, siteId, view);
+  };
+  return { state: next, publishViews };
+}
+
+/** M2-S8b F1: keyed create; a response without a draft is completed by GET /sites/:id. */
+export async function createCloudSite(
+  session: CloudSession,
+  input: cloudSites.CreateSiteInput,
+  options: cloudSites.SiteRequestOptions = {},
+): Promise<ServerSiteAnswer> {
+  const { result } = await cloudSites.createSiteWithRetry(session, input, options);
+  const id = typeof result.site?.id === "string" ? result.site.id : "";
+  if (result.draft || !id) return result;
+  return cloudSites.fetchSiteDetail(session, id, options);
+}
+
+type CloudListingSource = NonNullable<StudioState["listingSource"]>;
+
+/** M2-S8b Slice 1d: only tenant managers may read or replace the listing source. */
+export function isCloudTenantManager(session: CloudSession): boolean {
+  return session.permissions.includes("tenant:manage");
+}
+
+function readListingSource(value: unknown): CloudListingSource | null {
+  const raw = value as { schemaVersion?: unknown; revision?: unknown; sites?: unknown } | null;
+  if (!raw || typeof raw !== "object" || raw.schemaVersion !== 1) return null;
+  const revision = raw.revision;
+  if (typeof revision !== "number" || !Number.isInteger(revision) || revision < 1) return null;
+  if (!Array.isArray(raw.sites)) return null;
+  const sites: Array<{ siteId: string; allowListing: boolean }> = [];
+  for (const entry of raw.sites as Array<{ siteId?: unknown; allowListing?: unknown } | null>) {
+    if (!entry || typeof entry.siteId !== "string" || typeof entry.allowListing !== "boolean") return null;
+    sites.push({ siteId: entry.siteId, allowListing: entry.allowListing });
+  }
+  return { schemaVersion: 1, revision, sites } as CloudListingSource;
+}
+
+/**
+ * M2-S8b Slice 1d: folds a GET/PUT /sites/listing-source answer (wrapped or bare) into
+ * state; an unreadable answer keeps the fallback (the accepted PUT body) or the state.
+ */
+export function applyServerListingSource(
+  state: StudioState,
+  answer: unknown,
+  fallback: CloudListingSource | null = null,
+): StudioState {
+  const record = answer as { listingSource?: unknown; source?: unknown } | null;
+  const source =
+    readListingSource(record?.listingSource) ??
+    readListingSource(record?.source) ??
+    readListingSource(answer) ??
+    fallback;
+  return source ? { ...state, listingSource: source } : state;
+}
+
+/** M2-S8b Slice 1d: managers hydrate the listing source; non-managers make no request. */
+export async function hydrateCloudListingSource(
+  session: CloudSession,
+  state: StudioState | (() => StudioState),
+  options: cloudSites.SiteRequestOptions = {},
+): Promise<StudioState> {
+  const read = () => (typeof state === "function" ? state() : state);
+  if (!isCloudTenantManager(session)) return read();
+  const answer = await cloudSites.fetchListingSourceOnServer(session, options);
+  return applyServerListingSource(read(), answer);
+}
+
+/**
+ * M2-S8b Slice 1d: GET /workspace is default-site only, so applying it (pull, push, login,
+ * AI accept, Shopify, scheduler) keeps the hydrated cloud siblings, their metadata and the
+ * listing source; entries the snapshot does carry win.
+ */
+export function preserveCloudSites(prev: StudioState, next: StudioState): StudioState {
+  const siteIds = new Set((next.sites ?? []).map((entry) => entry.id));
+  const sites = [...(next.sites ?? []), ...(prev.sites ?? []).filter((e) => !siteIds.has(e.id))];
+  const metaIds = new Set((next.siteMetadata ?? []).map((meta) => meta.siteId));
+  const siteMetadata = [
+    ...(next.siteMetadata ?? []),
+    ...(prev.siteMetadata ?? []).filter((meta) => !metaIds.has(meta.siteId)),
+  ];
+  // Role 1 r2 item 1: GET /workspace carries site-default history and backup only, so a
+  // retained sibling keeps its prior releases (by siteId + id) and restore backup. Incoming
+  // entries win; site-default history, backup and master products stay as pulled.
+  const own = (id?: string) => id || m2Model.DEFAULT_SITE_ID;
+  const retained = new Set(
+    sites.map((entry) => entry.id).filter((id) => id !== m2Model.DEFAULT_SITE_ID),
+  );
+  const releaseKey = (r: { siteId?: string; id: string }) => `${own(r.siteId)}\u0000${r.id}`;
+  const incoming = new Set(next.releases.map(releaseKey));
+  const carried = prev.releases.filter(
+    (r) => retained.has(own(r.siteId)) && !incoming.has(releaseKey(r)),
+  );
+  let releases = next.releases;
+  if (carried.length) {
+    const touched = new Set(carried.map((r) => own(r.siteId)));
+    const kept = next.releases.filter((r) => !touched.has(own(r.siteId)));
+    const merged = [...touched].flatMap((id) =>
+      [...next.releases, ...carried]
+        .filter((r) => own(r.siteId) === id)
+        .sort((a, b) => b.version - a.version),
+    );
+    releases = [...kept, ...merged];
+  }
+  const incomingBackups = next.restoreBackupsBySite ?? {};
+  const carriedBackups = Object.entries(prev.restoreBackupsBySite ?? {}).filter(
+    ([id]) => retained.has(id) && !(id in incomingBackups),
+  );
+  const restoreBackupsBySite = carriedBackups.length
+    ? { ...Object.fromEntries(carriedBackups), ...incomingBackups }
+    : next.restoreBackupsBySite;
+  return {
+    ...next,
+    sites: sites.length ? sites : next.sites,
+    siteMetadata: siteMetadata.length ? siteMetadata : next.siteMetadata,
+    listingSource: next.listingSource ?? prev.listingSource,
+    releases,
+    ...(restoreBackupsBySite !== undefined ? { restoreBackupsBySite } : {}),
+  };
+}
+
+/** M2-S8b Slice 2c: a release identity as the server sends it (POST answers and GET /sites/:id). */
+type ServerReleaseRef = {
+  id: string;
+  version: number;
+  createdAt?: string;
+  /** Role 2 r1 R1: the restored draft/flags from POST .../restore (mirrors releaseHistory.ts). */
+  draft?: SiteDraft;
+  productFlags?: m2Model.SiteProductFlag[];
+};
+
+function readServerRelease(value: unknown): ServerReleaseRef | null {
+  const raw = value as { id?: unknown; version?: unknown; createdAt?: unknown } | null;
+  if (!raw || typeof raw !== "object" || typeof raw.id !== "string" || !raw.id) return null;
+  const version = raw.version;
+  if (typeof version !== "number" || !Number.isInteger(version) || version < 1) return null;
+  return {
+    id: raw.id,
+    version,
+    ...(typeof raw.createdAt === "string" ? { createdAt: raw.createdAt } : {}),
+  };
+}
+
+/** Role 1 r2 Item 2: one server release row kept in memory per session; never a snapshot. */
+export type ServerReleaseMetadata = { id: string; version: number; createdAt: string };
+
+/**
+ * Role 1 r2 Item 2: the validated server release list for one site (version DESC, one row
+ * per id and per version). It feeds the Builder history list only.
+ */
+export function serverReleaseMetadata(
+  list: readonly unknown[],
+  now: string,
+): ServerReleaseMetadata[] {
+  const rows: ServerReleaseMetadata[] = [];
+  const ids = new Set<string>();
+  const versions = new Set<number>();
+  const listed = list
+    .map(readServerRelease)
+    .filter((r): r is ServerReleaseRef => r !== null)
+    .sort((a, b) => b.version - a.version);
+  for (const entry of listed) {
+    if (ids.has(entry.id) || versions.has(entry.version)) continue;
+    ids.add(entry.id);
+    versions.add(entry.version);
+    rows.push({ id: entry.id, version: entry.version, createdAt: entry.createdAt ?? now });
+  }
+  return rows;
+}
+
+/** Role 1 r2 Item 2: one Builder history row; `snapshot` is null for a metadata-only server version. */
+export type ReleaseHistoryRow = ServerReleaseMetadata & { snapshot: Release | null };
+
+/**
+ * Role 1 r2 Item 2: genuine snapshots and session metadata merged by (siteId, id) for the
+ * history list only (one row per version, newest first; a genuine snapshot wins).
+ */
+export function mergeReleaseHistoryRows(
+  genuine: readonly Release[],
+  meta: readonly ServerReleaseMetadata[],
+): ReleaseHistoryRow[] {
+  const ids = new Set(genuine.map((r) => r.id));
+  const versions = new Set(genuine.map((r) => r.version));
+  const rows: ReleaseHistoryRow[] = genuine.map((r) => ({
+    id: r.id,
+    version: r.version,
+    createdAt: r.createdAt,
+    snapshot: r,
+  }));
+  for (const row of meta) {
+    if (ids.has(row.id) || versions.has(row.version)) continue;
+    ids.add(row.id);
+    versions.add(row.version);
+    rows.push({ id: row.id, version: row.version, createdAt: row.createdAt, snapshot: null });
+  }
+  return rows.sort((a, b) => b.version - a.version);
+}
+
+/**
+ * M2-S8b Slice 2c: aligns one site's release history with the server list (version DESC).
+ * A known id keeps its genuine local snapshot (version/createdAt aligned). Role 1 r2 Item 2:
+ * an unknown id is never fabricated from the current draft; it stays metadata-only in the
+ * session site view. Every other site's releases are returned as they were.
+ * site-default history also travels in GET/PUT /workspace, so its local-only entries stay.
+ */
+export function syncServerSiteReleases(
+  state: StudioState,
+  siteId: string,
+  list: readonly unknown[],
+  now: string,
+): StudioState["releases"] {
+  type Entry = StudioState["releases"][number];
+  const owns = (r: Entry) => (r.siteId || m2Model.DEFAULT_SITE_ID) === siteId;
+  const known = new Map(state.releases.filter(owns).map((r) => [r.id, r] as const));
+  const listed = list
+    .map(readServerRelease)
+    .filter((r): r is ServerReleaseRef => r !== null)
+    .sort((a, b) => b.version - a.version);
+  const seen = new Set<string>();
+  const synced: Entry[] = [];
+  for (const entry of listed) {
+    if (seen.has(entry.id)) continue;
+    seen.add(entry.id);
+    const prior = known.get(entry.id);
+    const createdAt = entry.createdAt ?? prior?.createdAt ?? now;
+    if (!prior) continue;
+    if (prior.version === entry.version && prior.createdAt === createdAt) synced.push(prior);
+    else synced.push({ ...prior, version: entry.version, createdAt });
+  }
+  const keptLocal =
+    siteId === m2Model.DEFAULT_SITE_ID
+      ? state.releases.filter((r) => owns(r) && !seen.has(r.id))
+      : [];
+  const own = [...synced, ...keptLocal].sort((a, b) => b.version - a.version);
+  const result = [...own, ...state.releases.filter((r) => !owns(r))];
+  return result.length === state.releases.length && result.every((r, i) => r === state.releases[i])
+    ? state.releases
+    : result;
+}
+
+type CloudReleaseHooks = {
+  /** False once the session identity or the site changed: the answer is dropped. */
+  isCurrent: () => boolean;
+  /** Folds the refreshed GET /sites/:id (lifecycle, listing, revision, releases) for this site. */
+  applyDetail: (answer: ServerSiteAnswer) => void;
+};
+
+/** Slice 2c: a failed refresh after a successful write is never retried as a second write. */
+async function refreshCloudSiteDetail(
+  session: CloudSession,
+  siteId: string,
+  hooks: CloudReleaseHooks,
+): Promise<void> {
+  let detail: ServerSiteAnswer;
+  try {
+    detail = await fetchSiteDetail(session, siteId);
+  } catch {
+    return;
+  }
+  if (hooks.isCurrent()) hooks.applyDetail(detail);
+}
+
+/**
+ * M2-S8b Slice 2c: POST /sites/:id/releases at the live revision for any site (default or
+ * sibling), record the server's release id, then refresh GET /sites/:id for that site.
+ */
+export async function runCloudSiteRelease(
+  session: CloudSession,
+  siteId: string,
+  hooks: CloudReleaseHooks & { record: (release: ServerReleaseRef) => void },
+): Promise<"applied" | "dropped"> {
+  const res = await withServerSiteRevision(session, siteId, (revision) =>
+    hooks.isCurrent() ? createSiteReleaseOnServer(session, siteId, revision) : Promise.resolve(null),
+  );
+  if (!res || !hooks.isCurrent()) return "dropped";
+  const release = readServerRelease(res.release);
+  if (release) hooks.record(release);
+  await refreshCloudSiteDetail(session, siteId, hooks);
+  return "applied";
+}
+
+/**
+ * M2-S8b Slice 2c: POST .../releases/:releaseId/restore with the exact server release id at
+ * the live revision, apply the restore with the server's appended release, then reconcile
+ * GET /sites/:id (draft, flags, revision, listing, releases) for that site only.
+ */
+export async function runCloudSiteRestore(
+  session: CloudSession,
+  siteId: string,
+  releaseId: string,
+  hooks: CloudReleaseHooks & { restore: (release: ServerReleaseRef | undefined) => boolean },
+): Promise<"applied" | "dropped" | "failed"> {
+  const res = await withServerSiteRevision(session, siteId, (revision) =>
+    hooks.isCurrent()
+      ? restoreSiteReleaseOnServer(session, siteId, releaseId, revision)
+      : Promise.resolve(null),
+  );
+  if (!res || !hooks.isCurrent()) return "dropped";
+  // Role 2 r1 R1: carry the server's restored draft/flags so a reloaded or second client never
+  // stores its synthesized (stale) local draft on the newly appended release.
+  const ref = readServerRelease(res.release);
+  const body = res as { draft?: unknown; productFlags?: unknown };
+  const draft = body.draft && typeof body.draft === "object" ? (body.draft as SiteDraft) : undefined;
+  const flags = Array.isArray(body.productFlags)
+    ? (body.productFlags as m2Model.SiteProductFlag[])
+    : undefined;
+  const restored = hooks.restore(
+    ref ? { ...ref, ...(draft ? { draft } : {}), ...(flags ? { productFlags: flags } : {}) } : undefined,
+  );
+  await refreshCloudSiteDetail(session, siteId, hooks);
+  return restored ? "applied" : "failed";
+}
+
+/**
+ * Role 2 r1 R2: site-default's server revision is the workspace revision (PATCH, release,
+ * restore, archive and restore on site-default all bump it). Returns the session with its
+ * revision raised monotonically, or null when no raise is due; sibling sites never count.
+ */
+export function cloudDefaultRevisionBump(
+  session: CloudSession,
+  state: StudioState,
+): CloudSession | null {
+  const rev = m2Model.findSiteMetadata(state, m2Model.DEFAULT_SITE_ID)?.siteRevision ?? 0;
+  const current = session.revision ?? 1;
+  return rev > current ? { ...session, revision: rev } : null;
+}
+
+/** M2-S8b F2: the state as if `draft` were saved for `siteId` (export right after Save). */
+function withSiteDraft(state: StudioState, siteId: string, draft: SiteDraft): StudioState {
+  if (siteId === m2Model.DEFAULT_SITE_ID) return { ...state, site: draft };
+  return {
+    ...state,
+    sites: (state.sites ?? []).map((e) => (e.id === siteId ? { ...e, draft } : e)),
+  };
+}
+
 export function Builder({
   state,
   siteId = m2Model.DEFAULT_SITE_ID,
@@ -2800,24 +3432,33 @@ export function Builder({
   onSave,
   onRelease,
   onRestoreRelease,
+  onApplyCloudSiteDetail,
   onRevertBackup,
   onNavigateProducts,
   cloudSession = null,
   cloudAccessDenied = false,
   onRefreshCloudAccess,
   onCloudSiteRevoked,
+  onCloudSave,
 }: {
   state: StudioState;
   mediaVersion?: number;
   /** Returns true only when the draft was generated and written locally (U-11). */
   onSave: (s: SiteDraft) => boolean;
-  onRelease: () => void;
+  /** Slice 2d: `serverRelease` is the server's identity for a cloud release (any site). */
+  onRelease: (serverRelease?: ServerReleaseRef) => void;
   onRestoreRelease?: (
     releaseId: string,
+    serverRelease?: ServerReleaseRef,
+    /** Role 1 r2 Item 2: the selected server version when no local snapshot exists. */
+    targetVersion?: number,
   ) =>
     | { ok: true; version: number; trimmedTotal: number; nearQuota: boolean }
     | { ok: false; error: string };
-  onRevertBackup?: () => void;
+  /** Slice 2d: folds a refreshed GET /sites/:id for this site; App drops a stale session. */
+  onApplyCloudSiteDetail?: (session: CloudSession, answer: ServerSiteAnswer) => void;
+  /** Role 2 r1 R4: in cloud mode called with the server's PATCH answer (backup draft/flags). */
+  onRevertBackup?: (cloud?: { session: CloudSession; answer: ServerSiteAnswer }) => void;
   onNavigateProducts?: (preset: { status?: string; query?: string }) => void;
   /** R1#4: the active site Builder edits (default: the legacy state.site). */
   siteId?: string;
@@ -2830,6 +3471,8 @@ export function Builder({
   cloudAccessDenied?: boolean;
   onRefreshCloudAccess?: () => Promise<void>;
   onCloudSiteRevoked?: (siteId: string) => void;
+  /** M2-S8b Slice 1c: cloud Save (server PATCH first); resolves false when the answer was dropped. */
+  onCloudSave?: (draft: SiteDraft) => Promise<boolean>;
 }) {
   const readyProducts = state.products.filter((p) => p.status === "ready");
   const pendingProducts = state.products.filter(
@@ -2840,8 +3483,19 @@ export function Builder({
   const ownSource = siteBuilderSource(state, siteId);
   const unresolved = Boolean(cloudSession) && !ownSource;
   const source = ownSource ?? state.site;
-  // R1#4 r3: export, snapshots, history, restore and backup target the default site only.
-  const defaultOnly = siteHasDefaultOnlyActions(siteId);
+  // M2-S8b F2: export, snapshots, history, restore and backup target the selected site;
+  // an archived sibling stays read-only (site-default keeps its legacy controls).
+  const siteActionsOpen =
+    siteId === m2Model.DEFAULT_SITE_ID || !m2Model.isSiteArchived(state, siteId);
+  const siteReleases = releasesForSite(state, siteId);
+  // Role 1 r2 Item 2: the history list merges genuine snapshots with this session's server
+  // release metadata; metadata-only rows have no preview, diff or local snapshot.
+  const cloudReleaseMeta = cloudSession
+    ? (cloudSiteView(cloudSiteViewKey(cloudSession), siteId)?.releases ?? [])
+    : [];
+  const historyRows = mergeReleaseHistoryRows(siteReleases, cloudReleaseMeta);
+  const siteRestoreBackup = restoreBackupForSite(state, siteId);
+  const siteExportSlug = m2Model.findSite(state, siteId)?.slug ?? siteId;
   // M2-S8 Slice 2c: per-site cloud gating. Local mode (cloudSession null) keeps every gate open.
   const activeCaps = cloudSiteCaps(cloudSession, state, siteId);
   const cloudDenied = Boolean(cloudSession) && (cloudAccessDenied || !activeCaps?.canReadSite);
@@ -2856,21 +3510,105 @@ export function Builder({
     setCloudError({ view, retry });
     if (cloudSiteRevoked(err, view)) onCloudSiteRevoked?.(siteId);
   };
+  // M2-S8b Slice 2d: scope guard. A cloud answer is applied only while the same session
+  // identity and site are shown; the epoch moves on every scope change and on unmount.
+  const cloudScopeKey = cloudSession ? `${cloudSiteViewKey(cloudSession)}#${siteId}` : null;
+  const cloudScopeRef = useRef(cloudScopeKey);
+  const cloudEpochRef = useRef(0);
+  useEffect(() => {
+    cloudScopeRef.current = cloudScopeKey;
+    cloudEpochRef.current += 1;
+    // Role 2 r1 R3: a dropped in-flight write never leaves the new scope busy.
+    setCloudBusy(false);
+    return () => {
+      cloudEpochRef.current += 1;
+    };
+  }, [cloudScopeKey]);
+  const captureCloudScope = () => {
+    const scope = cloudScopeRef.current;
+    const epoch = cloudEpochRef.current;
+    return () => cloudEpochRef.current === epoch && cloudScopeRef.current === scope;
+  };
   const cloudRelease = () => {
     const session = cloudSession;
     if (!session || !canPublish) return;
+    const isCurrent = captureCloudScope();
     const attempt = () => {
       setCloudBusy(true);
       setCloudError(null);
-      // Slice 3a: a sibling-site cloud release leaves the local default-site history untouched.
-      withServerSiteRevision(session, siteId, (revision) =>
-        createSiteReleaseOnServer(session, siteId, revision),
-      )
-        .then(() => {
-          if (defaultOnly) onRelease();
+      // Slice 2d (F2): every site records the server's release id in its own history.
+      runCloudSiteRelease(session, siteId, {
+        isCurrent,
+        record: (release) => onRelease(release),
+        applyDetail: (answer) => onApplyCloudSiteDetail?.(session, answer),
+      })
+        .catch((err: unknown) => {
+          if (isCurrent()) cloudFail(err, attempt);
         })
-        .catch((err: unknown) => cloudFail(err, attempt))
-        .finally(() => setCloudBusy(false));
+        .finally(() => {
+          if (isCurrent()) setCloudBusy(false);
+        });
+    };
+    attempt();
+  };
+  // M2-S8b Slice 1c: in cloud mode Save PATCHes the server first; a failure (403/404/409/422
+  // included) keeps every unsaved edit and offers the manual retry.
+  const cloudSaving = Boolean(cloudSession && onCloudSave);
+  const cloudSave = (savedSite: SiteDraft, after: () => void) => {
+    const save = onCloudSave;
+    if (!save) return;
+    // Role 2 r1 R3: an answer that lands after a site or session switch is dropped
+    // (no after(), no error, no busy flip on the new scope).
+    const isCurrent = captureCloudScope();
+    const attempt = () => {
+      setCloudBusy(true);
+      setCloudError(null);
+      save(savedSite)
+        .then((committed) => {
+          if (committed && isCurrent()) after();
+        })
+        .catch((err: unknown) => {
+          if (isCurrent()) cloudFail(err, attempt);
+        })
+        .finally(() => {
+          if (isCurrent()) setCloudBusy(false);
+        });
+    };
+    attempt();
+  };
+  // Role 2 r1 R4: in cloud mode the backup revert PATCHes the server first (live revision,
+  // backup draft and flags); App reverts locally and folds the answer only after that.
+  // Local mode stays local-only with zero server calls.
+  const revertBackup = () => {
+    if (!onRevertBackup) return;
+    const session = cloudSession;
+    const backup = siteRestoreBackup;
+    if (!session || !backup) {
+      onRevertBackup();
+      return;
+    }
+    const isCurrent = captureCloudScope();
+    const attempt = () => {
+      setCloudBusy(true);
+      setCloudError(null);
+      withServerSiteRevision(session, siteId, (expectedRevision) =>
+        isCurrent()
+          ? cloudSites.patchSiteOnServer(session, siteId, {
+              draft: backup.site,
+              ...(backup.productFlags !== undefined ? { productFlags: backup.productFlags } : {}),
+              expectedRevision,
+            })
+          : Promise.resolve(null),
+      )
+        .then((answer) => {
+          if (answer && isCurrent()) onRevertBackup({ session, answer });
+        })
+        .catch((err: unknown) => {
+          if (isCurrent()) cloudFail(err, attempt);
+        })
+        .finally(() => {
+          if (isCurrent()) setCloudBusy(false);
+        });
     };
     attempt();
   };
@@ -2983,9 +3721,9 @@ export function Builder({
   const [diffBaseId, setDiffBaseId] = useState<string>("");
   const [diffTargetId, setDiffTargetId] = useState<string>("");
   const [restoreConfirmTarget, setRestoreConfirmTarget] =
-    useState<Release | null>(null);
+    useState<ReleaseHistoryRow | null>(null);
   const [restoreUnsavedTarget, setRestoreUnsavedTarget] =
-    useState<Release | null>(null);
+    useState<ReleaseHistoryRow | null>(null);
   const [restoreBlockError, setRestoreBlockError] = useState<{
     reason: string;
     blockingProducts: BlockingProductIssue[];
@@ -2997,48 +3735,46 @@ export function Builder({
   const [restoreBusy, setRestoreBusy] = useState(false);
 
   const viewingRelease =
-    state.releases.find((r) => r.id === viewingReleaseId) ?? null;
+    siteReleases.find((r) => r.id === viewingReleaseId) ?? null;
   const effectiveDiffTarget =
-    state.releases.find((r) => r.id === diffTargetId) ??
-    state.releases[0] ??
+    siteReleases.find((r) => r.id === diffTargetId) ??
+    siteReleases[0] ??
     null;
   const effectiveDiffBase =
-    state.releases.find(
+    siteReleases.find(
       (r) => r.id === diffBaseId && r.id !== effectiveDiffTarget?.id,
     ) ??
-    state.releases.find((r) => r.id !== effectiveDiffTarget?.id) ??
+    siteReleases.find((r) => r.id !== effectiveDiffTarget?.id) ??
     null;
   const activeDiff =
-    state.releases.length >= 2 && effectiveDiffBase && effectiveDiffTarget
+    siteReleases.length >= 2 && effectiveDiffBase && effectiveDiffTarget
       ? diffReleases(effectiveDiffBase, effectiveDiffTarget)
       : null;
 
-  const initiateRestore = (rel: Release, sourceState: StudioState = state) => {
-    setRestoreStorageError(null);
+  // Role 1 r2 Item 2: a metadata-only row (cloud only) has no local snapshot to pre-check;
+  // the server validates it at the live revision.
+  const restorePrecheck = (rel: ReleaseHistoryRow, sourceState: StudioState): boolean => {
+    if (!rel.snapshot) return true;
     const checkRes = checkRestorePreconditions(sourceState, rel.id);
-    if (!checkRes.ok) {
-      setRestoreBlockError({
-        reason: checkRes.reason,
-        blockingProducts: checkRes.blockingProducts,
-      });
-      setRestoreConfirmTarget(null);
-      return;
-    }
+    if (checkRes.ok) return true;
+    setRestoreBlockError({
+      reason: checkRes.reason,
+      blockingProducts: checkRes.blockingProducts,
+    });
+    setRestoreConfirmTarget(null);
+    return false;
+  };
+
+  const initiateRestore = (rel: ReleaseHistoryRow, sourceState: StudioState = state) => {
+    setRestoreStorageError(null);
+    if (!restorePrecheck(rel, sourceState)) return;
     setRestoreBlockError(null);
     setRestoreConfirmTarget(rel);
   };
 
-  const requestRestoreClick = (rel: Release) => {
+  const requestRestoreClick = (rel: ReleaseHistoryRow) => {
     setRestoreStorageError(null);
-    const checkRes = checkRestorePreconditions(state, rel.id);
-    if (!checkRes.ok) {
-      setRestoreBlockError({
-        reason: checkRes.reason,
-        blockingProducts: checkRes.blockingProducts,
-      });
-      setRestoreConfirmTarget(null);
-      return;
-    }
+    if (!restorePrecheck(rel, state)) return;
     if (hasUnsavedChanges) {
       setRestoreUnsavedTarget(rel);
       return;
@@ -3046,11 +3782,18 @@ export function Builder({
     initiateRestore(rel, state);
   };
 
-  const applyLocalRestore = (releaseId: string) => {
-    if (!onRestoreRelease) return;
+  const applyLocalRestore = (
+    releaseId: string,
+    serverRelease?: ServerReleaseRef,
+    targetVersion?: number,
+  ): boolean => {
+    if (!onRestoreRelease) return false;
     setRestoreBusy(true);
     try {
-      const res = onRestoreRelease(releaseId);
+      const res =
+        targetVersion !== undefined
+          ? onRestoreRelease(releaseId, serverRelease, targetVersion)
+          : onRestoreRelease(releaseId, serverRelease);
       if (!res.ok) {
         setRestoreStorageError({ releaseId, message: res.error });
         setRestoreConfirmTarget(null);
@@ -3059,6 +3802,7 @@ export function Builder({
         setRestoreConfirmTarget(null);
         setViewingReleaseId(null);
       }
+      return res.ok;
     } finally {
       setRestoreBusy(false);
     }
@@ -3071,20 +3815,32 @@ export function Builder({
       applyLocalRestore(releaseId);
       return;
     }
+    // Role 1 r2 Item 2: a metadata-only row restores by its exact server id and version.
+    const selected = historyRows.find((row) => row.id === releaseId);
+    const metaVersion = selected && !selected.snapshot ? selected.version : undefined;
+    const isCurrent = captureCloudScope();
     const attempt = () => {
       setRestoreBusy(true);
       setCloudError(null);
-      withServerSiteRevision(session, siteId, (revision) =>
-        restoreSiteReleaseOnServer(session, siteId, releaseId, revision),
-      )
-        .then(() => {
+      // Slice 2d (F2): any site restores on the server with the exact release id, then
+      // applies the server's appended release and reconciles GET /sites/:id.
+      runCloudSiteRestore(session, siteId, releaseId, {
+        isCurrent,
+        restore: (release) => {
           setRestoreBusy(false);
-          applyLocalRestore(releaseId);
+          return applyLocalRestore(releaseId, release, metaVersion);
+        },
+        applyDetail: (answer) => onApplyCloudSiteDetail?.(session, answer),
+      })
+        .then((outcome) => {
+          if (outcome !== "dropped") return;
+          setRestoreBusy(false);
+          setRestoreConfirmTarget(null);
         })
         .catch((err: unknown) => {
           setRestoreBusy(false);
           setRestoreConfirmTarget(null);
-          cloudFail(err, attempt);
+          if (isCurrent()) cloudFail(err, attempt);
         });
     };
     attempt();
@@ -3093,7 +3849,7 @@ export function Builder({
   const loadExportBlobs = async (
     source: StudioState,
   ): Promise<Map<string, Uint8Array>> => {
-    const products = resolveExportProducts(source);
+    const products = resolveExportProducts(source, siteId);
     const ids = products.flatMap((p) => (p.media ?? []).map((m) => m.id));
     const records = await defaultImageStorage.getMany(ids);
     const bytesMap = new Map<string, Uint8Array>();
@@ -3108,7 +3864,7 @@ export function Builder({
   const openExportSummary = async (source: StudioState) => {
     try {
       const blobs = await loadExportBlobs(source);
-      const result = buildStaticSite(source, exportSiteUrl, blobs);
+      const result = buildStaticSite(source, exportSiteUrl, blobs, siteId);
       setExportPreview(result);
       setExportError(null);
       setExportSuccess(null);
@@ -3120,11 +3876,11 @@ export function Builder({
     }
   };
   const startExport = () => {
-    if (!defaultOnly) return;
+    if (!siteActionsOpen) return;
     setExportSuccess(null);
     // 先校验已保存草稿的领域资格（未生成/0件/引用非 ready），再查未保存改动。
     try {
-      resolveExportProducts(state);
+      resolveExportProducts(state, siteId);
     } catch (e) {
       setExportPreview(null);
       setExportOpen(false);
@@ -3140,6 +3896,15 @@ export function Builder({
   const saveAndExport = () => {
     if (!canEdit) return;
     const savedSite = { ...pendingSite, generated: true };
+    if (cloudSaving) {
+      cloudSave(savedSite, () => {
+        setUnsavedSaveError(null);
+        setDraft(savedSite);
+        setUnsavedPrompt(false);
+        void openExportSummary(withSiteDraft(state, siteId, savedSite));
+      });
+      return;
+    }
     // U-11：保存失败时保留提示框并显示错误，不继续导出。
     if (!onSave(savedSite)) {
       setUnsavedSaveError(
@@ -3150,16 +3915,19 @@ export function Builder({
     setUnsavedSaveError(null);
     setDraft(savedSite);
     setUnsavedPrompt(false);
-    void openExportSummary({ ...state, site: savedSite });
+    void openExportSummary(withSiteDraft(state, siteId, savedSite));
   };
   const confirmExport = async () => {
     setExportBusy(true);
     setExportError(null);
     try {
       const blobs = await loadExportBlobs(state);
-      const result = buildStaticSite(state, exportSiteUrl, blobs);
+      const result = buildStaticSite(state, exportSiteUrl, blobs, siteId);
       const bytes = packageStaticSite(result);
-      const filename = exportFilename(result);
+      const filename =
+        siteId === m2Model.DEFAULT_SITE_ID
+          ? exportFilename(result)
+          : siteExportFilename(siteExportSlug, result);
       downloadZip(filename, bytes);
       setExportSuccess(`已导出 ${result.productCount} 件商品 · ${filename}`);
       setExportOpen(false);
@@ -3227,6 +3995,10 @@ export function Builder({
   const submit = () => {
     if (!selection.length || !canEdit) return;
     const savedSite = { ...draft, generated: true, productIds: selection };
+    if (cloudSaving) {
+      cloudSave(savedSite, () => setDraft(savedSite));
+      return;
+    }
     // U-11：保存失败（错误已由 App 提示）时不更新草稿，保持未保存状态。
     if (!onSave(savedSite)) return;
     setDraft(savedSite);
@@ -3371,21 +4143,21 @@ export function Builder({
           </button>
         </div>
       )}
-      {state.restoreBackup && (
+      {siteRestoreBackup && (
         <div
           className="restore-backup-banner"
           role="status"
           data-testid="restore-backup-banner"
         >
           <span>
-            已自动保留恢复至版本 #{state.restoreBackup.targetVersion}{" "}
-            前的站点草稿保护副本（品牌：{state.restoreBackup.site.brand}，不占用版本配额）。
+            已自动保留恢复至版本 #{siteRestoreBackup.targetVersion}{" "}
+            前的站点草稿保护副本（品牌：{siteRestoreBackup.site.brand}，不占用版本配额）。
           </span>
-          {onRevertBackup && defaultOnly && canRestore && (
+          {onRevertBackup && siteActionsOpen && canRestore && (
             <button
               type="button"
               className="button button-secondary"
-              onClick={onRevertBackup}
+              onClick={() => revertBackup()}
             >
               回退到恢复前草稿
             </button>
@@ -3588,9 +4360,9 @@ export function Builder({
             mobile={mobile}
           />
           <div className="builder-footer">
-            {defaultOnly ? (
+            {siteActionsOpen ? (
               <>
-                <span>本地快照：{state.releases.length} 个版本</span>
+                <span>本地快照：{siteReleases.length} 个版本</span>
                 <button
                   className="button button-primary"
                   onClick={() => setCheck(true)}
@@ -3606,6 +4378,23 @@ export function Builder({
                 >
                   导出静态站点
                 </button>
+                {cloudSession && siteId !== m2Model.DEFAULT_SITE_ID && (
+                  <button
+                    type="button"
+                    className="button button-secondary"
+                    data-testid="builder-cloud-publish"
+                    onClick={cloudRelease}
+                    disabled={
+                      !canPublish ||
+                      !source.generated ||
+                      !selectedProducts.length ||
+                      staleDraftProducts.length > 0 ||
+                      cloudBusy
+                    }
+                  >
+                    发布站点版本
+                  </button>
+                )}
               </>
             ) : (
               <>
@@ -3894,7 +4683,7 @@ export function Builder({
         </aside>
       </div>
 
-      {defaultOnly && (
+      {siteActionsOpen && (
       <section
         className="card release-history-card"
         aria-labelledby="release-history-heading"
@@ -3908,10 +4697,10 @@ export function Builder({
               最多保留 {RELEASES_STORAGE_LIMIT} 份本地快照（超出自动淘汰最旧版本，恢复保护副本不占配额）。商品目录较大时会自动精简快照占用空间。仅恢复浏览器内站点草稿，不涉及线上发布。
             </p>
           </div>
-          <span className="step-label">共 {state.releases.length} 个版本</span>
+          <span className="step-label">共 {historyRows.length} 个版本</span>
         </div>
 
-        {state.releases.length === 0 ? (
+        {historyRows.length === 0 ? (
           <EmptyState
             className="release-empty"
             icon="layers"
@@ -3940,7 +4729,38 @@ export function Builder({
         ) : (
           <div className="release-history-body">
             <ul className="release-list" aria-label="本地版本快照列表">
-              {state.releases.map((rel) => {
+              {historyRows.map((row) => {
+                const rel = row.snapshot;
+                if (!rel) {
+                  return (
+                    <li
+                      key={row.id}
+                      className="release-row"
+                      data-testid={`release-row-${row.version}`}
+                    >
+                      <div className="release-row-info">
+                        <strong>版本 #{row.version}</strong>
+                        <time
+                          dateTime={row.createdAt}
+                          title={runAbsoluteTime(row.createdAt)}
+                          className="release-time"
+                        >
+                          {dateLabel(row.createdAt)}
+                        </time>
+                      </div>
+                      <div className="release-row-actions">
+                        <button
+                          type="button"
+                          className="button button-primary release-btn"
+                          disabled={restoreBusy || !canRestore}
+                          onClick={() => requestRestoreClick(row)}
+                        >
+                          恢复版本 #{row.version}
+                        </button>
+                      </div>
+                    </li>
+                  );
+                }
                 const isViewing = viewingRelease?.id === rel.id;
                 return (
                   <li
@@ -3991,7 +4811,7 @@ export function Builder({
                         type="button"
                         className="button button-primary release-btn"
                         disabled={restoreBusy || !canRestore}
-                        onClick={() => requestRestoreClick(rel)}
+                        onClick={() => requestRestoreClick(row)}
                       >
                         恢复版本 #{rel.version}
                       </button>
@@ -4051,7 +4871,7 @@ export function Builder({
 
             <div className="release-diff-section" data-testid="release-diff-section">
               <h3>版本字段差异对比</h3>
-              {state.releases.length < 2 ? (
+              {siteReleases.length < 2 ? (
                 <div
                   className="release-single-hint"
                   role="status"
@@ -4076,7 +4896,7 @@ export function Builder({
                         value={effectiveDiffBase?.id ?? ""}
                         onChange={(e) => setDiffBaseId(e.target.value)}
                       >
-                        {state.releases.map((r) => (
+                        {siteReleases.map((r) => (
                           <option key={`base-${r.id}`} value={r.id}>
                             版本 #{r.version}（{r.site.brand}）
                           </option>
@@ -4090,7 +4910,7 @@ export function Builder({
                         value={effectiveDiffTarget?.id ?? ""}
                         onChange={(e) => setDiffTargetId(e.target.value)}
                       >
-                        {state.releases.map((r) => (
+                        {siteReleases.map((r) => (
                           <option key={`target-${r.id}`} value={r.id}>
                             版本 #{r.version}（{r.site.brand}）
                           </option>
@@ -4163,17 +4983,24 @@ export function Builder({
               ...pendingSite,
               generated: true,
             };
+            if (cloudSaving) {
+              cloudSave(savedSite, () => {
+                setDraft(savedSite);
+                initiateRestore(target, withSiteDraft(state, siteId, savedSite));
+              });
+              return;
+            }
             // U-11：保存失败（错误已由 App 提示）时不继续恢复流程。
             if (!onSave(savedSite)) return;
             setDraft(savedSite);
-            initiateRestore(target, { ...state, site: savedSite });
+            initiateRestore(target, withSiteDraft(state, siteId, savedSite));
           }}
         />
       )}
 
       {restoreConfirmTarget && (
         <ReleaseRestoreConfirmDialog
-          target={restoreConfirmTarget}
+          target={restoreConfirmTarget.snapshot ?? { version: restoreConfirmTarget.version }}
           busy={restoreBusy}
           onCancel={() => setRestoreConfirmTarget(null)}
           onConfirm={() => executeRestore(restoreConfirmTarget.id)}
@@ -4202,8 +5029,8 @@ export function Builder({
               <strong className="check-group-title">本地快照必检项</strong>
               <ul className="check-list">
                 <li>
-                  <span className="sr-only">{state.site.generated ? "已完成：" : "待处理："}</span>
-                  <Icon name={state.site.generated ? "check" : "circle"} size={14} />
+                  <span className="sr-only">{source.generated ? "已完成：" : "待处理："}</span>
+                  <Icon name={source.generated ? "check" : "circle"} size={14} />
                   已保存站点草稿
                 </li>
                 <li>
@@ -4237,9 +5064,9 @@ export function Builder({
               </button>
               <button
                 className="button button-primary"
-                disabled={!defaultOnly || !state.site.generated || !selectedProducts.length || staleDraftProducts.length > 0 || !canPublish || cloudBusy}
+                disabled={!siteActionsOpen || !source.generated || !selectedProducts.length || staleDraftProducts.length > 0 || !canPublish || cloudBusy}
                 onClick={() => {
-                  if (defaultOnly && canPublish) {
+                  if (siteActionsOpen && canPublish) {
                     if (cloudSession) cloudRelease();
                     else onRelease();
                   }
@@ -5408,7 +6235,8 @@ function ReleaseRestoreConfirmDialog({
   onCancel,
   onConfirm,
 }: {
-  target: Release;
+  /** Role 1 r2 Item 2: a metadata-only server version carries no local site/products. */
+  target: Pick<Release, "version"> & Partial<Pick<Release, "site" | "products">>;
   busy: boolean;
   onCancel: () => void;
   onConfirm: () => void;
@@ -5473,9 +6301,9 @@ function ReleaseRestoreConfirmDialog({
         <h2>确认恢复本地版本 #{target.version}</h2>
         <ul className="check-list">
           <li>目标版本：#{target.version}</li>
-          <li>品牌名：{target.site.brand}</li>
-          <li>视觉模板：{target.site.template}</li>
-          <li>关联商品数：{target.products.length} 件</li>
+          {target.site && <li>品牌名：{target.site.brand}</li>}
+          {target.site && <li>视觉模板：{target.site.template}</li>}
+          {target.products && <li>关联商品数：{target.products.length} 件</li>}
         </ul>
         <p className="confirm-impact">
           将覆盖当前站点草稿（含选择集），商品目录主数据不受影响；恢复前会自动保存当前草稿保护副本，且既有历史版本快照不会被修改或删除，恢复后会递增生成新版本快照（仅本地恢复，不涉及公网）。
@@ -5538,8 +6366,11 @@ export function SiteWorkspace({
   cloudAccessDenied = false,
   onRefreshCloudAccess,
   onCloudSiteRevoked,
+  cloudHydrationGate,
 }: {
   state: StudioState;
+  /** Role 1 r4 Item 2: App's shared hydration gate; a standalone mount falls back to its own. */
+  cloudHydrationGate?: CloudHydrationGate;
   /** linkedSiteId jump; a new nonce re-targets the active site. */
   focus?: { id: string; nonce: number; opener?: string } | null;
   onCommit: (next: StudioState) => boolean;
@@ -5595,7 +6426,11 @@ export function SiteWorkspace({
   const formId = useId();
   const nameId = useId();
   const slugId = useId();
-  const rows = useMemo(() => buildSiteDirectoryRows(state, new Date().toISOString()), [state]);
+  const viewKey = cloudSession ? cloudSiteViewKey(cloudSession) : null;
+  const rows = useMemo(
+    () => buildSiteDirectoryRows(state, new Date().toISOString(), { cloud: viewKey }),
+    [state, viewKey],
+  );
   const activeSite = m2Model.findSite(state, activeSiteId);
   const items = useMemo(
     () => buildAssortmentItems(state, activeSiteId, pendingOrder ?? undefined),
@@ -5620,6 +6455,10 @@ export function SiteWorkspace({
   // M2-S8 Round 3 item 4 (A1 L123): a manifest answer that arrives after a scope, account,
   // tenant, site or visibility change is discarded.
   const manifestSeq = useRef(0);
+  const scopeEpoch = useRef(0);
+  /** Role 1 r4 Item 2: App's shared gate orders App and confirmSource hydrations together. */
+  const localHydrationGate = useRef(createCloudHydrationGate()).current;
+  const hydrationGate = cloudHydrationGate ?? localHydrationGate;
   const manifestScope = cloudSession
     ? [
         cloudSession.token,
@@ -5645,13 +6484,51 @@ export function SiteWorkspace({
   if (manifestScopeRef.current !== manifestScope) {
     manifestScopeRef.current = manifestScope;
     manifestSeq.current += 1;
+    scopeEpoch.current += 1;
   }
   useEffect(
     () => () => {
       manifestSeq.current += 1;
+      scopeEpoch.current += 1;
     },
     [],
   );
+  // M2-S8b F1: cloud site writes go to the server first; the answer is folded into the
+  // latest committed state only when the scope did not change while it was in flight.
+  const stateRef = useRef(state);
+  stateRef.current = state;
+  const cloudSiteWrite = (
+    siteId: string,
+    call: (session: CloudSession) => Promise<ServerSiteAnswer>,
+    handlers: { onApplied?: () => void; onError?: (message: string) => void } = {},
+  ): boolean => {
+    const session = cloudSession;
+    if (!session) return false;
+    const attempt = () => {
+      const epoch = scopeEpoch.current;
+      setCloudRetry(null);
+      call(session)
+        .then((answer) => {
+          if (epoch !== scopeEpoch.current) return;
+          const folded = applyServerSite(stateRef.current, answer, now(), cloudSiteViewKey(session));
+          if (!onCommit(folded)) return;
+          // Role 2 r1 R5: a second write before the parent re-renders folds onto this answer.
+          stateRef.current = folded;
+          setActionError(null);
+          handlers.onApplied?.();
+        })
+        .catch((err: unknown) => {
+          if (epoch !== scopeEpoch.current) return;
+          const view = formatCloudRoleError(err, "site");
+          if (handlers.onError) handlers.onError(view.message);
+          else setActionError(view.message);
+          setCloudRetry(() => (view.canRetry ? attempt : null));
+          if (siteId && cloudSiteRevoked(err, view)) onCloudSiteRevoked?.(siteId);
+        });
+    };
+    attempt();
+    return true;
+  };
   // A mixed user (read-only A + editable/operator B) is never locked out of B.
   const panelReadOnly = Boolean(
     cloudSession &&
@@ -5667,7 +6544,7 @@ export function SiteWorkspace({
   /** Server first, then the local projection; failures offer explicit refresh / retry only. */
   const cloudListing = (
     siteId: string,
-    call: (session: CloudSession) => Promise<unknown>,
+    call: (session: CloudSession) => Promise<ServerSiteAnswer>,
     local: () => boolean,
   ) => {
     const session = cloudSession;
@@ -5675,13 +6552,24 @@ export function SiteWorkspace({
       local();
       return;
     }
+    // M2-S8b Slice 1d: the server answer (or GET /sites/:id when it lacks site/draft) is the
+    // directory truth; nothing is recomputed locally, and a stale-scope answer is dropped.
     const attempt = () => {
+      const epoch = scopeEpoch.current;
       setCloudRetry(null);
       call(session)
-        .then(() => {
-          local();
+        .then((answer) =>
+          answer.site && answer.draft ? answer : fetchSiteDetail(session, siteId),
+        )
+        .then((answer) => {
+          if (epoch !== scopeEpoch.current) return;
+          const folded = applyServerSite(stateRef.current, answer, now(), cloudSiteViewKey(session));
+          if (!onCommit(folded)) return;
+          stateRef.current = folded;
+          setActionError(null);
         })
         .catch((err: unknown) => {
+          if (epoch !== scopeEpoch.current) return;
           const view = formatCloudRoleError(err, "site");
           setActionError(view.message);
           setCloudRetry(() => (view.canRetry ? attempt : null));
@@ -5737,8 +6625,48 @@ export function SiteWorkspace({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [focusNonce]);
 
+  // M2-S8b Slice 1c: a cloud save PATCHes the staged draft (order plus Builder edits) at the
+  // live server revision; pending edits clear only after the server answer is folded in.
+  const stageSiteDraft = (siteId: string): { draft: SiteDraft | null; errorCode?: string } => {
+    const box: { state: StudioState | null } = { state: null };
+    const result = saveSiteEdits(
+      state,
+      siteId,
+      { builder: builderPending, order: pendingOrder },
+      (next) => {
+        box.state = next;
+        return true;
+      },
+      now(),
+      buildDefaultSite,
+    );
+    if (!result.ok) return { draft: null, errorCode: result.errorCode ?? undefined };
+    return { draft: box.state ? siteBuilderSource(box.state, siteId) : null };
+  };
+  const cloudSaveOrder = (onSaved: () => void): void => {
+    if (!activeSite) return;
+    const siteId = activeSite.id;
+    const staged = stageSiteDraft(siteId);
+    const draft = staged.draft;
+    if (!draft) {
+      if (staged.errorCode) setActionError(siteCommandErrorCopy(staged.errorCode));
+      return;
+    }
+    cloudSiteWrite(siteId, (session) => patchCloudSiteDraft(session, siteId, draft), {
+      onApplied: () => {
+        setPendingOrder(null);
+        onDiscardBuilder();
+        onSaved();
+      },
+    });
+  };
+
   const saveOrder = (): boolean => {
     if (!dirty || !activeSite) return true;
+    if (cloudSession) {
+      cloudSaveOrder(() => undefined);
+      return false;
+    }
     // R1#3/R1#4: onCommit is App's commitPersistFirst; Builder edits and the
     // pending order go out in one commit. On refusal studio and both pending
     // edits stay untouched for a retry, and the switch does not happen.
@@ -5763,6 +6691,28 @@ export function SiteWorkspace({
   // R1#4 r3: Save / Discard / Cancel of the dirty-switch prompt (directory or Overview).
   const resolvePrompt = (choice: SiteSwitchChoice) => {
     if (!switchPrompt) return;
+    if (cloudSession && choice === "save" && dirty) {
+      const prompt = switchPrompt;
+      cloudSaveOrder(() => {
+        const done = resolveSiteSwitch("discard", {
+          state: stateRef.current,
+          activeSiteId,
+          session: { builder: null, order: null },
+          prompt,
+          onCommit,
+          now: now(),
+          buildDefault: buildDefaultSite,
+        });
+        if (!done.ok) return;
+        setSwitchPrompt(null);
+        if (done.activeSiteId !== activeSiteId) {
+          switchTo(done.activeSiteId);
+          setActionError(null);
+        }
+        if (done.returnToOverview) onReturnToOverview?.(done.returnToOverview);
+      });
+      return;
+    }
     const result = resolveSiteSwitch(choice, {
       state,
       activeSiteId,
@@ -5787,6 +6737,44 @@ export function SiteWorkspace({
   const submitForm = (event: FormEvent) => {
     event.preventDefault();
     if (!form) return;
+    if (cloudSession) {
+      const name = form.name.trim();
+      const slug = form.slug.trim();
+      // Errors keep the form (and its input) open for a retry.
+      const done = {
+        onApplied: () => {
+          setForm(null);
+          setFormError(null);
+        },
+        onError: (message: string) => setFormError(message),
+      };
+      if (form.mode === "create") {
+        if (!canManageTenant) {
+          refuse("grant");
+          return;
+        }
+        cloudSiteWrite(
+          "",
+          (session) => createCloudSite(session, slug ? { name, slug } : { name }),
+          done,
+        );
+        return;
+      }
+      const siteId = form.siteId;
+      if (!capsOf(siteId)?.canEditSite) {
+        refuse("site");
+        return;
+      }
+      cloudSiteWrite(
+        siteId,
+        (session) =>
+          withServerSiteRevision(session, siteId, (expectedRevision) =>
+            cloudSites.patchSiteOnServer(session, siteId, { ...editPatchBody(stateRef.current, siteId, name, slug), expectedRevision }),
+          ),
+        done,
+      );
+      return;
+    }
     const result =
       form.mode === "create"
         ? m2Store.createLocalSite(
@@ -5821,6 +6809,53 @@ export function SiteWorkspace({
   const confirmSource = () => {
     if (!canManageTenant) return;
     const at = now();
+    const session = cloudSession;
+    if (session) {
+      // M2-S8b Slice 1d: the validated staged source is PUT first; local state changes only
+      // with the server answer, then sites re-hydrate so vetoes/recoveries show at once.
+      const staged: { next: StudioState | null } = { next: null };
+      const parsed = listingImport.confirm(
+        state,
+        (next) => {
+          staged.next = next;
+          return true;
+        },
+        at,
+      );
+      const source = staged.next?.listingSource;
+      if (!parsed?.ok || !source) return;
+      const attempt = () => {
+        const epoch = scopeEpoch.current;
+        let ticket: number | null = null;
+        setCloudRetry(null);
+        cloudSites
+          .putListingSourceOnServer(session, source)
+          .then((answer) => {
+            if (epoch !== scopeEpoch.current) return;
+            const folded = applyServerListingSource(stateRef.current, answer, source);
+            if (!onCommit(folded)) return;
+            stateRef.current = folded;
+            setActionError(null);
+            setSourceInfo({ name: parsed.name, at: dateLabel(at) });
+            const mine = hydrationGate.issue();
+            ticket = mine;
+            return hydrateCloudSites(session, () => stateRef.current, now()).then(({ state: next, publishViews }) => {
+              // Role 1 r4 Item 2: a newer App or confirmSource hydration (shared ticket) wins.
+              if (epoch !== scopeEpoch.current || !hydrationGate.isLatest(mine)) return;
+              publishViews();
+              if (next !== stateRef.current && onCommit(next)) stateRef.current = next;
+            });
+          })
+          .catch((err: unknown) => {
+            if (epoch !== scopeEpoch.current || (ticket !== null && !hydrationGate.isLatest(ticket))) return;
+            const view = formatCloudRoleError(err, "site");
+            setActionError(view.message);
+            setCloudRetry(() => (view.canRetry ? attempt : null));
+          });
+      };
+      attempt();
+      return;
+    }
     // `state` is this render's committed studio, not the one at file selection.
     const result = listingImport.confirm(state, onCommit, at);
     if (!result?.ok) return;
@@ -5991,6 +7026,14 @@ export function SiteWorkspace({
             refuse("grant");
             return;
           }
+          if (
+            cloudSiteWrite(id, (session) =>
+              withServerSiteRevision(session, id, (revision) =>
+                cloudSites.archiveSiteOnServer(session, id, revision),
+              ),
+            )
+          )
+            return;
           run(m2Store.archiveLocalSite(state, id, now()), { managerOnly: true });
         }}
         onRestore={(id) => {
@@ -5998,6 +7041,14 @@ export function SiteWorkspace({
             refuse("grant");
             return;
           }
+          if (
+            cloudSiteWrite(id, (session) =>
+              withServerSiteRevision(session, id, (revision) =>
+                cloudSites.restoreSiteOnServer(session, id, revision),
+              ),
+            )
+          )
+            return;
           run(m2Store.restoreLocalSite(state, id, now()), { managerOnly: true });
         }}
         onDelist={(id) => {
@@ -6054,6 +7105,22 @@ export function SiteWorkspace({
           onReorder={(ids) => setPendingOrder(ids)}
           onFlagChange={(productId, patch) => {
             const flags = m2Model.findSiteMetadata(state, activeSite.id)?.productFlags;
+            const siteId = activeSite.id;
+            const flag = { ...m2Model.productFlagFor(flags, productId), ...patch };
+            if (
+              cloudSiteWrite(siteId, (session) =>
+                withServerSiteRevision(session, siteId, (expectedRevision) =>
+                  cloudSites.patchSiteOnServer(session, siteId, {
+                    productFlags: [
+                      ...(flags ?? []).filter((f) => f.productId !== productId),
+                      flag,
+                    ],
+                    expectedRevision,
+                  }),
+                ),
+              )
+            )
+              return;
             run(
               m2Store.setSiteProductFlag(
                 state,

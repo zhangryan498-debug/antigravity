@@ -10,6 +10,7 @@ import {
   ListingSourceConfirmDialog,
   SiteDialog,
   SiteDirectoryPanel,
+  SiteStatusChip,
   SiteDirtySwitchDialog,
   buildAssortmentItems,
   buildSiteDirectoryRows,
@@ -115,9 +116,19 @@ import {
   parseShopifyCsv,
 } from "./domain/shopifyCsv";
 import {
+  createSiteReleaseOnServer,
+  delistSiteOnServer,
   generateSuggestion,
+  relistSiteOnServer,
+  restoreSiteReleaseOnServer,
   type CloudSession,
 } from "./domain/cloudClient";
+import {
+  formatCloudRoleError,
+  resolveSiteCapabilities,
+  type CloudRoleErrorView,
+  type SiteCapabilities,
+} from "./domain/memberForm";
 import type { CloudApprovalResult } from "./domain/cloudApproval";
 import {
   CONTRACT_FIELDS,
@@ -2725,6 +2736,40 @@ function ImportPanel({
   );
 }
 
+/** M2-S8 Slice 2c: per-site cloud capabilities (archived from local state); null in local mode. */
+function cloudSiteCaps(
+  session: CloudSession | null | undefined,
+  state: StudioState,
+  siteId: string,
+): SiteCapabilities | null {
+  if (!session) return null;
+  const archived = m2Model.isSiteArchived(state, siteId);
+  const detail = {
+    site: { id: siteId, name: "", slug: "", lifecycleStatus: archived ? "archived" : "active" },
+  } as Parameters<typeof resolveSiteCapabilities>[2];
+  return resolveSiteCapabilities(session, siteId, detail);
+}
+
+/** 404 SITE_NOT_FOUND (or a view already marked revoked): the site left this account's scope. */
+function cloudSiteRevoked(err: unknown, view: CloudRoleErrorView): boolean {
+  if (view.siteRevoked) return true;
+  return (
+    typeof err === "object" && err !== null && (err as { code?: unknown }).code === "SITE_NOT_FOUND"
+  );
+}
+
+const CLOUD_SITE_DENIED_COPY = {
+  title: "无法访问所选站点",
+  body: "当前账号无法查看或操作该站点，原工作区内容未变。",
+  readOnlyTitle: "当前站点为只读视图",
+  readOnlyBody: "当前账号可浏览该站点配置，但无法保存修改或切换收录状态。",
+  sourceDeniedTitle: "无权访问收录数据源",
+  sourceDeniedBody: "仅具备租户管理权限的管理员可查看或替换商户收录数据源，其余成员无权读取。",
+  sourceDeniedAction: "联系管理员授权",
+  refresh: "重新加载",
+  retry: "重试",
+} as const;
+
 export function Builder({
   state,
   siteId = m2Model.DEFAULT_SITE_ID,
@@ -2736,6 +2781,10 @@ export function Builder({
   onRestoreRelease,
   onRevertBackup,
   onNavigateProducts,
+  cloudSession = null,
+  cloudAccessDenied = false,
+  onRefreshCloudAccess,
+  onCloudSiteRevoked,
 }: {
   state: StudioState;
   mediaVersion?: number;
@@ -2769,6 +2818,34 @@ export function Builder({
   const source = siteBuilderSource(state, siteId) ?? state.site;
   // R1#4 r3: export, snapshots, history, restore and backup target the default site only.
   const defaultOnly = siteHasDefaultOnlyActions(siteId);
+  // M2-S8 Slice 2c: per-site cloud gating. Local mode (cloudSession null) keeps every gate open.
+  const activeCaps = cloudSiteCaps(cloudSession, state, siteId);
+  const cloudDenied = Boolean(cloudSession) && (cloudAccessDenied || !activeCaps?.canReadSite);
+  const canEdit = !activeCaps || activeCaps.canEditSite;
+  const canPublish = !activeCaps || activeCaps.canPublishRelease;
+  const canRestore = !activeCaps || activeCaps.canRestoreRelease;
+  const [cloudError, setCloudError] = useState<{ view: CloudRoleErrorView; retry: () => void } | null>(null);
+  const [cloudBusy, setCloudBusy] = useState(false);
+  const siteRevision = () => m2Model.findSiteMetadata(state, siteId)?.siteRevision ?? 0;
+  // Failures keep the pending draft; refresh and retry stay explicit (never automatic).
+  const cloudFail = (err: unknown, retry: () => void) => {
+    const view = formatCloudRoleError(err, "site");
+    setCloudError({ view, retry });
+    if (cloudSiteRevoked(err, view)) onCloudSiteRevoked?.(siteId);
+  };
+  const cloudRelease = () => {
+    const session = cloudSession;
+    if (!session || !canPublish) return;
+    const attempt = () => {
+      setCloudBusy(true);
+      setCloudError(null);
+      createSiteReleaseOnServer(session, siteId, siteRevision())
+        .then(() => onRelease())
+        .catch((err: unknown) => cloudFail(err, attempt))
+        .finally(() => setCloudBusy(false));
+    };
+    attempt();
+  };
   const [draft, setDraft] = useState<SiteDraft>(() => initialPending ?? source);
   const [selection, setSelection] = useState<string[]>(() =>
     initialPending ? [...initialPending.productIds] : siteBuilderInitialSelection(state, siteId),
@@ -2899,8 +2976,8 @@ export function Builder({
     initiateRestore(rel, state);
   };
 
-  const executeRestore = (releaseId: string) => {
-    if (restoreBusy || !onRestoreRelease) return;
+  const applyLocalRestore = (releaseId: string) => {
+    if (!onRestoreRelease) return;
     setRestoreBusy(true);
     try {
       const res = onRestoreRelease(releaseId);
@@ -2915,6 +2992,30 @@ export function Builder({
     } finally {
       setRestoreBusy(false);
     }
+  };
+
+  const executeRestore = (releaseId: string) => {
+    if (restoreBusy || !onRestoreRelease || !canRestore) return;
+    const session = cloudSession;
+    if (!session) {
+      applyLocalRestore(releaseId);
+      return;
+    }
+    const attempt = () => {
+      setRestoreBusy(true);
+      setCloudError(null);
+      restoreSiteReleaseOnServer(session, siteId, releaseId, siteRevision())
+        .then(() => {
+          setRestoreBusy(false);
+          applyLocalRestore(releaseId);
+        })
+        .catch((err: unknown) => {
+          setRestoreBusy(false);
+          setRestoreConfirmTarget(null);
+          cloudFail(err, attempt);
+        });
+    };
+    attempt();
   };
 
   const loadExportBlobs = async (
@@ -2965,6 +3066,7 @@ export function Builder({
     void openExportSummary(state);
   };
   const saveAndExport = () => {
+    if (!canEdit) return;
     const savedSite = { ...pendingSite, generated: true };
     // U-11：保存失败时保留提示框并显示错误，不继续导出。
     if (!onSave(savedSite)) {
@@ -3051,12 +3153,31 @@ export function Builder({
   const toggleAll = () =>
     setSelection(allSelected ? [] : readyProducts.map((p) => p.id));
   const submit = () => {
-    if (!selection.length) return;
+    if (!selection.length || !canEdit) return;
     const savedSite = { ...draft, generated: true, productIds: selection };
     // U-11：保存失败（错误已由 App 提示）时不更新草稿，保持未保存状态。
     if (!onSave(savedSite)) return;
     setDraft(savedSite);
   };
+  if (cloudDenied) {
+    // Uniform non-disclosure: no site id, no draft editing, no release actions.
+    return (
+      <section className="card" role="alert" data-testid="builder-cloud-denied">
+        <h2>{CLOUD_SITE_DENIED_COPY.title}</h2>
+        <p>{CLOUD_SITE_DENIED_COPY.body}</p>
+        {onRefreshCloudAccess && (
+          <button
+            type="button"
+            className="button button-secondary"
+            data-testid="builder-cloud-denied-refresh"
+            onClick={() => void onRefreshCloudAccess()}
+          >
+            {CLOUD_SITE_DENIED_COPY.refresh}
+          </button>
+        )}
+      </section>
+    );
+  }
   return (
     <>
       <div className="page-header">
@@ -3068,7 +3189,7 @@ export function Builder({
         <button
           className="button button-primary"
           onClick={submit}
-          disabled={!selection.length}
+          disabled={!selection.length || !canEdit}
           aria-describedby="site-selection-hint"
         >
           生成并保存草稿
@@ -3079,6 +3200,45 @@ export function Builder({
             : "至少选择一件已审核商品后才能保存草稿"}
         </span>
       </div>
+      {activeCaps && !canEdit && (
+        <div className="restore-backup-banner" role="status" data-testid="builder-read-only">
+          <SiteStatusChip badgeKey="tag:readOnly" />
+          <span>
+            <strong>{CLOUD_SITE_DENIED_COPY.readOnlyTitle}</strong> {CLOUD_SITE_DENIED_COPY.readOnlyBody}
+          </span>
+        </div>
+      )}
+      {cloudError && (
+        <div className="export-banner export-error" role="alert" data-testid="builder-cloud-error">
+          <span>
+            <Icon name="alert" size={16} />
+            {cloudError.view.message}
+          </span>
+          {cloudError.view.canRefresh && onRefreshCloudAccess && (
+            <button
+              type="button"
+              className="button button-secondary"
+              data-testid="builder-cloud-refresh"
+              onClick={() => {
+                setCloudError(null);
+                void onRefreshCloudAccess();
+              }}
+            >
+              {CLOUD_SITE_DENIED_COPY.refresh}
+            </button>
+          )}
+          {cloudError.view.canRetry && (
+            <button
+              type="button"
+              className="button button-secondary"
+              data-testid="builder-cloud-retry"
+              onClick={() => cloudError.retry()}
+            >
+              {CLOUD_SITE_DENIED_COPY.retry}
+            </button>
+          )}
+        </div>
+      )}
       {staleDraftProducts.length > 0 && (
         <div
           className="stale-draft-banner"
@@ -3131,7 +3291,7 @@ export function Builder({
             已自动保留恢复至版本 #{state.restoreBackup.targetVersion}{" "}
             前的站点草稿保护副本（品牌：{state.restoreBackup.site.brand}，不占用版本配额）。
           </span>
-          {onRevertBackup && defaultOnly && (
+          {onRevertBackup && defaultOnly && canRestore && (
             <button
               type="button"
               className="button button-secondary"
@@ -3241,7 +3401,7 @@ export function Builder({
                 <span aria-live="polite">
                   本次上站 {selection.length} / {readyProducts.length} 件
                 </span>
-                <button type="button" className="text-button" onClick={toggleAll}>
+                <button type="button" className="text-button" onClick={toggleAll} disabled={!canEdit}>
                   {allSelected ? "清空选择" : "全选"}
                 </button>
               </div>
@@ -3250,6 +3410,7 @@ export function Builder({
                   <li key={p.id}>
                     <label className="selection-row">
                       <input
+                        disabled={!canEdit}
                         type="checkbox"
                         checked={selection.includes(p.id)}
                         onChange={() => toggle(p.id)}
@@ -3343,6 +3504,7 @@ export function Builder({
                 <button
                   className="button button-primary"
                   onClick={() => setCheck(true)}
+                  disabled={!canPublish}
                 >
                   发布前检查
                 </button>
@@ -3375,6 +3537,7 @@ export function Builder({
               <label className="field-label" key={key}>
                 {label}
                 <textarea
+                  disabled={!canEdit}
                   aria-label={label}
                   rows={key === "description" ? 4 : 2}
                   value={String(draft[key as keyof SiteDraft] ?? "")}
@@ -3481,6 +3644,7 @@ export function Builder({
             <label className="field-label">
               信任卖点标签（逗号分隔，最多 4 项）
               <input
+                disabled={!canEdit}
                 type="text"
                 aria-label="信任卖点标签"
                 placeholder="例如：有机棉认证, 48h 发货, 14 天退换"
@@ -3502,6 +3666,7 @@ export function Builder({
             <label className="field-label">
               品牌故事长文（#about 区块）
               <textarea
+                disabled={!canEdit}
                 aria-label="品牌故事长文"
                 rows={3}
                 placeholder="讲述工作室理念、材质标准与创作背景…"
@@ -3539,6 +3704,7 @@ export function Builder({
               {(draft.faqItems ?? []).map((item, idx) => (
                 <div key={idx} className="faq-editor-box">
                   <input
+                    disabled={!canEdit}
                     type="text"
                     aria-label={`FAQ 问题 ${idx + 1}`}
                     value={item.q}
@@ -3550,6 +3716,7 @@ export function Builder({
                     }}
                   />
                   <textarea
+                    disabled={!canEdit}
                     rows={2}
                     aria-label={`FAQ 回答 ${idx + 1}`}
                     value={item.a}
@@ -3582,6 +3749,7 @@ export function Builder({
             <label className="field-label">
               配送与退换政策（#policies 区块）
               <textarea
+                disabled={!canEdit}
                 aria-label="配送与退换政策"
                 rows={2}
                 placeholder="填写发货周期、包邮门槛与退换货规则…"
@@ -3599,6 +3767,7 @@ export function Builder({
             <label className="field-label">
               外部线上店铺结算地址（可选，如 Shopify 店铺 URL）
               <input
+                disabled={!canEdit}
                 type="url"
                 aria-label="外部线上店铺结算地址"
                 placeholder="https://atelier-noma.myshopify.com"
@@ -3712,7 +3881,7 @@ export function Builder({
                       <button
                         type="button"
                         className="button button-primary release-btn"
-                        disabled={restoreBusy}
+                        disabled={restoreBusy || !canRestore}
                         onClick={() => requestRestoreClick(rel)}
                       >
                         恢复版本 #{rel.version}
@@ -3959,9 +4128,12 @@ export function Builder({
               </button>
               <button
                 className="button button-primary"
-                disabled={!defaultOnly || !state.site.generated || !selectedProducts.length || staleDraftProducts.length > 0}
+                disabled={!defaultOnly || !state.site.generated || !selectedProducts.length || staleDraftProducts.length > 0 || !canPublish || cloudBusy}
                 onClick={() => {
-                  if (defaultOnly) onRelease();
+                  if (defaultOnly && canPublish) {
+                    if (cloudSession) cloudRelease();
+                    else onRelease();
+                  }
                   setCheck(false);
                 }}
               >
@@ -5253,6 +5425,10 @@ export function SiteWorkspace({
   onFocusHandled,
   onReplaceBuilderPending,
   onReturnToOverview,
+  cloudSession = null,
+  cloudAccessDenied = false,
+  onRefreshCloudAccess,
+  onCloudSiteRevoked,
 }: {
   state: StudioState;
   /** linkedSiteId jump; a new nonce re-targets the active site. */
@@ -5320,6 +5496,56 @@ export function SiteWorkspace({
   const now = () => new Date().toISOString();
   const revisionOf = (siteId: string) =>
     m2Model.findSiteMetadata(state, siteId)?.siteRevision ?? 0;
+  // M2-S8 Slice 2c: per-site cloud gating; local mode (cloudSession null) is unchanged.
+  const capsOf = (siteId: string) => cloudSiteCaps(cloudSession, state, siteId);
+  const canManageTenant = !cloudSession || cloudSession.permissions.includes("tenant:manage");
+  const activeCaps = capsOf(activeSiteId);
+  // OQ-5=B: hidden or revoked sites never render; read-only rows keep the 只读 badge.
+  const shownRows = cloudSession
+    ? rows
+        .filter((row) => capsOf(row.id)?.canReadSite)
+        .map((row) => ({ ...row, readOnly: !capsOf(row.id)?.canEditSite }))
+    : rows;
+  const directoryDenied = Boolean(cloudSession) && (cloudAccessDenied || shownRows.length === 0);
+  const activeVisible = !cloudSession || Boolean(activeCaps?.canReadSite);
+  // A mixed user (read-only A + editable/operator B) is never locked out of B.
+  const panelReadOnly = Boolean(
+    cloudSession &&
+      !canManageTenant &&
+      shownRows.length > 0 &&
+      shownRows.every((row) => row.readOnly) &&
+      !shownRows.some((row) => capsOf(row.id)?.canManageListing),
+  );
+  const [cloudRetry, setCloudRetry] = useState<(() => void) | null>(null);
+  const refuse = (action: "grant" | "site") => {
+    setActionError(formatCloudRoleError({ code: "PERMISSION_DENIED" }, action).message);
+  };
+  /** Server first, then the local projection; failures offer explicit refresh / retry only. */
+  const cloudListing = (
+    siteId: string,
+    call: (session: CloudSession) => Promise<unknown>,
+    local: () => boolean,
+  ) => {
+    const session = cloudSession;
+    if (!session) {
+      local();
+      return;
+    }
+    const attempt = () => {
+      setCloudRetry(null);
+      call(session)
+        .then(() => {
+          local();
+        })
+        .catch((err: unknown) => {
+          const view = formatCloudRoleError(err, "site");
+          setActionError(view.message);
+          setCloudRetry(() => (view.canRetry ? attempt : null));
+          if (cloudSiteRevoked(err, view)) onCloudSiteRevoked?.(siteId);
+        });
+    };
+    attempt();
+  };
 
   const run = (result: m2Store.SiteCommandResult, context: SiteErrorContext = {}): boolean => {
     if (!result.ok) {
@@ -5441,6 +5667,7 @@ export function SiteWorkspace({
   };
 
   const confirmSource = () => {
+    if (!canManageTenant) return;
     const at = now();
     // `state` is this render's committed studio, not the one at file selection.
     const result = listingImport.confirm(state, onCommit, at);
@@ -5507,7 +5734,7 @@ export function SiteWorkspace({
 
   const openEdit = (siteId: string) => {
     const row = rows.find((r) => r.id === siteId);
-    if (!row) return;
+    if (!row || (cloudSession && !capsOf(siteId)?.canEditSite)) return;
     setFormError(null);
     setForm({ mode: "edit", siteId, name: siteEditFormName(state, siteId), slug: row.slug });
   };
@@ -5518,22 +5745,33 @@ export function SiteWorkspace({
         <button type="button" className="button button-secondary" onClick={exportManifest}>
           {copy.exportManifest}
         </button>
-        <button
-          type="button"
-          className="button button-secondary"
-          onClick={() => sourceInputRef.current?.click()}
-        >
-          {copy.replaceSource}
-        </button>
-        <input
-          ref={sourceInputRef}
-          type="file"
-          accept="application/json,.json"
-          hidden
-          data-testid="listing-source-input"
-          onChange={onSourceFile}
-        />
+        {canManageTenant && (
+          <>
+            <button
+              type="button"
+              className="button button-secondary"
+              onClick={() => sourceInputRef.current?.click()}
+            >
+              {copy.replaceSource}
+            </button>
+            <input
+              ref={sourceInputRef}
+              type="file"
+              accept="application/json,.json"
+              hidden
+              data-testid="listing-source-input"
+              onChange={onSourceFile}
+            />
+          </>
+        )}
       </div>
+      {!canManageTenant && (
+        <div className="m2-site-caption" role="note" data-testid="listing-source-denied">
+          <strong>{CLOUD_SITE_DENIED_COPY.sourceDeniedTitle}</strong>
+          <p>{CLOUD_SITE_DENIED_COPY.sourceDeniedBody}</p>
+          <p>{CLOUD_SITE_DENIED_COPY.sourceDeniedAction}</p>
+        </div>
+      )}
       <p className="m2-site-caption">{copy.manifestScope}</p>
       {sourceInfo && (
         <p className="m2-site-provenance" role="status">
@@ -5541,38 +5779,92 @@ export function SiteWorkspace({
         </p>
       )}
       <SiteDirectoryPanel
-        rows={rows}
-        status="ready"
+        rows={shownRows}
+        status={directoryDenied ? "denied" : "ready"}
+        readOnly={panelReadOnly}
         activeSiteId={activeSiteId}
-        permissions={{ canCreate: true, canManageLifecycle: true, canManageListing: true }}
+        permissions={
+          cloudSession
+            ? {
+                canCreate: canManageTenant,
+                canManageLifecycle: canManageTenant,
+                canManageListing: Boolean(activeCaps?.canManageListing),
+              }
+            : { canCreate: true, canManageLifecycle: true, canManageListing: true }
+        }
         actionError={actionError}
-        onRefresh={() => setActionError(null)}
-        onRetry={() => setActionError(null)}
+        onRefresh={() => {
+          setActionError(null);
+          setCloudRetry(null);
+          if (cloudSession) void onRefreshCloudAccess?.();
+        }}
+        onRetry={() => {
+          setActionError(null);
+          const retry = cloudRetry;
+          setCloudRetry(null);
+          retry?.();
+        }}
         onCreate={() => {
+          if (!canManageTenant) {
+            refuse("grant");
+            return;
+          }
           setFormError(null);
           setForm({ mode: "create", name: "", slug: "" });
         }}
         onEdit={openEdit}
         onSwitch={(id) => requestSwitch(id)}
-        onArchive={(id) => run(m2Store.archiveLocalSite(state, id, now()), { managerOnly: true })}
-        onRestore={(id) => run(m2Store.restoreLocalSite(state, id, now()), { managerOnly: true })}
-        onDelist={(id) => run(m2Store.delistLocalSite(state, id, revisionOf(id), now()))}
-        onRelist={(id, body) =>
-          run(
-            m2Store.relistLocalSite(
-              state,
-              id,
-              { expectedRevision: revisionOf(id), confirm: body.confirm },
-              now(),
-            ),
-          )
-        }
+        onArchive={(id) => {
+          if (!canManageTenant) {
+            refuse("grant");
+            return;
+          }
+          run(m2Store.archiveLocalSite(state, id, now()), { managerOnly: true });
+        }}
+        onRestore={(id) => {
+          if (!canManageTenant) {
+            refuse("grant");
+            return;
+          }
+          run(m2Store.restoreLocalSite(state, id, now()), { managerOnly: true });
+        }}
+        onDelist={(id) => {
+          if (cloudSession && !capsOf(id)?.canManageListing) {
+            refuse("site");
+            return;
+          }
+          cloudListing(
+            id,
+            (session) => delistSiteOnServer(session, id, revisionOf(id)),
+            () => run(m2Store.delistLocalSite(state, id, revisionOf(id), now())),
+          );
+        }}
+        onRelist={(id, body) => {
+          if (cloudSession && !capsOf(id)?.canManageListing) {
+            refuse("site");
+            return;
+          }
+          cloudListing(
+            id,
+            (session) => relistSiteOnServer(session, id, revisionOf(id), { confirm: true }),
+            () =>
+              run(
+                m2Store.relistLocalSite(
+                  state,
+                  id,
+                  { expectedRevision: revisionOf(id), confirm: body.confirm },
+                  now(),
+                ),
+              ),
+          );
+        }}
+        onBackToDirectory={cloudSession ? () => void onRefreshCloudAccess?.() : undefined}
       />
-      {activeSite && (
+      {activeSite && !directoryDenied && activeVisible && (
         <SiteAssortmentPanel
           items={items}
           status="ready"
-          readOnly={activeSite.archived}
+          readOnly={activeSite.archived || Boolean(activeCaps && !activeCaps.canEditSite)}
           dirty={dirty}
           onReorder={(ids) => setPendingOrder(ids)}
           onFlagChange={(productId, patch) => {
@@ -5714,6 +6006,8 @@ export function SiteWorkspace({
 export function SiteOverviewSummary({
   state,
   onOpenSite,
+  cloudSession = null,
+  cloudAccessDenied = false,
 }: {
   state: StudioState;
   /** opener: the control's stable identity, refocused if the jump is cancelled. */
@@ -5726,7 +6020,25 @@ export function SiteOverviewSummary({
 }) {
   const copy = SITE_WORKSPACE_COPY;
   const headingId = useId();
-  const totals = useMemo(() => siteOverviewTotals(state, new Date().toISOString()), [state]);
+  const totals = useMemo(() => {
+    const now = new Date().toISOString();
+    const all = siteOverviewTotals(state, now);
+    if (!cloudSession) return all;
+    // OQ-5=B: non-managers never see hidden sites, their readiness items or linked tasks.
+    const visible = (siteId: string) =>
+      !cloudAccessDenied && Boolean(cloudSiteCaps(cloudSession, state, siteId)?.canReadSite);
+    const rows = buildSiteDirectoryRows(state, now).filter((row) => visible(row.id));
+    const count = (lifecycle: string) => rows.filter((row) => row.lifecycle === lifecycle).length;
+    return {
+      total: rows.length,
+      active: count("active"),
+      draft: count("draft"),
+      archived: count("archived"),
+      listed: rows.filter((row) => row.listing.state === "listed").length,
+      readiness: all.readiness.filter((row) => visible(row.siteId)),
+      linked: all.linked.filter((task) => visible(task.siteId)),
+    };
+  }, [state, cloudSession, cloudAccessDenied]);
   const stats: Array<[string, number]> = [
     [copy.totalSites, totals.total],
     [copy.activeSites, totals.active],

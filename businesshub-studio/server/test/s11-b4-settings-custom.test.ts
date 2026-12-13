@@ -172,8 +172,30 @@ it("enforces owner scope and revision retirement through authenticated HTTP save
       expect(resolved.apiKey).toBe(replacement);
     }
     expect(wire.calls).toHaveLength(5);
-    expect(await patch({baseUrl: "https://dashscope.aliyuncs.com", apiKey: randomUUID()})).toMatchObject({revision: ++revision});
-    expect(await read()).toMatchObject({inactive: true, presetModels: []});
+    const heldUrl = "https://dashscope.aliyuncs.com";
+    const resolveKey = async (ref: string, rev: number) => (await repo.customAi({
+      tenantId: tenant.id, userId: user.id, action: {kind: "resolve", configRef: ref, revision: rev},
+    }, keys)).apiKey;
+    const originalKey = await resolveKey(configRef, revision);
+    const activeSnapshot = snapshot();
+    expect((await request("PATCH", path(), 409, {baseUrl: heldUrl, apiKey: randomUUID()})).error.code)
+      .toBe("CONFIG_UNAVAILABLE");
+    expect(snapshot()).toEqual(activeSnapshot);
+    expect(await resolveKey(configRef, revision)).toBe(originalKey);
+
+    const heldKey = randomUUID();
+    const held = await request("POST", "", 201, {configName: "Held", baseUrl: heldUrl, apiKey: heldKey});
+    const heldPath = `/${held.configRef}/${held.revision}`;
+    expect(await request("GET", heldPath, 200)).toMatchObject({inactive: true, hasCredential: true});
+    const bothConfigs = snapshot();
+    expect((await request("PATCH", heldPath, 409, {apiKey: randomUUID()})).error.code).toBe("CONFIG_UNAVAILABLE");
+    expect(snapshot()).toEqual(bothConfigs);
+    expect(await resolveKey(held.configRef, held.revision)).toBe(heldKey);
+    await request("PATCH", heldPath, 200, {presetModels: ["offline"]});
+    expect(await request("GET", heldPath, 200)).toMatchObject({inactive: true, presetModels: ["offline"]});
+    await request("DELETE", heldPath, 200);
+    expect(snapshot()).toEqual(activeSnapshot);
+    expect(await resolveKey(configRef, revision)).toBe(originalKey);
     await request("DELETE", path(), 200);
     expect((await request("GET", "", 200)).rows).toEqual([]);
     expect(wire.calls).toHaveLength(5);

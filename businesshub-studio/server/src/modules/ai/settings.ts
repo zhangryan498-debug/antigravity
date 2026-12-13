@@ -145,6 +145,7 @@ export async function privateSettings(repo: Repository, tenantId: string, userId
       throw new CustomInputError(502, "PROVIDER_MODEL_LIST_INVALID");
     }
   }
+  if (target && input.apiKey !== undefined && models === null) throw new AiSettingsError("CONFIG_UNAVAILABLE");
   const save = () => run({kind: target ? "edit" : "create", ...target, name: config.configName,
     protocol: config.protocol, baseUrl: config.baseUrl, defaultModelId: config.defaultModelId,
     apiKey: input.apiKey === undefined && target ? undefined : config.apiKey ?? null,

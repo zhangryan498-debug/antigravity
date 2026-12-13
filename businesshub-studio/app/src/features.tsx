@@ -118,6 +118,7 @@ import {
 import {
   createSiteReleaseOnServer,
   delistSiteOnServer,
+  fetchSiteDetail,
   generateSuggestion,
   relistSiteOnServer,
   restoreSiteReleaseOnServer,
@@ -2770,6 +2771,19 @@ const CLOUD_SITE_DENIED_COPY = {
   retry: "重试",
 } as const;
 
+/**
+ * M2-S8 Round 2 item 1: a cloud site mutation carries the live server revision
+ * from GET /sites/:siteId, never a local `siteRevision ?? 0`. A failed lookup
+ * rejects into the caller's own error mapping, 401 handling and manual retry.
+ */
+function withServerSiteRevision<T>(
+  session: CloudSession,
+  siteId: string,
+  call: (revision: number) => Promise<T>,
+): Promise<T> {
+  return fetchSiteDetail(session, siteId).then((detail) => call(detail.siteRevision));
+}
+
 export function Builder({
   state,
   siteId = m2Model.DEFAULT_SITE_ID,
@@ -2826,7 +2840,6 @@ export function Builder({
   const canRestore = !activeCaps || activeCaps.canRestoreRelease;
   const [cloudError, setCloudError] = useState<{ view: CloudRoleErrorView; retry: () => void } | null>(null);
   const [cloudBusy, setCloudBusy] = useState(false);
-  const siteRevision = () => m2Model.findSiteMetadata(state, siteId)?.siteRevision ?? 0;
   // Failures keep the pending draft; refresh and retry stay explicit (never automatic).
   const cloudFail = (err: unknown, retry: () => void) => {
     const view = formatCloudRoleError(err, "site");
@@ -2840,7 +2853,9 @@ export function Builder({
       setCloudBusy(true);
       setCloudError(null);
       // Slice 3a: a sibling-site cloud release leaves the local default-site history untouched.
-      createSiteReleaseOnServer(session, siteId, siteRevision())
+      withServerSiteRevision(session, siteId, (revision) =>
+        createSiteReleaseOnServer(session, siteId, revision),
+      )
         .then(() => {
           if (defaultOnly) onRelease();
         })
@@ -3007,7 +3022,9 @@ export function Builder({
     const attempt = () => {
       setRestoreBusy(true);
       setCloudError(null);
-      restoreSiteReleaseOnServer(session, siteId, releaseId, siteRevision())
+      withServerSiteRevision(session, siteId, (revision) =>
+        restoreSiteReleaseOnServer(session, siteId, releaseId, revision),
+      )
         .then(() => {
           setRestoreBusy(false);
           applyLocalRestore(releaseId);
@@ -5568,6 +5585,14 @@ export function SiteWorkspace({
     };
     attempt();
   };
+  /** M2-S8 Round 2 item 2: the only way a failed cloud listing call runs again (never automatic). */
+  const retryCloudListing = () => {
+    const retry = cloudRetry;
+    if (!retry) return;
+    setActionError(null);
+    setCloudRetry(null);
+    retry();
+  };
 
   const run = (result: m2Store.SiteCommandResult, context: SiteErrorContext = {}): boolean => {
     if (!result.ok) {
@@ -5820,12 +5845,7 @@ export function SiteWorkspace({
           setCloudRetry(null);
           if (cloudSession) void onRefreshCloudAccess?.();
         }}
-        onRetry={() => {
-          setActionError(null);
-          const retry = cloudRetry;
-          setCloudRetry(null);
-          retry?.();
-        }}
+        onRetry={retryCloudListing}
         onCreate={() => {
           if (!canManageTenant) {
             refuse("grant");
@@ -5857,7 +5877,10 @@ export function SiteWorkspace({
           }
           cloudListing(
             id,
-            (session) => delistSiteOnServer(session, id, revisionOf(id)),
+            (session) =>
+              withServerSiteRevision(session, id, (revision) =>
+                delistSiteOnServer(session, id, revision),
+              ),
             () => run(m2Store.delistLocalSite(state, id, revisionOf(id), now())),
           );
         }}
@@ -5868,7 +5891,10 @@ export function SiteWorkspace({
           }
           cloudListing(
             id,
-            (session) => relistSiteOnServer(session, id, revisionOf(id), { confirm: true }),
+            (session) =>
+              withServerSiteRevision(session, id, (revision) =>
+                relistSiteOnServer(session, id, revision, { confirm: true }),
+              ),
             () =>
               run(
                 m2Store.relistLocalSite(
@@ -5882,6 +5908,13 @@ export function SiteWorkspace({
         }}
         onBackToDirectory={cloudSession ? () => void onRefreshCloudAccess?.() : undefined}
       />
+      {cloudRetry && (
+        <div className="m2-notice" data-testid="site-workspace-cloud-retry">
+          <button type="button" className="button button-secondary" onClick={retryCloudListing}>
+            {CLOUD_SITE_DENIED_COPY.retry}
+          </button>
+        </div>
+      )}
       {activeSite && !directoryDenied && activeVisible && (
         <SiteAssortmentPanel
           items={items}

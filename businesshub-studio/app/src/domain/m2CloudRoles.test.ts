@@ -560,6 +560,8 @@ describe("explicit retry state keeps the pending input", () => {
 
 const NOW = "2026-12-12T00:00:00.000Z";
 const m = (fn: unknown) => fn as Mock;
+/** Round 2 item 1: the live server revision GET /sites/:siteId reports. */
+const SERVER_REVISION = 7;
 
 type El = ReactElement<Record<string, unknown>>;
 type Handle<P> = {
@@ -841,6 +843,7 @@ beforeEach(() => {
   m(createSiteReleaseOnServer).mockResolvedValue({});
   m(delistSiteOnServer).mockResolvedValue({});
   m(relistSiteOnServer).mockResolvedValue({});
+  m(fetchSiteDetail).mockImplementation(async () => ({ siteRevision: SERVER_REVISION, draft: {} }));
 });
 
 afterEach(() => {
@@ -1223,12 +1226,12 @@ describe("L154 clause 4: viewer on site-default, operator on site-b", () => {
     expect(directoryPanel(h).props.permissions).toEqual({ canCreate: false, canManageLifecycle: false, canManageListing: true });
     (directoryPanel(h).props.onDelist as (id: string) => void)("site-b");
     await h.settle();
-    expect(m(delistSiteOnServer)).toHaveBeenCalledWith(s, "site-b", revisionOf(state, "site-b"));
+    expect(m(delistSiteOnServer)).toHaveBeenCalledWith(s, "site-b", SERVER_REVISION);
     const heldState = heldOnB(state);
     const h2 = mount(SiteWorkspace, workspaceProps(heldState, "site-b", s));
     (directoryPanel(h2).props.onRelist as (id: string, body: { confirm: true }) => void)("site-b", { confirm: true });
     await h2.settle();
-    expect(m(relistSiteOnServer)).toHaveBeenCalledWith(s, "site-b", revisionOf(heldState, "site-b"), { confirm: true });
+    expect(m(relistSiteOnServer)).toHaveBeenCalledWith(s, "site-b", SERVER_REVISION, { confirm: true });
   });
 
   it("Builder: 发布站点版本 (builder-cloud-publish) enabled on site-b; restore absent there and disabled on site-default", () => {
@@ -1672,10 +1675,9 @@ describe("L154 clause 7: error copy and explicit recovery", () => {
     const h = mount(Builder, builderProps(state, "site-b", s));
     click(byTestId(h, "builder-cloud-publish"));
     await h.settle();
-    const revision = revisionOf(state, "site-b");
     expect(findSiteMetadata(state, "site-b")).toBeDefined();
     expect(m(createSiteReleaseOnServer)).toHaveBeenCalledTimes(1);
-    expect(m(createSiteReleaseOnServer)).toHaveBeenCalledWith(s, "site-b", revision);
+    expect(m(createSiteReleaseOnServer)).toHaveBeenCalledWith(s, "site-b", SERVER_REVISION);
     expect(m(h.props.onRelease)).not.toHaveBeenCalled();
     expect(h.html()).not.toContain('data-testid="builder-cloud-error"');
   });
@@ -1685,5 +1687,219 @@ describe("L154 clause 7: error copy and explicit recovery", () => {
     expect(html).not.toContain('data-testid="builder-cloud-publish"');
     expect(html).toContain('data-testid="builder-default-only-note"');
     expect(m(createSiteReleaseOnServer)).not.toHaveBeenCalled();
+  });
+});
+
+// ---- M2-S8 Round 2 remediation (Role 2 r1, C3625844) -------------------------------
+
+const withoutMetadata = (state: StudioState, siteId: string): StudioState => ({
+  ...state,
+  siteMetadata: state.siteMetadata?.filter((meta) => meta.siteId !== siteId),
+});
+const atRevisionZero = (state: StudioState, siteId: string): StudioState => ({
+  ...state,
+  siteMetadata: state.siteMetadata?.map((meta) => (meta.siteId === siteId ? { ...meta, siteRevision: 0 } : meta)),
+});
+const LOCAL_REVISION_STATES = [
+  ["siteMetadata undefined (seed state)", withoutMetadata],
+  ["siteRevision 0", atRevisionZero],
+] as const;
+
+/** The 4 site mutations run the real cloudClient (requireRevision included) over a stubbed transport. */
+async function realSiteMutations() {
+  const real = await vi.importActual<typeof import("./cloudClient")>("./cloudClient");
+  const transport = vi.fn<(input: unknown, init?: RequestInit) => Promise<Response>>(
+    async () => new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } }),
+  );
+  vi.stubGlobal("fetch", transport);
+  m(createSiteReleaseOnServer).mockImplementation(real.createSiteReleaseOnServer);
+  m(restoreSiteReleaseOnServer).mockImplementation(real.restoreSiteReleaseOnServer);
+  m(delistSiteOnServer).mockImplementation(real.delistSiteOnServer);
+  m(relistSiteOnServer).mockImplementation(real.relistSiteOnServer);
+  return transport;
+}
+async function expectServerRevision(fn: unknown, revisionArg: number, transport: Mock) {
+  expect(m(fn)).toHaveBeenCalledTimes(1);
+  expect(m(fn).mock.calls[0][revisionArg]).toBe(SERVER_REVISION);
+  await expect(m(fn).mock.results[0].value).resolves.toEqual({});
+  const init = transport.mock.calls[transport.mock.calls.length - 1]?.[1] as RequestInit;
+  expect(JSON.parse(String(init.body)).expectedRevision).toBe(SERVER_REVISION);
+}
+
+describe("M2-S8 R2 item 1: cloud site mutations send the live server revision (>= 1)", () => {
+  for (const [label, variant] of LOCAL_REVISION_STATES) {
+    it(`R2-1 ${label}: createSiteReleaseOnServer gets the server revision and passes requireRevision`, async () => {
+      const transport = await realSiteMutations();
+      const state = variant(fixture(), "site-b");
+      expect(revisionOf(state, "site-b")).toBe(0);
+      const s = cloud("owner");
+      const h = mount(Builder, builderProps(state, "site-b", s));
+      click(byTestId(h, "builder-cloud-publish"));
+      await h.settle();
+      expect(m(fetchSiteDetail)).toHaveBeenCalledWith(s, "site-b");
+      await expectServerRevision(createSiteReleaseOnServer, 2, transport);
+      expect(h.html()).not.toContain('data-testid="builder-cloud-error"');
+    });
+
+    it(`R2-1 ${label}: restoreSiteReleaseOnServer gets the server revision and passes requireRevision`, async () => {
+      const transport = await realSiteMutations();
+      const state = variant(fixture(), "site-default");
+      expect(revisionOf(state, "site-default")).toBe(0);
+      const s = cloud("owner");
+      const h = mount(
+        Builder,
+        builderProps(state, "site-default", s, { onRestoreRelease: vi.fn(() => ({ ok: true as const, version: 2, trimmedTotal: 0, nearQuota: false })) }),
+      );
+      click(buttonIn(h, "恢复版本 #1"));
+      h.flush();
+      const confirm = find(h, (el) => typeof el.props.onConfirm === "function" && "target" in el.props, "restore confirm");
+      (confirm.props.onConfirm as () => void)();
+      await h.settle();
+      expect(m(fetchSiteDetail)).toHaveBeenCalledWith(s, "site-default");
+      await expectServerRevision(restoreSiteReleaseOnServer, 3, transport);
+      expect(m(h.props.onRestoreRelease)).toHaveBeenCalledWith("rel-1");
+    });
+
+    it(`R2-1 ${label}: delistSiteOnServer gets the server revision and passes requireRevision`, async () => {
+      const transport = await realSiteMutations();
+      const state = variant(fixture(), "site-b");
+      expect(revisionOf(state, "site-b")).toBe(0);
+      const s = cloud("owner");
+      const h = mount(SiteWorkspace, workspaceProps(state, "site-b", s));
+      (directoryPanel(h).props.onDelist as (id: string) => void)("site-b");
+      await h.settle();
+      expect(m(fetchSiteDetail)).toHaveBeenCalledWith(s, "site-b");
+      await expectServerRevision(delistSiteOnServer, 2, transport);
+    });
+
+    it(`R2-1 ${label}: relistSiteOnServer gets the server revision and passes requireRevision`, async () => {
+      const transport = await realSiteMutations();
+      const state = variant(heldOnB(fixture()), "site-b");
+      expect(revisionOf(state, "site-b")).toBe(0);
+      const s = cloud("owner");
+      const h = mount(SiteWorkspace, workspaceProps(state, "site-b", s));
+      (directoryPanel(h).props.onRelist as (id: string, body: { confirm: true }) => void)("site-b", { confirm: true });
+      await h.settle();
+      expect(m(fetchSiteDetail)).toHaveBeenCalledWith(s, "site-b");
+      await expectServerRevision(relistSiteOnServer, 2, transport);
+    });
+  }
+
+  it("R2-1 a failed server revision lookup maps like the mutation and keeps manual retry", async () => {
+    m(fetchSiteDetail).mockRejectedValueOnce(apiError(0, "NETWORK_UNREACHABLE"));
+    const h = mount(SiteWorkspace, workspaceProps(fixture(), "site-b", OPERATOR_B()));
+    (directoryPanel(h).props.onDelist as (id: string) => void)("site-b");
+    await h.settle();
+    expect(m(delistSiteOnServer)).not.toHaveBeenCalled();
+    expect(directoryPanel(h).props.actionError).toBe(SITE_NETWORK_ERROR_COPY);
+    click(byTestId(h, "site-workspace-cloud-retry").props.children as El);
+    await h.settle();
+    expect(m(delistSiteOnServer)).toHaveBeenCalledTimes(1);
+    expect(m(delistSiteOnServer)).toHaveBeenCalledWith(expect.anything(), "site-b", SERVER_REVISION);
+  });
+});
+
+describe("M2-S8 R2 item 2: SiteWorkspace renders an explicit cloud retry control", () => {
+  it("R2-2 NETWORK_UNREACHABLE on delist shows site-workspace-cloud-retry; one click replays the call once and clears it", async () => {
+    m(delistSiteOnServer).mockRejectedValueOnce(apiError(0, "NETWORK_UNREACHABLE")).mockResolvedValueOnce({});
+    const s = OPERATOR_B();
+    const h = mount(SiteWorkspace, workspaceProps(fixture(), "site-b", s));
+    (directoryPanel(h).props.onDelist as (id: string) => void)("site-b");
+    await h.settle();
+    await h.settle();
+    expect(h.html()).toContain('data-testid="site-workspace-cloud-retry"');
+    const control = byTestId(h, "site-workspace-cloud-retry");
+    const button = find(control, (el) => el.type === "button", "retry button");
+    expect(textOf(button.props.children)).toBe("重试");
+    expect(m(delistSiteOnServer)).toHaveBeenCalledTimes(1);
+    click(button);
+    await h.settle();
+    expect(m(delistSiteOnServer)).toHaveBeenCalledTimes(2);
+    expect(m(delistSiteOnServer).mock.calls[1]).toEqual(m(delistSiteOnServer).mock.calls[0]);
+    expect(h.html()).not.toContain('data-testid="site-workspace-cloud-retry"');
+    expect(directoryPanel(h).props.actionError).toBeNull();
+    expect(m(h.props.onCommit)).toHaveBeenCalledTimes(1);
+  });
+
+  it("R2-2 a 409 conflict is not retryable: no site-workspace-cloud-retry", async () => {
+    m(relistSiteOnServer).mockRejectedValueOnce(apiError(409, "VERSION_CONFLICT"));
+    const state = heldOnB(fixture());
+    const h = mount(SiteWorkspace, workspaceProps(state, "site-b", OPERATOR_B()));
+    (directoryPanel(h).props.onRelist as (id: string, body: { confirm: true }) => void)("site-b", { confirm: true });
+    await h.settle();
+    expect(directoryPanel(h).props.actionError).toBeTruthy();
+    expect(h.html()).not.toContain('data-testid="site-workspace-cloud-retry"');
+  });
+});
+
+const grantSubmit = (root: unknown) =>
+  find(grantForm(root), (el) => el.type === "button" && el.props.type === "submit", "grant submit");
+const enabledRowActions = (root: unknown) =>
+  nodes(root).filter(
+    (el) =>
+      el.type === "button" &&
+      ["更新站点角色", "移除站点角色"].includes(textOf(el.props.children)) &&
+      !el.props.disabled,
+  );
+const SITES_AB = [
+  { id: "site-a", name: "A 店" },
+  { id: "site-b", name: "B 店" },
+];
+const B_MEMBERS = { members: [{ userId: "u7", role: "viewer" }], revision: 5 };
+
+describe("M2-S8 R2 item 3: SiteRoleGrantsPanel resets per site and guards loading", () => {
+  it("R2-3a switching A (r3) -> B with B's list in flight clears A's rows and disables submit and row actions", async () => {
+    const h = await mountPanel({ sites: SITES_AB, initialSiteId: "site-a" });
+    expect(h.html()).toContain('data-testid="site-role-row-u2"');
+    expect(grantSubmit(h).props.disabled).toBe(false);
+    let resolveB: (value: unknown) => void = () => undefined;
+    m(listSiteMembersOnServer).mockImplementationOnce(() => new Promise((resolve) => (resolveB = resolve)));
+    change(byLabel(h, "选择站点"), "site-b");
+    await h.settle();
+    expect(m(listSiteMembersOnServer)).toHaveBeenLastCalledWith(expect.anything(), "site-b");
+    expect(h.html()).not.toContain('data-testid="site-role-row-u2"');
+    expect(grantSubmit(h).props.disabled).toBe(true);
+    expect(enabledRowActions(h)).toEqual([]);
+    change(userInput(h), "u9");
+    h.flush();
+    submit(grantForm(h));
+    await h.settle();
+    expect(m(putSiteMemberRoleOnServer)).not.toHaveBeenCalled();
+    resolveB(B_MEMBERS);
+    await h.settle();
+    expect(h.html()).toContain('data-testid="site-role-row-u7"');
+    expect(h.html()).not.toContain('data-testid="site-role-row-u2"');
+    expect(grantSubmit(h).props.disabled).toBe(false);
+  });
+
+  it("R2-3b a failed load on B never brings back A's rows; submit stays disabled until a successful reload", async () => {
+    const h = await mountPanel({ sites: SITES_AB, initialSiteId: "site-a" });
+    expect(h.html()).toContain('data-testid="site-role-row-u2"');
+    m(listSiteMembersOnServer).mockRejectedValueOnce(apiError(0, "NETWORK_UNREACHABLE"));
+    change(byLabel(h, "选择站点"), "site-b");
+    await h.settle();
+    expect(h.html()).toContain('data-testid="site-role-error"');
+    expect(h.html()).not.toContain('data-testid="site-role-row-u2"');
+    expect(grantSubmit(h).props.disabled).toBe(true);
+    expect(enabledRowActions(h)).toEqual([]);
+    m(listSiteMembersOnServer).mockResolvedValueOnce(B_MEMBERS);
+    click(buttonIn(h, "刷新权限列表"));
+    await h.settle();
+    expect(m(listSiteMembersOnServer)).toHaveBeenLastCalledWith(expect.anything(), "site-b");
+    expect(h.html()).toContain('data-testid="site-role-row-u7"');
+    expect(grantSubmit(h).props.disabled).toBe(false);
+  });
+
+  it("R2-3c a late response for site A after switching to B is ignored", async () => {
+    let resolveA: (value: unknown) => void = () => undefined;
+    m(listSiteMembersOnServer).mockImplementationOnce(() => new Promise((resolve) => (resolveA = resolve)));
+    const h = await mountPanel({ sites: SITES_AB, initialSiteId: "site-a" });
+    m(listSiteMembersOnServer).mockResolvedValueOnce(B_MEMBERS);
+    change(byLabel(h, "选择站点"), "site-b");
+    await h.settle();
+    resolveA(MEMBERS);
+    await h.settle();
+    expect(h.html()).toContain('data-testid="site-role-row-u7"');
+    expect(h.html()).not.toContain('data-testid="site-role-row-u2"');
   });
 });

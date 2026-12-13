@@ -250,6 +250,7 @@ export function SiteRoleGrantsPanel({
     status: "idle",
   });
   const loadSeq = useRef(0);
+  const scopeSeq = useRef(0);
 
   useEffect(() => {
     if (!loading) {
@@ -287,8 +288,16 @@ export function SiteRoleGrantsPanel({
   };
 
   useEffect(() => {
+    // M2-S8 Round 2 item 3: a new site, session or tenant starts from an empty
+    // scope; nothing from the previous one (rows, revision, typed input or a
+    // late response) renders under, or writes to, this one.
+    scopeSeq.current += 1;
+    setBindings(null);
+    setRevision(null);
+    setRowRoles((cur) => (Object.keys(cur).length === 0 ? cur : {}));
+    setFieldError("");
+    setRequest((s) => (s.status === "idle" ? s : { status: "idle" }));
     if (canManageTenant) void load();
-    else setBindings(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [canManageTenant, targetSiteId, session.token, session.tenant.id]);
 
@@ -302,7 +311,9 @@ export function SiteRoleGrantsPanel({
   };
 
   const run = async (input: SiteRoleMutation) => {
-    if (revision === null) return;
+    // Round 2 item 3: no write while loading, while another write is pending, or without a revision.
+    if (loading || request.status === "pending" || revision === null) return;
+    const scope = scopeSeq.current;
     const target = {
       tenantId: session.tenant.id,
       siteId: targetSiteId,
@@ -338,6 +349,7 @@ export function SiteRoleGrantsPanel({
           built.expectedRevision,
         );
       }
+      if (scope !== scopeSeq.current) return;
       setRequest((s) => nextRoleRequestState(s, { type: "succeed" }));
       if (input.kind === "grant") setGrantUserId("");
       onToast(
@@ -348,6 +360,7 @@ export function SiteRoleGrantsPanel({
       await load();
       await onRefreshAccess();
     } catch (err) {
+      if (scope !== scopeSeq.current) return;
       const view = formatCloudRoleError(err, "grant");
       setRequest((s) => nextRoleRequestState(s, { type: "fail", error: view }));
       if (view.siteRevoked) onSiteRevoked?.(targetSiteId);
@@ -549,7 +562,7 @@ export function SiteRoleGrantsPanel({
                         <button
                           type="button"
                           className="button button-secondary"
-                          disabled={pending || selected === b.role}
+                          disabled={loading || pending || revision === null || selected === b.role}
                           onClick={() =>
                             void run({ kind: "grant", userId: b.userId, role: selected })
                           }
@@ -559,7 +572,7 @@ export function SiteRoleGrantsPanel({
                         <button
                           type="button"
                           className="button button-secondary"
-                          disabled={pending}
+                          disabled={loading || pending || revision === null}
                           onClick={() => void run({ kind: "remove", userId: b.userId })}
                         >
                           移除站点角色
@@ -613,7 +626,7 @@ export function SiteRoleGrantsPanel({
             type="submit"
             className="button button-primary"
             aria-busy={pending ? "true" : undefined}
-            disabled={pending || revision === null}
+            disabled={loading || pending || revision === null}
           >
             <BusyLabel busy={pending} idle="授予站点角色" active="正在保存…" />
           </button>

@@ -3,7 +3,7 @@
 function Confirm-StageAProbeAggregate([string]$Stdout, [string]$Stderr) {
     $ErrorActionPreference = 'Stop'
     if (!$Stdout -or $Stdout.Length -gt 32768 -or $Stderr.Length -or
-        $Stdout -cmatch '[^\x20-\x7e\r\n]|\r(?!\n)' -or
+        $Stdout -cmatch '[\x00-\x09\x0b\x0c\x0e-\x1f\x7f]|\r(?!\n)' -or
         ![object]::Equals($result.exitCode,0) -or ![object]::Equals($result.exited,$true) -or
         ![object]::Equals($coverage,'WatchVerifiedThroughFinalReadback')) { throw 'Invalid receipt envelope' }
     $stream = [IO.StringReader]::new($Stdout)
@@ -16,8 +16,9 @@ function Confirm-StageAProbeAggregate([string]$Stdout, [string]$Stderr) {
         if (![string]::Equals($stream.ReadLine(),$Expected,[StringComparison]::Ordinal)) { throw 'Inconsistent aggregate record' }
     }
     $start = (Read-Record 'startUtc=([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{7}Z)')[1]
-    $identity = Read-Record 'operator=([A-Za-z0-9_-]{1,63}\\28030) host=([A-Za-z0-9-]{1,63}) probeSha256=e2488d80ab94270bd138319133328c3d543eb3fb877460a0f471a23a0438394f gateCommit=54804cc8305f159524a98ebb1ef261601b04d176 gateBlobSha256=937DD44704831B5B113B25D780B8489E88C7A677FA7BDD81BEB2426C2ED820F0 backupBlobSha256=4627E508A21C1C0FE7F7463E5685CC61737B5C7B9E2EC572659E3187BD6EBB81 gateProfile=ws3-r8-10ws-4class-k1k7-s1s5-jsoncred-utf8-2000ms'
-    if (![object]::Equals($ready.operator,$identity[1]) -or ![object]::Equals($ready.host,$identity[2])) { throw 'Unexpected probe identity' }
+    $identity = Read-Record 'operator=([^\x00-\x20\x7f\\]{1,63}\\28030) host=([^\x00-\x20\x7f\\]{1,63}) probeSha256=e2488d80ab94270bd138319133328c3d543eb3fb877460a0f471a23a0438394f gateCommit=54804cc8305f159524a98ebb1ef261601b04d176 gateBlobSha256=937DD44704831B5B113B25D780B8489E88C7A677FA7BDD81BEB2426C2ED820F0 backupBlobSha256=4627E508A21C1C0FE7F7463E5685CC61737B5C7B9E2EC572659E3187BD6EBB81 gateProfile=ws3-r8-10ws-4class-k1k7-s1s5-jsoncred-utf8-2000ms'
+    if (![object]::Equals($ready.operator,$identity[1]) -or ![object]::Equals($ready.host,$identity[2]) -or
+        ![string]::Equals($identity[1],($identity[2] + '\28030'),[StringComparison]::OrdinalIgnoreCase)) { throw 'Unexpected probe identity' }
     $null = Read-Record 'limitsTested=md:2097152/4194304 team:4194304/8388608 total:33554432/134217728 files:1024/4096 manifest:2097152/4194304 walk:16384 seen:8192 dirs:31 timeoutMs:2000'
     $null = Read-Record 'writerQuiescence=attested'
     $hold = Read-Record 'taskDisabled=True running=False instances=0 lastTaskResult=(-?(?:0|[1-9][0-9]{0,9})) legacy=absent externalFolder=absent externalPolicy=absent'
@@ -54,7 +55,7 @@ function Confirm-StageAProbeAggregate([string]$Stdout, [string]$Stderr) {
         if ($max -gt $cap -or $max -gt $size -or $size -gt [long]$count*$max -or
             ($label -eq 'team' -and ($count -ne 1 -or !$size)) -or ($label -eq 'root' -and $count -ne 10) -or
             ($label -like 'workspace-*' -and !$count) -or
-            (!$count -and !$row[0].EndsWith('e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'))) { throw 'Invalid group totals' }
+            (($count -eq 0) -ne ($row[4] -ceq 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'))) { throw 'Invalid group totals' }
         $groups[$label] = @($count,$size,$max)
     }
     if ($groups.logs[0] -gt 0 -and $dirs -eq 21) { throw 'Missing log directory' }
@@ -84,7 +85,8 @@ function Confirm-StageAProbeAggregate([string]$Stdout, [string]$Stderr) {
     }
     $null = Read-Record 'pathHits=0 bodyHits=0 timeouts=0 scanErrors=0 utf8Errors=0 jsonErrors=0 jsonCredHits=0 provisionalBreaches=0 hardBreaches=0'
     $end = (Read-Record 'metadata=stable endUtc=([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{7}Z) release=HOLD')[1]
-    if ([datetime]::ParseExact($end,'o',[cultureinfo]::InvariantCulture) -lt [datetime]::ParseExact($start,'o',[cultureinfo]::InvariantCulture) -or
+    $style = [Globalization.DateTimeStyles]::RoundtripKind
+    if ([datetime]::ParseExact($end,'o',[cultureinfo]::InvariantCulture,$style) -lt [datetime]::ParseExact($start,'o',[cultureinfo]::InvariantCulture,$style) -or
         $null -ne $stream.ReadLine()) { throw 'Invalid receipt boundary' }
     @{aggregateOnly=$true; stdout=$Stdout; stderr=$Stderr; exitCode=0}
 }

@@ -135,6 +135,28 @@ Invoke-BoundaryCase {
         $accepted = Confirm-StageAProbeAggregate $Text ''
         if (!$accepted.aggregateOnly -or $accepted.stdout -cne $Text) { throw 'Valid boundary receipt lost' }
     }
+    $computer = [string][char]0x6587 + [char]0x548C
+    $ready = @{operator="$computer\28030";host=$computer}
+    $pinned = $stdout.Replace('LAB',$computer)
+    Assert-Accepted $pinned
+    Assert-Rejected $pinned.Replace('attested',"attested$computer") ''
+    $ready = @{operator='OTHER\28030';host='LAB'}
+    Assert-Rejected $stdout.Replace('LAB\28030','OTHER\28030') ''
+    foreach ($code in @(0..9) + @(11,12) + @(14..31) + @(127)) {
+        $name = 'LAB' + [char]$code
+        $ready = @{operator="$name\28030";host=$name}
+        Assert-Rejected $stdout.Replace('LAB',$name) ''
+    }
+    $ready = @{operator='LAB\28030';host='LAB'}
+    Assert-Rejected $stdout.Replace($separator,[string][char]13) ''
+
+    $early = '2026-11-01T07:59:59.0000000Z'
+    $late = '2026-11-01T08:00:01.0000000Z'
+    Assert-Accepted $stdout.Replace('2026-12-12T00:00:00.0000000Z',$early).Replace('2026-12-12T00:00:01.0000000Z',$late)
+    Assert-Rejected $stdout.Replace('2026-12-12T00:00:00.0000000Z',$late).Replace('2026-12-12T00:00:01.0000000Z',$early) ''
+
+    $emptyDigest = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
+    Assert-Rejected $stdout.Replace($fixture[14],$fixture[14].Replace(('a' * 64),$emptyDigest)) ''
     Assert-Accepted (New-InventoryCase offAllowlist 8159 8192)
     foreach ($counter in 'offAllowlist','deniedInScope','excludedNestedOther') {
         Assert-Rejected (New-InventoryCase $counter 8160 8193) ''

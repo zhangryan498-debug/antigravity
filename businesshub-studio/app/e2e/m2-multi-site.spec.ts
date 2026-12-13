@@ -1,3 +1,7 @@
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readdirSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test, expect, type Page } from "@playwright/test";
 
 /**
@@ -246,6 +250,265 @@ test.describe("M2-S9 local multi-site", () => {
     expect(stored.sites.find((s) => s.slug === "s9-alpha")!.draft.headline).toBe("Alpha rapid");
     expect(stored.sites.find((s) => s.slug === "s9-bravo")!.draft.headline).toBe("Bravo rapid");
     expect(stored.site.headline.replace(/\s+/g, " ")).toBe(DEFAULT_HEADLINE);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Slice 2A (local mode): per-site ZIP export, isolated snapshot restore,
+// v1 backup import, S7 assortment flags / keyboard reorder, 站点概览.
+
+type RawState = Record<string, unknown> & { site: Record<string, unknown>; sites: StoredSite[] };
+
+async function rawState(page: Page): Promise<RawState> {
+  return page.evaluate((key) => JSON.parse(localStorage.getItem(key) as string), KEY);
+}
+
+function unzipTo(zipPath: string): { dir: string; list: string[] } {
+  const dir = mkdtempSync(join(tmpdir(), "m2s9-export-"));
+  if (process.platform === "win32") execFileSync("tar.exe", ["-xf", zipPath, "-C", dir]);
+  else execFileSync("unzip", ["-o", zipPath, "-d", dir]);
+  const list: string[] = [];
+  const walk = (rel: string) => {
+    for (const entry of readdirSync(join(dir, rel), { withFileTypes: true })) {
+      const child = rel ? `${rel}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) walk(child);
+      else list.push(child);
+    }
+  };
+  walk("");
+  return { dir, list: list.sort() };
+}
+
+async function exportCurrentSite(page: Page) {
+  await page.getByTestId("export-static-site").click();
+  await expect(page.getByTestId("export-summary-modal")).toBeVisible();
+  const downloadPromise = page.waitForEvent("download");
+  await page.getByTestId("export-confirm").click();
+  const download = await downloadPromise;
+  const { dir, list } = unzipTo(await download.path());
+  const html = list
+    .filter((f) => f.endsWith(".html"))
+    .map((f) => readFileSync(join(dir, f), "utf8"))
+    .join("\n");
+  return { filename: download.suggestedFilename(), list, html };
+}
+
+async function saveSnapshot(page: Page) {
+  await page.getByRole("button", { name: "发布前检查" }).click();
+  await page.getByRole("button", { name: "确认保存本地快照" }).click();
+  await expect(page.locator(".toast").last()).toContainText(/已创建本地版本 #\d+/);
+}
+
+const assortmentList = (page: Page) => assortment(page).getByRole("list", { name: "单站选品" });
+const assortmentNames = (page: Page) => assortmentList(page).locator(".assortment-row strong").allInnerTexts();
+
+async function saveAssortmentIfDirty(page: Page) {
+  const save = assortment(page).getByRole("button", { name: "保存选品", exact: true });
+  if (await save.isEnabled()) await save.click();
+  await expect(save).toBeDisabled();
+}
+
+test.describe("M2-S9 local multi-site (Slice 2A)", () => {
+  test.beforeEach(async ({ page }) => {
+    test.setTimeout(120_000);
+    await persistSeed(page);
+    await openView(page, /站点生成/);
+    await createSite(page, "S9 Alpha", "s9-alpha");
+    await createSite(page, "S9 Bravo", "s9-bravo");
+  });
+
+  test("per-site ZIP exports contain only their own heading and products", async ({ page }) => {
+    const errors: string[] = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    await switchTo(page, "s9-alpha");
+    await addToAssortment(page, "Aster Daily Tote");
+    await buildSiteDraft(page, "Aster Daily Tote", "Alpha export heading");
+    const alpha = await exportCurrentSite(page);
+
+    await switchTo(page, "s9-bravo");
+    await addToAssortment(page, "Moss Candle No. 3");
+    await buildSiteDraft(page, "Moss Candle No. 3", "Bravo export heading");
+    const bravo = await exportCurrentSite(page);
+
+    expect(alpha.filename).toMatch(/s9-alpha.*\.zip$/);
+    expect(bravo.filename).toMatch(/s9-bravo.*\.zip$/);
+    expect(alpha.list).toContain("index.html");
+    expect(bravo.list).toContain("index.html");
+    expect(alpha.html).toContain("Alpha export heading");
+    expect(alpha.html).toContain("Aster Daily Tote");
+    expect(alpha.html).not.toContain("Bravo export heading");
+    expect(alpha.html).not.toContain("Moss Candle No. 3");
+    expect(bravo.html).toContain("Bravo export heading");
+    expect(bravo.html).toContain("Moss Candle No. 3");
+    expect(bravo.html).not.toContain("Alpha export heading");
+    expect(bravo.html).not.toContain("Aster Daily Tote");
+    expect(errors).toEqual([]);
+  });
+
+  test("snapshot restore reverts Site A only; Site B, default site and catalog untouched", async ({ page }) => {
+    const errors: string[] = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    await switchTo(page, "s9-alpha");
+    await addToAssortment(page, "Aster Daily Tote");
+    await buildSiteDraft(page, "Aster Daily Tote", "Alpha v1");
+    await saveSnapshot(page);
+    await switchTo(page, "s9-bravo");
+    await addToAssortment(page, "Moss Candle No. 3");
+    await buildSiteDraft(page, "Moss Candle No. 3", "Bravo v1");
+    await saveSnapshot(page);
+
+    await switchTo(page, "s9-alpha");
+    await headline(page).fill("Alpha mutated");
+    await page.getByRole("button", { name: "生成并保存草稿" }).click();
+    await expect(previewHeading(page)).toHaveText("Alpha mutated");
+    const before = await rawState(page);
+    const bravoOf = (s: RawState) => s.sites.find((x) => x.slug === "s9-bravo")!;
+
+    const history = page.getByTestId("release-history-panel");
+    const restoreButtons = history.getByRole("button", { name: /^恢复版本 #\d+$/ });
+    await expect(restoreButtons).toHaveCount(1);
+    await restoreButtons.first().click();
+    await page.getByTestId("confirm-restore-btn").click();
+    await expect(headline(page)).toHaveValue("Alpha v1");
+    await expect(previewHeading(page)).toHaveText("Alpha v1");
+
+    const after = await rawState(page);
+    expect(after.sites.find((x) => x.slug === "s9-alpha")!.draft.headline).toBe("Alpha v1");
+    expect(bravoOf(after)).toEqual(bravoOf(before));
+    expect(after.site).toEqual(before.site);
+    expect(after.products).toEqual(before.products);
+
+    await switchTo(page, "s9-bravo");
+    await expect(headline(page)).toHaveValue("Bravo v1");
+    await expect(history.getByRole("button", { name: /^恢复版本 #\d+$/ })).toHaveCount(1);
+    expect(errors).toEqual([]);
+  });
+
+  test("v1 single-site backup imports cleanly; repeat import and multi-site backup stay compatible", async ({ page }) => {
+    const errors: string[] = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    const multi = await rawState(page);
+    expect(multi.schemaVersion).toBe(1);
+    const v1: Record<string, unknown> = { ...multi, site: { ...multi.site, headline: "V1 imported headline" } };
+    for (const key of Object.keys(v1)) {
+      if (key !== "site" && /^(sites|site[A-Z_]|assortment|listing|m2)/.test(key)) delete v1[key];
+    }
+    expect(v1.sites).toBeUndefined();
+
+    const importBackup = async (name: string, body: unknown) => {
+      await page.goto("/");
+      await page.getByLabel("选择备份文件").setInputFiles({
+        name,
+        mimeType: "application/json",
+        buffer: Buffer.from(JSON.stringify(body), "utf-8"),
+      });
+      const dialog = page.getByRole("dialog", { name: "导入备份确认" });
+      await expect(dialog).toBeVisible();
+      await dialog.getByRole("button", { name: "确认导入" }).click();
+      await expect(page.getByText("备份已导入").first()).toBeVisible();
+      await expect(page.getByText("导入失败")).toHaveCount(0);
+    };
+
+    for (const round of [1, 2]) {
+      await importBackup(`v1-round-${round}.json`, v1);
+      const stored = await rawState(page);
+      expect(stored.site.headline).toBe("V1 imported headline");
+      expect((stored.sites ?? []).filter((s) => s.slug !== "default-site")).toEqual([]);
+      await openView(page, /站点生成/);
+      await expect(row(page, "default-site")).toBeVisible();
+      await expect(row(page, "s9-alpha")).toHaveCount(0);
+      await expect(previewHeading(page)).toHaveText("V1 imported headline");
+    }
+
+    await importBackup("multi-site.json", multi);
+    await openView(page, /站点生成/);
+    await expect(row(page, "s9-alpha")).toBeVisible();
+    await expect(row(page, "s9-bravo")).toBeVisible();
+    expect(errors).toEqual([]);
+  });
+
+  test("S7 assortment: keyboard reorder and per-site flags stay isolated across reload", async ({ page }) => {
+    await switchTo(page, "s9-alpha");
+    await addToAssortment(page, "Aster Daily Tote");
+    await addToAssortment(page, "Moss Candle No. 3");
+    expect(await assortmentNames(page)).toEqual(["Aster Daily Tote", "Moss Candle No. 3"]);
+
+    // Alt+ArrowUp on the focused row moves Candle above Tote (SiteAssortmentPanel onRowKeyDown).
+    await assortmentList(page).getByRole("button", { name: "上移 Moss Candle No. 3" }).focus();
+    await page.keyboard.press("Alt+ArrowUp");
+    await expect.poll(() => assortmentNames(page)).toEqual(["Moss Candle No. 3", "Aster Daily Tote"]);
+    await expect(assortmentList(page).getByRole("button", { name: "上移 Moss Candle No. 3" })).toBeDisabled();
+
+    await assortmentList(page).getByLabel("Aster Daily Tote 选品标记").selectOption("excluded");
+    await assortmentList(page).locator('li[data-product-id="p-candle"] input[type="checkbox"]').check();
+    await saveAssortmentIfDirty(page);
+
+    await switchTo(page, "s9-bravo");
+    await addToAssortment(page, "Aster Daily Tote");
+    await expect(assortmentList(page).getByLabel("Aster Daily Tote 选品标记")).toHaveValue("assigned");
+    await assortmentList(page).getByLabel("Aster Daily Tote 选品标记").selectOption("published");
+    await saveAssortmentIfDirty(page);
+
+    await page.reload();
+    await openView(page, /站点生成/);
+    await switchTo(page, "s9-alpha");
+    expect(await assortmentNames(page)).toEqual(["Moss Candle No. 3", "Aster Daily Tote"]);
+    await expect(assortmentList(page).getByLabel("Aster Daily Tote 选品标记")).toHaveValue("excluded");
+    await expect(assortmentList(page).locator('li[data-product-id="p-candle"] input[type="checkbox"]')).toBeChecked();
+    await switchTo(page, "s9-bravo");
+    expect(await assortmentNames(page)).toEqual(["Aster Daily Tote"]);
+    await expect(assortmentList(page).getByLabel("Aster Daily Tote 选品标记")).toHaveValue("published");
+  });
+
+  test("站点概览: totals, readiness rows and linkedSiteId jump to the linked site", async ({ page }) => {
+    const raw = await rawState(page);
+    const alpha = raw.sites.find((s) => s.slug === "s9-alpha")!;
+    const bravo = raw.sites.find((s) => s.slug === "s9-bravo")!;
+    const tasks = raw.tasks as Array<Record<string, unknown>>;
+    const template = tasks.find((t) => t.state !== "done") ?? tasks[0];
+    expect(template).toBeTruthy();
+    const linked = { ...template, id: "t-s9-linked", title: "S9 linked task", linkedSiteId: alpha.id };
+    delete linked.dedupeKey;
+    if (linked.state === "done") linked.state = "todo";
+    await page.evaluate(
+      ([key, task]) => {
+        const s = JSON.parse(localStorage.getItem(key as string) as string);
+        s.tasks = [...s.tasks, task];
+        localStorage.setItem(key as string, JSON.stringify(s));
+      },
+      [KEY, linked] as const,
+    );
+    await page.reload();
+
+    const overview = page.getByTestId("site-overview");
+    await openView(page, /总览/);
+    await expect(overview).toBeVisible();
+    const stats = async () => (await overview.locator("dl dd").allInnerTexts()).map(Number);
+    const [total, active, draft, archived] = await stats();
+    expect(total).toBe(3);
+    expect(archived).toBe(0);
+    expect(active + draft + archived).toBe(3);
+    const readiness = overview.locator('[data-site-overview-opener^="readiness:"]');
+    await expect(readiness).toHaveCount(3);
+    for (const text of await overview.getByRole("list").first().getByRole("listitem").allInnerTexts()) {
+      expect(text).toMatch(/：\d+/);
+    }
+
+    await overview.locator('[data-site-overview-opener="linked:t-s9-linked"]').click();
+    await expect(row(page, "s9-alpha")).toHaveAttribute("aria-current", "true");
+
+    await openView(page, /总览/);
+    await overview.locator(`[data-site-overview-opener="readiness:${bravo.id}"]`).click();
+    await expect(row(page, "s9-bravo")).toHaveAttribute("aria-current", "true");
+
+    // Archiving Bravo moves it into the archived total and out of the readiness rows.
+    await row(page, "s9-bravo").getByRole("button", { name: "归档站点" }).click();
+    await page.getByTestId("site-archive-dialog").getByRole("button", { name: "确认归档" }).click();
+    await openView(page, /总览/);
+    await expect.poll(async () => (await stats())[3]).toBe(1);
+    expect((await stats())[0]).toBe(3);
+    await expect(readiness).toHaveCount(2);
+    await expect(overview.locator(`[data-site-overview-opener="readiness:${bravo.id}"]`)).toHaveCount(0);
   });
 });
 

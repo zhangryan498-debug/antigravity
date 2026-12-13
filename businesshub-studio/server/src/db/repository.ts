@@ -773,6 +773,7 @@ type CustomAction =
   | { kind: "policy"; enabled: boolean; ceilingMicros: number | null; timezone: string }
   | { kind: "readPolicy" }
   | { kind: "audit" }
+  | { kind: "failedDiscovery"; configRef?: string; revision?: number; protocol: string; origin: string; errorCode: string }
   | { kind: "alerts" }
   | { kind: "list" }
   | { kind: "create" | "edit"; name: string; protocol: string; baseUrl: string; apiKey?: string | null;
@@ -815,7 +816,7 @@ function* customOperation({ tenantId, userId, action }: CustomInput, keys?: Cred
     return { rows };
   }
   if (action.kind === "audit") {
-    const rows = yield [`SELECT audit_ref, config_ref, endpoint_origin, requested_id, returned_id, identity_status
+    const rows = yield [`SELECT audit_ref, config_ref, NULLIF(endpoint_origin,'') AS endpoint_origin, requested_id, returned_id, identity_status
       FROM custom_ai_audit WHERE tenant_id=? AND expires_at>? ORDER BY audit_ref`, tenantId,now.toISOString()];
     return { rows };
   }
@@ -838,6 +839,20 @@ function* customOperation({ tenantId, userId, action }: CustomInput, keys?: Cred
       timezone: manager ? policy?.timezone ?? null : null };
   }
   if (!policy?.enabled && action.kind !== "settings" && action.kind !== "revoke") throw new AiSettingsError("PERMISSION_DENIED");
+  if (action.kind === "failedDiscovery") {
+    if (action.configRef) {
+      const [owned] = yield ["SELECT revision FROM custom_ai_configs WHERE tenant_id=? AND user_id=? AND config_ref=?",tenantId,userId,action.configRef];
+      if (!owned || Number(owned.revision) !== action.revision) throw new AiSettingsError("CONFIG_UNAVAILABLE");
+    }
+    const auditRef = randomBytes(16).toString("hex");
+    const attemptId = randomBytes(16).toString("hex");
+    yield ["INSERT INTO custom_ai_audit (audit_ref,tenant_id,config_ref,revision,endpoint_origin,expires_at) VALUES (?,?,?,?,?,?)",
+      auditRef,tenantId,action.configRef ?? randomBytes(16).toString("hex"),action.revision ?? 0,action.origin,expires];
+    yield ["INSERT INTO ai_attempts (id,tenant_id,provider,model,status,error_code,created_at) VALUES (?,?,?,'discovery','failed',?,?)",
+      attemptId,tenantId,"custom:" + action.protocol,action.errorCode,now.toISOString()];
+    yield ["INSERT INTO custom_ai_attempt_refs (attempt_id,audit_ref) VALUES (?,?)",attemptId,auditRef];
+    return {};
+  }
   const configRef = action.kind === "create" ? randomBytes(16).toString("hex") : action.configRef;
   if (!configRef) throw new AiSettingsError("CONFIG_UNAVAILABLE");
   const [config] = yield ["SELECT * FROM custom_ai_configs WHERE tenant_id=? AND user_id=? AND config_ref=?",tenantId,userId,configRef];

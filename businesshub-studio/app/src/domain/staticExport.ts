@@ -2,8 +2,13 @@
 // 唯一数据源口径：已保存草稿 state.site.productIds ∩ 导出时仍为 ready 的商品；
 // 所有用户文本经 HTML 转义，包内链接 100% 相对可达，恰一个 h1，无外部 CDN。
 import {
+  DEFAULT_SITE_ID,
+  effectiveProductIds,
+  findSite,
+  findSiteMetadata,
   isValidSiteSlug,
   money,
+  resolveSiteId,
   type Product,
   type SiteDraft,
   type StudioState,
@@ -72,12 +77,24 @@ export function normalizeSiteUrl(input: string): SiteUrlResult {
   return { url: trimmed.replace(/\/+$/, ""), error: null };
 }
 
-export function resolveExportProducts(state: StudioState): Product[] {
-  const site = state.site;
+/**
+ * M2-S8b F2: the selected site's saved draft (omitted siteId = site-default). A site
+ * with S6b metadata exports its effective assortment (`excluded` products left out).
+ */
+export function resolveExportProducts(
+  state: StudioState,
+  siteId: string = DEFAULT_SITE_ID,
+): Product[] {
+  const found = findSite(state, siteId);
+  if (!found) throw new ExportBlockError("找不到该站点");
+  const site = found.draft;
   if (!site.generated) {
     throw new ExportBlockError("请先生成站点草稿");
   }
-  const ids = site.productIds;
+  const meta = findSiteMetadata(state, found.id);
+  const ids = meta
+    ? effectiveProductIds(site.productIds, meta.productFlags)
+    : site.productIds;
   if (ids.length === 0) {
     throw new ExportBlockError("需要至少一件已审核商品");
   }
@@ -123,13 +140,17 @@ export interface VersionResolution {
 export function resolveVersion(
   state: StudioState,
   products: Product[],
+  siteId: string = DEFAULT_SITE_ID,
 ): VersionResolution {
-  const latest = state.releases[0];
+  // M2-S8b F2: compare against the selected site's latest snapshot and draft only.
+  const id = resolveSiteId(siteId);
+  const latest = state.releases.find((r) => resolveSiteId(r.siteId) === id);
+  const draft = findSite(state, id)?.draft ?? state.site;
   if (!latest) {
     return { version: null, versionLabel: "草稿（未存快照）", isDraft: true };
   }
   const siteChanged =
-    JSON.stringify(latest.site) !== JSON.stringify(state.site);
+    JSON.stringify(latest.site) !== JSON.stringify(draft);
   const exportIds = new Set(products.map((p) => p.id));
   const snapshotProducts = latest.products.filter((p) => exportIds.has(p.id));
   const fingerprint = (arr: Product[]) =>
@@ -740,11 +761,14 @@ export function buildStaticSite(
   state: StudioState,
   siteUrlInput: string,
   mediaBlobs?: ReadonlyMap<string, Uint8Array>,
+  siteId: string = DEFAULT_SITE_ID,
 ): StaticSiteResult {
   const { url: siteUrl, error } = normalizeSiteUrl(siteUrlInput);
   if (error) throw new ExportBlockError(error);
-  const products = resolveExportProducts(state);
-  const { version, versionLabel, isDraft } = resolveVersion(state, products);
+  const products = resolveExportProducts(state, siteId);
+  const { version, versionLabel, isDraft } = resolveVersion(state, products, siteId);
+  // M2-S8b F2: every page, the CSS, brand and template come from the selected site's draft.
+  const draft = findSite(state, siteId)?.draft ?? state.site;
   const productPaths = products.map((p) => `products/${slugify(p.sku)}.html`);
 
   const imagePathById = new Map<string, string>();
@@ -770,15 +794,15 @@ export function buildStaticSite(
   const files: StaticFile[] = [
     {
       path: "index.html",
-      content: renderIndexHtml(state.site, products, imagePathById),
+      content: renderIndexHtml(draft, products, imagePathById),
     },
     ...products.map((p, i) => ({
       path: productPaths[i],
-      content: renderProductHtml(p, imagePathById, state.site),
+      content: renderProductHtml(p, imagePathById, draft),
     })),
     {
       path: "assets/site.css",
-      content: renderSiteCss(state.site.template, state.site),
+      content: renderSiteCss(draft.template, draft),
     },
     {
       path: "sitemap.xml",
@@ -802,8 +826,8 @@ export function buildStaticSite(
     isDraft,
     seoReady: Boolean(siteUrl),
     warnings,
-    brand: state.site.brand,
-    template: state.site.template,
+    brand: draft.brand,
+    template: draft.template,
   };
 }
 

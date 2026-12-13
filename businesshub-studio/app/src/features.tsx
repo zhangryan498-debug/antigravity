@@ -35,7 +35,6 @@ import {
   SITE_SWITCH_FROM_DIRECTORY,
   addReadyProductsToSession,
   resolveSiteSwitch,
-  siteHasDefaultOnlyActions,
   type SiteSwitchChoice,
   type SiteSwitchPrompt,
 } from "./SiteDirectoryPanel";
@@ -103,6 +102,8 @@ import {
   diffStateMeta,
   findStaleDraftProducts,
   RELEASES_STORAGE_LIMIT,
+  releasesForSite,
+  restoreBackupForSite,
   type BlockingProductIssue,
 } from "./domain/releaseHistory";
 import {
@@ -154,6 +155,7 @@ import {
   normalizeSiteUrl,
   packageStaticSite,
   resolveExportProducts,
+  siteExportFilename,
   STOREFRONT_THEME_TOKENS,
   type StaticSiteResult,
 } from "./domain/staticExport";
@@ -2880,7 +2882,7 @@ export function applyServerSite(
   const archived = lifecycle.success ? lifecycle.data === "archived" : undefined;
   const slug = typeof record.slug === "string" && record.slug ? record.slug : undefined;
   const name = typeof record.name === "string" ? record.name.slice(0, 80) : undefined;
-  let next: StudioState = { ...state };
+  const next: StudioState = { ...state };
   if (id === m2Model.DEFAULT_SITE_ID) {
     next.site = structuredClone(draft);
   } else {
@@ -2897,9 +2899,12 @@ export function applyServerSite(
       ? (state.sites ?? []).map((e) => (e.id === id ? entry : e))
       : [...(state.sites ?? []), entry];
   }
-  next = m2Store.reconcileLocalSites(next, now);
+  // M2-S8b Slice 2b: no reconcileLocalSites here. It injected a synthetic local listing task
+  // (rejected by PUT /workspace) and re-derived every site; only this site's metadata row
+  // is upserted below, and tasks, runs, products and releases stay untouched.
   const selected = new Set(draft.productIds);
-  const priorListing = m2Model.findSiteMetadata(state, id)?.listing;
+  const priorMeta = m2Model.findSiteMetadata(state, id);
+  const priorListing = priorMeta?.listing;
   const listing = m2Model.listingFieldsSchema.safeParse(
     serverListingFields(record, priorListing, now),
   );
@@ -2913,38 +2918,38 @@ export function applyServerSite(
     });
   }
   const revision = answer.siteRevision;
-  // Reconciling one server site never bumps another site's stored server revision.
-  const keepRevision = (meta: m2Model.SiteLocalMetadata) => {
-    const before = m2Model.findSiteMetadata(state, meta.siteId);
-    return before ? { ...meta, siteRevision: before.siteRevision } : meta;
+  // Only this site's row changes; every other site's metadata (and revision) is kept as is.
+  const meta: m2Model.SiteLocalMetadata = {
+    siteId: id,
+    name: name ?? priorMeta?.name ?? next.sites?.find((e) => e.id === id)?.name ?? "",
+    slug: slug ?? priorMeta?.slug ?? id,
+    lifecycleStatus: lifecycle.success
+      ? lifecycle.data
+      : (priorMeta?.lifecycleStatus ?? (archived ? "archived" : "draft")),
+    siteRevision: cloudSites.isPositiveRevision(revision) ? revision : (priorMeta?.siteRevision ?? 0),
+    listing: listing.success
+      ? listing.data
+      : (priorMeta?.listing ?? {
+          state: "unlisted",
+          source: null,
+          automatic: false,
+          reason: null,
+          listedAt: null,
+        }),
+    productFlags: Array.isArray(answer.productFlags)
+      ? answer.productFlags
+          .filter((flag) => selected.has(flag.productId))
+          .map(({ productId, publicationState, featured }) => ({
+            productId,
+            publicationState,
+            featured,
+          }))
+      : (priorMeta?.productFlags ?? []),
   };
-  // reconcileLocalSites re-derives the entry flag from the pre-answer metadata, so a
-  // restored sibling would stay archived; the server lifecycle wins for this entry.
-  if (archived !== undefined && next.sites)
-    next = { ...next, sites: next.sites.map((e) => (e.id === id ? { ...e, archived } : e)) };
+  const metas = state.siteMetadata ?? [];
   return {
     ...next,
-    siteMetadata: (next.siteMetadata ?? []).map((meta) =>
-      meta.siteId !== id
-        ? keepRevision(meta)
-        : {
-            ...meta,
-            name: name ?? meta.name,
-            slug: slug ?? meta.slug,
-            lifecycleStatus: lifecycle.success ? lifecycle.data : meta.lifecycleStatus,
-            siteRevision: cloudSites.isPositiveRevision(revision) ? revision : meta.siteRevision,
-            listing: listing.success ? listing.data : meta.listing,
-            productFlags: Array.isArray(answer.productFlags)
-              ? answer.productFlags
-                  .filter((flag) => selected.has(flag.productId))
-                  .map(({ productId, publicationState, featured }) => ({
-                    productId,
-                    publicationState,
-                    featured,
-                  }))
-              : meta.productFlags,
-          },
-    ),
+    siteMetadata: priorMeta ? metas.map((m) => (m.siteId === id ? meta : m)) : [...metas, meta],
   };
 }
 
@@ -3072,6 +3077,15 @@ export function preserveCloudSites(prev: StudioState, next: StudioState): Studio
   };
 }
 
+/** M2-S8b F2: the state as if `draft` were saved for `siteId` (export right after Save). */
+function withSiteDraft(state: StudioState, siteId: string, draft: SiteDraft): StudioState {
+  if (siteId === m2Model.DEFAULT_SITE_ID) return { ...state, site: draft };
+  return {
+    ...state,
+    sites: (state.sites ?? []).map((e) => (e.id === siteId ? { ...e, draft } : e)),
+  };
+}
+
 export function Builder({
   state,
   siteId = m2Model.DEFAULT_SITE_ID,
@@ -3124,8 +3138,13 @@ export function Builder({
   const ownSource = siteBuilderSource(state, siteId);
   const unresolved = Boolean(cloudSession) && !ownSource;
   const source = ownSource ?? state.site;
-  // R1#4 r3: export, snapshots, history, restore and backup target the default site only.
-  const defaultOnly = siteHasDefaultOnlyActions(siteId);
+  // M2-S8b F2: export, snapshots, history, restore and backup target the selected site;
+  // an archived sibling stays read-only (site-default keeps its legacy controls).
+  const siteActionsOpen =
+    siteId === m2Model.DEFAULT_SITE_ID || !m2Model.isSiteArchived(state, siteId);
+  const siteReleases = releasesForSite(state, siteId);
+  const siteRestoreBackup = restoreBackupForSite(state, siteId);
+  const siteExportSlug = m2Model.findSite(state, siteId)?.slug ?? siteId;
   // M2-S8 Slice 2c: per-site cloud gating. Local mode (cloudSession null) keeps every gate open.
   const activeCaps = cloudSiteCaps(cloudSession, state, siteId);
   const cloudDenied = Boolean(cloudSession) && (cloudAccessDenied || !activeCaps?.canReadSite);
@@ -3151,7 +3170,7 @@ export function Builder({
         createSiteReleaseOnServer(session, siteId, revision),
       )
         .then(() => {
-          if (defaultOnly) onRelease();
+          if (siteId === m2Model.DEFAULT_SITE_ID) onRelease();
         })
         .catch((err: unknown) => cloudFail(err, attempt))
         .finally(() => setCloudBusy(false));
@@ -3299,19 +3318,19 @@ export function Builder({
   const [restoreBusy, setRestoreBusy] = useState(false);
 
   const viewingRelease =
-    state.releases.find((r) => r.id === viewingReleaseId) ?? null;
+    siteReleases.find((r) => r.id === viewingReleaseId) ?? null;
   const effectiveDiffTarget =
-    state.releases.find((r) => r.id === diffTargetId) ??
-    state.releases[0] ??
+    siteReleases.find((r) => r.id === diffTargetId) ??
+    siteReleases[0] ??
     null;
   const effectiveDiffBase =
-    state.releases.find(
+    siteReleases.find(
       (r) => r.id === diffBaseId && r.id !== effectiveDiffTarget?.id,
     ) ??
-    state.releases.find((r) => r.id !== effectiveDiffTarget?.id) ??
+    siteReleases.find((r) => r.id !== effectiveDiffTarget?.id) ??
     null;
   const activeDiff =
-    state.releases.length >= 2 && effectiveDiffBase && effectiveDiffTarget
+    siteReleases.length >= 2 && effectiveDiffBase && effectiveDiffTarget
       ? diffReleases(effectiveDiffBase, effectiveDiffTarget)
       : null;
 
@@ -3395,7 +3414,7 @@ export function Builder({
   const loadExportBlobs = async (
     source: StudioState,
   ): Promise<Map<string, Uint8Array>> => {
-    const products = resolveExportProducts(source);
+    const products = resolveExportProducts(source, siteId);
     const ids = products.flatMap((p) => (p.media ?? []).map((m) => m.id));
     const records = await defaultImageStorage.getMany(ids);
     const bytesMap = new Map<string, Uint8Array>();
@@ -3410,7 +3429,7 @@ export function Builder({
   const openExportSummary = async (source: StudioState) => {
     try {
       const blobs = await loadExportBlobs(source);
-      const result = buildStaticSite(source, exportSiteUrl, blobs);
+      const result = buildStaticSite(source, exportSiteUrl, blobs, siteId);
       setExportPreview(result);
       setExportError(null);
       setExportSuccess(null);
@@ -3422,11 +3441,11 @@ export function Builder({
     }
   };
   const startExport = () => {
-    if (!defaultOnly) return;
+    if (!siteActionsOpen) return;
     setExportSuccess(null);
     // 先校验已保存草稿的领域资格（未生成/0件/引用非 ready），再查未保存改动。
     try {
-      resolveExportProducts(state);
+      resolveExportProducts(state, siteId);
     } catch (e) {
       setExportPreview(null);
       setExportOpen(false);
@@ -3447,7 +3466,7 @@ export function Builder({
         setUnsavedSaveError(null);
         setDraft(savedSite);
         setUnsavedPrompt(false);
-        void openExportSummary({ ...state, site: savedSite });
+        void openExportSummary(withSiteDraft(state, siteId, savedSite));
       });
       return;
     }
@@ -3461,16 +3480,19 @@ export function Builder({
     setUnsavedSaveError(null);
     setDraft(savedSite);
     setUnsavedPrompt(false);
-    void openExportSummary({ ...state, site: savedSite });
+    void openExportSummary(withSiteDraft(state, siteId, savedSite));
   };
   const confirmExport = async () => {
     setExportBusy(true);
     setExportError(null);
     try {
       const blobs = await loadExportBlobs(state);
-      const result = buildStaticSite(state, exportSiteUrl, blobs);
+      const result = buildStaticSite(state, exportSiteUrl, blobs, siteId);
       const bytes = packageStaticSite(result);
-      const filename = exportFilename(result);
+      const filename =
+        siteId === m2Model.DEFAULT_SITE_ID
+          ? exportFilename(result)
+          : siteExportFilename(siteExportSlug, result);
       downloadZip(filename, bytes);
       setExportSuccess(`已导出 ${result.productCount} 件商品 · ${filename}`);
       setExportOpen(false);
@@ -3686,17 +3708,17 @@ export function Builder({
           </button>
         </div>
       )}
-      {state.restoreBackup && (
+      {siteRestoreBackup && (
         <div
           className="restore-backup-banner"
           role="status"
           data-testid="restore-backup-banner"
         >
           <span>
-            已自动保留恢复至版本 #{state.restoreBackup.targetVersion}{" "}
-            前的站点草稿保护副本（品牌：{state.restoreBackup.site.brand}，不占用版本配额）。
+            已自动保留恢复至版本 #{siteRestoreBackup.targetVersion}{" "}
+            前的站点草稿保护副本（品牌：{siteRestoreBackup.site.brand}，不占用版本配额）。
           </span>
-          {onRevertBackup && defaultOnly && canRestore && (
+          {onRevertBackup && siteActionsOpen && canRestore && (
             <button
               type="button"
               className="button button-secondary"
@@ -3903,9 +3925,9 @@ export function Builder({
             mobile={mobile}
           />
           <div className="builder-footer">
-            {defaultOnly ? (
+            {siteActionsOpen ? (
               <>
-                <span>本地快照：{state.releases.length} 个版本</span>
+                <span>本地快照：{siteReleases.length} 个版本</span>
                 <button
                   className="button button-primary"
                   onClick={() => setCheck(true)}
@@ -3921,6 +3943,23 @@ export function Builder({
                 >
                   导出静态站点
                 </button>
+                {cloudSession && siteId !== m2Model.DEFAULT_SITE_ID && (
+                  <button
+                    type="button"
+                    className="button button-secondary"
+                    data-testid="builder-cloud-publish"
+                    onClick={cloudRelease}
+                    disabled={
+                      !canPublish ||
+                      !source.generated ||
+                      !selectedProducts.length ||
+                      staleDraftProducts.length > 0 ||
+                      cloudBusy
+                    }
+                  >
+                    发布站点版本
+                  </button>
+                )}
               </>
             ) : (
               <>
@@ -4209,7 +4248,7 @@ export function Builder({
         </aside>
       </div>
 
-      {defaultOnly && (
+      {siteActionsOpen && (
       <section
         className="card release-history-card"
         aria-labelledby="release-history-heading"
@@ -4223,10 +4262,10 @@ export function Builder({
               最多保留 {RELEASES_STORAGE_LIMIT} 份本地快照（超出自动淘汰最旧版本，恢复保护副本不占配额）。商品目录较大时会自动精简快照占用空间。仅恢复浏览器内站点草稿，不涉及线上发布。
             </p>
           </div>
-          <span className="step-label">共 {state.releases.length} 个版本</span>
+          <span className="step-label">共 {siteReleases.length} 个版本</span>
         </div>
 
-        {state.releases.length === 0 ? (
+        {siteReleases.length === 0 ? (
           <EmptyState
             className="release-empty"
             icon="layers"
@@ -4255,7 +4294,7 @@ export function Builder({
         ) : (
           <div className="release-history-body">
             <ul className="release-list" aria-label="本地版本快照列表">
-              {state.releases.map((rel) => {
+              {siteReleases.map((rel) => {
                 const isViewing = viewingRelease?.id === rel.id;
                 return (
                   <li
@@ -4366,7 +4405,7 @@ export function Builder({
 
             <div className="release-diff-section" data-testid="release-diff-section">
               <h3>版本字段差异对比</h3>
-              {state.releases.length < 2 ? (
+              {siteReleases.length < 2 ? (
                 <div
                   className="release-single-hint"
                   role="status"
@@ -4391,7 +4430,7 @@ export function Builder({
                         value={effectiveDiffBase?.id ?? ""}
                         onChange={(e) => setDiffBaseId(e.target.value)}
                       >
-                        {state.releases.map((r) => (
+                        {siteReleases.map((r) => (
                           <option key={`base-${r.id}`} value={r.id}>
                             版本 #{r.version}（{r.site.brand}）
                           </option>
@@ -4405,7 +4444,7 @@ export function Builder({
                         value={effectiveDiffTarget?.id ?? ""}
                         onChange={(e) => setDiffTargetId(e.target.value)}
                       >
-                        {state.releases.map((r) => (
+                        {siteReleases.map((r) => (
                           <option key={`target-${r.id}`} value={r.id}>
                             版本 #{r.version}（{r.site.brand}）
                           </option>
@@ -4524,8 +4563,8 @@ export function Builder({
               <strong className="check-group-title">本地快照必检项</strong>
               <ul className="check-list">
                 <li>
-                  <span className="sr-only">{state.site.generated ? "已完成：" : "待处理："}</span>
-                  <Icon name={state.site.generated ? "check" : "circle"} size={14} />
+                  <span className="sr-only">{source.generated ? "已完成：" : "待处理："}</span>
+                  <Icon name={source.generated ? "check" : "circle"} size={14} />
                   已保存站点草稿
                 </li>
                 <li>
@@ -4559,9 +4598,9 @@ export function Builder({
               </button>
               <button
                 className="button button-primary"
-                disabled={!defaultOnly || !state.site.generated || !selectedProducts.length || staleDraftProducts.length > 0 || !canPublish || cloudBusy}
+                disabled={!siteActionsOpen || !source.generated || !selectedProducts.length || staleDraftProducts.length > 0 || !canPublish || cloudBusy}
                 onClick={() => {
-                  if (defaultOnly && canPublish) {
+                  if (siteActionsOpen && canPublish) {
                     if (cloudSession) cloudRelease();
                     else onRelease();
                   }

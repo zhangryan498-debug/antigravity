@@ -1276,7 +1276,8 @@ describe("L154 clause 4: viewer on site-default, operator on site-b", () => {
     expect(b).toContain('data-testid="builder-cloud-publish"');
     expect(openTag(b, 'data-testid="builder-cloud-publish"')).not.toContain('disabled=""');
     expect(findButton(b, "发布站点版本")?.disabled).toBe(false);
-    expect(b).not.toContain('data-testid="release-history-panel"');
+    // M2-S8b F2: site-b has its own (empty) history panel; no restore without a snapshot.
+    expect(b).toContain('data-testid="release-history-panel"');
     expect(buttons(b).some((x) => x.text.startsWith("恢复版本"))).toBe(false);
     const d = ssr(Builder, builderProps(state, "site-default", s));
     expect(findButton(d, "恢复版本 #1")?.disabled).toBe(true);
@@ -1717,10 +1718,12 @@ describe("L154 clause 7: error copy and explicit recovery", () => {
     expect(h.html()).not.toContain('data-testid="builder-cloud-error"');
   });
 
-  it("local non-default site: no builder-cloud-publish, builder-default-only-note shown", () => {
+  it("local non-default site: no builder-cloud-publish; F2 export and history shown, no default-only note", () => {
     const html = ssr(Builder, builderProps(fixture(), "site-b", null));
     expect(html).not.toContain('data-testid="builder-cloud-publish"');
-    expect(html).toContain('data-testid="builder-default-only-note"');
+    expect(html).not.toContain('data-testid="builder-default-only-note"');
+    expect(html).toContain('data-testid="export-static-site"');
+    expect(html).toContain('data-testid="release-history-panel"');
     expect(m(createSiteReleaseOnServer)).not.toHaveBeenCalled();
   });
 });
@@ -2493,8 +2496,14 @@ describe("M2-S8b Slice 1c: fixes A-D, cloud hydration and cloud saves", () => {
     // App: hydrate on session / unresolved selection / refreshCloudAccess; stale answers dropped.
     expect(app).toMatch(/hydrateCloudSites\(started, \(\) => studioRef\.current/);
     expect(app).toMatch(/seq !== hydrateSeq\.current \|\| !current \|\| !isSameCloudSession\(started, current\)/);
-    expect(app).toMatch(/handleCloudSessionChange\(merged\);\s+void hydrateSitesRef\.current\(\);/);
-    expect(app).toMatch(/\[cloudSession, siteActiveId, activeSiteUnresolved\]/);
+    // Slice 2b: passive hydration is gated to the Sites view / multi-site state and stays in memory.
+    expect(app).toMatch(/handleCloudSessionChange\(merged\);\s+if \(siteHydrationWantedRef\.current\(\)\) void hydrateSitesRef\.current\(\);/);
+    expect(app).toMatch(/view === "site" \|\| siteActiveId !== DEFAULT_SITE_ID \|\| activeSiteUnresolved/);
+    expect(app).toMatch(/if \(!siteHydrationWanted\) return;/);
+    expect(app).toMatch(/\[cloudSession, siteActiveId, activeSiteUnresolved, siteHydrationWanted\]/);
+    expect(app).toMatch(/studioRef\.current = next;\s+setStudio\(next\);/);
+    expect(app).toMatch(/if \(explicit\) \{\s+commitPersistFirst\(next\);/);
+    expect(app.match(/onRefreshCloudAccess=\{refreshCloudSites\}/g)?.length).toBe(2);
     expect(app).toMatch(/clearCloudSession\(\);\s+clearCloudSiteViews\(\);/);
     // Builder save goes to the server only in cloud mode; local mode keeps onSave.
     expect(app).toMatch(/onCloudSave=\{cloudSession \? saveCloudSiteDraft : undefined\}/);
@@ -2586,6 +2595,24 @@ describe("M2-S8b Slice 1d: listing source, delist/relist reconcile, pull preserv
     expect(merged.listingSource).toEqual(source);
   });
 
+  it("Slice 2b: applyServerSite injects no tasks and keeps other sites' metadata and revisions", () => {
+    const seed = createSeed();
+    const base = applyServerSite(seed, detail("site-x", { ...structuredClone(seed.site), productIds: [] }, 4) as never, at);
+    const next = applyServerSite(base, detail("site-y", { ...structuredClone(seed.site), productIds: [] }, 9) as never, at);
+    expect(base.tasks).toBe(seed.tasks);
+    expect(next.tasks).toBe(seed.tasks);
+    expect(next.tasks.some((task) => /^listing:/.test((task as { dedupeKey?: string }).dedupeKey ?? ""))).toBe(false);
+    expect(next.products).toBe(seed.products);
+    expect(findSiteMetadata(next, "site-x")).toEqual(findSiteMetadata(base, "site-x"));
+    expect(findSiteMetadata(next, "site-x")?.siteRevision).toBe(4);
+    expect(findSiteMetadata(next, "site-y")?.siteRevision).toBe(9);
+    const metaCount = next.siteMetadata?.length ?? 0;
+    const again = applyServerSite(next, detail("site-y", { ...structuredClone(seed.site), productIds: [] }, 10) as never, at);
+    expect(again.siteMetadata?.length).toBe(metaCount);
+    expect(findSiteMetadata(again, "site-y")?.siteRevision).toBe(10);
+    expect(again.tasks).toBe(seed.tasks);
+  });
+
   it("Builder cloud save PATCHes a draft with generated: true", async () => {
     const seed = createSeed();
     const client = await import("./cloudClient");
@@ -2636,8 +2663,8 @@ describe("M2-S8b Slice 1d: listing source, delist/relist reconcile, pull preserv
     expect(ws).not.toMatch(/fetchListingSourceOnServer/);
     // App: listing source hydration is manager-gated inside hydrateCloudListingSource.
     expect(app).toMatch(/await hydrateCloudListingSource\(started, sites\)/);
-    expect(app).toMatch(/preserveCloudSites\(studioRef\.current, nextState\)/);
-    expect(app).toMatch(/if \(cloudSessionRef\.current\) void hydrateSitesRef\.current\(\);/);
+    expect(app).toMatch(/cloudSessionRef\.current && hasSiblings\s+\? preserveCloudSites\(studioRef\.current, nextState\)/);
+    expect(app).toMatch(/cloudSessionRef\.current && \(siteActiveId !== DEFAULT_SITE_ID \|\| hasSiblings\)\)\s+void hydrateSitesRef\.current\(\);/);
   });
 });
 

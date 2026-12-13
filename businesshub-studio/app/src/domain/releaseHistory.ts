@@ -10,6 +10,7 @@ import {
   statusLabels,
   type Product,
   type Release,
+  type RestoreBackup,
   type SiteDraft,
   type StudioState,
 } from "./model";
@@ -722,4 +723,48 @@ export function restoreSiteRelease(
     ...(restoredFlags !== undefined ? { productFlags: clone(restoredFlags) } : {}),
   });
   return settleSiteWrite(state, next, version);
+}
+
+// ===== M2-S8b F2: per-site restore backup =====
+
+/** The restore backup that belongs to one site (site-default reads state.restoreBackup). */
+export function restoreBackupForSite(
+  state: StudioState,
+  siteId: string,
+): RestoreBackup | undefined {
+  const id = resolveSiteId(siteId);
+  if (id === DEFAULT_SITE_ID) {
+    const backup = state.restoreBackup;
+    return backup && resolveSiteId(backup.siteId) === DEFAULT_SITE_ID ? backup : undefined;
+  }
+  return state.restoreBackupsBySite?.[id];
+}
+
+/**
+ * Revert one site's draft to its restore backup. site-default keeps the legacy
+ * revertRestoreBackup; a sibling reverts only its own draft (and stored product
+ * flags), so state.site, master products and every other site stay as they were.
+ */
+export function revertSiteRestoreBackup(
+  state: StudioState,
+  siteId: string,
+): StudioState {
+  const id = resolveSiteId(siteId);
+  if (id === DEFAULT_SITE_ID) return revertRestoreBackup(state);
+  const backup = state.restoreBackupsBySite?.[id];
+  if (!backup) return state;
+  const site = requireSite(state, id);
+  if (site.archived) throw new Error(SITE_ARCHIVED_ERROR);
+  const next = clone(state);
+  const entry = next.sites?.find((s) => s.id === id);
+  if (!entry) throw new Error("找不到该站点");
+  entry.draft = clone(backup.site);
+  if (backup.productFlags !== undefined) {
+    const meta = next.siteMetadata?.find((m) => m.siteId === id);
+    if (meta) meta.productFlags = clone(backup.productFlags);
+  }
+  const rest = { ...(next.restoreBackupsBySite ?? {}) };
+  delete rest[id];
+  next.restoreBackupsBySite = rest;
+  return next;
 }

@@ -1544,9 +1544,7 @@ import {
   SITE_SWITCH_FROM_DIRECTORY,
   addReadyProductsToSession,
   focusSiteOverviewOpener,
-  guardDefaultSiteAction,
   resolveSiteSwitch,
-  siteHasDefaultOnlyActions,
   siteEditDirty as r5Dirty,
   type SiteEditSession,
   type SiteSwitchOrigin,
@@ -1754,7 +1752,16 @@ describe("M2-S7 R1 r3 #4.1/#4.3 · Add keeps B's pending heading; cancel returns
   });
 });
 
-describe("M2-S7 R1 r3 #4.2 · default-only export, snapshot, history, restore and backup", () => {
+import {
+  createSiteRelease as f2CreateRelease,
+  releasesForSite as f2ReleasesFor,
+  restoreBackupForSite as f2BackupFor,
+  restoreSiteRelease as f2RestoreRelease,
+  revertSiteRestoreBackup as f2RevertBackup,
+} from "./releaseHistory";
+import { buildStaticSite as f2Build, siteExportFilename as f2Filename } from "./staticExport";
+
+describe("M2-S8b F2 · per-site export, snapshots, history, restore and backup", () => {
   const r5TwoSites = (): S2State => {
     const base = r4WithB();
     const ready = base.products.filter((p) => p.status === "ready").map((p) => p.id);
@@ -1768,8 +1775,10 @@ describe("M2-S7 R1 r3 #4.2 · default-only export, snapshot, history, restore an
     );
     return { ...withB, site: { ...withB.site, headline: "A 专属标题", productIds: [ready[0]], generated: true } };
   };
+  const indexOf = (result: ReturnType<typeof f2Build>) =>
+    result.files.find((f) => f.path === "index.html")?.content ?? "";
 
-  it("B's Builder shows B and exposes no export, snapshot, history or restore for A; A keeps them", () => {
+  it("B's Builder shows B with its own export, snapshot and history; A keeps them", () => {
     const s = r5TwoSites();
     const a = r5Builder(s, S2_DEFAULT_ID);
     const b = r5Builder(s, "site-b");
@@ -1780,38 +1789,81 @@ describe("M2-S7 R1 r3 #4.2 · default-only export, snapshot, history, restore an
     expect(a).not.toContain(SITE_DEFAULT_ONLY_NOTE);
     expect(b).toContain("B 专属标题");
     expect(b).not.toContain("A 专属标题");
-    expect(b).not.toContain('data-testid="export-static-site"');
-    expect(b).not.toContain('data-testid="release-history-panel"');
-    expect(b).not.toContain("发布前检查");
-    expect(b).not.toContain("确认保存本地快照");
-    expect(b).toContain('data-testid="builder-default-only-note"');
-    expect(b).toContain(SITE_DEFAULT_ONLY_NOTE);
-    expect(siteHasDefaultOnlyActions(S2_DEFAULT_ID)).toBe(true);
-    expect(siteHasDefaultOnlyActions("site-b")).toBe(false);
+    expect(b).toContain('data-testid="export-static-site"');
+    expect(b).toContain('data-testid="release-history-panel"');
+    expect(b).toContain("发布前检查");
+    expect(b).not.toContain('data-testid="builder-default-only-note"');
+    expect(b).not.toContain(SITE_DEFAULT_ONLY_NOTE);
   });
 
-  it("guarded callbacks never snapshot, restore or revert A while B is active; A still runs them", async () => {
-    const snapshot = vi.fn();
-    const restore = vi.fn((id: string) => ({ ok: true as const, version: 2, trimmedTotal: 0, nearQuota: false, id }));
-    const revert = vi.fn();
-    const refusal = { ok: false as const, error: SITE_DEFAULT_ONLY_NOTE };
-    guardDefaultSiteAction("site-b", snapshot, undefined)();
-    expect(guardDefaultSiteAction<[string], unknown>("site-b", restore, refusal)("rel-a")).toEqual(refusal);
-    guardDefaultSiteAction("site-b", revert, undefined)();
-    expect(snapshot).not.toHaveBeenCalled();
-    expect(restore).not.toHaveBeenCalled();
-    expect(revert).not.toHaveBeenCalled();
+  it("buildStaticSite(siteId) exports the sibling's draft and versions it per site", () => {
+    const s = r5TwoSites();
+    const bSite = findSite(s, "site-b");
+    if (!bSite) throw new Error("missing site-b");
+    const b = f2Build(s, "", undefined, "site-b");
+    expect(indexOf(b)).toContain("B 专属标题");
+    expect(indexOf(b)).not.toContain("A 专属标题");
+    expect(b.brand).toBe(bSite.draft.brand);
+    expect(b.template).toBe(bSite.draft.template);
+    expect(b.productCount).toBe(1);
+    expect(b.isDraft).toBe(true);
+    expect(f2Filename(bSite.slug, b)).toBe(`${bSite.slug}-draft.zip`);
+    // Omitted siteId keeps the legacy site-default export.
+    expect(indexOf(f2Build(s, ""))).toContain("A 专属标题");
 
-    guardDefaultSiteAction(S2_DEFAULT_ID, snapshot, undefined)();
-    expect(guardDefaultSiteAction<[string], unknown>(S2_DEFAULT_ID, restore, refusal)("rel-a")).toMatchObject({ ok: true, id: "rel-a" });
-    guardDefaultSiteAction(S2_DEFAULT_ID, revert, undefined)();
-    expect(snapshot).toHaveBeenCalledTimes(1);
-    expect(restore).toHaveBeenCalledTimes(1);
-    expect(revert).toHaveBeenCalledTimes(1);
+    const snap = f2CreateRelease(s, "site-b");
+    expect(snap.outcome.ok).toBe(true);
+    const after = f2Build(snap.state, "", undefined, "site-b");
+    expect(after.isDraft).toBe(false);
+    expect(after.version).toBe(1);
+    expect(f2Filename(bSite.slug, after)).toBe(`${bSite.slug}-v1.zip`);
+    // B's snapshot never makes A's draft export look released.
+    expect(f2Build(snap.state, "").isDraft).toBe(true);
+  });
 
+  it("sibling snapshot, restore and backup revert leave site-default and master products untouched", () => {
+    const s = r5TwoSites();
+    const created = f2CreateRelease(s, "site-b");
+    expect(created.outcome.ok).toBe(true);
+    const bReleases = f2ReleasesFor(created.state, "site-b");
+    expect(bReleases).toHaveLength(1);
+    expect(f2ReleasesFor(created.state, S2_DEFAULT_ID).some((r) => r.siteId === "site-b")).toBe(false);
+    const bDraft = findSite(created.state, "site-b")?.draft;
+    if (!bDraft) throw new Error("missing site-b");
+    const edited = r4UpdateSiteDraft(created.state, "site-b", { ...bDraft, headline: "B 改后标题" }, R4_NOW);
+    const aSite = JSON.stringify(edited.site);
+    const master = JSON.stringify(edited.products);
+    const aBackup = edited.restoreBackup;
+
+    const restored = f2RestoreRelease(edited, "site-b", bReleases[0].id);
+    expect(restored.outcome.ok).toBe(true);
+    const st = restored.state;
+    expect(findSite(st, "site-b")?.draft.headline).toBe("B 专属标题");
+    expect(f2BackupFor(st, "site-b")?.site.headline).toBe("B 改后标题");
+    expect(st.restoreBackup).toEqual(aBackup);
+    expect(JSON.stringify(st.site)).toBe(aSite);
+    expect(JSON.stringify(st.products)).toBe(master);
+    expect(f2ReleasesFor(st, "site-b")).toHaveLength(2);
+    expect(f2ReleasesFor(st, S2_DEFAULT_ID)).toEqual(f2ReleasesFor(edited, S2_DEFAULT_ID));
+
+    const reverted = f2RevertBackup(st, "site-b");
+    expect(findSite(reverted, "site-b")?.draft.headline).toBe("B 改后标题");
+    expect(f2BackupFor(reverted, "site-b")).toBeUndefined();
+    expect(JSON.stringify(reverted.site)).toBe(aSite);
+    expect(JSON.stringify(reverted.products)).toBe(master);
+    expect(reverted.releases).toEqual(st.releases);
+    // Nothing left to revert: the state comes back as is.
+    expect(f2RevertBackup(reverted, "site-b")).toBe(reverted);
+  });
+
+  it("App wires the active site's snapshot, restore and revert without the default-only guard", async () => {
     const app = await r4Source("../App.tsx");
-    expect(app).toMatch(/onRelease=\{guardDefaultSiteAction\(siteActiveId, onRelease,/);
-    expect(app).toMatch(/onRestoreRelease=\{guardDefaultSiteAction\(siteActiveId, onRestoreReleaseById,/);
-    expect(app).toMatch(/onRevertBackup=\{guardDefaultSiteAction\(siteActiveId, onRevertRestore,/);
+    expect(app).not.toMatch(/guardDefaultSiteAction/);
+    expect(app).toMatch(/onRelease=\{onReleaseActiveSite\}/);
+    expect(app).toMatch(/onRestoreRelease=\{onRestoreActiveSiteRelease\}/);
+    expect(app).toMatch(/onRevertBackup=\{onRevertActiveSiteRestore\}/);
+    expect(app).toMatch(/createSiteRelease\(studio, siteActiveId\)/);
+    expect(app).toMatch(/restoreSiteRelease\(studio, siteActiveId, releaseId\)/);
+    expect(app).toMatch(/revertSiteRestoreBackup\(studio, siteActiveId\)/);
   });
 });

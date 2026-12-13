@@ -92,7 +92,16 @@ describe("M1 U-01 semantic workspace authorization", () => {
         const allowed = testCase.allowed.includes(role);
         expect(response.status).toBe(allowed ? 200 : 403);
         if (allowed) {
-          expect((await response.json()).state).toEqual(state);
+          if (testCase.name === "same-length replacement" || testCase.name === "product removal") {
+            const expected = clone(state);
+            const submittedIds = new Set(state.products.map(product => product.id));
+            const deletedIds = initial.state.products.map(product => product.id).filter(id => !submittedIds.has(id));
+            expected.site.productIds = expected.site.productIds.filter(id => !deletedIds.includes(id));
+            expect((await response.json()).state).toEqual(expected);
+            expect((await repo.getWorkspace(tenantId)).state).toEqual(expected);
+          } else {
+            expect((await response.json()).state).toEqual(state);
+          }
           expect((await repo.getWorkspace(tenantId)).revision).toBe(initial.revision + 1);
         } else {
           const error = (await response.json()).error;

@@ -104,6 +104,16 @@ export const siteSchema = z.object({
   shippingPolicy: z.string().max(1200).optional(),
   externalStoreUrl: z.string().max(300).optional(),
 });
+export const patchSiteSchema = createSiteSchema.pick({name:true, slug:true}).partial().extend({
+  expectedRevision: z.number().int().safe().positive().optional(),
+  draft: siteSchema.extend({faqItems:z.array(faqItemSchema.strict()).max(6).optional()}).strict().optional(),
+  productFlags: z.array(z.object({
+    productId: z.string().min(1),
+    publicationState: z.enum(["assigned","published","excluded"]),
+    featured: z.boolean(),
+  }).strict()).optional(),
+}).strict();
+export type PatchSite = z.infer<typeof patchSiteSchema>;
 export type SiteDraft = z.infer<typeof siteSchema>;
 
 export const taskSchema = z.object({

@@ -1,3 +1,8 @@
+import { z } from "zod";
+import { customConfigSchema } from "../../contracts.js";
+import { CustomInputError, validateCustomConfig } from "./custom.js";
+import { heldCustomHost, listModelsForCustomSave } from "./models.js";
+import type { OutboundClient } from "../outbound.js";
 import { decryptCredential, encryptCredential, validateCredentialKeys, type CredentialKeys } from "../shopify/credentials.js";
 import type { Repository, StoredTenantAiSettings } from "../../db/repository.js";
 import { configuredAiRoute, resolveTenantAiModelContext, type AiModelConfiguration, type AiRouteConfiguration, type QualifiedModelList } from "./configuration.js";
@@ -70,4 +75,63 @@ export function openCustomCredential(context: CustomCredentialContext, encrypted
     }
     return value.apiKey;
   } catch { throw new AiSettingsError("LLM_CREDENTIAL_UNAVAILABLE"); }
+}
+
+const privateEdit = customConfigSchema.partial().omit({ prices: true }).extend({
+  apiKey: customConfigSchema.shape.apiKey.nullable(),
+  reconnect: z.literal(true).optional(),
+}).strict();
+const priceEdit = z.object({ price: customConfigSchema.shape.prices.removeDefault().element }).strict();
+
+export async function privateSettings(repo: Repository, tenantId: string, userId: string,
+  method: string, target: { configRef: string; revision: number } | undefined, body: unknown,
+  client: OutboundClient, keys?: CredentialKeys) {
+  const run = (action: Parameters<Repository["customAi"]>[0]["action"]) =>
+    repo.customAi({ tenantId, userId, action }, keys);
+  if (!target && method === "GET") return run({kind: "list"});
+  if (target) {
+    const owned = await run({kind: "list"});
+    if (!(owned.rows as Array<{config_ref: string}>).some(row => row.config_ref === target.configRef))
+      throw new AiSettingsError("PERMISSION_DENIED");
+  }
+  const old = target ? await run({kind: "settings", ...target}) : undefined;
+  if (old && method === "GET") return {...old, inactive: heldCustomHost(String(old.baseUrl))};
+  if (target && method === "DELETE") return run({kind: "revoke", ...target});
+  if (!(await run({kind: "readPolicy"})).enabled) throw new AiSettingsError("PERMISSION_DENIED");
+  const price = priceEdit.safeParse(body);
+  if (target && price.success) {
+    const {model, inputUsdPerMillion: input, outputUsdPerMillion: output} = price.data.price;
+    return run({kind: "price", ...target, model, input, output});
+  }
+  const parsed = privateEdit.safeParse(body);
+  if (!parsed.success) throw new CustomInputError(422, "VALIDATION_FAILED");
+  const input = parsed.data;
+  const baseUrl = input.baseUrl ?? old?.baseUrl;
+  const protocol = input.protocol ?? old?.protocol;
+  const changed = !!old && (baseUrl !== old.baseUrl || protocol !== old.protocol);
+  if (changed && input.apiKey === undefined) throw new AiSettingsError("CREDENTIAL_REENTRY_REQUIRED");
+  const discover = !old || changed || !!input.reconnect || input.apiKey !== undefined;
+  const saved = target && input.apiKey === undefined && old?.hasCredential
+    ? await run({kind: "resolve", ...target}) : undefined;
+  const config = validateCustomConfig({
+    configName: input.configName ?? old?.name, baseUrl, protocol,
+    apiKey: input.apiKey === undefined ? saved?.apiKey : input.apiKey ?? undefined,
+    defaultModelId: input.defaultModelId ?? old?.defaultModelId ?? undefined,
+    supportsReasoningEffort: input.supportsReasoningEffort ?? old?.supportsReasoningEffort,
+    reasoningEffort: input.reasoningEffort ?? (input.supportsReasoningEffort === false ? undefined : old?.reasoningEffort ?? undefined),
+    presetModels: changed ? [] : input.presetModels ?? old?.presetModels,
+  });
+  let models: string[] | null = config.presetModels;
+  if (discover) {
+    try { models = await listModelsForCustomSave(config, client, changed); }
+    catch (error) {
+      if (error instanceof CustomInputError && error.code === "PROVIDER_MODEL_LIST_EMPTY") throw error;
+      throw new CustomInputError(502, "PROVIDER_MODEL_LIST_INVALID");
+    }
+  }
+  return run({kind: target ? "edit" : "create", ...target, name: config.configName,
+    protocol: config.protocol, baseUrl: config.baseUrl, defaultModelId: config.defaultModelId,
+    apiKey: input.apiKey === undefined && target ? undefined : config.apiKey ?? null,
+    supportsReasoningEffort: config.supportsReasoningEffort, reasoningEffort: config.reasoningEffort,
+    presetModels: models ?? config.presetModels});
 }

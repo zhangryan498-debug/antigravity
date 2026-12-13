@@ -3,7 +3,8 @@ import { randomBytes } from "node:crypto";
 import { getHeapStatistics } from "node:v8";
 import { AiGenerationSelectionError, prepareAiGeneration } from "./modules/ai/acceptance.js";
 import { readAiModels, selectableAiModels, type TenantAiModelContext } from "./modules/ai/models.js";
-import { AiSettingsError, maskedAiCredential, readTenantAiContext, sealAiCredential } from "./modules/ai/settings.js";
+import { CustomInputError } from "./modules/ai/custom.js";
+import { AiSettingsError, privateSettings, maskedAiCredential, readTenantAiContext, sealAiCredential } from "./modules/ai/settings.js";
 import { configuredAiRoute, type QualifiedModelList, type AiModelConfiguration, type AiRouteConfiguration } from "./modules/ai/configuration.js";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { z } from "zod";
@@ -804,7 +805,9 @@ export function createBusinessHubServer(options: ServerOptions) {
     }
 
     try {
-      checkRateLimit(`ip:${clientIp}`, rateLimitMax);
+      const customSave = (method === "POST" && /^\/api\/v1\/tenants\/[^/]+\/ai\/custom-configs$/.test(path)) ||
+        (method === "PATCH" && /^\/api\/v1\/tenants\/[^/]+\/ai\/custom-configs\/[a-f0-9]{32}\/[1-9]\d*$/.test(path));
+      if (!customSave) checkRateLimit(`ip:${clientIp}`, rateLimitMax);
 
       // 1. Health & Provider Readiness (不泄漏任何密钥原文！)
       if (method === "GET" && path === "/api/v1/health") {
@@ -1457,6 +1460,17 @@ export function createBusinessHubServer(options: ServerOptions) {
           return;
         }
 
+        const customSettings = /^\/ai\/custom-configs(?:\/([a-f0-9]{32})\/([1-9]\d*))?$/.exec(subPath);
+        if (customSettings && (customSettings[1] ? ["GET", "PATCH", "DELETE"] : ["GET", "POST"]).includes(method)) {
+          const { session } = await requireTenantAccess(req, tenantId, "ai:generate");
+          if (url.search) throw new HttpError(422, "INVALID_AI_CONTEXT", "Model context is server-owned");
+          const target = customSettings[1] ? {configRef: customSettings[1], revision: Number(customSettings[2])} : undefined;
+          const body = ["POST", "PATCH"].includes(method) ? await readJsonBody(req) : undefined;
+          const result = await privateSettings(repo, tenantId, session.user.id, method, target, body,
+            options.outboundClient ?? outboundClient, options.aiCredentialKeys);
+          sendJson(req, res, method === "POST" ? 201 : 200, result, traceId);
+          return;
+        }
         if ((method === "GET" && ["/ai/models", "/ai/settings"].includes(subPath)) ||
             (method === "PATCH" && subPath === "/ai/settings")) {
           const { session } = await requireTenantAccess(req, tenantId,
@@ -2673,6 +2687,15 @@ export function createBusinessHubServer(options: ServerOptions) {
       }
       if (err instanceof MemberPasswordRequiredError) {
         sendJson(req, res, 422, { error: { code: "MEMBER_PASSWORD_REQUIRED", message: err.message } }, traceId);
+        return;
+      }
+      if (err instanceof CustomInputError) {
+        sendJson(req, res, err.statusCode, { error: { code: err.code, message: err.code } }, traceId);
+        return;
+      }
+      if (err instanceof AiSettingsError && ["PERMISSION_DENIED", "CONFIG_UNAVAILABLE", "CREDENTIAL_REENTRY_REQUIRED", "VALIDATION_FAILED"].includes(err.code)) {
+        const status = err.code === "PERMISSION_DENIED" ? 403 : err.code === "CONFIG_UNAVAILABLE" ? 409 : 422;
+        sendJson(req, res, status, { error: { code: err.code, message: err.code } }, traceId);
         return;
       }
       if (err instanceof AiSettingsError) {

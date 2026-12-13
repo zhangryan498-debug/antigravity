@@ -4,6 +4,10 @@ import type { CustomConfig } from "../../contracts.js";
 import type { OutboundClient } from "../outbound.js";
 import { discoverCustomModels } from "./custom.js";
 
+export function heldCustomHost(baseUrl: string) {
+  return /^dashscope[^.]*\.aliyuncs\.com$/i.test(new URL(baseUrl).hostname);
+}
+
 // The save handler passes validated settings. Null marks a held, inactive save.
 export async function listModelsForCustomSave(
   config: CustomConfig,
@@ -11,7 +15,7 @@ export async function listModelsForCustomSave(
   endpointChanged: boolean,
   policy?: Parameters<typeof discoverCustomModels>[2],
 ): Promise<string[] | null> {
-  if (/^dashscope[^.]*\.aliyuncs\.com$/i.test(new URL(config.baseUrl).hostname)) return null;
+  if (heldCustomHost(config.baseUrl)) return null;
   return discoverCustomModels(endpointChanged ? { ...config, presetModels: [] } : config, client, policy);
 }
 

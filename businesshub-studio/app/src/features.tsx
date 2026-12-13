@@ -2874,31 +2874,50 @@ export function Builder({
     };
     attempt();
   };
-  const [draft, setDraft] = useState<SiteDraft>(() => initialPending ?? source);
-  const [selection, setSelection] = useState<string[]>(() =>
-    initialPending ? [...initialPending.productIds] : siteBuilderInitialSelection(state, siteId),
+  // M2-S8 Round 4 item 1: the draft stays unseeded while a cloud sibling is unresolved,
+  // and every render derives from the site's own draft until it is seeded, so the
+  // render that brings the sibling's draft never carries the default site.
+  const [draftState, setDraftState] = useState<SiteDraft>(() => initialPending ?? source);
+  const [draftSeeded, setDraftSeeded] = useState(() => !unresolved);
+  const draft = draftSeeded ? draftState : (initialPending ?? source);
+  const setDraft = (next: SiteDraft) => {
+    setDraftSeeded(true);
+    setDraftState(next);
+  };
+  const [selectionState, setSelectionState] = useState<string[] | null>(() =>
+    unresolved
+      ? null
+      : initialPending
+        ? [...initialPending.productIds]
+        : siteBuilderInitialSelection(state, siteId),
   );
+  const selection =
+    selectionState ??
+    (initialPending ? [...initialPending.productIds] : siteBuilderInitialSelection(state, siteId));
+  const setSelection = (next: string[] | ((prev: string[]) => string[])) =>
+    setSelectionState((prev) => {
+      const base =
+        prev ??
+        (initialPending ? [...initialPending.productIds] : siteBuilderInitialSelection(state, siteId));
+      return typeof next === "function" ? next(base) : next;
+    });
   // R1#4: the clean baseline the shared dirty-switch guard compares against.
-  const [baselineJson, setBaselineJson] = useState(() =>
-    JSON.stringify({ ...source, productIds: siteBuilderInitialSelection(state, siteId) }),
+  const [baselineState, setBaselineJson] = useState<string | null>(() =>
+    unresolved
+      ? null
+      : JSON.stringify({ ...source, productIds: siteBuilderInitialSelection(state, siteId) }),
   );
-  // Round 3 item 3: once the sibling's own draft arrives, start from it, not the placeholder.
-  const resolvedRef = useRef(!unresolved);
+  const baselineJson =
+    baselineState ??
+    JSON.stringify({ ...source, productIds: siteBuilderInitialSelection(state, siteId) });
+  // Null until the active site's own draft is resolved; Effect 2 never reacts to state.site meanwhile.
+  const lastSiteJsonRef = useRef<string | null>(unresolved ? null : JSON.stringify(source));
   useEffect(() => {
-    if (unresolved) {
-      resolvedRef.current = false;
-      return;
-    }
-    if (resolvedRef.current) return;
-    resolvedRef.current = true;
-    setDraft(initialPending ?? source);
-    setSelection(
-      initialPending ? [...initialPending.productIds] : siteBuilderInitialSelection(state, siteId),
-    );
-    setBaselineJson(
-      JSON.stringify({ ...source, productIds: siteBuilderInitialSelection(state, siteId) }),
-    );
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    if (!unresolved) return;
+    setDraftSeeded(false);
+    setSelectionState(null);
+    setBaselineJson(null);
+    lastSiteJsonRef.current = null;
   }, [unresolved]);
   const [mobile, setMobile] = useState(false);
   const [check, setCheck] = useState(false);
@@ -2927,22 +2946,27 @@ export function Builder({
   const [unsavedSaveError, setUnsavedSaveError] = useState<string | null>(null);
   const exportTriggerRef = useRef<HTMLButtonElement>(null);
   const exportModalRef = useRef<HTMLDivElement>(null);
-  const lastSiteJsonRef = useRef(JSON.stringify(source));
   useEffect(() => {
+    if (unresolved) return;
     const nextJson = JSON.stringify(source);
+    if (lastSiteJsonRef.current === null) {
+      lastSiteJsonRef.current = nextJson;
+      return;
+    }
     if (nextJson !== lastSiteJsonRef.current) {
       lastSiteJsonRef.current = nextJson;
-      setDraft(source);
+      setDraftSeeded(true);
+      setDraftState(source);
       const kept = source.productIds.filter((id) =>
         readyProducts.some((p) => p.id === id),
       );
       // Default site: legacy fallback to every ready product; siblings keep their own list.
       const nextSelection =
         kept.length || siteId !== m2Model.DEFAULT_SITE_ID ? kept : readyProducts.map((p) => p.id);
-      setSelection(nextSelection);
+      setSelectionState(nextSelection);
       setBaselineJson(JSON.stringify({ ...source, productIds: nextSelection }));
     }
-  }, [source, readyProducts, siteId]);
+  }, [source, readyProducts, siteId, unresolved]);
 
   const pendingSite = { ...draft, productIds: selection };
   const hasUnsavedChanges =
@@ -5604,14 +5628,30 @@ export function SiteWorkspace({
         activeSiteId,
         directoryDenied ? "denied" : "visible",
         shownRows.map((row) => row.id).join(","),
+        // Round 4 item 2: tenant role, permissions and every server grant (incl. server-only sites).
+        cloudSession.role,
+        [...cloudSession.permissions].sort().join(","),
+        cloudSession.siteRoles === undefined
+          ? "unset"
+          : [...cloudSession.siteRoles]
+              .map((g) => `${g.siteId}:${g.role ?? ""}:${[...g.permissions].sort().join(",")}`)
+              .sort()
+              .join(";"),
       ].join("|")
     : "local";
-  useEffect(() => {
+  // Bump synchronously in the render that sees a new scope, so bytes that resolve before
+  // passive effects flush are already stale; the effect below keeps the unmount bump.
+  const manifestScopeRef = useRef(manifestScope);
+  if (manifestScopeRef.current !== manifestScope) {
+    manifestScopeRef.current = manifestScope;
     manifestSeq.current += 1;
-    return () => {
+  }
+  useEffect(
+    () => () => {
       manifestSeq.current += 1;
-    };
-  }, [manifestScope]);
+    },
+    [],
+  );
   // A mixed user (read-only A + editable/operator B) is never locked out of B.
   const panelReadOnly = Boolean(
     cloudSession &&

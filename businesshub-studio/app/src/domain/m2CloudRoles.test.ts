@@ -2022,6 +2022,27 @@ describe("M2-S8 R3 item 3: a new cloud sibling resolves against its own draft", 
     expect(decode(h.html())).toContain(B_MARK);
     expect(decode(h.html())).not.toContain(DEFAULT_MARK);
   });
+
+  it("R3-3 the transition render that brings B's draft never paints the default site, before effects flush", () => {
+    const props = builderProps(onlyDefault(), "site-b", ONLY_B());
+    const trees: ReactNode[] = [];
+    // Records every returned tree, including the one rendered before its queued effects run.
+    const Spy = (p: typeof props) => {
+      const tree = Builder(p);
+      trees.push(tree);
+      return tree;
+    };
+    const h = mount(Spy, props);
+    expect(decode(h.html())).not.toContain(DEFAULT_MARK);
+    const first = trees.length;
+    props.state = withB(props.state);
+    h.rerender();
+    const transition = decode(markup(trees[first]));
+    expect(transition).not.toContain('data-testid="builder-cloud-unresolved"');
+    expect(transition).toContain(B_MARK);
+    expect(transition).not.toContain(DEFAULT_MARK);
+    for (const tree of trees.slice(first)) expect(decode(markup(tree))).not.toContain(DEFAULT_MARK);
+  });
 });
 
 describe("M2-S8 R3 item 4: cloud manifest download is GET /sites/manifest only", () => {
@@ -2040,7 +2061,10 @@ describe("M2-S8 R3 item 4: cloud manifest download is GET /sites/manifest only",
   }
   const BYTES = '{"schemaVersion":1,"sites":[{"siteId":"site-b"}]}\n';
   const served = { bytes: BYTES, manifest: { schemaVersion: 1, sites: [{ siteId: "site-b" }] } };
-  const exportButton = (root: unknown) => nodes(root).find((el) => el.props["data-testid"] === "site-manifest-export");
+  // Round 4 item 2: found by its visible label, which predates the data-testid.
+  const EXPORT_LABEL = "导出站点清单（sites-index.json）";
+  const exportButton = (root: unknown) =>
+    nodes(root).find((el) => el.type === "button" && textOf(el).includes(EXPORT_LABEL));
 
   it("R3-4 downloads only current server bytes; denied offers nothing; late bytes after a switch or revocation are dropped", async () => {
     const dl = stubDownload();
@@ -2079,6 +2103,64 @@ describe("M2-S8 R3 item 4: cloud manifest download is GET /sites/manifest only",
         expect(dl.blobs).toHaveLength(1);
       }
       expect(m(fetchSiteManifestOnServer)).toHaveBeenCalledTimes(3);
+    } finally {
+      dl.restore();
+    }
+  });
+
+  it("R3-4 revoking a server-only grant while the manifest is in flight drops the late bytes", async () => {
+    const dl = stubDownload();
+    try {
+      // site-server-only is granted on the server but has no local directory row.
+      const s = cloud("viewer", [
+        grant("site-default", "viewer"),
+        grant("site-b", "editor"),
+        grant("site-server-only", "editor"),
+      ]);
+      let resolveLate: (value: unknown) => void = () => undefined;
+      m(fetchSiteManifestOnServer).mockImplementationOnce(() => new Promise((resolve) => (resolveLate = resolve)));
+      const props = workspaceProps(fixture(), "site-b", s);
+      const h = mount(SiteWorkspace, props);
+      click(exportButton(h) as El);
+      await h.settle();
+      expect(m(fetchSiteManifestOnServer)).toHaveBeenCalledWith(s, { download: true });
+      props.cloudSession = { ...s, siteRoles: (s.siteRoles ?? []).filter((g) => g.siteId !== "site-server-only") };
+      h.rerender();
+      resolveLate(served);
+      await h.settle();
+      expect(dl.blobs).toHaveLength(0);
+    } finally {
+      dl.restore();
+    }
+  });
+
+  it("R3-4 a rejected cloud manifest request shows the error, downloads nothing and has no local fallback", async () => {
+    const dl = stubDownload();
+    try {
+      for (const err of [apiError(403, "PERMISSION_DENIED"), new TypeError("Failed to fetch")]) {
+        m(fetchSiteManifestOnServer).mockRejectedValueOnce(err);
+        const h = mount(SiteWorkspace, workspaceProps(fixture(), "site-b", EDITOR_B()));
+        click(exportButton(h) as El);
+        await h.settle();
+        expect(decode(h.html())).toContain(formatCloudRoleError(err, "site").message);
+      }
+      expect(dl.blobs).toHaveLength(0);
+    } finally {
+      dl.restore();
+    }
+  });
+
+  it("R3-4 local mode still downloads the serialized local manifest", async () => {
+    const dl = stubDownload();
+    try {
+      const calls = m(fetchSiteManifestOnServer).mock.calls.length;
+      const h = mount(SiteWorkspace, workspaceProps(fixture(), "site-b", null));
+      click(exportButton(h) as El);
+      await h.settle();
+      expect(m(fetchSiteManifestOnServer).mock.calls.length).toBe(calls);
+      expect(dl.blobs).toHaveLength(1);
+      const local = JSON.parse(await dl.blobs[0].text()) as { sites?: unknown };
+      expect(Array.isArray(local.sites)).toBe(true);
     } finally {
       dl.restore();
     }

@@ -28,7 +28,7 @@ export interface TrustedHost {
 type Dispatch = (request: Request, entry: CatalogEntry, limits: Limits, signal: AbortSignal) => Promise<Reply>;
 type FaultCode = Refusal["code"] | InvokeFailure["code"];
 export class BridgeFault extends Error {
-  constructor(readonly code: FaultCode, readonly status: number) { super(code); }
+  constructor(readonly code: FaultCode, readonly status: number, readonly correlation?: Pick<Request, "cli" | "op" | "requestId">) { super(code); }
 }
 
 const nonce = () => randomBytes(32).toString("base64url");
@@ -46,10 +46,10 @@ function sameSession(old: HostSession, current: HostSession) {
 }
 
 export function createBridge(host: TrustedHost, settings: unknown = {}, hostFamily: "ipv4" | "ipv6" = "ipv4",
-    offline?: { catalog: readonly CatalogEntry[]; dispatch: Dispatch }) {
+    offline?: { catalog: readonly CatalogEntry[]; dispatch: Dispatch }, launcherCode?: string) {
   const limits = parseLimits(settings);
   const catalog = offline?.catalog ?? cliCatalog;
-  const bootstrapCode = nonce();
+  const bootstrapCode = launcherCode ?? (offline ? nonce() : "");
   const bootstrapDeadline = Date.now() + limits.pairingBootstrapTtlMs;
   let spent = false;
   let failures = 0;
@@ -75,7 +75,7 @@ export function createBridge(host: TrustedHost, settings: unknown = {}, hostFami
   }
   function pair(code: unknown) {
     const session = host.currentSession();
-    if (spent || failures >= 5 || Date.now() >= bootstrapDeadline || !matches(bootstrapCode, code)
+    if (!bootstrapCode || spent || failures >= 5 || Date.now() >= bootstrapDeadline || !matches(bootstrapCode, code)
         || !session || session.origin !== host.origin || !host.localAccountId
         || session.localAccountId !== host.localAccountId || !session.userId || !session.tenantId
         || !session.sessionEpoch || session.activeMode !== "cli") {
@@ -108,15 +108,16 @@ export function createBridge(host: TrustedHost, settings: unknown = {}, hostFami
     if (!authorized(session, body)) throw new BridgeFault("ACCESS_DENIED", 403);
     if (seen.has(requestId)) throw new BridgeFault("INVALID_REQUEST", 400);
     seen.add(requestId);
+    const correlation = { cli, op, requestId };
     const entry = catalog.find(item => item.cli === cli);
-    if (!entry) throw new BridgeFault("INVALID_REQUEST", 400);
+    if (!entry) throw new BridgeFault("INVALID_REQUEST", 400, correlation);
     if (op === "invoke") {
-      if (!entry.nativeInvokeSupported) throw new BridgeFault("CLI_NATIVE_OUTPUT_UNSUPPORTED", 422);
+      if (!entry.nativeInvokeSupported) throw new BridgeFault("CLI_NATIVE_OUTPUT_UNSUPPORTED", 422, correlation);
       if (body.model !== undefined && !entry.models.includes(body.model))
-        throw new BridgeFault("LLM_MODEL_NOT_ALLOWED", 422);
+        throw new BridgeFault("LLM_MODEL_NOT_ALLOWED", 422, correlation);
       const efforts = body.model === undefined ? entry.defaultEfforts : entry.perModelEfforts[body.model] ?? [];
       if (body.reasoningEffort !== undefined && !efforts.includes(body.reasoningEffort))
-        throw new BridgeFault("CLI_REASONING_EFFORT_NOT_ALLOWED", 422);
+        throw new BridgeFault("CLI_REASONING_EFFORT_NOT_ALLOWED", 422, correlation);
     } else if (!entry.nativeQuotaSupported) {
       return { cli, op, requestId, ok: true, reading: { status: "unreadable", outputSource: "none",
         unreadableReason: "native_quota_unsupported", submissionBlocked: false, refreshedAt: new Date().toISOString() } };
@@ -126,21 +127,29 @@ export function createBridge(host: TrustedHost, settings: unknown = {}, hostFami
     if (scope.length >= (invoke ? limits.maxConcurrentInvokeGlobal : limits.maxConcurrentQuotaGlobal)
         || scope.filter(call => call.cli === cli).length >=
           (invoke ? limits.maxConcurrentInvokePerCli : limits.maxConcurrentQuotaPerCli))
-      throw new BridgeFault("CLI_CONCURRENCY_LIMITED", 429);
+      throw new BridgeFault("CLI_CONCURRENCY_LIMITED", 429, correlation);
     const controller = new AbortController();
     const cancel = () => controller.abort();
-    if (signal?.aborted) throw new BridgeFault("CLI_CANCELLED", 499);
+    if (signal?.aborted) throw new BridgeFault("CLI_CANCELLED", 499, correlation);
     signal?.addEventListener("abort", cancel, { once: true });
     pending.set(controller, { cli, op });
     try {
       const expected = structuredClone(body);
-      const reply = await (offline?.dispatch ?? dispatchNative)(structuredClone(expected), entry, limits, controller.signal);
+      let reply: unknown;
+      try {
+        reply = await (offline?.dispatch ?? dispatchNative)(structuredClone(expected), entry, limits, controller.signal);
+      } catch {
+        reply = undefined;
+      }
       const fresh = host.currentSession();
       if (!fresh || !sameSession(bound.session, fresh)) invalidate();
-      if (controller.signal.aborted || active() !== bound) throw new BridgeFault("CLI_CANCELLED", 499);
-      if (!fresh || !authorized(fresh, expected)) throw new BridgeFault("ACCESS_DENIED", 403);
-      if (!validReply(reply, expected, limits))
-        throw new BridgeFault("CLI_PROCESS_ERROR", 502);
+      if (controller.signal.aborted || active() !== bound) throw new BridgeFault("CLI_CANCELLED", 499, correlation);
+      if (!fresh || !authorized(fresh, expected)) throw new BridgeFault("ACCESS_DENIED", 403, correlation);
+      if (!validReply(reply, expected, limits)) {
+        if (op === "readQuota") return { cli, op, requestId, ok: true, reading: { status: "unreadable",
+          outputSource: "none", unreadableReason: "parse_error", submissionBlocked: false, refreshedAt: new Date().toISOString() } };
+        throw new BridgeFault("CLI_PROCESS_ERROR", 502, correlation);
+      }
       return reply;
     } finally {
       signal?.removeEventListener("abort", cancel);

@@ -142,7 +142,8 @@ describe("offline HTTP harness", () => {
 });
 import { createBridge, type HostSession } from "../../local-worker/cliBridge";
 import { cliCatalog } from "../../local-worker/cliCatalog";
-import { createHandler, startupConfig } from "../../local-worker/httpServer";
+import { validRequest, validReply } from "../../local-worker/cliContract";
+import { composeWorker, startupConfig } from "../../local-worker/httpServer";
 
 const origin = "http://127.0.0.1:4173";
 const headers = ["Host", "127.0.0.1:4181", "Origin", origin];
@@ -152,12 +153,17 @@ const invoke = { requestId: "unit", cli: "codex", op: "invoke",
 const quota = { requestId: "quota", cli: "codex", op: "readQuota", trigger: "manual" };
 
 function worker(env = {}, offline?: Parameters<typeof createBridge>[3]) {
-  const config = startupConfig(env);
+  const bootstrapCode = "a".repeat(43);
+  const startupEnv = { BH_LOCAL_WORKER_BOOTSTRAP_CODE: bootstrapCode, ...env };
+  const changed = new Set<() => void>();
+  const permitsTarget = vi.fn(() => true);
   const session: HostSession = { origin, sessionEpoch: "one", userId: "user", tenantId: "tenant",
     workspaceRole: "owner", permissions: ["ai:generate"], activeMode: "cli", localAccountId: "account", holder: false };
-  const bridge = createBridge({ origin, localAccountId: "account", currentSession: () => session,
-    permitsTarget: () => true }, config.limits, config.host === "::1" ? "ipv6" : "ipv4", offline);
-  const handle = createHandler(config, bridge);
+  const { bridge, handle, close, config } = composeWorker(startupEnv, {
+    origin, localAccountId: "account", currentSession: () => session, permitsTarget,
+    onBindingChange(listener) { changed.add(listener); return () => { changed.delete(listener); }; },
+  }, offline);
+  expect(startupEnv).not.toHaveProperty("BH_LOCAL_WORKER_BOOTSTRAP_CODE");
   async function run(opts: RequestOptions = {}) {
     const io = exchange({ chunks: ["{"], rawHeaders: headers, ...opts });
     await handle(io.request, io.response);
@@ -165,18 +171,22 @@ function worker(env = {}, offline?: Parameters<typeof createBridge>[3]) {
     const status = io.response.statusCode;
     expect(io.output.toLowerCase().includes("content-type: application/json; charset=utf-8")).toBe(status !== 204);
     const body = io.output.split("\r\n\r\n")[1];
-    return { status, read: io.bodyRead, body: status === 204 ? undefined : JSON.parse(body) };
+    return { status, headers: io.response.getHeaders(), read: io.bodyRead, body: status === 204 ? undefined : JSON.parse(body) };
   }
-  function post(url: string, body: unknown, token?: string) {
-    return run({ url, chunks: [JSON.stringify(body)], rawHeaders: [...headers, ...json,
+  async function post(url: string, body: unknown, token?: string) {
+    const result = await run({ url, chunks: [JSON.stringify(body)], rawHeaders: [...headers, ...json,
       ...(token ? ["X-BusinessHub-Bridge-Token", token] : [])] });
+    if (validRequest(body, config.limits) && (result.status === 200 || result.status >= 422))
+      expect(validReply(result.body, body, config.limits)).toBe(true);
+    if (result.status === 400) expect(Object.keys(result.body).sort()).toEqual(["error", "ok"]);
+    return result;
   }
   async function pair() {
-    const result = await post("/pair", { bootstrapCode: bridge.bootstrapCode });
+    const result = await post("/pair", { bootstrapCode });
     expect(result.status).toBe(200);
     return result.body.token as string;
   }
-  return { run, post, pair, handle, bridge, session };
+  return { run, post, pair, handle, bridge, session, changed, close, permitsTarget };
 }
 
 describe("worker ingress", () => {
@@ -212,7 +222,8 @@ describe("worker ingress", () => {
       const method = ["Access-Control-Request-Method", correct];
       expect(await preflight([...method, "Access-Control-Request-Headers", "Authorization"])).toMatchObject({ status: 403, read: false });
       expect(await preflight([...method, "Access-Control-Request-Headers", "Content-Type,X-BusinessHub-Session-Context,X-BusinessHub-Bridge-Token"]))
-        .toMatchObject({ status: 204, read: false });
+        .toMatchObject({ status: 204, read: false, headers: { "access-control-allow-origin": origin,
+          "access-control-allow-methods": correct, "access-control-allow-headers": "Content-Type, X-BusinessHub-Bridge-Token, X-BusinessHub-Session-Context" } });
     }
   });
 
@@ -264,6 +275,22 @@ describe("worker ingress", () => {
       { ...invoke, prompt: { target: { kind: "product", productId: "x\u0001", field: "seoTitle" }, maxChars: 70 } }])
       expect(await w.post("/invoke", body, token)).toMatchObject({ status: 400, body: { error: { code: "INVALID_REQUEST" } } });
     w.bridge.invalidate();
+  });
+
+  it("denies missing authority and enforces invoke permission and target", async () => {
+    const code = "a".repeat(43);
+    const standalone = composeWorker({ BH_LOCAL_WORKER_BOOTSTRAP_CODE: code });
+    expect(() => standalone.bridge.pair(code)).toThrow("ACCESS_DENIED");
+    standalone.close();
+    const w = worker();
+    const token = await w.pair();
+    w.session.permissions = [];
+    expect((await w.post("/invoke", invoke, token)).status).toBe(403);
+    w.session.permissions = ["ai:generate"];
+    w.permitsTarget.mockReturnValue(false);
+    expect((await w.post("/invoke", invoke, token)).status).toBe(403);
+    w.close();
+    expect(w.changed.size).toBe(0);
   });
 
   it("enforces fresh session and quota roles", async () => {
@@ -327,9 +354,10 @@ describe("worker startup and operation limits", () => {
     }
   });
 
-  it.each(["revoke", "disconnect", "abort"])("terminates a pending child on %s and omits per-call logs", async mode => {
+  it.each(["revoke", "disconnect", "abort", "binding change"])("terminates a pending child on %s and omits per-call logs", async mode => {
     const spies = (["log","info","debug","warn","error","trace"] as const)
       .map(name => vi.spyOn(console, name).mockImplementation(() => {}));
+    const writes = [process.stdout, process.stderr].map(stream => vi.spyOn(stream, "write").mockReturnValue(true));
     try {
       let signalStart!: () => void;
       const started = new Promise<void>(resolve => { signalStart = resolve; });
@@ -337,23 +365,40 @@ describe("worker startup and operation limits", () => {
       const finished = new Promise<"ok">(resolve => { finish = resolve; });
       const terminateTree = vi.fn(() => finish("ok"));
       const dispatch = fixtureAdapter(() => ({ executable: "synthetic", args: [] }), {
-        start: () => { signalStart(); return { finished, terminateTree }; },
+        start: (_executable, _args, _options, onData) => {
+          onData("stdout", Buffer.from('{"suggestion":{"content":"synthetic draft"}}'));
+          onData("stderr", Buffer.from("synthetic private diagnostic"));
+          signalStart();
+          return { finished, terminateTree };
+        },
       });
       const w = worker({}, { catalog: cliCatalog.map(entry => ({ ...entry, nativeInvokeSupported: true })), dispatch });
       const token = await w.pair();
+      expect((await w.post("/read-quota", quota, token)).status).toBe(200);
+      expect((await w.post("/invoke", { ...invoke, requestId: "bad-model", model: "unknown" }, token)).status).toBe(422);
       const io = exchange({ rawHeaders: [...headers, ...json, "X-BusinessHub-Bridge-Token", token], chunks: [JSON.stringify(invoke)] });
       const pending = w.handle(io.request, io.response);
       await started;
       expect(await w.post("/invoke", { ...invoke, requestId: "over-cap" }, token)).toMatchObject({ status: 429 });
       if (mode === "revoke") expect((await w.post("/pair/revoke", {}, token)).status).toBe(200);
+      else if (mode === "binding change") {
+        w.session.sessionEpoch = "two";
+        for (const invalidate of w.changed) invalidate();
+        expect(w.bridge.health().paired).toBe(false);
+        expect(terminateTree).toHaveBeenCalledTimes(1);
+      }
       else if (mode === "disconnect") io.disconnect();
       else io.request.emit("aborted");
       await pending;
       expect(terminateTree).toHaveBeenCalledTimes(1);
-      if (mode !== "disconnect") expect(io.response.statusCode).toBe(499);
+      if (mode !== "disconnect") {
+        expect(io.response.statusCode).toBe(499);
+        const limits = startupConfig({}).limits;
+        expect(validRequest(invoke, limits) && validReply(JSON.parse(io.output.split("\r\n\r\n")[1]), invoke, limits)).toBe(true);
+      }
       else expect(io.socket.destroyed).toBe(true);
       w.bridge.invalidate();
-      for (const spy of spies) expect(spy).not.toHaveBeenCalled();
-    } finally { for (const spy of spies) spy.mockRestore(); }
+      for (const spy of [...spies, ...writes]) expect(spy).not.toHaveBeenCalled();
+    } finally { for (const spy of [...spies, ...writes]) spy.mockRestore(); }
   });
 });

@@ -577,7 +577,7 @@ function workerBoundary(files: Record<string, string>): string[] {
         if (!ts.isStringLiteral(node.moduleSpecifier)) errors.push(`${name}:dynamic module`);
         else {
           const spec = node.moduleSpecifier.text;
-          if (/(^|[\/_-])(db|database|preferences?|d4|storage)([\/_-]|\.|$)/i.test(spec)) errors.push(`${name}:forbidden module ${spec}`);
+          if (/(^|[/_-])(db|database|preferences?|d4|storage)([/_-]|\.|$)/i.test(spec)) errors.push(`${name}:forbidden module ${spec}`);
           if (spec.startsWith('./')) {
             const base = path.posix.normalize(path.posix.join(path.posix.dirname(name), spec)).replace(/\.(js|mjs|cjs)$/, '');
             if (![base, `${base}.ts`, `${base}/index.ts`].some(item => item in files)) errors.push(`${name}:unresolved ${spec}`);

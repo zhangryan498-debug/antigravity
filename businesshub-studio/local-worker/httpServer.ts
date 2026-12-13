@@ -117,10 +117,10 @@ export function createHandler(config: ReturnType<typeof startupConfig>, bridge: 
       const reply = await bridge.operate(token, body, cancellation.signal);
       return send(reply.ok ? 200 : failureHttpStatus[reply.error.code], reply);
     } catch (err) {
-      const fault = cancellation.signal.aborted ? new BridgeFault("CLI_CANCELLED", 499)
-        : err instanceof BridgeFault ? err : new BridgeFault("CLI_PROCESS_ERROR", 502);
+      const fault = err instanceof BridgeFault ? err
+        : cancellation.signal.aborted ? new BridgeFault("CLI_CANCELLED", 499) : new BridgeFault("CLI_PROCESS_ERROR", 502);
       if (fault.status === 413) res.setHeader("Connection", "close");
-      send(fault.status, { ok: false, error: { code: fault.code } });
+      send(fault.status, { ...fault.correlation, ok: false, error: { code: fault.code } });
     } finally {
       req.off("aborted", cancel);
       res.off("close", cancel);
@@ -129,19 +129,33 @@ export function createHandler(config: ReturnType<typeof startupConfig>, bridge: 
   };
 }
 
-export function startWorker(env: NodeJS.ProcessEnv, host: TrustedHost) {
+type LauncherHost = TrustedHost & {
+  onBindingChange(invalidate: () => void): () => void;
+};
+
+export function composeWorker(env: NodeJS.ProcessEnv, host?: LauncherHost, offline?: Parameters<typeof createBridge>[3]) {
+  const code = env.BH_LOCAL_WORKER_BOOTSTRAP_CODE;
+  delete env.BH_LOCAL_WORKER_BOOTSTRAP_CODE;
   const config = startupConfig(env);
-  if (host.origin !== config.origin) throw new Error("INVALID_REQUEST");
-  const bridge = createBridge(host, config.limits, config.host === "::1" ? "ipv6" : "ipv4");
-  const server = createServer(createHandler(config, bridge));
-  server.once("close", bridge.invalidate);
-  server.listen(config.port, config.host);
-  return { server, bridge };
+  if (host && host.origin !== config.origin) throw new Error("INVALID_REQUEST");
+  const authority = host ?? { origin: config.origin, localAccountId: "", currentSession: () => undefined,
+    permitsTarget: () => false };
+  const bridge = createBridge(authority, config.limits, config.host === "::1" ? "ipv6" : "ipv4", offline,
+    code && /^[A-Za-z0-9_-]{43,128}$/.test(code) ? code : "");
+  const detach = host?.onBindingChange(bridge.invalidate);
+  function close() {
+    detach?.();
+    bridge.invalidate();
+  }
+  return { config, bridge, handle: createHandler(config, bridge), close };
 }
 
-if (typeof require !== "undefined" && require.main === module) {
-  const config = startupConfig(process.env);
-  // Until the launcher supplies an authenticated host, health and catalog alone are public.
-  startWorker(process.env, { origin: config.origin, localAccountId: "", currentSession: () => undefined,
-    permitsTarget: () => false });
+export function startWorker(env: NodeJS.ProcessEnv, host?: LauncherHost) {
+  const worker = composeWorker(env, host);
+  const server = createServer(worker.handle);
+  server.once("close", worker.close);
+  server.listen(worker.config.port, worker.config.host);
+  return { server, bridge: worker.bridge };
 }
+
+if (typeof require !== "undefined" && require.main === module) startWorker(process.env);

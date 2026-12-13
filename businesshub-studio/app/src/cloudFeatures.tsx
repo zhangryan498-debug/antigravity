@@ -34,7 +34,12 @@ import {
   triggerServerAutomationNowApi,
   updateAiBudget,
   upsertMember,
+  deleteSiteMemberRoleOnServer,
+  fetchAuthMe,
+  listSiteMembersOnServer,
+  putSiteMemberRoleOnServer,
   type AiBudgetInfo,
+  type AuthMeResponse,
   type AuditLogEntry,
   type CloudSession,
   type HealthInfo,
@@ -51,8 +56,22 @@ import { GenerationModelField } from "./GenerationModelField";
 import { useGenerationModelSelector } from "./useGenerationModelSelector";
 import { canSubmitFor, submitValue } from "./domain/modelSelectorWiring";
 import {
+  ASSIGNABLE_SITE_ROLES,
   buildMemberUpsertInput,
+  buildSiteRoleDeleteInput,
+  buildSiteRoleGrantInput,
+  formatCloudRoleError,
+  isAssignableSiteRole,
   memberPasswordErrorFromApi,
+  nextRoleRequestState,
+  parseSiteMemberBindingsResponse,
+  resolveSiteCapabilities,
+  SITE_ROLE_ANTI_LOCKOUT_COPY,
+  SITE_ROLE_LABELS,
+  type AssignableSiteRole,
+  type CloudRoleErrorView,
+  type RoleRequestState,
+  type SiteMemberBinding,
 } from "./domain/memberForm";
 import { DEFAULT_SITE_ID, dateLabel, money, type StudioState } from "./domain/model";
 import { WorkspaceRejectedError } from "./domain/serverWorkspace";
@@ -111,6 +130,470 @@ function readTargetValueFromState(
     return p ? p[target.field] : undefined;
   }
   return state.site[target.field];
+}
+
+// ---------------------------------------------------------------------------
+// M2-S8 (A1 L154, §2b, OQ-5 = B, OQ-6 = B, Q1 = A): per-site role grants.
+// ---------------------------------------------------------------------------
+
+type SessionAccessView = Pick<CloudSession, "role" | "permissions" | "siteRoles">;
+
+export type VisibleCloudSite = { id: string; name: string };
+
+/** Sites this session may read; hidden sites never contribute an ID or a count. */
+export function listVisibleCloudSites(
+  session: SessionAccessView,
+  localState: Pick<StudioState, "sites">,
+): VisibleCloudSite[] {
+  const ids = new Set<string>([DEFAULT_SITE_ID]);
+  for (const entry of localState.sites ?? []) ids.add(entry.id);
+  for (const grant of session.siteRoles ?? []) ids.add(grant.siteId);
+  return [...ids]
+    .filter((id) => resolveSiteCapabilities(session, id).canReadSite)
+    .map((id) => {
+      const entry = localState.sites?.find((s) => s.id === id);
+      const name =
+        entry?.name || entry?.slug || (id === DEFAULT_SITE_ID ? "默认站点" : "未命名站点");
+      return { id, name };
+    });
+}
+
+/** Merges GET /auth/me into the session; returns the same object when nothing changed. */
+export function mergeAuthMeIntoSession(
+  session: CloudSession,
+  me: Pick<AuthMeResponse, "role" | "permissions" | "siteRoles">,
+): CloudSession {
+  // Older servers omit siteRoles: keep whatever the session already had.
+  const siteRoles = me.siteRoles ?? session.siteRoles;
+  const unchanged =
+    session.role === me.role &&
+    JSON.stringify(session.permissions) === JSON.stringify(me.permissions) &&
+    JSON.stringify(session.siteRoles ?? null) === JSON.stringify(siteRoles ?? null);
+  if (unchanged) return session;
+  return {
+    ...session,
+    role: me.role,
+    permissions: [...me.permissions],
+    ...(siteRoles ? { siteRoles } : {}),
+  };
+}
+
+type SiteRoleMutation =
+  | { kind: "grant"; userId: string; role: AssignableSiteRole }
+  | { kind: "remove"; userId: string };
+
+export type KnownTenantMember = { email: string; displayName?: string; role: Role };
+
+const PROTECTED_ROW_LABELS: Record<string, string> = {
+  owner: "租户所有者",
+  admin: "租户管理员",
+};
+
+export function SiteRoleGrantsPanel({
+  session,
+  sites,
+  initialSiteId = DEFAULT_SITE_ID,
+  knownMembers = {},
+  onToast,
+  onRefreshAccess,
+  onSiteRevoked,
+}: {
+  session: CloudSession;
+  sites: VisibleCloudSite[];
+  initialSiteId?: string;
+  knownMembers?: Readonly<Record<string, KnownTenantMember>>;
+  onToast: (msg: string) => void;
+  onRefreshAccess: () => Promise<void> | void;
+  onSiteRevoked?: (siteId: string) => void;
+}) {
+  const canManageTenant = session.permissions.includes("tenant:manage");
+  const baseId = useId();
+  const userIdRef = useRef<HTMLInputElement>(null);
+  const [siteId, setSiteId] = useState(initialSiteId);
+  const targetSiteId = sites.some((s) => s.id === siteId)
+    ? siteId
+    : (sites[0]?.id ?? initialSiteId);
+  const [bindings, setBindings] = useState<SiteMemberBinding[] | null>(null);
+  const [revision, setRevision] = useState<number | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [slow, setSlow] = useState(false);
+  const [loadError, setLoadError] = useState<CloudRoleErrorView | null>(null);
+  const [query, setQuery] = useState("");
+  const [roleFilter, setRoleFilter] = useState<"all" | AssignableSiteRole>("all");
+  const [grantUserId, setGrantUserId] = useState("");
+  const [grantRole, setGrantRole] = useState<AssignableSiteRole>("viewer");
+  const [fieldError, setFieldError] = useState("");
+  const [rowRoles, setRowRoles] = useState<Record<string, AssignableSiteRole>>({});
+  const [request, setRequest] = useState<RoleRequestState<SiteRoleMutation>>({
+    status: "idle",
+  });
+  const loadSeq = useRef(0);
+
+  useEffect(() => {
+    if (!loading) {
+      setSlow(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setSlow(true), 3000);
+    return () => window.clearTimeout(timer);
+  }, [loading]);
+
+  const load = async () => {
+    const seq = ++loadSeq.current;
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const parsed = parseSiteMemberBindingsResponse(
+        await listSiteMembersOnServer(session, targetSiteId),
+      );
+      if (seq !== loadSeq.current) return;
+      if (!parsed.ok) {
+        setLoadError(formatCloudRoleError("UNKNOWN", "grant"));
+        return;
+      }
+      setBindings(parsed.members);
+      setRevision(parsed.revision);
+      setRowRoles({});
+    } catch (err) {
+      if (seq !== loadSeq.current) return;
+      const view = formatCloudRoleError(err, "grant");
+      setLoadError(view);
+      if (view.siteRevoked) onSiteRevoked?.(targetSiteId);
+    } finally {
+      if (seq === loadSeq.current) setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (canManageTenant) void load();
+    else setBindings(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [canManageTenant, targetSiteId, session.token, session.tenant.id]);
+
+  const knownTenantRole = (userId: string): Role | undefined => {
+    const id = userId.trim();
+    if (id === (session.user as { id?: string }).id) return session.role;
+    return (
+      knownMembers[id]?.role ??
+      bindings?.find((b) => b.userId === id && !isAssignableSiteRole(b.role))?.role
+    );
+  };
+
+  const run = async (input: SiteRoleMutation) => {
+    if (revision === null) return;
+    const target = {
+      tenantId: session.tenant.id,
+      siteId: targetSiteId,
+      userId: input.userId,
+      expectedRevision: revision,
+      targetTenantRole: knownTenantRole(input.userId),
+    };
+    const built =
+      input.kind === "grant"
+        ? buildSiteRoleGrantInput({ ...target, role: input.role })
+        : buildSiteRoleDeleteInput(target);
+    if (!built.ok) {
+      setFieldError(built.error);
+      if (built.field === "userId" && input.kind === "grant") userIdRef.current?.focus();
+      return;
+    }
+    setFieldError("");
+    setRequest((s) => nextRoleRequestState(s, { type: "submit", input }));
+    try {
+      if (input.kind === "grant") {
+        await putSiteMemberRoleOnServer(
+          session,
+          targetSiteId,
+          built.userId,
+          input.role,
+          built.expectedRevision,
+        );
+      } else {
+        await deleteSiteMemberRoleOnServer(
+          session,
+          targetSiteId,
+          built.userId,
+          built.expectedRevision,
+        );
+      }
+      setRequest((s) => nextRoleRequestState(s, { type: "succeed" }));
+      if (input.kind === "grant") setGrantUserId("");
+      onToast(
+        input.kind === "grant"
+          ? `已为成员 ${built.userId} 授予站点角色「${SITE_ROLE_LABELS[input.role]}」`
+          : `已移除成员 ${built.userId} 的站点角色`,
+      );
+      await load();
+      await onRefreshAccess();
+    } catch (err) {
+      const view = formatCloudRoleError(err, "grant");
+      setRequest((s) => nextRoleRequestState(s, { type: "fail", error: view }));
+      if (view.siteRevoked) onSiteRevoked?.(targetSiteId);
+    }
+  };
+
+  const reload = async () => {
+    setRequest((s) => nextRoleRequestState(s, { type: "reset" }));
+    await load();
+    await onRefreshAccess();
+  };
+  const retry = () => {
+    if (request.status === "failed" && request.error.canRetry) void run(request.input);
+  };
+
+  if (!canManageTenant) {
+    return (
+      <div className="card" aria-label="单站成员权限" data-testid="site-role-denied">
+        <div className="card-heading">
+          <div>
+            <div className="eyebrow">单站成员权限</div>
+            <h2>单站成员权限管理不可用</h2>
+          </div>
+        </div>
+        <p className="field-hint">仅租户所有者和管理员可查看或更改单站成员角色列表。</p>
+        <p className="field-hint">联系租户管理员</p>
+      </div>
+    );
+  }
+
+  const pending = request.status === "pending";
+  const banner = request.status === "failed" ? request.error : loadError;
+  const q = query.trim().toLowerCase();
+  const rows = (bindings ?? []).filter((b) => {
+    if (roleFilter !== "all" && b.role !== roleFilter) return false;
+    if (q === "") return true;
+    const known = knownMembers[b.userId];
+    return [b.userId, known?.email ?? "", known?.displayName ?? ""].some((v) =>
+      v.toLowerCase().includes(q),
+    );
+  });
+  const roleOptions = ASSIGNABLE_SITE_ROLES.map((role) => (
+    <option key={role} value={role}>
+      {SITE_ROLE_LABELS[role]}
+    </option>
+  ));
+
+  return (
+    <div className="card" aria-label="单站成员权限" data-testid="site-role-panel">
+      <div className="card-heading">
+        <div>
+          <div className="eyebrow">单站成员权限</div>
+          <h2>单站成员权限</h2>
+        </div>
+      </div>
+      <div className="cloud-form-grid">
+        <label>
+          <span>站点</span>
+          <select
+            aria-label="选择站点"
+            value={targetSiteId}
+            disabled={pending}
+            onChange={(e) => setSiteId(e.target.value)}
+          >
+            {sites.map((s) => (
+              <option key={s.id} value={s.id}>
+                {s.name}
+              </option>
+            ))}
+          </select>
+        </label>
+        <div className="cloud-form-actions">
+          <button
+            type="button"
+            className="button button-secondary"
+            aria-busy={loading ? "true" : undefined}
+            disabled={loading || pending}
+            onClick={() => void reload()}
+          >
+            <BusyLabel busy={loading} idle="刷新权限列表" active="加载权限中…" />
+          </button>
+        </div>
+      </div>
+      <p className="field-hint">{SITE_ROLE_ANTI_LOCKOUT_COPY}</p>
+      {banner && (
+        <div className="m2-notice" role="alert" data-testid="site-role-error">
+          <p>{banner.message}</p>
+          {banner.canRefresh && (
+            <button type="button" className="button button-secondary" onClick={() => void reload()}>
+              重新加载
+            </button>
+          )}
+          {request.status === "failed" && banner.canRetry && (
+            <button type="button" className="button button-secondary m2-retry" onClick={retry}>
+              重试
+            </button>
+          )}
+        </div>
+      )}
+      {loading && (
+        <>
+          <SkeletonRegion lines={3} />
+          {slow && <p className="field-hint">正在读取站点成员角色与生效权限，请稍候。</p>}
+        </>
+      )}
+      {!loading && bindings !== null && (
+        <>
+          <div className="cloud-form-grid">
+            <label>
+              <span>搜索成员</span>
+              <input
+                type="search"
+                aria-label="搜索成员"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+              />
+            </label>
+            <label>
+              <span>按角色筛选</span>
+              <select
+                aria-label="按角色筛选"
+                value={roleFilter}
+                onChange={(e) => setRoleFilter(e.target.value as "all" | AssignableSiteRole)}
+              >
+                <option value="all">全部角色</option>
+                {roleOptions}
+              </select>
+            </label>
+          </div>
+          {bindings.length === 0 ? (
+            <EmptyState
+              icon="repeat"
+              compact
+              testId="site-role-empty"
+              title="暂无单站权限配置"
+              description="尚未为该站点单独指派成员角色，可授予非管理员成员对应权限。"
+              action={
+                <button
+                  type="button"
+                  className="button button-secondary"
+                  onClick={() => userIdRef.current?.focus()}
+                >
+                  授予站点角色
+                </button>
+              }
+            />
+          ) : rows.length === 0 ? (
+            <div data-testid="site-role-no-match">
+              <p className="field-hint">未找到匹配成员</p>
+              <button
+                type="button"
+                className="button button-secondary"
+                onClick={() => {
+                  setQuery("");
+                  setRoleFilter("all");
+                }}
+              >
+                清空筛选条件
+              </button>
+            </div>
+          ) : (
+            <ul className="suggestion-list" aria-label="站点成员角色列表">
+              {rows.map((b) => {
+                const known = knownMembers[b.userId];
+                const editable = isAssignableSiteRole(b.role);
+                const selected = rowRoles[b.userId] ?? (editable ? b.role : "viewer");
+                const roleLabel = isAssignableSiteRole(b.role)
+                  ? SITE_ROLE_LABELS[b.role]
+                  : (PROTECTED_ROW_LABELS[b.role] ?? b.role);
+                return (
+                  <li
+                    key={b.userId}
+                    className="suggestion-item"
+                    data-testid={`site-role-row-${b.userId}`}
+                  >
+                    <strong>{known?.displayName || known?.email || b.userId}</strong>{" "}
+                    <code>{b.userId}</code>{" "}
+                    <span className="status-chip">{roleLabel}</span>
+                    {editable && (
+                      <div className="suggestion-actions">
+                        <select
+                          aria-label={`调整 ${b.userId} 的站点角色`}
+                          value={selected}
+                          disabled={pending}
+                          onChange={(e) =>
+                            setRowRoles((cur) => ({
+                              ...cur,
+                              [b.userId]: e.target.value as AssignableSiteRole,
+                            }))
+                          }
+                        >
+                          {roleOptions}
+                        </select>
+                        <button
+                          type="button"
+                          className="button button-secondary"
+                          disabled={pending || selected === b.role}
+                          onClick={() =>
+                            void run({ kind: "grant", userId: b.userId, role: selected })
+                          }
+                        >
+                          更新站点角色
+                        </button>
+                        <button
+                          type="button"
+                          className="button button-secondary"
+                          disabled={pending}
+                          onClick={() => void run({ kind: "remove", userId: b.userId })}
+                        >
+                          移除站点角色
+                        </button>
+                      </div>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </>
+      )}
+      <form
+        className="cloud-form-grid"
+        aria-label="授予站点角色"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void run({ kind: "grant", userId: grantUserId, role: grantRole });
+        }}
+      >
+        <label>
+          <span>成员用户 ID</span>
+          <input
+            ref={userIdRef}
+            id={`${baseId}-user`}
+            type="text"
+            value={grantUserId}
+            aria-invalid={fieldError ? true : undefined}
+            aria-describedby={fieldError ? `${baseId}-error` : undefined}
+            onChange={(e) => setGrantUserId(e.target.value)}
+          />
+        </label>
+        <label>
+          <span>站点角色</span>
+          <select
+            aria-label="授予的站点角色"
+            value={grantRole}
+            onChange={(e) => setGrantRole(e.target.value as AssignableSiteRole)}
+          >
+            {roleOptions}
+          </select>
+        </label>
+        {fieldError && (
+          <p className="field-error" id={`${baseId}-error`} role="alert">
+            {fieldError}
+          </p>
+        )}
+        <div className="cloud-form-actions">
+          <button
+            type="submit"
+            className="button button-primary"
+            aria-busy={pending ? "true" : undefined}
+            disabled={pending || revision === null}
+          >
+            <BusyLabel busy={pending} idle="授予站点角色" active="正在保存…" />
+          </button>
+        </div>
+      </form>
+    </div>
+  );
 }
 
 export function CloudWorkbench({
@@ -324,15 +807,27 @@ export function CloudWorkbench({
       setShopifyMappings(shp.mappings);
       setShopifyWebhooks(shp.webhookJobs);
       setScheduler(sched.config);
-      if (activeSession.revision === undefined) {
-        onSessionChange({
-          ...activeSession,
-          tenant: ws.tenant,
-          role: ws.role,
-          permissions: ws.permissions,
-          revision: ws.revision,
-        });
+      let next: CloudSession =
+        activeSession.revision === undefined
+          ? {
+              ...activeSession,
+              tenant: ws.tenant,
+              role: ws.role,
+              permissions: ws.permissions,
+              revision: ws.revision,
+            }
+          : activeSession;
+      // M2-S8 (A1 L154): live siteRoles from GET /auth/me. A failure here
+      // keeps the last known access rather than failing the whole refresh.
+      try {
+        const me = await fetchAuthMe(activeSession);
+        if (!isLive(ticket)) return;
+        next = mergeAuthMeIntoSession(next, me);
+      } catch (meErr) {
+        if (!isLive(ticket)) return;
+        if (meErr instanceof CloudApiError && meErr.statusCode === 401) throw meErr;
       }
+      if (next !== activeSession) onSessionChange(next);
     } catch (err) {
       // An old 401 must not log out a newer session.
       if (!isLive(ticket)) return;
@@ -638,9 +1133,37 @@ export function CloudWorkbench({
   const singleBlocked = !canSubmitFor(models.snapshot, "single");
   const batchBlocked = !canSubmitFor(models.snapshot, "batch");
 
+  // M2-S8 (A1 L158, Q1 = A): site AI targets one visible site.
+  const visibleSites = session ? listVisibleCloudSites(session, localState) : [];
+  const [aiSiteId, setAiSiteId] = useState<string>(DEFAULT_SITE_ID);
+  const selectedAiSiteId = visibleSites.some((s) => s.id === aiSiteId)
+    ? aiSiteId
+    : (visibleSites[0]?.id ?? DEFAULT_SITE_ID);
+  const isLocallyArchived = (siteId: string) =>
+    Boolean(localState.sites?.find((s) => s.id === siteId)?.archived);
+  const siteCaps = (siteId: string) =>
+    session
+      ? resolveSiteCapabilities(session, siteId, {
+          site: {
+            id: siteId,
+            name: "",
+            slug: "",
+            lifecycleStatus: isLocallyArchived(siteId) ? "archived" : "active",
+          },
+        })
+      : null;
+  const canGenerateSelectedSiteAi = Boolean(
+    siteCaps(selectedAiSiteId)?.canGenerateSiteAi,
+  );
+  const [siteAiError, setSiteAiError] = useState<{
+    view: CloudRoleErrorView;
+    retry: () => void;
+  } | null>(null);
+
   const handleGenerateSuggestion = async (e: FormEvent) => {
     e.preventDefault();
     if (!session) return;
+    if (targetScope === "site" && !canGenerateSelectedSiteAi) return;
     const busyLock = claimBusy("generate");
     if (!busyLock) return;
     setErrorBanner("");
@@ -656,7 +1179,9 @@ export function CloudWorkbench({
           : {
               kind: "site",
               field: siteField,
+              siteId: selectedAiSiteId,
             };
+      setSiteAiError(null);
       const res = submitValue(
         await models.controller.submit(
           (model, routeProvider) =>
@@ -738,6 +1263,12 @@ export function CloudWorkbench({
       const res = await actOnSuggestion(session, sug.id, action, { force });
       ensureLive(ticket);
       let activeSession = session;
+      const siblingSiteId =
+        sug.target.kind === "site" &&
+        sug.target.siteId !== undefined &&
+        sug.target.siteId !== DEFAULT_SITE_ID
+          ? sug.target.siteId
+          : null;
       if (res.workspace) {
         // P0-A 强读回校验：独立向服务端 GET /workspace 二次读回核对逐字节一致性，通过后才展示成功提示！
         const verifiedWs = await fetchWorkspace({
@@ -745,10 +1276,18 @@ export function CloudWorkbench({
           revision: res.workspace.revision,
         });
         ensureLive(ticket);
-        const actualVal = readTargetValueFromState(
-          verifiedWs.state,
-          sug.target,
-        );
+        // M2-S8 (A1 L158): a sibling site's copy lives in its own draft.
+        let actualVal: string | undefined;
+        if (siblingSiteId !== null && sug.target.kind === "site") {
+          const detail = await fetchSiteDetail(session, siblingSiteId);
+          ensureLive(ticket);
+          const draftValue = (detail.draft as unknown as Record<string, unknown>)[
+            sug.target.field
+          ];
+          actualVal = typeof draftValue === "string" ? draftValue : undefined;
+        } else {
+          actualVal = readTargetValueFromState(verifiedWs.state, sug.target);
+        }
         const expectedVal =
           action === "accept" ? sug.content : (sug.previousValue ?? "");
         if (actualVal !== expectedVal) {
@@ -2034,6 +2573,40 @@ export function CloudWorkbench({
                   </label>
                 </>
               ) : (
+                <>
+                <label>
+                  <span>目标站点</span>
+                  <select
+                    aria-label="目标站点"
+                    value={selectedAiSiteId}
+                    onChange={(e) => setAiSiteId(e.target.value)}
+                  >
+                    {visibleSites.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                {!canGenerateSelectedSiteAi && (
+                  <p className="field-hint" data-testid="site-ai-denied">
+                    当前角色在该站点无生成站点 AI 内容的权限，请联系租户管理员。
+                  </p>
+                )}
+                {siteAiError && (
+                  <div className="m2-notice" role="alert">
+                    <p>{siteAiError.view.message}</p>
+                    {siteAiError.view.canRetry && (
+                      <button
+                        type="button"
+                        className="button button-secondary m2-retry"
+                        onClick={siteAiError.retry}
+                      >
+                        重试
+                      </button>
+                    )}
+                  </div>
+                )}
                 <label>
                   <span>站点首屏字段</span>
                   <select
@@ -2059,6 +2632,7 @@ export function CloudWorkbench({
                     <option value="cta">{SITE_FIELD_LABELS.cta}</option>
                   </select>
                 </label>
+                </>
               )}
 
               {models.snapshot.mode === "legacy" ? (
@@ -2114,7 +2688,8 @@ export function CloudWorkbench({
                   disabled={
                     Boolean(busy) ||
                     singleBlocked ||
-                    (targetScope === "product" && activeProducts.length === 0)
+                    (targetScope === "product" && activeProducts.length === 0) ||
+                    (targetScope === "site" && !canGenerateSelectedSiteAi)
                   }
                   aria-describedby={singleBlocked ? modelFieldId : undefined}
                 >
@@ -2190,7 +2765,7 @@ export function CloudWorkbench({
                           )}
                         </div>
 
-                        {canAcceptAi && (
+                        {(sug.target.kind === "site" ? Boolean(siteCaps(sug.target.siteId ?? DEFAULT_SITE_ID)?.canAcceptOrRevokeSiteAi) : canAcceptAi) && (
                           <div className="suggestion-actions">
                             {sug.reviewStatus === "pending" && (
                               <>
@@ -2240,6 +2815,18 @@ export function CloudWorkbench({
               )}
             </div>
           </section>
+
+          {session && (
+            <section className="overview-grid">
+              <SiteRoleGrantsPanel
+                session={session}
+                sites={visibleSites}
+                initialSiteId={selectedAiSiteId}
+                onToast={onToast}
+                onRefreshAccess={() => refreshTenantResources(session)}
+              />
+            </section>
+          )}
 
           {/* 团队 RBAC 与不可变审计日志 */}
           <section className="overview-grid">

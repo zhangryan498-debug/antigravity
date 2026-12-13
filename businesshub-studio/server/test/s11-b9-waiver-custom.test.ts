@@ -18,7 +18,7 @@ it.each([
     await call({ kind: "policy", enabled: true, ceilingMicros: null, timezone: "UTC" });
     const configRef = String((await call({ kind: "create", name: "Fixture", protocol: "openai-compatible", baseUrl: "https://gateway.example", apiKey: randomUUID() })).configRef);
     const body = { model: "alpha", choices: [{ message: { content } }] };
-    const fake = outboundFixture({ chunks: [Buffer.from(JSON.stringify(body))] });
+    const fake = outboundFixture({ chunks: [Buffer.from(_name === "malformed JSON" ? content : JSON.stringify(body))] });
     const native = ((...args: Parameters<typeof fake.request>) => {
       const req = fake.request(...args);
       queueMicrotask(() => req.emit("finish"));
@@ -35,7 +35,9 @@ it.each([
     const ref = String(audit.rows[0].audit_ref);
     const attempt = repo.db.prepare(`SELECT a.status, a.reason, a.error_code, r.audit_ref FROM ai_attempts a
       JOIN custom_ai_attempt_refs r ON r.attempt_id = a.id WHERE r.audit_ref = ?`).get(ref);
-    expect(attempt).toMatchObject({ status: "failed", reason: null, error_code: "TEST_RESPONSE_INVALID", audit_ref: ref });
+    expect.soft(attempt).toMatchObject({ status: "failed", reason: failedCheck, error_code: "TEST_RESPONSE_INVALID", audit_ref: ref });
+    vi.setSystemTime(new Date("2026-03-31T23:59:59.999Z"));
+    expect.soft((await call({ kind: "audit" })).rows).toHaveLength(1);
     vi.setSystemTime(new Date("2026-04-01T00:00:00.000Z"));
     expect((await call({ kind: "audit" })).rows).toEqual([]);
   } finally {

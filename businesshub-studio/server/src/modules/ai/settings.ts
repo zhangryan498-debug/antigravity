@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { customConfigSchema } from "../../contracts.js";
 import { CustomInputError, validateCustomConfig } from "./custom.js";
@@ -83,6 +84,21 @@ const privateEdit = customConfigSchema.partial().omit({ prices: true }).extend({
 }).strict();
 const priceEdit = z.object({ price: customConfigSchema.shape.prices.removeDefault().element }).strict();
 
+// Discovery runs outside this per-config commit queue. Repository revocation remains immediate.
+const pendingWrites = new Map<string, Promise<void>>();
+
+async function withSettingsWrite<T>(configRef: string, write: () => Promise<T>): Promise<T> {
+  const previous = pendingWrites.get(configRef) ?? Promise.resolve();
+  const result = previous.then(write);
+  const finished = result.then(() => {}, () => {});
+  pendingWrites.set(configRef, finished);
+  try {
+    return await result;
+  } finally {
+    if (pendingWrites.get(configRef) === finished) pendingWrites.delete(configRef);
+  }
+}
+
 export async function privateSettings(repo: Repository, tenantId: string, userId: string,
   method: string, target: { configRef: string; revision: number } | undefined, body: unknown,
   client: OutboundClient, keys?: CredentialKeys) {
@@ -101,7 +117,7 @@ export async function privateSettings(repo: Repository, tenantId: string, userId
   const price = priceEdit.safeParse(body);
   if (target && price.success) {
     const {model, inputUsdPerMillion: input, outputUsdPerMillion: output} = price.data.price;
-    return run({kind: "price", ...target, model, input, output});
+    return withSettingsWrite(target.configRef, () => run({kind: "price", ...target, model, input, output}));
   }
   const parsed = privateEdit.safeParse(body);
   if (!parsed.success) throw new CustomInputError(422, "VALIDATION_FAILED");
@@ -129,9 +145,15 @@ export async function privateSettings(repo: Repository, tenantId: string, userId
       throw new CustomInputError(502, "PROVIDER_MODEL_LIST_INVALID");
     }
   }
-  return run({kind: target ? "edit" : "create", ...target, name: config.configName,
+  const save = () => run({kind: target ? "edit" : "create", ...target, name: config.configName,
     protocol: config.protocol, baseUrl: config.baseUrl, defaultModelId: config.defaultModelId,
     apiKey: input.apiKey === undefined && target ? undefined : config.apiKey ?? null,
     supportsReasoningEffort: config.supportsReasoningEffort, reasoningEffort: config.reasoningEffort,
     presetModels: models ?? config.presetModels});
+  if (!target) return save();
+  return withSettingsWrite(target.configRef, async () => {
+    const current = await run({kind: "settings", ...target});
+    if (!isDeepStrictEqual(old, current)) throw new AiSettingsError("CONFIG_UNAVAILABLE");
+    return save();
+  });
 }

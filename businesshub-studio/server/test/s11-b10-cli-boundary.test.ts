@@ -63,31 +63,40 @@ function processGraph(files: Record<string, string>, entry: string): string[] {
     const checker = ts.createProgram([name], { noLib: true, noResolve: true }, host).getTypeChecker();
     const loaders = new Set<ts.Symbol>();
     const makers = new Set<ts.Symbol>();
+    const moduleNamespaces = new Set<ts.Symbol>();
     const processes = new Set<ts.Symbol>();
     const dangerous = new Set(['kill', 'dlopen', 'getBuiltinModule']);
-    const sym = (id: ts.Identifier): ts.Symbol | undefined => checker.getSymbolAtLocation(id);
+    const sym = (id: ts.Identifier): ts.Symbol | undefined => ts.isShorthandPropertyAssignment(id.parent) ? checker.getShorthandAssignmentValueSymbol(id.parent) : checker.getSymbolAtLocation(id);
     const globalName = (n: ts.Node, text: string): boolean => ts.isIdentifier(n) && n.text === text && !sym(n);
     const bound = (n: ts.Node, set: Set<ts.Symbol>): boolean => ts.isIdentifier(n) && !!sym(n) && set.has(sym(n)!);
+    const isMaker = (n: ts.Node): boolean => bound(n, makers) || (ts.isPropertyAccessExpression(n) && bound(n.expression, moduleNamespaces) && n.name.text === 'createRequire') || (ts.isElementAccessExpression(n) && bound(n.expression, moduleNamespaces) && ts.isStringLiteral(n.argumentExpression) && n.argumentExpression.text === 'createRequire');
     const isProcess = (n: ts.Node): boolean => globalName(n, 'process') || bound(n, processes);
     function bind(n: ts.Node): void {
       if (ts.isImportDeclaration(n) && ts.isStringLiteral(n.moduleSpecifier)) {
         const spec = n.moduleSpecifier.text.replace(/^node:/, '');
         const clause = n.importClause;
         if (!clause?.isTypeOnly && spec === 'process' && clause?.name && sym(clause.name)) processes.add(sym(clause.name)!);
+        if (!clause?.isTypeOnly && spec === 'module' && clause?.namedBindings && ts.isNamespaceImport(clause.namedBindings) && sym(clause.namedBindings.name)) moduleNamespaces.add(sym(clause.namedBindings.name)!);
         if (spec === 'module' && clause?.namedBindings && ts.isNamedImports(clause.namedBindings)) {
           for (const el of clause.namedBindings.elements) if (!el.isTypeOnly && (el.propertyName ?? el.name).text === 'createRequire' && sym(el.name)) makers.add(sym(el.name)!);
         }
       }
       if (ts.isVariableDeclaration(n) && n.initializer && ts.isIdentifier(n.name)) {
         const id = sym(n.name);
-        if (id && (globalName(n.initializer, 'require') || bound(n.initializer, loaders) || (ts.isCallExpression(n.initializer) && bound(n.initializer.expression, makers)))) loaders.add(id);
+        if (id && (globalName(n.initializer, 'require') || bound(n.initializer, loaders) || (ts.isCallExpression(n.initializer) && isMaker(n.initializer.expression)))) loaders.add(id);
         if (id && isProcess(n.initializer)) processes.add(id);
+        if (id && bound(n.initializer, moduleNamespaces)) moduleNamespaces.add(id);
+        if (id && isMaker(n.initializer)) makers.add(id);
       }
       ts.forEachChild(n, bind);
     }
-    for (let i = 0; i < 3; i++) bind(ast);
+    let previous = -1;
+    while (previous !== loaders.size + makers.size + processes.size + moduleNamespaces.size) {
+      previous = loaders.size + makers.size + processes.size + moduleNamespaces.size;
+      bind(ast);
+    }
     function dependency(specifier: string): void {
-      if (/^(node:)?child_process$/.test(specifier) || /(^|\/)local-worker(?:\.[^/]+)?(\/|$)/.test(specifier)) {
+      if (/^(node:)?(?:child_process|module)$/.test(specifier) || /(^|\/)local-worker(?:\.[^/]+)?(\/|$)/.test(specifier)) {
         violations.push(`${name}:${specifier}`);
       } else if (specifier.startsWith('.')) {
         const base = path.posix.normalize(path.posix.join(path.posix.dirname(name), specifier)).replace(/\.(js|mjs|cjs)$/, '');
@@ -104,6 +113,17 @@ function processGraph(files: Record<string, string>, entry: string): string[] {
       }
     }
     function visit(node: ts.Node): void {
+      if (ts.isIdentifier(node) && globalName(node, 'require') && !(ts.isCallExpression(node.parent) && node.parent.expression === node && node.parent.arguments.length === 1 && ts.isStringLiteral(node.parent.arguments[0]))) violations.push(name + ':global require value');
+      const capability = (n: ts.Node): boolean => globalName(n, 'require') || bound(n, loaders) || isMaker(n) || bound(n, moduleNamespaces);
+      if (ts.isExportDeclaration(node) && !node.isTypeOnly) {
+        if (node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier) && /^(node:)?module$/.test(node.moduleSpecifier.text)) violations.push(name + ':exported loader capability');
+        if (!node.moduleSpecifier && node.exportClause && ts.isNamedExports(node.exportClause))
+          for (const el of node.exportClause.elements) if (!el.isTypeOnly && capability(el.propertyName ?? el.name)) violations.push(name + ':exported loader capability');
+      }
+      if (ts.isVariableStatement(node) && node.modifiers?.some(m => m.kind === ts.SyntaxKind.ExportKeyword))
+        for (const declaration of node.declarationList.declarations) if (ts.isIdentifier(declaration.name) && capability(declaration.name)) violations.push(name + ':exported loader capability');
+      if (ts.isExportAssignment(node) && capability(node.expression)) violations.push(name + ':exported loader capability');
+      if (ts.isElementAccessExpression(node) && bound(node.expression, moduleNamespaces) && !ts.isStringLiteral(node.argumentExpression)) violations.push(name + ':computed module access');
       if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier &&
           ts.isStringLiteral(node.moduleSpecifier) && !(ts.isImportDeclaration(node) && node.importClause?.isTypeOnly) &&
           !(ts.isExportDeclaration(node) && node.isTypeOnly)) dependency(node.moduleSpecifier.text);
@@ -113,6 +133,7 @@ function processGraph(files: Record<string, string>, entry: string): string[] {
         else violations.push(`${name}:computed load`);
       }
       if (ts.isPropertyAccessExpression(node) && isProcess(node.expression) && dangerous.has(node.name.text)) violations.push(`${name}:process.${node.name.text}`);
+      if (ts.isElementAccessExpression(node) && isProcess(node.expression) && ts.isStringLiteral(node.argumentExpression) && dangerous.has(node.argumentExpression.text)) violations.push(`${name}:process.${node.argumentExpression.text}`);
       if (ts.isVariableDeclaration(node) && ts.isObjectBindingPattern(node.name) && node.initializer && isProcess(node.initializer)) {
         for (const el of node.name.elements) {
           const key = el.propertyName ?? el.name;
@@ -174,7 +195,40 @@ describe('P2 local dependency graph (partial)', () => {
 });
 
 
+describe('P2 cross-module loader controls', () => {
+  it('rejects exported capabilities and computed namespace access', () => {
+    for (const leaf of [
+      'export { createRequire as maker } from "node:module"',
+      'import { createRequire as make } from "node:module"; export { make as maker }',
+      'import * as m from "node:module"; export { m as maker }',
+      'import { createRequire } from "node:module"; export const load = createRequire(import.meta.url)',
+      'import * as m from "node:module"; const key = "createRequire"; m[key](import.meta.url)',
+    ]) expect(processGraph({ 'index.ts': 'import * as x from "./leaf.js"; x.maker', 'leaf.ts': leaf }, 'index.ts'), leaf).not.toEqual([]);
+    expect(processGraph({ 'index.ts': 'export { value as renamed } from "./leaf.js"', 'leaf.ts': 'export const value = 1' }, 'index.ts')).toEqual([]);
+  });
+});
+
+describe('P2 source loader escape controls', () => {
+  it('rejects cross-file escapes and module loaders', () => {
+    for (const source of ['export function get() { return require; }', 'export const box = { require };', 'export const x = consume(require);', 'import maker from "node:module"; export const x = maker.createRequire(import.meta.url);', 'import "module";', 'export * from "node:module";', 'const m = require("module");', 'const m = import("node:module");']) {
+      expect(processGraph({ 'index.ts': 'import "./escape.js"', 'escape.ts': source }, 'index.ts').length).toBeGreaterThan(0);
+    }
+  });
+  it('permits locally shadowed values across files', () => {
+    for (const source of ['export function get(require: unknown) { return require; }', 'export function box(require: unknown) { return { require }; }', 'export function pass(require: unknown) { return consume(require); }']) {
+      expect(processGraph({ 'index.ts': 'import "./safe.js"', 'safe.ts': source }, 'index.ts')).toEqual([]);
+    }
+  });
+});
 describe('P2 binding controls', () => {
+  it('follows long alias chains and namespace makers', () => {
+    for (const source of [
+      'const a = b; const b = c; const c = d; const d = e; const e = require; a("child_process")',
+      'import * as m from "node:module"; const make = m["createRequire"]; const load = make(import.meta.url); load("child_process")',
+      'import * as m from "node:module"; const load = m.createRequire(import.meta.url); load("child_process")',
+      'const p = process; p["kill"](1)',
+    ]) expect(processGraph({ 'index.ts': source }, 'index.ts'), source).not.toEqual([]);
+  });
   it('rejects aliased loaders and process launch references', () => {
     for (const source of [
       'const load = require; load("child_process")',
@@ -495,7 +549,13 @@ function workerBoundary(files: Record<string, string>): string[] {
           if (spec.startsWith('./')) {
             const base = path.posix.normalize(path.posix.join(path.posix.dirname(name), spec)).replace(/\.(js|mjs|cjs)$/, '');
             if (![base, `${base}.ts`, `${base}/index.ts`].some(item => item in files)) errors.push(`${name}:unresolved ${spec}`);
-          } else if (spec !== 'node:crypto') errors.push(`${name}:forbidden module ${spec}`);
+          } else if (spec !== 'node:crypto') {
+            const allowedSpawn = name === 'cliAdapters.ts' && spec === 'node:child_process' && ts.isImportDeclaration(node) &&
+              !!node.importClause && !node.importClause.isTypeOnly && !node.importClause.name && !!node.importClause.namedBindings &&
+              ts.isNamedImports(node.importClause.namedBindings) && node.importClause.namedBindings.elements.filter(el => !el.isTypeOnly).length === 1 &&
+              node.importClause.namedBindings.elements.some(el => !el.isTypeOnly && !el.propertyName && el.name.text === 'spawn');
+            if (!allowedSpawn) errors.push(name + ':forbidden module ' + spec);
+          }
         }
       }
       if (ts.isCallExpression(node) && (node.expression.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(node.expression) && node.expression.text === 'require'))) errors.push(`${name}:runtime load`);
@@ -509,6 +569,17 @@ function workerBoundary(files: Record<string, string>): string[] {
 }
 
 describe('P4 worker storage and dependency boundary', () => {
+  it('allows only the named spawn runtime import in the adapter', () => {
+    expect(workerBoundary({ 'cliAdapters.ts': 'import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process"' })).toEqual([]);
+    for (const [name, source] of [
+      ['other.ts', 'import { spawn } from "node:child_process"'],
+      ['cliAdapters.ts', 'import { spawn as run } from "node:child_process"'],
+      ['cliAdapters.ts', 'import { spawn, exec } from "node:child_process"'],
+      ['cliAdapters.ts', 'export { spawn } from "node:child_process"'],
+      ['cliAdapters.ts', 'import * as cp from "node:child_process"'],
+      ['cliAdapters.ts', 'import { spawn } from "child_process"'],
+    ]) expect(workerBoundary({ [name]: source }), source).not.toEqual([]);
+  });
   it('checks all worker modules and rejects synthetic persistence paths', () => {
     const root = path.resolve(process.cwd(), '../local-worker');
     const files = Object.fromEntries(Object.entries(diskTree(root)).filter(([name]) => name.endsWith('.ts') && !name.startsWith('dist/')).map(([name, data]) => [name, data.toString('utf8')]));

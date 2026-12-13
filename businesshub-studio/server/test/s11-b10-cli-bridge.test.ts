@@ -1,0 +1,359 @@
+import { afterAll, describe, expect, it, vi } from "vitest";
+const p6 = await vi.hoisted(async () => {
+  const { createRequire, syncBuiltinESMExports } = await import('node:module');
+  const require = createRequire(import.meta.url);
+  const attempts: string[] = [];
+  const blocked = (name: string) => function () { attempts.push(name); throw new Error(`P6 blocked: ${name}`); };
+  const originals: Array<() => void> = [];
+  const verifyRestored: Array<() => void> = [];
+  const guard = (object: Record<string, any>, name: string, label = name) => {
+    if (typeof object[name] !== 'function') return;
+    const original = object[name];
+    const descriptor = Object.getOwnPropertyDescriptor(object, name);
+    object[name] = new Proxy(original, { apply: blocked(label), construct: blocked(label) });
+    originals.push(() => { if (descriptor) Object.defineProperty(object, name, descriptor); else delete object[name]; });
+    verifyRestored.push(() => {
+      expect(Object.getOwnPropertyDescriptor(object, name)).toEqual(descriptor);
+      expect(object[name]).toBe(original);
+    });
+  };
+  const child = require('node:child_process');
+  for (const name of ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execFileSync', 'fork']) guard(child, name, `child_process.${name}`);
+  for (const moduleName of ['http', 'https']) {
+    const mod = require(`node:${moduleName}`);
+    for (const name of ['request', 'get', 'createServer']) guard(mod, name, `${moduleName}.${name}`);
+    guard(mod.Server.prototype, 'listen', `${moduleName}.listen`);
+  }
+  const dns = require('node:dns');
+  for (const name of Object.keys(dns)) {
+    if (/^(lookup|resolve|reverse)/.test(name)) {
+      guard(dns, name, `dns.${name}`);
+      guard(dns.promises, name, `dns.promises.${name}`);
+    }
+  }
+  for (const resolver of [dns.Resolver, dns.promises.Resolver]) {
+    for (const name of Object.getOwnPropertyNames(resolver.prototype)) {
+      if (/^(resolve|reverse)/.test(name)) guard(resolver.prototype, name, `resolver.${name}`);
+    }
+  }
+  const net = require('node:net');
+  for (const name of ['connect', 'createConnection', 'createServer']) guard(net, name, `net.${name}`);
+  guard(net.Socket.prototype, 'connect', 'socket.connect');
+  guard(net.Server.prototype, 'listen', 'server.listen');
+  guard(require('node:tls'), 'connect', 'tls.connect');
+  const dgram = require('node:dgram');
+  guard(dgram, 'createSocket', 'dgram.createSocket');
+  for (const name of ['bind', 'connect', 'send']) guard(dgram.Socket.prototype, name, `dgram.${name}`);
+  for (const [moduleName, names] of [
+    ['net', ['Socket', 'Server']], ['tls', ['TLSSocket', 'Server', 'createServer']],
+    ['dgram', ['Socket']], ['http', ['ClientRequest']], ['child_process', ['ChildProcess']],
+  ] as const) {
+    const api = require('node:' + moduleName);
+    for (const name of names) guard(api, name, moduleName + '.' + name);
+  }
+  guard(globalThis, 'fetch');
+  guard(globalThis, 'WebSocket');
+  syncBuiltinESMExports();
+  return { require, attempts, restore: () => {
+    for (const restore of originals.reverse()) restore();
+    syncBuiltinESMExports();
+    for (const verify of verifyRestored) verify();
+  } };
+});
+
+afterAll(() => {
+  try { expect(p6.attempts).toEqual([]); }
+  finally { p6.restore(); }
+});
+
+
+import { IncomingMessage, ServerResponse } from "node:http";
+import { Duplex } from "node:stream";
+
+interface RequestOptions {
+  family?: "IPv4" | "IPv6";
+  address?: string;
+  method?: string;
+  url?: string;
+  rawHeaders?: string[];
+  chunks?: string[];
+}
+
+function exchange(options: RequestOptions = {}) {
+  const output: Buffer[] = [];
+  const socket = new Duplex({
+    read() {},
+    write(chunk, _encoding, callback) { output.push(Buffer.from(chunk)); callback(); },
+  });
+  Object.assign(socket, { remoteAddress: options.address ?? "127.0.0.1", remoteFamily: options.family ?? "IPv4" });
+  const request = new IncomingMessage(socket as never);
+  request.method = options.method ?? "POST";
+  request.url = options.url ?? "/invoke";
+  request.rawHeaders = options.rawHeaders ?? ["Host", "127.0.0.1", "Origin", "http://localhost"];
+  for (let index = 0; index < request.rawHeaders.length; index += 2) {
+    const name = request.rawHeaders[index].toLowerCase();
+    const value = request.rawHeaders[index + 1];
+    request.headers[name] = request.headers[name] ? `${request.headers[name]}, ${value}` : value;
+  }
+  let bodyRead = false;
+  const chunks = [...(options.chunks ?? [])];
+  request._read = () => { bodyRead = true; const chunk = chunks.shift(); if (chunk === undefined) request.complete = true; request.push(chunk ?? null); };
+  const response = new ServerResponse(request);
+  response.assignSocket(socket as never);
+  return {
+    request, response, socket,
+    get bodyRead() { return bodyRead; },
+    get output() { return Buffer.concat(output).toString(); },
+    abort() { request.destroy(); },
+    disconnect() { socket.destroy(); },
+  };
+}
+
+describe("offline HTTP harness", () => {
+  it("preserves peer family and duplicate raw headers without reading the body", () => {
+    const fixture = exchange({ family: "IPv6", address: "::1", rawHeaders: ["Host", "one", "Host", "two"], chunks: ["unread"] });
+    expect(fixture.request.socket.remoteFamily).toBe("IPv6");
+    expect(fixture.request.socket.remoteAddress).toBe("::1");
+    expect(fixture.request.rawHeaders).toEqual(["Host", "one", "Host", "two"]);
+    expect(fixture.bodyRead).toBe(false);
+    fixture.response.writeHead(204); fixture.response.end();
+    expect(fixture.output).toContain("204 No Content");
+    expect(fixture.bodyRead).toBe(false);
+  });
+
+  it("streams chunks to a synthetic handler and captures its response", async () => {
+    const fixture = exchange({ chunks: ["hello", " world"] });
+    let body = "";
+    for await (const chunk of fixture.request) body += chunk.toString();
+    fixture.response.writeHead(200, { "Content-Type": "text/plain" });
+    fixture.response.end(body);
+    expect(fixture.bodyRead).toBe(true);
+    expect(fixture.output).toContain("hello world");
+  });
+
+  it("exposes premature request abort and socket disconnect", () => {
+    const aborted = exchange();
+    aborted.abort();
+    expect(aborted.request.destroyed).toBe(true);
+    const disconnected = exchange();
+    disconnected.disconnect();
+    expect(disconnected.socket.destroyed).toBe(true);
+  });
+});
+import { createBridge, type HostSession } from "../../local-worker/cliBridge";
+import { cliCatalog } from "../../local-worker/cliCatalog";
+import { createHandler, startupConfig } from "../../local-worker/httpServer";
+
+const origin = "http://127.0.0.1:4173";
+const headers = ["Host", "127.0.0.1:4181", "Origin", origin];
+const json = ["Content-Type", "application/json"];
+const invoke = { requestId: "unit", cli: "codex", op: "invoke",
+  prompt: { target: { kind: "site", field: "headline" }, maxChars: 160 } };
+const quota = { requestId: "quota", cli: "codex", op: "readQuota", trigger: "manual" };
+
+function worker(env = {}, offline?: Parameters<typeof createBridge>[3]) {
+  const config = startupConfig(env);
+  const session: HostSession = { origin, sessionEpoch: "one", userId: "user", tenantId: "tenant",
+    workspaceRole: "owner", permissions: ["ai:generate"], activeMode: "cli", localAccountId: "account", holder: false };
+  const bridge = createBridge({ origin, localAccountId: "account", currentSession: () => session,
+    permitsTarget: () => true }, config.limits, config.host === "::1" ? "ipv6" : "ipv4", offline);
+  const handle = createHandler(config, bridge);
+  async function run(opts: RequestOptions = {}) {
+    const io = exchange({ chunks: ["{"], rawHeaders: headers, ...opts });
+    await handle(io.request, io.response);
+    expect(io.response.getHeader("Cache-Control")).toBe("no-store");
+    const status = io.response.statusCode;
+    expect(io.output.toLowerCase().includes("content-type: application/json; charset=utf-8")).toBe(status !== 204);
+    const body = io.output.split("\r\n\r\n")[1];
+    return { status, read: io.bodyRead, body: status === 204 ? undefined : JSON.parse(body) };
+  }
+  function post(url: string, body: unknown, token?: string) {
+    return run({ url, chunks: [JSON.stringify(body)], rawHeaders: [...headers, ...json,
+      ...(token ? ["X-BusinessHub-Bridge-Token", token] : [])] });
+  }
+  async function pair() {
+    const result = await post("/pair", { bootstrapCode: bridge.bootstrapCode });
+    expect(result.status).toBe(200);
+    return result.body.token as string;
+  }
+  return { run, post, pair, handle, bridge, session };
+}
+
+describe("worker ingress", () => {
+  it("pins peer, Host and Origin before target, token or malformed JSON", async () => {
+    const w = worker();
+    for (const opts of [{ address: "::ffff:127.0.0.1" }, { address: "192.0.2.1" }, { family: "IPv6" as const },
+      { rawHeaders: headers.slice(2) }, { rawHeaders: [...headers, "Host", headers[1]] },
+      { rawHeaders: ["Host", "localhost:4181", ...headers.slice(2)] }])
+      expect(await w.run(opts)).toMatchObject({ status: 403, read: false });
+    for (const [method, url] of [["OPTIONS", "/invoke"], ["GET", "/health"], ["GET", "/catalog"], ["POST", "/pair"]])
+      for (const rawHeaders of [headers.slice(0, 2), [...headers.slice(0, 2), "Origin", "null"]])
+        expect(await w.run({ method, url, rawHeaders })).toMatchObject({ status: 403, read: false });
+    const v6 = worker({ BH_LOCAL_WORKER_HOST: "::1" });
+    expect(await v6.run({ family: "IPv6", address: "::1", rawHeaders: ["Host", "[::1]:4181", ...headers.slice(2)],
+      method: "GET", url: "/health" })).toMatchObject({ status: 200, read: false, body: { hostFamily: "ipv6" } });
+  });
+
+  it("checks target and requested method before CORS headers on every route", async () => {
+    const w = worker();
+    for (const method of ["OPTIONS", "POST"]) {
+      for (const url of ["http://user:pw@localhost/invoke", "/invoke?token=x", "/bad%zz", "/a@b"])
+        expect(await w.run({ method, url })).toMatchObject({ status: 400, read: false });
+      expect(await w.run({ method, url: "/unknown" })).toMatchObject({ status: 404, read: false });
+    }
+    for (const url of ["/health", "/catalog", "/pair", "/pair/revoke", "/invoke", "/read-quota"]) {
+      const correct = ["/health", "/catalog"].includes(url) ? "GET" : "POST";
+      const wrong = correct === "GET" ? "POST" : "GET";
+      expect(await w.run({ url, method: wrong })).toMatchObject({ status: 405, read: false });
+      const preflight = (extra: string[]) => w.run({ url, method: "OPTIONS", rawHeaders: [...headers, ...extra] });
+      expect(await preflight([])).toMatchObject({ status: 400, read: false });
+      for (const method of [wrong, "DELETE"])
+        expect(await preflight(["Access-Control-Request-Method", method])).toMatchObject({ status: 405, read: false });
+      const method = ["Access-Control-Request-Method", correct];
+      expect(await preflight([...method, "Access-Control-Request-Headers", "Authorization"])).toMatchObject({ status: 403, read: false });
+      expect(await preflight([...method, "Access-Control-Request-Headers", "Content-Type,X-BusinessHub-Session-Context,X-BusinessHub-Bridge-Token"]))
+        .toMatchObject({ status: 204, read: false });
+    }
+  });
+
+  it("authenticates before media type and limits streaming bytes before parsing", async () => {
+    const w = worker({ BH_BRIDGE_MAX_REQUEST_BODY_BYTES: "4096" });
+    for (const url of ["/invoke", "/read-quota", "/pair/revoke"])
+      for (const rawHeaders of [headers, [...headers, "X-BusinessHub-Bridge-Token", "wrong"]])
+        expect(await w.run({ url, rawHeaders })).toMatchObject({ status: 401, read: false });
+    const token = await w.pair();
+    const authenticated = [...headers, "X-BusinessHub-Bridge-Token", token];
+    expect(await w.run({ rawHeaders: authenticated })).toMatchObject({ status: 415, read: false });
+    const rawHeaders = [...authenticated, ...json];
+    expect(await w.run({ rawHeaders, chunks: ["{", "é".repeat(2048)] })).toMatchObject({ status: 413, body: { error: { code: "BRIDGE_BODY_TOO_LARGE" } } });
+    expect(await w.run({ rawHeaders })).toMatchObject({ status: 400 });
+    expect(await w.post("/pair/revoke", {}, token)).toMatchObject({ status: 200 });
+    expect(await w.run({ rawHeaders: authenticated })).toMatchObject({ status: 401, read: false });
+  });
+
+  it("enforces single use, five failures, bootstrap and token deadlines", async () => {
+    const clock = vi.spyOn(Date, "now");
+    const now = Date.now();
+    try {
+      const spent = worker();
+      const token = await spent.pair();
+      expect((await spent.post("/pair", { bootstrapCode: spent.bridge.bootstrapCode })).status).toBe(401);
+      const expired = worker();
+      clock.mockReturnValue(now + 310000);
+      expect((await expired.post("/pair", { bootstrapCode: expired.bridge.bootstrapCode })).status).toBe(401);
+      clock.mockReturnValue(now + 29000000);
+      expect(await spent.run({ rawHeaders: [...headers, "X-BusinessHub-Bridge-Token", token] })).toMatchObject({ status: 401, read: false });
+      const locked = worker();
+      for (let n = 0; n < 5; n++) expect((await locked.post("/pair", { bootstrapCode: "-" })).status).toBe(401);
+      expect((await locked.post("/pair", { bootstrapCode: locked.bridge.bootstrapCode })).status).toBe(401);
+    } finally { clock.mockRestore(); }
+  });
+
+  it("keeps all nine production entries closed and rejects invalid input before capability checks", async () => {
+    const w = worker();
+    expect(await w.run({ method: "GET", url: "/health" })).toMatchObject({ status: 200, read: false, body: { protocolVersion: "q13c-r4" } });
+    const catalog = await w.run({ method: "GET", url: "/catalog" });
+    expect(catalog.body.entries).toHaveLength(9);
+    const token = await w.pair();
+    for (const { cli } of cliCatalog) {
+      expect(await w.post("/invoke", { ...invoke, cli, requestId: cli }, token)).toMatchObject({ status: 422, body: { error: { code: "CLI_NATIVE_OUTPUT_UNSUPPORTED" } } });
+      expect(await w.post("/read-quota", { ...quota, cli, requestId: "q-" + cli }, token)).toMatchObject({ status: 200, body: { reading: { unreadableReason: "native_quota_unsupported" } } });
+    }
+    for (const body of [{ ...invoke, cli: "other" }, { ...invoke, apiKey: "x" },
+      ...["requestId", "cli", "reasoningEffort", "model"].map(key => ({ ...invoke, [key]: "a\x7fb" })),
+      { ...invoke, prompt: { target: { kind: "product", productId: "x\u0001", field: "seoTitle" }, maxChars: 70 } }])
+      expect(await w.post("/invoke", body, token)).toMatchObject({ status: 400, body: { error: { code: "INVALID_REQUEST" } } });
+    w.bridge.invalidate();
+  });
+
+  it("enforces fresh session and quota roles", async () => {
+    for (const [role, holder, expected] of [["owner", false, 200], ["admin", false, 200], ["member", true, 200], ["member", false, 403]] as const) {
+      const w = worker();
+      Object.assign(w.session, { workspaceRole: role, holder });
+      expect((await w.post("/read-quota", quota, await w.pair())).status).toBe(expected);
+      w.bridge.invalidate();
+    }
+    for (const key of ["sessionEpoch", "localAccountId", "workspaceRole"] as const) {
+      const w = worker();
+      const token = await w.pair();
+      w.session[key] = "changed";
+      expect((await w.post("/read-quota", quota, token)).status).toBe(403);
+    }
+  });
+});
+
+import { fixtureAdapter } from "../../local-worker/cliAdapters";
+
+describe("worker startup and operation limits", () => {
+  it("accepts every signed min/default/max and rejects invalid startup values", () => {
+    const defaults = startupConfig({}).limits;
+    const bounds = {
+      maxRequestIdChars: [32,128,256], maxIdentifierChars: [64,128,256], maxPromptContextChars: [512,4096,16384],
+      maxRequestBodyBytes: [4096,65536,262144], maxOutputBytes: [65536,1048576,6291456],
+      invokeTimeoutMs: [5000,120000,300000], quotaTimeoutMs: [2000,15000,60000],
+      maxConcurrentInvokePerCli: [1,1,2], maxConcurrentInvokeGlobal: [1,3,9],
+      maxConcurrentQuotaPerCli: [1,1,2], maxConcurrentQuotaGlobal: [1,3,9],
+      pairingBootstrapTtlMs: [60000,300000,600000], pairingTokenTtlMs: [300000,28800000,43200000],
+    };
+    for (const key of Object.keys(bounds) as (keyof typeof bounds)[]) {
+      const [min, normal, max] = bounds[key];
+      const name = "BH_BRIDGE_" + key.replace(/[A-Z]/g, letter => "_" + letter).toUpperCase();
+      expect(defaults[key]).toBe(normal);
+      for (const value of [min,max]) expect(startupConfig({ [name]: String(value) }).limits[key]).toBe(value);
+      for (const value of [min-1,max+1,NaN,0,1.5,""])
+        expect(() => startupConfig({ [name]: String(value) })).toThrow();
+    }
+    for (const env of [{ BH_BRIDGE_UNKNOWN: "1" }, { BH_LOCAL_WORKER_HOST: "::" },
+      { BH_LOCAL_WORKER_PORT: "4180" }, { BH_LOCAL_WORKER_ORIGIN: "https://example.invalid" }])
+      expect(() => startupConfig(env)).toThrow();
+  });
+
+  it("maps every native failure status and rejects model and effort separately", async () => {
+    const catalog = cliCatalog.map(entry => ({ ...entry, nativeInvokeSupported: true }));
+    for (const [code, status] of [["CLI_OUTPUT_SCHEMA_INVALID",502],["CLI_OUTPUT_TOO_LARGE",502],
+      ["CLI_PROCESS_ERROR",502],["CLI_NOT_AUTHENTICATED",502],["CLI_NOT_INSTALLED",503],["CLI_TIMEOUT",504]] as const) {
+      const dispatch = vi.fn<NonNullable<Parameters<typeof createBridge>[3]>["dispatch"]>(async unit => ({
+        cli: unit.cli, op: "invoke", requestId: unit.requestId, ok: false,
+        error: code === "CLI_OUTPUT_SCHEMA_INVALID" ? { code, failedCheck: "json_parse" } : { code },
+      }));
+      const w = worker({}, { catalog, dispatch });
+      const token = await w.pair();
+      for (const [key, error] of [["model","LLM_MODEL_NOT_ALLOWED"],["reasoningEffort","CLI_REASONING_EFFORT_NOT_ALLOWED"]])
+        expect(await w.post("/invoke", { ...invoke, requestId: key, [key]: "unknown" }, token)).toMatchObject({
+          status: 422, body: { error: { code: error } } });
+      expect(await w.post("/invoke", invoke, token)).toMatchObject({ status, body: { error: { code } } });
+      expect(dispatch).toHaveBeenCalledTimes(1);
+      w.bridge.invalidate();
+    }
+  });
+
+  it.each(["revoke", "disconnect", "abort"])("terminates a pending child on %s and omits per-call logs", async mode => {
+    const spies = (["log","info","debug","warn","error","trace"] as const)
+      .map(name => vi.spyOn(console, name).mockImplementation(() => {}));
+    try {
+      let signalStart!: () => void;
+      const started = new Promise<void>(resolve => { signalStart = resolve; });
+      let finish!: (value: "ok") => void;
+      const finished = new Promise<"ok">(resolve => { finish = resolve; });
+      const terminateTree = vi.fn(() => finish("ok"));
+      const dispatch = fixtureAdapter(() => ({ executable: "synthetic", args: [] }), {
+        start: () => { signalStart(); return { finished, terminateTree }; },
+      });
+      const w = worker({}, { catalog: cliCatalog.map(entry => ({ ...entry, nativeInvokeSupported: true })), dispatch });
+      const token = await w.pair();
+      const io = exchange({ rawHeaders: [...headers, ...json, "X-BusinessHub-Bridge-Token", token], chunks: [JSON.stringify(invoke)] });
+      const pending = w.handle(io.request, io.response);
+      await started;
+      expect(await w.post("/invoke", { ...invoke, requestId: "over-cap" }, token)).toMatchObject({ status: 429 });
+      if (mode === "revoke") expect((await w.post("/pair/revoke", {}, token)).status).toBe(200);
+      else if (mode === "disconnect") io.disconnect();
+      else io.request.emit("aborted");
+      await pending;
+      expect(terminateTree).toHaveBeenCalledTimes(1);
+      if (mode !== "disconnect") expect(io.response.statusCode).toBe(499);
+      else expect(io.socket.destroyed).toBe(true);
+      w.bridge.invalidate();
+      for (const spy of spies) expect(spy).not.toHaveBeenCalled();
+    } finally { for (const spy of spies) spy.mockRestore(); }
+  });
+});

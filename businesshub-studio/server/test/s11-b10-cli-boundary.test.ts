@@ -586,12 +586,18 @@ function workerBoundary(files: Record<string, string>): string[] {
               !!node.importClause && !node.importClause.isTypeOnly && !node.importClause.name && !!node.importClause.namedBindings &&
               ts.isNamedImports(node.importClause.namedBindings) && node.importClause.namedBindings.elements.filter(el => !el.isTypeOnly).length === 1 &&
               node.importClause.namedBindings.elements.some(el => !el.isTypeOnly && !el.propertyName && el.name.text === 'spawn');
-            if (!allowedSpawn) errors.push(name + ':forbidden module ' + spec);
+            const bindings = ts.isImportDeclaration(node) && node.importClause?.namedBindings;
+            const allowedListener = name === 'httpServer.ts' && spec === 'node:http' && bindings &&
+              ts.isNamedImports(bindings) && !node.importClause?.name &&
+              bindings.elements.every(el => el.isTypeOnly || (!el.propertyName && el.name.text === 'createServer'));
+            if (!allowedSpawn && !allowedListener) errors.push(name + ':forbidden module ' + spec);
           }
         }
       }
       if (ts.isCallExpression(node) && (node.expression.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(node.expression) && node.expression.text === 'require'))) errors.push(`${name}:runtime load`);
-      if (ts.isIdentifier(node) && /^(localStorage|sessionStorage|indexedDB|cookie|cookies|document|globalThis|process)$/i.test(node.text)) errors.push(`${name}:forbidden access ${node.text}`);
+      const startupEnv = name === 'httpServer.ts' && ts.isIdentifier(node) && node.text === 'process'
+        && ts.isPropertyAccessExpression(node.parent) && node.parent.expression === node && node.parent.name.text === 'env';
+      if (!startupEnv && ts.isIdentifier(node) && /^(localStorage|sessionStorage|indexedDB|cookie|cookies|document|globalThis|process)$/i.test(node.text)) errors.push(`${name}:forbidden access ${node.text}`);
       if (ts.isStringLiteral(node) && /^(localStorage|sessionStorage|indexedDB|cookie|cookies)$/i.test(node.text)) errors.push(`${name}:forbidden access ${node.text}`);
       ts.forEachChild(node, visit);
     }
@@ -601,6 +607,11 @@ function workerBoundary(files: Record<string, string>): string[] {
 }
 
 describe('P4 worker storage and dependency boundary', () => {
+  it('limits HTTP imports to the listener and process access to startup environment', () => {
+    for (const source of ['import { request } from "node:http"', 'import * as http from "node:http"', 'process.exit()'])
+      expect(workerBoundary({ 'httpServer.ts': source })).not.toEqual([]);
+    expect(workerBoundary({ 'cliContract.ts': 'import { createServer } from "node:http"' })).not.toEqual([]);
+  });
   it('allows only the named spawn runtime import in the adapter', () => {
     expect(workerBoundary({ 'cliAdapters.ts': 'import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process"' })).toEqual([]);
     for (const [name, source] of [

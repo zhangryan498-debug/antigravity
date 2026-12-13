@@ -1,7 +1,10 @@
-# Stage A supplies no live adapters. All times use the observer's monotonic clock.
+# Observation timestamps use the observer's monotonic clock.
 function Read-StageAWatchInterval([string]$Phase) { throw 'Watch observation unavailable' }
 function Read-StageAWatchDigest { throw 'Refreshed metadata unavailable' }
-function Wait-StageAWatchSettle([int]$Milliseconds) { throw 'Watch settle unavailable' }
+function Wait-StageAWatchSettle([int]$Milliseconds) {
+    if ($Milliseconds -ne 10000) { throw 'Invalid watch settle interval' }
+    Start-Sleep -Milliseconds $Milliseconds
+}
 
 function Assert-WatchField($Record, $Key, $Expected) {
     if ($Record -isnot [Collections.IDictionary] -or

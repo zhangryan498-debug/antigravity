@@ -1,4 +1,3 @@
-import { heldCustomHost } from "./models.js";
 import { isIP } from "node:net";
 import type { LookupAddress } from "node:dns";
 import { TARGET_FIELD_MAX_LENGTH, customModelSchema, customConfigSchema, customGenerationSchema, type CustomConfig, type CustomProtocol } from "../../contracts.js";
@@ -10,6 +9,22 @@ export class CustomInputError extends Error {
 }
 
 function reject(code = "VALIDATION_FAILED"): never { throw new CustomInputError(422, code); }
+
+type CustomAction = "save" | "discovery" | "test" | "generation";
+
+export function customActionAllowed(action: CustomAction, restrictedHost: boolean,
+  evidence: { cleared: boolean; discovered: boolean }): boolean {
+  return !restrictedHost || action === "save" ||
+    (evidence.cleared && (action !== "generation" || evidence.discovered));
+}
+
+export async function qualifyCustomAction(baseUrl: string, action: CustomAction) {
+  // models imports discovery from this module. Resolve its host policy after initialization.
+  const { heldCustomHost } = await import("./models.js");
+  if (!customActionAllowed(action, heldCustomHost(baseUrl), { cleared: false, discovered: false })) {
+    reject("OUTBOUND_DESTINATION_DENIED");
+  }
+}
 
 function validSegment(protocol: CustomProtocol, id: string): boolean {
   return protocol !== "gemini-generate-content" || (!id.includes("/") && id !== ".");
@@ -80,7 +95,7 @@ export interface ModelListFetcher {
 // The caller supplies the checked transport and handles persistence after success.
 export async function discoverCustomModels(input: unknown, fetchList: ModelListFetcher | OutboundClient, policy: LocalPolicy = {}) {
   const config = validateCustomConfig(input, policy);
-  if (heldCustomHost(config.baseUrl)) reject("OUTBOUND_DESTINATION_DENIED");
+  await qualifyCustomAction(config.baseUrl, "discovery");
   const gemini = config.protocol === "gemini-generate-content";
   const response = typeof fetchList === "function"
     ? await legacyList(config, fetchList)
@@ -184,7 +199,7 @@ export async function generateCustomGemini(configInput: unknown, generationInput
 async function generateCustom(protocol: CustomProtocol, configInput: unknown, generationInput: unknown,
   context: Omit<GenerationContext, "maxChars">, client: OutboundClient, policy: LocalPolicy = {}) {
   const config = validateCustomConfig(configInput, policy);
-  if (heldCustomHost(config.baseUrl)) reject("OUTBOUND_DESTINATION_DENIED");
+  await qualifyCustomAction(config.baseUrl, "generation");
   if (config.protocol !== protocol) return reject();
   const { model, reasoningEffort } = validateCustomGeneration(generationInput, config);
   const maxChars = TARGET_FIELD_MAX_LENGTH[context.target.kind + "." + context.target.field];

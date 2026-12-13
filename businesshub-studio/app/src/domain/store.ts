@@ -15,6 +15,7 @@ import type { SaveOutcome } from "./saveOutcome";
 import {
   delistListing,
   listingBlockers,
+  listingTaskKey,
   listingTickDue,
   planListingTask,
   reconcileListing,
@@ -876,22 +877,20 @@ export function siteListingBlockers(state: StudioState, siteId: string): Listing
 export function listingTaskTitle(state: StudioState, siteId: string): string {
   const name = findSiteMetadata(state, siteId)?.name.trim();
   const fallback = siteId === DEFAULT_SITE_ID ? "默认站点" : "当前站点";
-  const label = name && name !== siteId && name !== DEFAULT_SITE_ID ? name : fallback;
+  const label = !name || name.includes(DEFAULT_SITE_ID) || (siteId && name.includes(siteId)) ? fallback : name;
   return `站点「${label}」已移出收录，恢复后需人工确认重新收录`;
 }
 
 /** One `listing:site:<siteId>` task: upsert/reopen while delisted, done only on a confirmed re-list. */
-function applyListingTaskPlan(next: StudioState, plan: ListingTaskPlan): void {
-  if (plan.kind === "none") return;
-  const task = next.tasks.find((t) => t.dedupeKey === plan.dedupeKey);
-  if (plan.kind === "resolve") {
-    if (task) task.state = "done";
-    return;
-  }
-  const title = listingTaskTitle(next, plan.linkedSiteId);
+function applyListingTaskPlan(next: StudioState, siteId: string, plan: ListingTaskPlan): void {
+  const key = listingTaskKey(siteId);
+  const task = next.tasks.find((t) => t.dedupeKey === key);
+  if (task) task.title = listingTaskTitle(next, siteId);
+  if (plan.kind === "resolve" && task) task.state = "done";
+  if (plan.kind !== "upsert") return;
+
   const description = plan.description.slice(0, 1000);
   if (task) {
-    task.title = title;
     task.description = description;
     task.linkedSiteId = plan.linkedSiteId;
     if (task.state === "done") task.state = "todo";
@@ -899,7 +898,7 @@ function applyListingTaskPlan(next: StudioState, plan: ListingTaskPlan): void {
   }
   next.tasks.unshift({
     id: `task-${crypto.randomUUID?.() ?? `${Date.now()}-${plan.dedupeKey}`}`,
-    title,
+    title: listingTaskTitle(next, siteId),
     source: "listing",
     state: "todo",
     priority: "high",
@@ -970,6 +969,7 @@ function syncSiteMetadata(
   }
   applyListingTaskPlan(
     next,
+    site.id,
     planListingTask(site.id, listing, blockers, options.confirmedRelist === true),
   );
 }

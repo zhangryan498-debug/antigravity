@@ -419,6 +419,81 @@ describe("M2-S6b Slice 2b: store / backup / releaseHistory wiring", () => {
     expect(title).not.toMatch(/site-default|已下架|重新上架/);
   }
 
+  const legacyListingTitle = "站点 site-default 已下架，确认后需人工重新上架";
+
+  function expectSingleListingTask(state: StudioState, original: StudioState["tasks"][number], status: "todo" | "done") {
+    const rows = state.tasks.filter((t) => t.dedupeKey === TASK_KEY);
+    expect(rows).toHaveLength(1);
+    const task = req(rows[0]);
+    expectListingTitle(task.title, DEFAULT_SITE_ID, req(state.siteMetadata?.[0]).name);
+    expect(task).toEqual({ ...original, title: task.title, state: status });
+  }
+
+  it("DEF-COPY-04 refreshes a completed legacy task on listed backup import and keeps manual reopen", async () => {
+    const m = await mods();
+    const listed = await listedDefault();
+    expect(req(m.findSiteMetadata(listed)).listing.state).toBe("listed");
+    expect(listed.tasks.some((t) => t.dedupeKey === TASK_KEY)).toBe(false);
+    const original = {
+      id: "legacy-listing", dedupeKey: TASK_KEY, title: legacyListingTitle, state: "done",
+      linkedSiteId: DEFAULT_SITE_ID, linkedView: "site", source: "listing",
+      description: "保留历史说明", priority: "normal",
+    } as const;
+    listed.tasks.push(original);
+    const imported = m.parseBackup(JSON.stringify(listed), LATER);
+    if (!imported.ok) throw new Error(imported.reason);
+    expectSingleListingTask(imported.state, original, "done");
+    const reopened = m.transitionTask(imported.state, original.id, "reopen");
+    expectSingleListingTask(reopened, original, "todo");
+    expectSingleListingTask(m.reconcileLocalSites(reopened, LATER), original, "todo");
+  });
+
+  it("DEF-COPY-04 refreshes only an existing task on confirmed re-list", async () => {
+    const m = await mods();
+    const listed = await listedDefault();
+    const held = m.delistLocalSite(listed, DEFAULT_SITE_ID, req(m.findSiteMetadata(listed)).siteRevision, NOW);
+    if (!held.ok) throw new Error(held.code);
+    const task = req(held.state.tasks.find((t) => t.dedupeKey === TASK_KEY));
+    task.title = legacyListingTitle;
+    task.priority = "normal";
+    task.description = "保留历史说明";
+    const original = { ...task };
+    const command = { expectedRevision: req(m.findSiteMetadata(held.state)).siteRevision, confirm: true };
+    const resolved = m.relistLocalSite(held.state, DEFAULT_SITE_ID, command, LATER);
+    if (!resolved.ok) throw new Error(resolved.code);
+    expectSingleListingTask(resolved.state, original, "done");
+
+    const empty = { ...held.state, tasks: held.state.tasks.filter((t) => t.dedupeKey !== TASK_KEY) };
+    const relisted = m.relistLocalSite(empty, DEFAULT_SITE_ID, command, LATER);
+    if (!relisted.ok) throw new Error(relisted.code);
+    expect(relisted.state.tasks).toEqual(empty.tasks);
+    expect(m.reconcileLocalSites(relisted.state, LATER).tasks).toEqual(empty.tasks);
+  });
+
+  it.each([
+    [DEFAULT_SITE_ID, "  North site-default  ", "默认站点"],
+    ["site-east", "  East site-east  ", "当前站点"],
+    ["site-east", "  East site-default shop  ", "当前站点"],
+  ])("DEF-COPY-04 hides embedded identifiers for %s named %s on insert and refresh", async (id, name, label) => {
+    const m = await mods();
+    let base = await listedDefault();
+    if (id === DEFAULT_SITE_ID) {
+      req(m.findSiteMetadata(base)).name = name;
+    } else {
+      const created = m.createLocalSite(base, { id, slug: "east-shop", name, draft: base.site }, NOW);
+      if (!created.ok) throw new Error(created.code);
+      base = created.state;
+      req(base.sites?.[0]).name = name;
+    }
+    const held = m.delistLocalSite(base, id, req(m.findSiteMetadata(base, id)).siteRevision, LATER);
+    if (!held.ok) throw new Error(held.code);
+    const task = req(held.state.tasks.find((t) => t.dedupeKey === `listing:site:${id}`));
+    expectListingTitle(task.title, id, label);
+    task.title = legacyListingTitle;
+    const refreshed = m.reconcileLocalSites(held.state, LATER);
+    expectListingTitle(req(refreshed.tasks.find((t) => t.id === task.id)).title, id, label);
+  });
+
   it("DEF-COPY-04 refreshes the default listing task on rename and legacy reopen", async () => {
     const m = await mods();
     const base = m.reconcileLocalSites(await legacyBase(), NOW);
@@ -433,7 +508,7 @@ describe("M2-S6b Slice 2b: store / backup / releaseHistory wiring", () => {
     const renamed = m.reconcileLocalSites(held.state, LATER);
     const updated = req(renamed.tasks.find((t) => t.id === task.id));
     expectListingTitle(updated.title, DEFAULT_SITE_ID, "北区总店");
-    updated.title = "站点 site-default 已下架，确认后需人工重新上架";
+    updated.title = legacyListingTitle;
     updated.state = "done";
     const reopened = m.reconcileLocalSites(renamed, LATER).tasks.filter((t) => t.dedupeKey === TASK_KEY);
     expect(reopened).toHaveLength(1);

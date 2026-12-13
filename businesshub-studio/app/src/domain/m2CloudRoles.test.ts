@@ -2627,6 +2627,8 @@ describe("M2-S8b Slice 1c: fixes A-D, cloud hydration and cloud saves", () => {
     expect(app).toMatch(/if \(!siteHydrationWanted\) return;/);
     expect(app).toMatch(/\[cloudSession, siteActiveId, activeSiteUnresolved, siteHydrationWanted\]/);
     expect(app).toMatch(/studioRef\.current = next;\s+setStudio\(next\);/);
+    // Only the state declaration and the synchronous helper may use the raw setter.
+    expect(app.match(/\bsetStudio\b/g)).toHaveLength(2);
     expect(app).toMatch(/if \(explicit\) \{\s+commitPersistFirst\(next\);/);
     expect(app.match(/onRefreshCloudAccess=\{refreshCloudSites\}/g)?.length).toBe(2);
     expect(app).toMatch(/clearCloudSession\(\);\s+clearCloudSiteViews\(\);/);
@@ -3367,6 +3369,49 @@ describe("M2-S8b Slice 1e: SiteWorkspace F1 cloud flows (hook harness)", () => {
     expect(m(c.patchSiteOnServer).mock.calls[1]).toEqual(m(c.patchSiteOnServer).mock.calls[0]);
     expect(m(h.props.onCommit)).toHaveBeenCalledTimes(1);
     expect(hasRetry(h)).toBe(false);
+  });
+
+  it("keeps local upload UTC through cloned site commands only for the same scope and source", async () => {
+    const h = mount(SiteWorkspace, workspaceProps(fixture(), "site-default", null));
+    const confirm = await stageSource(h);
+    confirm();
+    await h.settle();
+    h.props.state = lastCommit(h);
+    h.rerender();
+    const stamp = h.html().match(/更新时间（UTC）[0-9T:.Z-]+/)?.[0];
+    expect(stamp).toBeTruthy();
+
+    async function check(action: string, id: string, ...args: unknown[]) {
+      const previous = h.props.state;
+      dirCall(h, action, id, ...args);
+      if (action === "onEdit") {
+        h.flush();
+        await fillAndSubmit(h, "A 店本地", "a-local");
+      }
+      await h.settle();
+      h.props.state = lastCommit(h);
+      expect(h.props.state.listingSource, action).not.toBe(previous.listingSource);
+      h.rerender();
+      expect(h.html(), action).toContain(stamp);
+    }
+    await check("onDelist", "site-default");
+    await check("onRelist", "site-default", { confirm: true });
+    await check("onEdit", "site-a");
+    await check("onArchive", "site-a");
+    await check("onRestore", "site-a");
+
+    const { preserveSourceDetails } = await import("../features");
+    const source = h.props.state.listingSource!;
+    for (const mismatch of ["scope", "revision", "site", "permission"]) {
+      const next = structuredClone(source);
+      if (mismatch === "revision") next.revision++;
+      if (mismatch === "site") next.sites[0].siteId = "site-default";
+      if (mismatch === "permission") next.sites[0].allowListing = false;
+      preserveSourceDetails(source, next, mismatch === "scope" ? "other" : null);
+      h.props.state = { ...h.props.state, listingSource: next };
+      h.rerender();
+      expect(h.html(), mismatch).toContain("更新时间（UTC）—");
+    }
   });
 
   it("local mode (cloudSession null): every SiteWorkspace write runs locally with zero site/listing-source server calls", async () => {

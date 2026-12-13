@@ -354,6 +354,11 @@ function App() {
   // render closure. Any change (an edit saved meanwhile) gives a new object.
   const studioRef = useRef(studio);
   studioRef.current = studio;
+  // A source request may resolve before React renders this update.
+  const applyStudio = (next: StudioState) => {
+    studioRef.current = next;
+    setStudio(next);
+  };
   const [recovered, setRecovered] = useState(false);
   const [recoveryStep, setRecoveryStep] = useState<"warn" | "confirm">("warn");
   const [rawExported, setRawExported] = useState(false);
@@ -457,7 +462,7 @@ function App() {
       }
       if (boot.kind === "ok" && !boot.state.onboarding?.seenAt) {
         const marked = stampOnboardingMeta(boot.state);
-        setStudio(marked);
+        applyStudio(marked);
         try {
           saveState(marked);
         } catch {
@@ -487,8 +492,7 @@ function App() {
   /** 返回是否已写入本地；false 时已显示错误，调用方不得再报成功或继续后续动作。 */
   const commit = (rawNext: StudioState): boolean => {
     const next = stampOnboardingMeta(rawNext);
-    studioRef.current = next;
-    setStudio(next);
+    applyStudio(next);
     const outcome = attemptSave(() => saveState(next));
     if (!outcome.ok) {
       showErrorToast(outcome.error);
@@ -510,7 +514,7 @@ function App() {
         if (!outcome.ok) showErrorToast(outcome.error);
         return outcome.ok;
       },
-      setStudio,
+      applyStudio,
     );
   // O4 任务写入：先持久化成功再更新界面（AC-O4-14：存储失败时任务数不变、不静默丢失）。
   const commitTasks = (next: StudioState, message: string) => {
@@ -521,8 +525,7 @@ function App() {
       return;
     }
     const prevTasks = studio.tasks;
-    studioRef.current = next;
-    setStudio(next);
+    applyStudio(next);
     window.clearTimeout(toastTimer.current);
     setToast(message);
     setTaskUndo({ tasks: prevTasks });
@@ -540,7 +543,7 @@ function App() {
       showErrorToast("浏览器存储不可用：撤销写入已回滚，请重试");
       return;
     }
-    setStudio(next);
+    applyStudio(next);
     window.clearTimeout(toastTimer.current);
     setTaskUndo(null);
     setToast("已撤销，任务恢复到操作前状态");
@@ -581,7 +584,7 @@ function App() {
       };
     }
     const prev = studio;
-    setStudio(next);
+    applyStudio(next);
     setTaskUndo(null);
     setCatalogUndo(prev);
     window.clearTimeout(toastTimer.current);
@@ -601,7 +604,7 @@ function App() {
       showErrorToast("浏览器存储不可用：撤销写入已回滚，请重试");
       return;
     }
-    setStudio(next);
+    applyStudio(next);
     setCatalogUndo(null);
     window.clearTimeout(toastTimer.current);
     setToast("已撤销，商品恢复到操作前状态");
@@ -1030,7 +1033,7 @@ const createTask = (input: TaskInput) => {
           written: 0,
         };
       }
-      setStudio(next);
+      applyStudio(next);
       showToast(`导入成功：写入 ${written} 行`);
       return { error: null, written };
     } catch (error) {
@@ -1130,8 +1133,7 @@ const createTask = (input: TaskInput) => {
           return;
         }
         // Passive hydration is a read: memory only, never a localStorage write.
-        studioRef.current = next;
-        setStudio(next);
+        applyStudio(next);
       },
       // A background hydration failure never replaces the active toast.
       fail: (err) => {
@@ -1283,7 +1285,7 @@ const createTask = (input: TaskInput) => {
           "浏览器存储不可用：恢复写入已回滚，当前草稿与历史快照未被修改，请重试",
       };
     }
-    setStudio(stamped);
+    applyStudio(stamped);
     const trimMsg =
       enforced.trimmedTotal > 0
         ? `（已按上限自动淘汰 ${enforced.trimmedTotal} 份最旧快照）`
@@ -1318,7 +1320,6 @@ const createTask = (input: TaskInput) => {
         return;
       }
       if (!commit(next)) return;
-      if (serverRelease) studioRef.current = next;
       // Reuses the approved App.tsx:1217 copy so M2-S8b adds no new zh-CN toast strings.
       showToast(`已创建本地版本 #${newVersion ?? serverRelease?.version ?? 1}，未发布到公网`);
     } catch (error) {
@@ -1347,7 +1348,6 @@ const createTask = (input: TaskInput) => {
         error: "浏览器存储不可用：恢复写入已回滚，当前草稿与历史快照未被修改，请重试",
       };
     }
-    if (serverRelease) studioRef.current = res.state;
     // Reuses the approved App.tsx:1260 copy so M2-S8b adds no new zh-CN toast strings.
     showToast(`已恢复并生成本地版本 #${res.newVersion}，历史快照完整保留`);
     return { ok: true, version: res.newVersion, trimmedTotal: 0, nearQuota: false };
@@ -1394,7 +1394,6 @@ const createTask = (input: TaskInput) => {
       }
       const next = applyServerSite(reverted, cloud.answer, new Date().toISOString(), cloudSiteViewKey(cloud.session));
       if (!commitPersistFirst(next)) return;
-      studioRef.current = next;
       syncCloudDefaultRevision(cloud.session, next);
       showToast("已回退到恢复前自动保存的站点草稿");
       return;
@@ -1468,7 +1467,7 @@ const createTask = (input: TaskInput) => {
         id,
         "浏览器存储不可用，本次运行未写入任何任务，请重试",
       );
-      setStudio(failed);
+      applyStudio(failed);
       setRunError({
         runId: failed.runs[0].id,
         workflowId: id,
@@ -1476,7 +1475,7 @@ const createTask = (input: TaskInput) => {
       });
       return;
     }
-    setStudio(next);
+    applyStudio(next);
     setRunError(null);
     showToast(
       run.createdTasks > 0
@@ -1961,7 +1960,7 @@ const createTask = (input: TaskInput) => {
                         ...current,
                         revision: res.revision,
                       });
-                      setStudio(next);
+                      applyStudio(next);
                       showToast(
                         `商品已在云端审核通过（服务端版本 r${res.revision}）`,
                       );

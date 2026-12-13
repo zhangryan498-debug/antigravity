@@ -1214,6 +1214,7 @@ test.describe("M2-S9 local source veto and manifest (Slice 2B)", () => {
 
     await relistSite(page, "s9-alpha", null);
     await expectListing(page, "s9-alpha", "listed");
+    await expect(sourcePanel).toContainText("数据源版本 v2 · 更新人 本地用户 · 更新时间（UTC）" + nextTime);
     await page.reload();
     await openView(page, /站点生成/);
     await expectListing(page, "s9-alpha", "listed");

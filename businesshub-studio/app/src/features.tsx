@@ -3178,6 +3178,26 @@ export function applyServerListingSource(
 // Keep display metadata tied to its accepted snapshot, outside the closed backup schema.
 const sourceDetails = new WeakMap<CloudListingSource, { scope: string | null; by: string; at: string }>();
 
+// Site commands clone the entire state, including an otherwise unchanged listing source.
+export function preserveSourceDetails(
+  previous: StudioState["listingSource"],
+  next: StudioState["listingSource"],
+  scope: string | null,
+) {
+  if (!previous || !next || previous === next || sourceDetails.has(next)) return;
+  const details = sourceDetails.get(previous);
+  if (!details || details.scope !== scope) return;
+  if (
+    previous.schemaVersion === next.schemaVersion &&
+    previous.revision === next.revision &&
+    previous.sites.length === next.sites.length &&
+    previous.sites.every(({ siteId, allowListing }, i) =>
+      siteId === next.sites[i].siteId && allowListing === next.sites[i].allowListing)
+  ) {
+    sourceDetails.set(next, details);
+  }
+}
+
 /** M2-S8b Slice 1d: managers hydrate the listing source; non-managers make no request. */
 export async function hydrateCloudListingSource(
   session: CloudSession,
@@ -6414,7 +6434,7 @@ const newLocalSiteId = () =>
 export function SiteWorkspace({
   state,
   focus,
-  onCommit,
+  onCommit: commitState,
   onToast,
   onAddProducts,
   activeSiteId,
@@ -6575,6 +6595,12 @@ export function SiteWorkspace({
   // latest committed state only when the scope did not change while it was in flight.
   const stateRef = useRef(state);
   stateRef.current = state;
+  const onCommit = (next: StudioState): boolean => {
+    const previous = stateRef.current.listingSource;
+    if (!commitState(next)) return false;
+    preserveSourceDetails(previous, next.listingSource, viewKey);
+    return true;
+  };
   const cloudSiteWrite = (
     siteId: string,
     call: (session: CloudSession) => Promise<ServerSiteAnswer>,

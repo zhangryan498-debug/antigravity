@@ -4,6 +4,8 @@ import { expect, it, vi } from "vitest";
 import { createBusinessHubServer } from "../src/app.js";
 import { SqliteRepository } from "../src/db/repository.js";
 import { outboundFixture } from "./helpers/outbound-fixture.js";
+import { readAiStartupConfig } from "../src/startup-config.js";
+import { syntheticPricedModels } from "./synthetic-model-prices.js";
 
 it.each(["GET", "POST"] as const)("requires authentication and rejects query context on Test %s", async method => {
   const repo = new SqliteRepository();
@@ -291,4 +293,66 @@ it.each(["edit", "revoke"] as const)("settles an authorized HTTP Test after conc
     const audit = await f.repo.customAi({ ...f.actor, action: { kind: "audit" } });
     expect(audit.rows.filter(row => row.requested_id === "alpha")).toEqual([expect.objectContaining({ config_ref: f.ref, returned_id: "alpha", endpoint_origin: "https://gateway.example" })]);
   } finally { release.resolve(); await f.close(); }
+});
+
+it.each(["official", "legacy"] as const)("preserves discovery and %s HTTP generation after Test exhaustion", async mode => {
+  const repo = new SqliteRepository();
+  const keys = { activeVersion: "1", keys: { "1": randomUUID() } };
+  const testWire = outboundFixture({ chunks: [Buffer.from('{"model":"alpha","choices":[{"message":{"content":"{\\"ok\\":true}"}}]}')] });
+  const discovery = outboundFixture({ chunks: [Buffer.from('{"data":[{"id":"listed"}]}')] });
+  const native = (...args: Parameters<typeof testWire.request>) => {
+    const req = testWire.request(...args); queueMicrotask(() => req.emit("finish")); return req;
+  };
+  const transport = vi.fn<typeof fetch>(async () => Response.json({ model: "fixture-model",
+    choices: [{ message: { content: '{"content":"Fixture copy","rationale":"Fixture reason"}' } }],
+    usage: { prompt_tokens: 1, completion_tokens: 1 } }));
+  const { tenant, user } = await repo.registerUserWithTenant({ email: `${mode}@fixture.invalid`, password: randomUUID(),
+    displayName: "Owner", tenantName: "Compatibility" });
+  const actor = { tenantId: tenant.id, userId: user.id };
+  await repo.customAi({ ...actor, action: { kind: "policy", enabled: true, timezone: "UTC", ceilingMicros: null } });
+  const config = await repo.customAi({ ...actor, action: { kind: "create", name: "Test", protocol: "openai-compatible",
+    baseUrl: "https://gateway.example", apiKey: randomUUID() } }, keys);
+  const model = { modelId: "fixture-model", displayName: "Fixture model" };
+  const startup = mode === "official" ? readAiStartupConfig({ OPENAI_MODEL: model.modelId,
+    AI_TENANT_ROUTES: JSON.stringify({ [tenant.id]: { provider: "openai", region: "global" } }) },
+    [{ provider: "openai", region: "global", models: syntheticPricedModels("openai", [model]) }]) : {};
+  const server = createBusinessHubServer({ repo, ...startup, aiCredentialKeys: keys, outboundClient: discovery.client,
+    providerConfig: { allowMockFallback: false, openaiApiKey: "synthetic", openaiModel: model.modelId,
+      openaiBaseUrl: mode === "legacy" ? "https://legacy.example/v1" : "https://api.openai.com/v1" },
+    fetchImpl: transport, customTestTransport: { lookup: testWire.lookup,
+      httpsRequest: native as unknown as typeof import("node:https").request,
+      httpRequest: native as unknown as typeof import("node:http").request } });
+  const token = await repo.createSession(user.id, tenant.id);
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const root = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/v1/tenants/${tenant.id}`;
+  const call = async (path: string, body: unknown) => {
+    const response = await fetch(root + path, { method: "POST", headers: { Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    return { status: response.status, body: await response.json() };
+  };
+  const test = () => call(`/ai/custom-configs/${config.configRef}/1/test`, { model: "alpha", confirmed: true });
+  const compatible = async (count: number) => {
+    const found = await call("/ai/custom-configs", { configName: `Discovery ${count}`, baseUrl: "https://discovery.example", apiKey: "fixture" });
+    expect(found).toMatchObject({ status: 201, body: { configRef: expect.any(String), revision: 1 } });
+    const details = await fetch(`${root}/ai/custom-configs/${found.body.configRef}/1`, { headers: { Authorization: `Bearer ${token}` } });
+    expect(details.status).toBe(200);
+    expect(await details.json()).toMatchObject({ presetModels: ["listed"] });
+    expect(discovery.calls).toHaveLength(count);
+    const generated = await call("/suggestions/generate", { provider: "openai", target: { kind: "site", field: "headline" } });
+    expect(generated).toMatchObject({ status: 201, body: { suggestion: { content: "Fixture copy", generatedBy: "openai:fixture-model" } } });
+    expect(transport).toHaveBeenCalledTimes(count);
+    expect(String(transport.mock.calls[count - 1][0])).toBe(mode === "official"
+      ? "https://api.openai.com/v1/chat/completions" : "https://legacy.example/v1/chat/completions");
+  };
+  try {
+    await compatible(1);
+    for (let i = 0; i < 10; i++) expect((await test()).status).toBe(200);
+    expect(testWire.calls).toHaveLength(10);
+    expect(await test()).toMatchObject({ status: 429, body: { error: { code: "TEST_RATE_LIMITED" } } });
+    expect(testWire.calls).toHaveLength(10);
+    await compatible(2);
+  } finally {
+    await new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections(); });
+    await repo.close();
+  }
 });

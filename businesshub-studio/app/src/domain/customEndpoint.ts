@@ -3,6 +3,8 @@
 // or the network. Client checks mirror the S11-B1 contract (server/src/contracts.ts,
 // server/src/modules/ai/custom.ts @ 37e81aeb); the server stays authoritative.
 
+import { z } from "zod";
+
 /**
  * Every user-visible string S11-F1 adds. Each literal is copied byte-for-byte from the
  * accepted S11-C1 spec (d168fc37:businesshub-studio/docs/copy/sweep11-custom-endpoint.md);
@@ -654,6 +656,7 @@ export function credentialStatusCopy(status: CredentialStatus): string {
 
 // ---------------------------------------------------------------------------
 // S11-C1 07190C66, sections 2–5, 7 and 9.
+const staleConfiguration = "This configuration was updated in another session. Reload the latest configuration before saving your changes.";
 export const connectionCopy = {
   reload: "Reload the latest configuration",
   reconnect: "reconnect",
@@ -692,7 +695,8 @@ export const connectionCopy = {
   absent: "Token counts were not returned by this endpoint. Output was accepted without estimating tokens. Spend was not calculated and was not added to your daily total.",
   malformed: "Malformed usage: the endpoint returned invalid token counts (partial, negative, non-integer, or non-numeric). Output was accepted, but cost was not estimated or calculated and was not added to your daily total.",
   denied: "Only the account holder who owns this private configuration can view its credential status, replace, or revoke it.",
-  stale: "This configuration was updated in another session. Reload the latest configuration before saving your changes.",
+  stale: staleConfiguration,
+  postCommitSync: { readback: staleConfiguration, pricePatch: staleConfiguration },
   context: "Request rejected because workspace or user context cannot be overridden in the URL.",
   unsent: "No request was sent, and this attempt does not count toward your hourly test limit.",
   discovery: {
@@ -777,9 +781,12 @@ export function projectMaskedCustomConfig(raw: MaskedConfig, target: ConfigTarge
 }
 
 export function connectionError(error: unknown, testing = false, modelId = ""): string {
-  const e = error as { code?: string; details?: Record<string, unknown>; failedCheck?: string; retryable?: boolean };
+  const e = error as { code?: string; stage?: string; details?: Record<string, unknown>; failedCheck?: string; retryable?: boolean };
   const code = e?.code;
   const c = connectionCopy;
+  if (code === "POST_COMMIT_SYNC_FAILED") {
+    return e.stage === "price_patch" ? c.postCommitSync.pricePatch : c.postCommitSync.readback;
+  }
   const preflight = code === "PERMISSION_DENIED" ? c.denied
     : code === "CONFIG_UNAVAILABLE" ? c.stale
     : code === "INVALID_AI_CONTEXT" ? c.context
@@ -801,11 +808,34 @@ export function connectionError(error: unknown, testing = false, modelId = ""): 
     : testing ? c.checks.OUTBOUND_NETWORK_ERROR : copy.errors.formInvalid;
 }
 
-export interface TestDisplay { message: string; warning: boolean; usage?: string; expires: number }
+export interface TestDisplay { message: string; warning: boolean; usage?: string; expires: number; expiresAt?: string }
 
-export function testDisplay(raw: unknown, expected?: string, fallbackModel = ""): TestDisplay {
+const testLifetime = 86_400_000;
+const isoExpiry = z.iso.datetime({ offset: true });
+
+export interface TestStatus { lastResult: unknown; expiresAt?: unknown; expiresInMs?: unknown }
+
+export function restoreTestDisplay(status: TestStatus | null, fallbackModel = ""): TestDisplay | null {
+  if (status?.lastResult == null) return null;
+  const { lastResult, expiresAt, expiresInMs } = status;
+  const now = Date.now();
+  const iso = isoExpiry.safeParse(expiresAt).data;
+  const timestamp = iso ? Date.parse(iso) : NaN;
+  let expires: number;
+  if (expiresInMs != null) {
+    if (typeof expiresInMs !== "number" || !Number.isFinite(expiresInMs) || expiresInMs <= 0) return null;
+    expires = now + Math.min(expiresInMs, testLifetime);
+  } else {
+    if (!Number.isFinite(timestamp) || timestamp <= now) return null;
+    expires = Math.min(timestamp, now + testLifetime);
+  }
+  const display = testDisplay(lastResult, undefined, fallbackModel, expires);
+  if (Number.isFinite(timestamp)) display.expiresAt = iso;
+  return display;
+}
+
+export function testDisplay(raw: unknown, expected?: string, fallbackModel = "", expires = Date.now() + testLifetime): TestDisplay {
   const c = connectionCopy;
-  const expires = Date.now() + 24 * 60 * 60 * 1000;
   const failure = (message: string) => ({ message, warning: true, expires });
   if (!raw || typeof raw !== "object") return failure(c.json_parse);
   const r = raw as Record<string, unknown>;

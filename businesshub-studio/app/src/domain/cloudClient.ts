@@ -1,6 +1,6 @@
 import {
-  connectionCopy, CUSTOM_ENDPOINT_COPY, isHeldCustomHost, projectMaskedCustomConfig, testDisplay, validateModelId,
-  type ConfigTarget, type DataCategory, type DraftValidation, type MaskedConfig, type StoredCustomConfig,
+  connectionCopy, CUSTOM_ENDPOINT_COPY, isHeldCustomHost, projectMaskedCustomConfig, restoreTestDisplay, testDisplay, validateModelId,
+  type ConfigTarget, type DataCategory, type DraftValidation, type MaskedConfig, type StoredCustomConfig, type TestStatus,
 } from "./customEndpoint";
 import {
   DEFAULT_SITE_ID,
@@ -1679,6 +1679,7 @@ export function customSettingsClient(session: CloudSession, signal: AbortSignal,
     // B4 accepts an omitted default, but cannot clear a previously stored one.
     if (old?.defaultModelId && !defaultModelId) throw { code: "VALIDATION_FAILED" };
     const presetsChanged = JSON.stringify(old?.presetModels) !== JSON.stringify(next.presetModels);
+    let anyWriteCommitted = false;
     let target = old && configTarget(old);
     if (!target || retiring || reconnect || presetsChanged) {
       const body = {
@@ -1687,6 +1688,7 @@ export function customSettingsClient(session: CloudSession, signal: AbortSignal,
         apiKey: replacing ? apiKey : undefined, reconnect: reconnect || undefined,
       };
       target = await request<ConfigTarget>(target ? path(target) : "configs", target ? "PATCH" : "POST", body);
+      anyWriteCommitted = true;
     }
     const previous = changed ? [] : old?.prices ?? [];
     const prices = [...next.prices];
@@ -1695,12 +1697,21 @@ export function customSettingsClient(session: CloudSession, signal: AbortSignal,
         prices.push({ model: row.model, inputUsdPerMillion: null, outputUsdPerMillion: null });
       }
     }
-    for (const price of prices) {
-      if (previous.some(p => p.model === price.model && p.inputUsdPerMillion === price.inputUsdPerMillion &&
-        p.outputUsdPerMillion === price.outputUsdPerMillion)) continue;
-      await request(path(target), "PATCH", { price });
+    let stage: "price_patch" | "readback" = "price_patch";
+    let config: StoredCustomConfig;
+    try {
+      for (const price of prices) {
+        if (previous.some(p => p.model === price.model && p.inputUsdPerMillion === price.inputUsdPerMillion &&
+          p.outputUsdPerMillion === price.outputUsdPerMillion)) continue;
+        await request(path(target), "PATCH", { price });
+        anyWriteCommitted = true;
+      }
+      stage = "readback";
+      config = await read(target, discover);
+    } catch (cause) {
+      if (!anyWriteCommitted || signal.aborted || (cause as { name?: string })?.name === "AbortError") throw cause;
+      throw { code: "POST_COMMIT_SYNC_FAILED", stage, committedTarget: target, cause };
     }
-    const config = await read(target, discover);
     const c = connectionCopy;
     const message = config.inactive ? c.held : discover ? c.saved
       : old?.revision === config.revision ? CUSTOM_ENDPOINT_COPY.saveStatus.localSaved : "";
@@ -1717,8 +1728,8 @@ export function customSettingsClient(session: CloudSession, signal: AbortSignal,
       return result.consentCategories.filter(c => c === "products" || c === "site");
     },
     async last(config: StoredCustomConfig) {
-      const { lastResult } = await request<{ lastResult: unknown }>(path(configTarget(config)) + "/test");
-      return lastResult == null ? null : testDisplay(lastResult, undefined, config.defaultModelId ?? "");
+      const status = await request<TestStatus | null>(path(configTarget(config)) + "/test");
+      return restoreTestDisplay(status, config.defaultModelId ?? "");
     },
     async test(config: StoredCustomConfig, model: string, confirmed: boolean) {
       const checked = validateModelId(model, config.protocol);

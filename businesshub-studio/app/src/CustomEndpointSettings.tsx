@@ -298,7 +298,17 @@ export function CustomEndpointSettings({
     const old = state.configs.find(c => c.id === edit.id);
     if (edit.id && !old) return;
     void run(async client => {
-      const { config, message, summary } = await client.save(result, old, edit.reconnect);
+      let saved;
+      try {
+        saved = await client.save(result, old, edit.reconnect);
+      } catch (e) {
+        if ((e as { code?: string })?.code !== "POST_COMMIT_SYNC_FAILED") throw e;
+        return () => {
+          setError(connectionError(e));
+          setState(s => old ? deleteConfigState(s, old.id) : { ...s, editing: null });
+        };
+      }
+      const { config, message, summary } = saved;
       return () => {
         setState(s => ({ ...s, configs: upsertConfig(s.configs, config, config.id),
           editing: null, revokingId: null, revokedId: null }));
@@ -546,6 +556,8 @@ function ConnectionActions({ session, config, run, onConsent }: {
   const consent = config.consentCategories ?? [];
 
   useEffect(() => {
+    setResult(null);
+    setReadError("");
     if (held) return;
     // The server owns the original expiry across reloads and non-retiring edits.
     function restore() {
@@ -556,8 +568,13 @@ function ConnectionActions({ session, config, run, onConsent }: {
       void customSettingsClient(session, request.signal).last(config).then(last => {
         if (!request.signal.aborted) {
           setReadError("");
-          setResult(previous => last && previous?.message === last.message
-            ? { ...last, expires: Math.min(previous.expires, last.expires) } : last);
+          setResult(previous => {
+            if (previous?.expiresAt && last?.expiresAt === previous.expiresAt) {
+              const expires = Math.min(previous.expires, last.expires);
+              return expires > Date.now() ? { ...last, expires } : null;
+            }
+            return last && last.expires > Date.now() ? last : null;
+          });
         }
       }).catch(e => {
         if (!request.signal.aborted) setReadError(connectionError(e, true));

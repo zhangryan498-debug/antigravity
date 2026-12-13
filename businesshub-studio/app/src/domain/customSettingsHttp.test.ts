@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { customSettingsClient, type CloudSession } from "./cloudClient";
 import {
   connectionCopy as copy, connectionError, CUSTOM_ENDPOINT_COPY, draftFromConfig, projectMaskedCustomConfig,
-  testDisplay, validateDraft, type MaskedConfig,
+  restoreTestDisplay, testDisplay, validateDraft, type MaskedConfig,
 } from "./customEndpoint";
 import { CustomEndpointSettings, editDraftState, startEditState, type CustomEndpointPanelState } from "../CustomEndpointSettings";
 
@@ -31,6 +31,7 @@ function harness(responses: unknown[], manage = false) {
     calls.push({ path: String(path), method: options?.method, body: options?.body && JSON.parse(String(options.body)) });
     if (!responses.length) throw new Error("unexpected HTTP call");
     const next = responses.shift();
+    if (next instanceof Error) throw next;
     return next instanceof Response ? next : Response.json(next);
   };
   const session = { tenant: { id: "workspace" }, permissions: manage ? ["ai:generate", "tenant:manage"] : ["ai:generate"] } as CloudSession;
@@ -136,6 +137,56 @@ describe("locked private settings HTTP", () => {
       expect(calls).toHaveLength(1);
     });
 
+  it.each(["readback", "price_patch"] as const)("reports committed rotation and original cause at %s", async stage => {
+    const committedTarget = { ...target, revision: 5 };
+    const cause = { code: "PROVIDER_TIMEOUT" };
+    const { client, calls } = harness([committedTarget, Response.json({ error: cause }, { status: 502 })]);
+    const prices = stage === "price_patch" ? [{ model: "alpha", inputUsdPerMillion: 1, outputUsdPerMillion: 2 }] : [];
+    const input = validated({ ...saved, prices }, crypto.randomUUID());
+    await expect(client.save(input, saved)).rejects.toMatchObject({
+      code: "POST_COMMIT_SYNC_FAILED", stage, committedTarget, cause,
+    });
+    expect(calls[1]).toMatchObject({ path: url.replace("/4", "/5"), method: stage === "price_patch" ? "PATCH" : "GET" });
+    expect(connectionError({ code: "POST_COMMIT_SYNC_FAILED", stage }, true))
+      .toBe(stage === "price_patch" ? copy.postCommitSync.pricePatch : copy.postCommitSync.readback);
+  });
+
+  it("distinguishes a failed create from a failed read after create", async () => {
+    const cause = { code: "PROVIDER_TIMEOUT" };
+    const failure = () => Response.json({ error: cause }, { status: 502 });
+    const input = validated(saved, crypto.randomUUID());
+    await expect(harness([failure()]).client.save(input)).rejects.toMatchObject(cause);
+    await expect(harness([target, failure()]).client.save(input)).rejects.toMatchObject({
+      code: "POST_COMMIT_SYNC_FAILED", stage: "readback", committedTarget: target, cause,
+    });
+  });
+
+  it("counts each committed price independently for price-only saves", async () => {
+    const prices = ["alpha", "beta"].map(model => ({ model, inputUsdPerMillion: 1, outputUsdPerMillion: 2 }));
+    const input = validated({ ...saved, prices });
+    const cause = { code: "PROVIDER_TIMEOUT" };
+    const failure = () => Response.json({ error: cause }, { status: 502 });
+    await expect(harness([failure()]).client.save(input, saved)).rejects.toMatchObject(cause);
+    await expect(harness([{}, failure()]).client.save(input, saved)).rejects.toMatchObject({
+      code: "POST_COMMIT_SYNC_FAILED", stage: "price_patch", committedTarget: target, cause,
+    });
+    await expect(harness([{}, {}, failure()]).client.save(input, saved)).rejects.toMatchObject({
+      code: "POST_COMMIT_SYNC_FAILED", stage: "readback", committedTarget: target, cause,
+    });
+  });
+
+  it("preserves AbortError and context cancellation after a write", async () => {
+    const abort = new DOMException("Cancelled", "AbortError");
+    const input = validated(saved, crypto.randomUUID());
+    await expect(harness([target, abort]).client.save(input, saved)).rejects.toBe(abort);
+    const { client, controller, calls } = harness([target]);
+    const saving = client.save(input, saved);
+    const reason = new Error("Context changed");
+    controller.abort(reason);
+    await expect(saving).rejects.toBe(reason);
+    expect(calls).toHaveLength(1);
+  });
+
   it("rejects malformed or unusable discovery readback", () => {
     for (const presetModels of [null, ["", "a?"]]) {
       expect(() => projectMaskedCustomConfig({ ...raw, presetModels } as MaskedConfig, target, true)).toThrow();
@@ -199,11 +250,45 @@ describe("confirmed Test", () => {
     expect(calls).toHaveLength(1);
   });
 
+  it("uses server TTL before the ISO fallback and caps either deadline", async () => {
+    vi.useFakeTimers();
+    const now = Date.now();
+    const expiresAt = new Date(now + 3000).toISOString();
+    const replies = [
+      { expiresInMs: 100, expiresAt }, { expiresAt }, { expiresAt, expiresInMs: null },
+      { expiresInMs: 90_000_000 }, { expiresAt: new Date(now + 90_000_000).toISOString() },
+      { expiresInMs: 200, expiresAt: "invalid" },
+    ];
+    const { client } = harness(replies.map(fields => ({ lastResult: success, ...fields })));
+    expect(await client.last(saved)).toMatchObject({ expiresAt, expires: now + 100 });
+    for (const ms of [3000, 3000, 86_400_000, 86_400_000, 200]) {
+      expect((await client.last(saved))?.expires).toBe(now + ms);
+    }
+  });
+
+  it("fails closed on missing, expired or malformed expiry without rescuing invalid TTL", async () => {
+    vi.useFakeTimers();
+    const now = Date.now();
+    const future = new Date(now + 3000).toISOString();
+    expect(await harness([null]).client.last(saved)).toBeNull();
+    const invalid = [
+      {}, { expiresInMs: null, expiresAt: null }, { expiresAt: now + 3000 },
+      { expiresAt: new Date(now).toISOString() }, { expiresAt: new Date(now - 1).toISOString() },
+      { expiresAt: "12/31/2099" }, { expiresAt: "2099-02-30T10:00:00Z" }, { expiresAt: "invalid" },
+      ...[0, -1, "10", false].map(expiresInMs => ({ expiresInMs, expiresAt: future })),
+    ];
+    const { client } = harness(invalid.map(fields => ({ lastResult: success, ...fields })));
+    for (let i = 0; i < invalid.length; i++) expect(await client.last(saved)).toBeNull();
+    for (const expiresInMs of [NaN, Infinity, -Infinity]) {
+      expect(restoreTestDisplay({ lastResult: success, expiresInMs, expiresAt: future })).toBeNull();
+    }
+  });
+
   it("uses revision-scoped passive status and server expiry, never another Test", async () => {
-    const { client, calls } = harness([{ lastResult: success }, { lastResult: success }, { lastResult: null }]);
+    const { client, calls } = harness([{ lastResult: success, expiresInMs: 500 }, { lastResult: success, expiresInMs: 400 }, { lastResult: null }]);
     const clock = vi.spyOn(Date, "now").mockReturnValue(100);
     try {
-      expect((await client.last(saved))?.expires).toBe(86400100);
+      expect((await client.last(saved))?.expires).toBe(600);
       expect((await client.last({ ...saved, presetModels: [] }))?.warning).toBe(false);
       expect(await client.last({ ...saved, revision: 5 })).toBeNull();
       expect(calls[2].path).toContain("/5/test");
@@ -247,7 +332,8 @@ describe("policy and passive result boundaries", () => {
 
   it("restores failures with requested, default or unavailable model without overriding a successful explicit choice", async () => {
     const lastResult = { testPassed: false, code: "PROVIDER_MODEL_NOT_FOUND" };
-    const { client } = harness([{ lastResult }, { lastResult }, { lastResult: { ...lastResult, requestedModel: "alpha" } }, { lastResult: success }]);
+    const { client } = harness([{ lastResult }, { lastResult }, { lastResult: { ...lastResult, requestedModel: "alpha" } }, { lastResult: success }]
+      .map(result => ({ ...result, expiresInMs: 1000 })));
     const withDefault = { ...saved, defaultModelId: "beta" };
     expect(testDisplay(lastResult, undefined, "invalid\nmodel").message).toContain('"unavailable"');
     expect((await client.last(saved))?.message).toContain('"unavailable"');
@@ -308,10 +394,14 @@ afterEach(() => {
   writes.mockClear();
 });
 
-async function mount(config = raw, lastResult: unknown = null, permissions = ["ai:generate"]) {
+async function mount(config = raw, lastResult: unknown = null, permissions = ["ai:generate"], ttl = 86_400_000) {
   vi.useFakeTimers();
   vi.stubGlobal("window", globalThis);
-  vi.stubGlobal("addEventListener", vi.fn());
+  const expiresAt = new Date(Date.now() + ttl).toISOString();
+  const focus = vi.fn();
+  vi.stubGlobal("addEventListener", (event: string, handler: () => void) => {
+    if (event === "focus") focus.mockImplementation(handler);
+  });
   vi.stubGlobal("removeEventListener", vi.fn());
   for (const name of ["localStorage", "sessionStorage"]) {
     vi.stubGlobal(name, { setItem: writes, removeItem: writes, clear: writes });
@@ -320,7 +410,7 @@ async function mount(config = raw, lastResult: unknown = null, permissions = ["a
   const requests: { method: string; path: string; body: unknown }[] = [];
   const replies: unknown[] = [
     { enabled: true, ceilingMicros: null, timezone: null },
-    ...(permissions.includes("ai:generate") ? [{ rows: [{ config_ref: saved.id, revision: 4 }] }, config, { lastResult }] : [{ rows: [] }]),
+    ...(permissions.includes("ai:generate") ? [{ rows: [{ config_ref: saved.id, revision: 4 }] }, config, { lastResult, expiresInMs: ttl, expiresAt }] : [{ rows: [] }]),
   ];
   vi.stubGlobal("fetch", async (path: string, init: RequestInit) => {
     requests.push({ path, method: init.method!, body: init.body && JSON.parse(String(init.body)) });
@@ -383,13 +473,17 @@ async function mount(config = raw, lastResult: unknown = null, permissions = ["a
     box(label).onChange!({ target: { value: "", checked: true } });
     render();
   }
-  async function save() {
+  function submit() {
     nodes.find(n => n.props.className === "custom-endpoints__form")!.props.onSubmit!({ preventDefault: vi.fn() });
+    render();
+  }
+  async function save() {
+    submit();
     await flush();
   }
   await flush();
   await flush();
-  return { requests, replies, nodes, text, find, button, click, check, box, change, save, flush,
+  return { focus, expiresAt, submit, requests, replies, nodes, text, find, button, click, check, box, change, save, flush,
     posts: () => requests.filter(r => r.method === "POST") };
 }
 
@@ -495,10 +589,94 @@ describe("settings component with HTTP", () => {
     expect(writes).not.toHaveBeenCalled();
   });
 
-  it("Q17(d)(ii) preserves the original 24h deadline across preset and price saves", async () => {
+  it.each(["readback", "price_patch"] as const)("Q08(d) discards stale rotation state after %s and reloads passively", async stage => {
     const ui = await mount(raw, success);
     const { actions, form } = CUSTOM_ENDPOINT_COPY;
-    await vi.advanceTimersByTimeAsync(3600000);
+    ui.click(actions.editConfig);
+    const password = () => ui.nodes.find(n => n.props.type === "password");
+    const candidate = crypto.randomUUID();
+    ui.change(password()!, candidate);
+    if (stage === "price_patch") {
+      ui.click(actions.addPriceRow);
+      const { model, input, output } = form.priceColumns;
+      for (const [label, value] of Object.entries({ [model]: "alpha", [input]: "1", [output]: "2" })) {
+        ui.change(ui.nodes.find(n => n.props["aria-label"] === label)!, value);
+      }
+    }
+
+    ui.replies.push({ ...target, revision: 5 },
+      Response.json({ error: { code: "PROVIDER_TIMEOUT", message: candidate } }, { status: 502 }));
+    ui.submit();
+    expect(password()?.props.value).toBe("");
+    await ui.flush();
+    const alert = ui.text(ui.nodes.find(n => n.props.role === "alert"));
+    expect(alert).toContain(stage === "price_patch" ? copy.postCommitSync.pricePatch : copy.postCommitSync.readback);
+    expect(alert).not.toMatch(/Save blocked|kept unchanged|no candidate credential was stored/i);
+    expect(ui.text(ui.nodes)).not.toContain(candidate);
+    expect(password()).toBeUndefined();
+    expect(ui.find("h4", raw.name)).toBeUndefined();
+    expect(ui.find("button", actions.editConfig)).toBeUndefined();
+    expect(ui.requests.slice(4).map(r => r.method)).toEqual(["PATCH", stage === "price_patch" ? "PATCH" : "GET"]);
+
+    ui.replies.push({ enabled: true, timezone: null, ceilingMicros: null },
+      { rows: [{ config_ref: saved.id, revision: 5 }] }, { ...raw, revision: 5 },
+      { lastResult: null, expiresAt: null, expiresInMs: null });
+    ui.click(copy.reload);
+    await ui.flush();
+    await ui.flush();
+    expect(ui.find("h4", raw.name)).toBeDefined();
+    expect(ui.find("button", copy.reload)).toBeUndefined();
+    const updated = url.replace("/4", "/5");
+    expect(ui.requests.slice(6).map(r => r.path)).toEqual([root + "policy", root + "configs", updated, updated + "/test"]);
+    expect(ui.requests.slice(6).every(r => r.method === "GET" && !r.body)).toBe(true);
+  });
+
+  it("Q17(d)(ii) keeps the earlier deadline on focus for the same expiry even if copy changes", async () => {
+    const ui = await mount(raw, success, undefined, 1000);
+    const lastResult = { testPassed: false, code: "PROVIDER_TIMEOUT" };
+    ui.replies.push({ lastResult, expiresAt: ui.expiresAt, expiresInMs: 2000 });
+    ui.focus();
+    await ui.flush();
+    expect(ui.text(ui.nodes)).toContain(testDisplay(lastResult).message);
+    await vi.advanceTimersByTimeAsync(1000);
+    await ui.flush();
+    expect(ui.find("div", copy.expired)).toBeDefined();
+    expect(ui.posts()).toHaveLength(0);
+  });
+
+  it("shortens a matching deadline when the server reports less time", async () => {
+    const ui = await mount(raw, success, undefined, 2000);
+    ui.replies.push({ lastResult: success, expiresAt: ui.expiresAt, expiresInMs: 500 });
+    ui.focus();
+    await ui.flush();
+    await vi.advanceTimersByTimeAsync(500);
+    await ui.flush();
+    expect(ui.find("div", copy.expired)).toBeDefined();
+  });
+
+  it("rejects an elapsed matching deadline on focus before the timer fires", async () => {
+    const ui = await mount(raw, success, undefined, 1000);
+    vi.setSystemTime(Date.now() + 1000);
+    ui.replies.push({ lastResult: success, expiresAt: ui.expiresAt, expiresInMs: 2000 });
+    ui.focus();
+    await ui.flush();
+    expect(ui.find("div", copy.expired)).toBeDefined();
+  });
+
+  it("accepts a new expiry with identical result text on focus", async () => {
+    const ui = await mount(raw, success, undefined, 1000);
+    ui.replies.push({ lastResult: success, expiresAt: new Date(Date.now() + 2000).toISOString(), expiresInMs: 2000 });
+    ui.focus();
+    await ui.flush();
+    await vi.advanceTimersByTimeAsync(1000);
+    await ui.flush();
+    expect(ui.find("p", copy.lifetime)).toBeDefined();
+  });
+
+  it("Q17(d)(ii) remounts at hour 23 and clears at hour 24 across preset and price saves", async () => {
+    const ui = await mount(raw, success, undefined, 3600000);
+    const { actions, form } = CUSTOM_ENDPOINT_COPY;
+    await vi.advanceTimersByTimeAsync(1000);
     ui.click(actions.editConfig);
     ui.change(ui.nodes.find(n => n.props["aria-label"] === form.presetLabel)!, "beta");
     const edited = { ...raw, presetModels: ["beta"] };
@@ -514,11 +692,13 @@ describe("settings component with HTTP", () => {
     ui.replies.push({}, { ...edited, prices: [price] });
     await ui.save();
     expect(ui.requests.slice(4).map(r => r.method)).toEqual(["PATCH", "GET", "PATCH", "GET"]);
-    await vi.advanceTimersByTimeAsync(23 * 3600000 - 1);
+    await vi.advanceTimersByTimeAsync(3600000 - 1000 - 1);
     await ui.flush();
     expect(ui.text(ui.nodes)).toContain(testDisplay(success).message);
     await vi.advanceTimersByTimeAsync(1);
     await ui.flush();
+    expect(ui.focus).not.toHaveBeenCalled();
+    expect(ui.posts()).toHaveLength(0);
     expect(ui.find("div", copy.expired)).toBeDefined();
     expect(ui.find("p", copy.lifetime)).toBeUndefined();
   });
@@ -528,8 +708,9 @@ describe("settings component with HTTP", () => {
     expect(ui.find("p", copy.lifetime)).toBeDefined();
     ui.click(CUSTOM_ENDPOINT_COPY.actions.editConfig);
     ui.change(ui.nodes.find(n => n.type === "input" && n.props.value === raw.name)!, "Renamed");
-    ui.replies.push({ ...target, revision: 5 }, { ...raw, revision: 5, name: "Renamed" }, { lastResult: null });
+    ui.replies.push({ ...target, revision: 5 }, { ...raw, revision: 5, name: "Renamed" }, Response.json({}, { status: 503 }));
     await ui.save();
+    expect(ui.find("p", copy.lifetime)).toBeUndefined();
     await ui.flush();
     expect(ui.requests[ui.requests.length - 1]?.path).toBe(url.replace("/4", "/5") + "/test");
     expect(ui.find("p", copy.lifetime)).toBeUndefined();

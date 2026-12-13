@@ -253,3 +253,69 @@ describe("received quota envelope", () => {
     ]) expect(validReply(bad, query, limits)).toBe(false);
   });
 });
+
+describe("native adapter failures and diagnostics", () => {
+  const entry = { ...cliCatalog[0], nativeInvokeSupported: true, nativeQuotaSupported: true };
+  const invoke: Invoke = { ...request, op: "invoke", cli: "codex", prompt: {
+    target: { kind: "product", productId: "internal", field: "seoTitle" }, maxChars: 70,
+    draft: { name: "private name", category: "private category" },
+  } };
+  const quota: ReadQuota = { cli: "codex", requestId: "quota", op: "readQuota", trigger: "manual" };
+  const vector = () => ({ executable: "fixture-only", args: [] });
+  it("maps exit faults to closed invoke errors and nonblocking quota reasons", async () => {
+    for (const [status, code, reason] of [
+      ["not_authenticated", "CLI_NOT_AUTHENTICATED", "cli_not_authenticated"],
+      ["not_installed", "CLI_NOT_INSTALLED", "cli_not_installed"],
+      ["process_error", "CLI_PROCESS_ERROR", "process_error"],
+    ] as const) {
+      const adapter = fixtureAdapter(vector, { start: () => ({ finished: Promise.resolve(status), terminateTree: vi.fn() }) });
+      const signal = new AbortController().signal;
+      await expect(adapter(invoke, entry, limits, signal)).resolves.toMatchObject({ ok: false, error: { code } });
+      await expect(adapter(quota, entry, limits, signal)).resolves.toMatchObject({
+        ok: true, reading: { outputSource: "none", unreadableReason: reason, submissionBlocked: false },
+      });
+    }
+  });
+  it("kills the fixture tree at the deadline before settling either operation", async () => {
+    vi.useFakeTimers();
+    try {
+      for (const unit of [invoke, quota]) {
+        let finish!: (status: "ok") => void;
+        const finished = new Promise<"ok">(resolve => { finish = resolve; });
+        const terminateTree = vi.fn();
+        const adapter = fixtureAdapter(vector, { start: () => ({ finished, terminateTree }) });
+        const call = adapter(unit, entry, limits, new AbortController().signal);
+        await vi.advanceTimersByTimeAsync(unit.op === "invoke" ? limits.invokeTimeoutMs : limits.quotaTimeoutMs);
+        expect(terminateTree).toHaveBeenCalledTimes(1);
+        finish("ok");
+        const expected = unit.op === "invoke" ? { ok: false, error: { code: "CLI_TIMEOUT" } }
+          : { ok: true, reading: { unreadableReason: "timeout" } };
+        await expect(call).resolves.toMatchObject(expected);
+      }
+    } finally { vi.useRealTimers(); }
+  });
+  it("emits no diagnostics on success, schema failure, conflicting prose or cancellation", async () => {
+    const logs = (["log", "debug", "info", "warn", "error", "trace"] as const)
+      .map(name => vi.spyOn(console, name).mockImplementation(() => {}));
+    try {
+      for (const [text, failure] of [
+        ['{"suggestion":{"content":"draft"}}', null],
+        ['{"suggestion":{"content":"draft"}} extra prose', "json_parse"],
+        ['{"suggestion":{"content":"draft","extra":true}}', "output_schema"],
+        [JSON.stringify({ suggestion: { content: "x".repeat(71) } }), "max_length"],
+      ] as const) {
+        const adapter = fixtureAdapter(vector, { start(_bin, _args, _options, write) {
+          write("stderr", Buffer.from("private diagnostic"));
+          write("stdout", Buffer.from(text));
+          return { finished: Promise.resolve("ok"), terminateTree: vi.fn() };
+        } });
+        await expect(adapter(invoke, entry, limits, new AbortController().signal)).resolves.toMatchObject(
+          failure ? { ok: false, error: { code: "CLI_OUTPUT_SCHEMA_INVALID", failedCheck: failure } } : { ok: true });
+        const abort = new AbortController();
+        abort.abort();
+        await expect(adapter(invoke, entry, limits, abort.signal)).resolves.toMatchObject({ error: { code: "CLI_CANCELLED" } });
+      }
+      for (const log of logs) expect(log).not.toHaveBeenCalled();
+    } finally { for (const log of logs) log.mockRestore(); }
+  });
+});

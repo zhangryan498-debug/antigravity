@@ -976,7 +976,7 @@ function* recordAttempt(snapshot: AttemptSnapshot, action: Extract<CustomAction,
   if (action.errorCode === "TEST_RESPONSE_INVALID"
     ? !test || action.status !== "failed" || (action.failedCheck !== "json_parse" && action.failedCheck !== "ok_field_mismatch")
     : action.failedCheck != null) throw new AiSettingsError("VALIDATION_FAILED");
-  if (requested.length > 256 || (action.returned?.length ?? 0) > 256 || (action.batch && !/^[a-f0-9]{32}$/.test(action.batch.ref))) throw new AiSettingsError("VALIDATION_FAILED");
+  if (requested.length > 256 || (!test && (action.returned?.length ?? 0) > 256) || (action.batch && !/^[a-f0-9]{32}$/.test(action.batch.ref))) throw new AiSettingsError("VALIDATION_FAILED");
   const auditRef = randomBytes(16).toString("hex");
   const attemptId = randomBytes(16).toString("hex");
   const status = action.returned?.trim() && requested !== action.returned ? "unverified model identity" : null;

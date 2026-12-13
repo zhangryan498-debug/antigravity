@@ -141,3 +141,51 @@ it.each(["viewer", "inactive"])("rechecks %s membership at Test authorization", 
   else f.repo.db.prepare("DELETE FROM memberships WHERE user_id=?").run(f.actor.userId);
   await expect(f.authorize()).rejects.toMatchObject({code:"PERMISSION_DENIED"});
 });
+
+it.each([
+  [256, true], [257, true], [257, false],
+] as const)("settles a %i-character returned ID after revoke (ok=%s)", async (length, ok) => {
+  const f = await fixture();
+  const returned = "x".repeat(length);
+  const raw = { model: returned, choices: [{ message: { content: JSON.stringify({ok}) } }], usage: { prompt_tokens: 3, completion_tokens: 4 } };
+  const fake = outboundFixture({ chunks: [Buffer.from(JSON.stringify(raw))] });
+  let resume!: () => void;
+  let started!: () => void;
+  const sent = new Promise<void>(resolve => { started = resolve; });
+  const native = (options: Parameters<typeof fake.request>[0], callback: Parameters<typeof fake.request>[1]) => {
+    const req = fake.request(options, response => { resume = () => callback(response); started(); });
+    queueMicrotask(() => req.emit("finish"));
+    return req;
+  };
+  const service = new CustomTestAction(f.repo, { lookup: fake.lookup, httpsRequest: native as unknown as typeof request });
+  const ref = { configRef: f.configRef, revision: 1 };
+  const pending = service.run(f.actor, { ...ref, model: "alpha", confirmed: true }, f.keys);
+  const outcome = pending.then(value => ({ value }), error => ({ error }));
+  await sent;
+  await f.call({ kind: "revoke", ...ref });
+  resume();
+  const result = await outcome;
+  if (ok) expect.soft(result).toMatchObject({ value: { testPassed: true, returnedModel: returned, identityStatus: "unverified_model_identity", costUsd: 0.000011 } });
+  else expect.soft(result).toMatchObject({ error: { code: "TEST_RESPONSE_INVALID", failedCheck: "ok_field_mismatch" } });
+  const audit = f.repo.db.prepare("SELECT a.revision, a.requested_id, a.returned_id FROM custom_ai_audit a JOIN custom_ai_attempt_refs r ON r.audit_ref=a.audit_ref").all();
+  expect.soft(audit).toEqual([{ revision: 1, requested_id: "alpha", returned_id: returned }]);
+  const attempts = f.repo.db.prepare("SELECT * FROM ai_attempts").all();
+  expect.soft(attempts).toHaveLength(1);
+  expect.soft(JSON.stringify(attempts)).not.toContain(returned);
+  expect.soft(JSON.stringify(attempts)).not.toContain("alpha");
+  expect.soft(f.repo.db.prepare("SELECT * FROM custom_ai_attempt_refs").all()).toHaveLength(1);
+  const spend = f.repo.db.prepare("SELECT * FROM custom_ai_daily_spend").all();
+  expect.soft(spend).toHaveLength(1);
+  if (spend.length === 1) expect.soft(Number(`${(spend[0] as { spend_units: string }).spend_units}e-324`)).toBe(11);
+  expect.soft(f.repo.db.prepare("SELECT threshold,total_usd_micros FROM custom_ai_threshold_alerts ORDER BY threshold").all())
+    .toEqual([{ threshold: 80, total_usd_micros: 11 }, { threshold: 100, total_usd_micros: 11 }]);
+});
+
+it("keeps generation returned and requested ID length guards", async () => {
+  const f = await fixture();
+  const attempt = { kind: "attempt", configRef: f.configRef, revision: 1, requested: "alpha", returned: "x".repeat(256), status: "succeeded", inputTokens: 3, outputTokens: 4 };
+  await expect(f.call(attempt)).resolves.toBeDefined();
+  await expect(f.call({ ...attempt, returned: "x".repeat(257) })).rejects.toMatchObject({ code: "VALIDATION_FAILED" });
+  await expect(f.call({ ...attempt, requested: "x".repeat(257), returned: "alpha" })).rejects.toMatchObject({ code: "VALIDATION_FAILED" });
+  await expect(f.call({ kind: "resolve", configRef: f.configRef, revision: 1, testModel: "x".repeat(257) })).rejects.toMatchObject({ code: "VALIDATION_FAILED" });
+});

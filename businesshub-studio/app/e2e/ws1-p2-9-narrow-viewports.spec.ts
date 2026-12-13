@@ -543,7 +543,8 @@ test.describe("WS1 P2-9 narrow viewports (VS-SPACE-04)", () => {
   }
 });
 
-const LONG_SITE_NAME = "站点" + "LONGSITENAME".repeat(12);
+// 74 chars (<= 80): an unbroken run still overflows 390px while F3 is open.
+const LONG_SITE_NAME = "站点" + "LONGSITENAME".repeat(6);
 const LONG_SITE_SLUG = "long-site-name";
 
 type SurfaceFit = {

@@ -178,4 +178,149 @@ test.describe("M2-S9 local multi-site", () => {
     expect(stored.sites.find((s) => s.slug === "s9-alpha")!.draft.headline).toBe("Saved Alpha");
     expect(stored.sites.find((s) => s.slug === "s9-bravo")!.draft.headline).not.toBe("Saved Alpha");
   });
+
+  test("S7 directory: rename, Chinese search, archive and restore with filters", async ({ page }) => {
+    // Rename Alpha to a Chinese name through the edit form.
+    await row(page, "s9-alpha").getByRole("button", { name: "编辑站点信息" }).click();
+    const form = page.getByTestId("site-form-dialog");
+    await form.getByLabel("站点名称", { exact: true }).fill("九号阿尔法站");
+    await form.getByRole("button", { name: "保存", exact: true }).click();
+    await expect(form).toHaveCount(0);
+    await expect(row(page, "s9-alpha")).toContainText("九号阿尔法站");
+
+    // Chinese search narrows to Alpha; clearing restores the list.
+    const search = directory(page).getByRole("searchbox", { name: "搜索站点名称或标识" });
+    await search.fill("阿尔法");
+    await expect(row(page, "s9-alpha")).toBeVisible();
+    await expect(row(page, "s9-bravo")).toHaveCount(0);
+    await search.fill("不存在的站点");
+    await expect(directory(page)).toContainText("未找到匹配的站点");
+    await search.fill("");
+    await expect(row(page, "s9-bravo")).toBeVisible();
+
+    // Archive Bravo: destructive dialog opens on Cancel, confirm archives.
+    await row(page, "s9-bravo").getByRole("button", { name: "归档站点" }).click();
+    const archive = page.getByTestId("site-archive-dialog");
+    await expect(archive.getByRole("button", { name: "取消" })).toBeFocused();
+    await archive.getByRole("button", { name: "确认归档" }).click();
+    await expect(archive).toHaveCount(0);
+
+    const showArchived = directory(page).getByRole("checkbox", { name: "显示已归档站点" });
+    if (await showArchived.isChecked()) await showArchived.uncheck();
+    await expect(row(page, "s9-bravo")).toHaveCount(0);
+    await showArchived.check();
+    await directory(page).getByRole("combobox", { name: "生命周期" }).selectOption("archived");
+    await expect(row(page, "s9-bravo")).toContainText("已归档");
+    await expect(row(page, "s9-alpha")).toHaveCount(0);
+
+    // Restore Bravo: constructive dialog opens on confirm.
+    await row(page, "s9-bravo").getByRole("button", { name: "恢复站点" }).click();
+    const restore = page.getByTestId("site-restore-dialog");
+    await expect(restore.getByRole("button", { name: "恢复站点" })).toBeFocused();
+    await restore.getByRole("button", { name: "恢复站点" }).click();
+    await expect(restore).toHaveCount(0);
+    await directory(page).getByRole("combobox", { name: "生命周期" }).selectOption("all");
+    await expect(row(page, "s9-bravo")).toBeVisible();
+    await expect(row(page, "s9-bravo")).not.toContainText("已归档");
+    await expect(row(page, "s9-alpha")).toBeVisible();
+  });
+
+  test("rapid switches settle on the last site with no cross-site bleed", async ({ page }) => {
+    await switchTo(page, "s9-alpha");
+    await addToAssortment(page, "Aster Daily Tote");
+    await buildSiteDraft(page, "Aster Daily Tote", "Alpha rapid");
+    await switchTo(page, "s9-bravo");
+    await addToAssortment(page, "Moss Candle No. 3");
+    await buildSiteDraft(page, "Moss Candle No. 3", "Bravo rapid");
+
+    for (const slug of ["s9-alpha", "s9-bravo", "default-site", "s9-alpha", "s9-bravo", "s9-alpha"]) {
+      await switchButton(page, slug).click();
+    }
+    await expect(row(page, "s9-alpha")).toHaveAttribute("aria-current", "true");
+    await expect(headline(page)).toHaveValue("Alpha rapid");
+    await expect(previewHeading(page)).toHaveText("Alpha rapid");
+    await switchTo(page, "s9-bravo");
+    await expect(headline(page)).toHaveValue("Bravo rapid");
+
+    const stored = await storedSites(page);
+    expect(stored.sites.find((s) => s.slug === "s9-alpha")!.draft.headline).toBe("Alpha rapid");
+    expect(stored.sites.find((s) => s.slug === "s9-bravo")!.draft.headline).toBe("Bravo rapid");
+    expect(stored.site.headline.replace(/\s+/g, " ")).toBe(DEFAULT_HEADLINE);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Real backend, two clients: the API client fills the tenant to the 50-site
+// cap; the browser client must refuse a further create with S1 copy and keep
+// the form contents and the directory unchanged.
+
+const API = "/api/v1";
+const PASS = "FixturePass!2026";
+
+test.describe("M2-S9 real-backend multi-site", () => {
+  test("50-site cap: UI create is refused with SITE_LIMIT_EXCEEDED copy, data kept", async ({ page, request }) => {
+    test.setTimeout(180_000);
+    const id = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+    const email = `m2s9-cap-${id}@fixture.example`;
+    const reg = await request.post(`${API}/auth/register`, {
+      data: { email, password: PASS, displayName: "M2S9 Cap", tenantName: `M2S9 cap ${id.slice(-6)}` },
+    });
+    expect(reg.status(), await reg.text()).toBe(201);
+    const owner = (await reg.json()) as { token: string; tenant: { id: string } };
+    const headers = (k: string) => ({ authorization: `Bearer ${owner.token}`, "Idempotency-Key": k });
+
+    // Client 2 (API): create sites until the server reports the cap.
+    let created = 0;
+    for (let i = 0; i < 60; i += 1) {
+      const res = await request.post(`${API}/tenants/${owner.tenant.id}/sites`, {
+        headers: headers(`cap-${id}-${i}`),
+        data: { name: `Cap ${i}` },
+      });
+      if (res.status() === 422) {
+        expect(((await res.json()) as { code?: string; error?: { code?: string } }).error?.code ??
+          ((await res.json()) as { code?: string }).code).toBe("SITE_LIMIT_EXCEEDED");
+        break;
+      }
+      expect(res.status(), await res.text()).toBe(201);
+      created += 1;
+    }
+    expect(created).toBeGreaterThan(0);
+    expect(created).toBeLessThanOrEqual(50);
+
+    // Client 1 (browser): sign in and try one more create.
+    await page.goto("/");
+    await page.getByRole("navigation", { name: "主导航" }).getByRole("button", { name: "云端与 AI" }).click();
+    await expect(page.getByTestId("server-health-badge")).toContainText("服务端已就绪");
+    await page.getByRole("tab", { name: "登录已有租户" }).click();
+    await page.getByLabel("邮箱账号").fill(email);
+    await page.getByLabel("登录密码（至少 8 位）").fill(PASS);
+    await page.getByRole("button", { name: "登录服务端" }).click();
+    await expect(page.getByTestId("cloud-revision-badge")).toBeVisible();
+
+    await openView(page, /站点生成/);
+    const refresh = directory(page).getByRole("button", { name: /刷新站点目录/ });
+    await expect(refresh).toBeEnabled({ timeout: 15_000 });
+    await refresh.click();
+    await expect(refresh).toBeEnabled({ timeout: 15_000 });
+    await expect(directory(page).getByRole("button", { name: "切换站点" }).first()).toBeVisible();
+    const before = await directory(page).getByRole("listitem").count();
+
+    const createRes = page.waitForResponse(
+      (r) => /\/sites$/.test(r.url()) && r.request().method() === "POST",
+    );
+    await directory(page).getByRole("button", { name: "新建站点" }).click();
+    const form = page.getByTestId("site-form-dialog");
+    await form.getByLabel("站点名称", { exact: true }).fill("超出上限站点");
+    await form.getByLabel("站点标识（slug）", { exact: true }).fill(`over-cap-${id.slice(-6)}`);
+    await form.getByRole("button", { name: "保存", exact: true }).click();
+    expect((await createRes).status()).toBe(422);
+    await expect(page.getByText("本次操作将使租户的非归档站点超过 50 个").first()).toBeVisible();
+    await expect(page.getByText("Tenant site limit reached")).toHaveCount(0);
+    if (await form.isVisible()) {
+      await expect(form.getByLabel("站点名称", { exact: true })).toHaveValue("超出上限站点");
+      await form.getByRole("button", { name: "取消", exact: true }).click();
+    }
+    await expect(directory(page).getByRole("listitem")).toHaveCount(before);
+    await expect(directory(page)).not.toContainText("超出上限站点");
+  });
 });

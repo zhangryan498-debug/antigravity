@@ -237,7 +237,7 @@ async function measureSurfaceTextContrast(
     };
 
     let node: Node | null;
-    while ((node = walker.nextNode()) && out.length < 40) {
+    while ((node = walker.nextNode())) {
       const text = node.nodeValue?.trim() ?? "";
       if (!text) continue;
       const el = node.parentElement;

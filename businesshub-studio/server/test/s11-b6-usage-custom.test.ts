@@ -28,9 +28,13 @@ it("records each threshold once and starts a new spend day at Denver midnight", 
     const keys = { activeVersion: "1", keys: { "1": randomUUID() } };
     const owner = await repo.registerUserWithTenant({ email: "owner@example.invalid", password: randomUUID(),
       displayName: "Owner", tenantName: "Test" });
-    const actor = { tenantId: owner.tenant.id, userId: owner.user.id };
+    const tenantId = owner.tenant.id;
+    const member = await repo.upsertMemberRole({ tenantId, email: "member@example.invalid", role: "editor", password: randomUUID() });
+    const admin = await repo.upsertMemberRole({ tenantId, email: "admin@example.invalid", role: "admin", password: randomUUID() });
+    const actor = { tenantId, userId: member.userId };
     const call = (action: Parameters<typeof repo.customAi>[0]["action"]) => repo.customAi({ ...actor, action }, keys);
-    await call({ kind: "policy", enabled: true, ceilingMicros: 10, timezone: "America/Denver" });
+    await repo.customAi({ tenantId, userId: owner.user.id,
+      action: { kind: "policy", enabled: true, ceilingMicros: 10, timezone: "America/Denver" } });
     const configRef = String((await call({ kind: "create", protocol: "openai-compatible", name: "Private",
       baseUrl: config.baseUrl, apiKey: randomUUID() })).configRef);
     const ref = { configRef, revision: 1 };
@@ -51,19 +55,43 @@ it("records each threshold once and starts a new spend day at Denver midnight", 
     await call({ ...price, input: 1, output: 2 });
     await expect(send()).resolves.toMatchObject({ usageStatus: "absent", spendCalculated: false });
     await expect(send({ prompt_tokens: 2 })).resolves.toMatchObject({ usageNotice: "malformed usage", spendCalculated: false });
-    const alerts = () => acceptance.readCustomSpendAlerts(repo, actor);
-    expect(await alerts()).toEqual([]);
-    const event = (localDay: string, threshold: number, micros: number) => ({
-      localDay, threshold, totalSpendUsd: micros / 1e6, channels: ["in-app", "modal"],
-    });
+    const delivered = new Map<string, { totalSpendUsd: number }>();
+    const deliverOnce: acceptance.SpendAlertSinks["modal"] = async (route, display) => {
+      const key = JSON.stringify(route);
+      if (!delivered.has(key)) delivered.set(key, display);
+    };
+    const sinks = { "in-app": vi.fn(deliverOnce), modal: vi.fn(deliverOnce) };
+    const dispatch = (userId: string) => acceptance.dispatchCustomSpendAlerts(repo, { tenantId, userId }, sinks);
+    const managers = [owner.user.id, admin.userId];
+    await dispatch(owner.user.id);
     await expect(send(usage)).resolves.toMatchObject({ costUsd: 8 / 1e6 });
-    expect(await alerts()).toEqual([event("2026-01-01", 80, 8)]);
+    await expect(dispatch(member.userId)).rejects.toThrow("PERMISSION_DENIED");
+    expect(sinks["in-app"]).not.toHaveBeenCalled();
+    expect(sinks.modal).not.toHaveBeenCalled();
+
+    sinks.modal.mockRejectedValueOnce(new Error("channel offline"));
+    await expect(dispatch(owner.user.id)).rejects.toThrow("channel offline");
+    await expect(send(usage)).resolves.toMatchObject({ costUsd: 8 / 1e6 });
     await send(usage);
-    await send(usage);
+    for (const manager of managers) await dispatch(manager);
+    expect(delivered.size).toBe(8);
     vi.setSystemTime(new Date("2026-01-02T07:00:00.000Z"));
     await send(usage);
-    expect(await alerts()).toEqual([event("2026-01-01", 80, 8), event("2026-01-01", 100, 16),
-      event("2026-01-02", 80, 8)]);
+    for (const manager of managers) {
+      await dispatch(manager);
+      await dispatch(manager);
+      for (const [localDay, threshold, micros] of [
+        ["2026-01-01", 80, 8], ["2026-01-01", 100, 16], ["2026-01-02", 80, 8],
+      ] as const) {
+        for (const channel of ["in-app", "modal"] as const) {
+          const route = { tenantId, userId: manager, localDay, threshold, channel };
+          const display = { totalSpendUsd: micros / 1e6 };
+          expect(sinks[channel]).toHaveBeenCalledWith(route, display);
+          expect(delivered.get(JSON.stringify(route))).toEqual(display);
+        }
+      }
+    }
+    expect(delivered.size).toBe(12);
   } finally {
     vi.useRealTimers();
     await repo.close();

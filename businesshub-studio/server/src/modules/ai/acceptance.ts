@@ -81,10 +81,22 @@ export async function runAcceptedCustomGeneration(repo: Repository, actor: { ten
     : { ...output, spendCalculated: false };
 }
 
-/** Both manager-facing surfaces consume the same durable threshold events. */
-export async function readCustomSpendAlerts(repo: Repository, actor: { tenantId: string; userId: string }) {
+type SpendAlertChannel = "in-app" | "modal";
+type SpendAlertRoute = { tenantId: string; userId: string; localDay: string; threshold: number; channel: SpendAlertChannel };
+
+/** Each sink atomically delivers once per route across retries and concurrent consumers. */
+export type SpendAlertSinks = Record<SpendAlertChannel,
+  (route: SpendAlertRoute, display: { totalSpendUsd: number }) => Promise<void>>;
+
+export async function dispatchCustomSpendAlerts(repo: Repository, actor: { tenantId: string; userId: string },
+  sinks: SpendAlertSinks) {
   const { rows } = await repo.customAi({ ...actor, action: { kind: "alerts" } });
   if (!Array.isArray(rows)) throw new Error("Invalid spend alert receipt");
-  return rows.map(row => ({ localDay: String(row.local_day), threshold: Number(row.threshold),
-    totalSpendUsd: Number(row.total_usd_micros) / 1e6, channels: ["in-app", "modal"] as const }));
+  for (const row of rows) {
+    const route = { tenantId: actor.tenantId, userId: actor.userId, localDay: String(row.local_day), threshold: Number(row.threshold) };
+    const display = { totalSpendUsd: Number(row.total_usd_micros) / 1e6 };
+    for (const channel of ["in-app", "modal"] as const) {
+      await sinks[channel]({ ...route, channel }, display);
+    }
+  }
 }

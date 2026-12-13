@@ -13,25 +13,31 @@ const DESKTOP = { width: 1440, height: 900 };
 const MOBILE = { width: 390, height: 844 };
 const TOUCH_FLOOR = "(max-width: 800px), (pointer: coarse)";
 
-async function openViewThenMobile(page: Page, nav: string | RegExp) {
+// Opens a view at 390x844 from the first render, through the mobile menu. A
+// desktop render followed by a resize to mobile raced Chromium re-applying the
+// viewport media rules: right after matchMedia() flipped, already-styled
+// buttons could still report the desktop `min-height: 36px`.
+async function openViewAtMobile(page: Page, nav: string | RegExp) {
+  await page.setViewportSize(MOBILE);
   await page.goto("/");
-  await page.setViewportSize(DESKTOP);
+  await expect
+    .poll(() => page.evaluate((q) => matchMedia(q).matches, TOUCH_FLOOR))
+    .toBe(true);
+  await page.getByRole("button", { name: "打开菜单" }).click();
   await page
     .getByRole("navigation", { name: "主导航" })
     .getByRole("button", { name: nav })
     .click();
+  // Choosing a view closes the menu (App.tsx setMobileNav(false)).
+  await expect(page.locator(".sidebar")).not.toHaveClass(/sidebar-open/);
   await page.waitForLoadState("networkidle");
-  await page.setViewportSize(MOBILE);
-  await expect
-    .poll(() => page.evaluate((q) => matchMedia(q).matches, TOUCH_FLOOR))
-    .toBe(true);
 }
 
 test.describe("WS1 S12 touch targets (S1-D7, S1-D5)", () => {
   test("S1-D7: .template-card keeps min-width 178px at 390x844", async ({
     page,
   }) => {
-    await openViewThenMobile(page, "站点生成");
+    await openViewAtMobile(page, "站点生成");
     const cards = page.locator(".template-card");
     await expect(cards.first()).toBeVisible();
     const metrics = await cards.evaluateAll((els) =>
@@ -53,7 +59,7 @@ test.describe("WS1 S12 touch targets (S1-D7, S1-D5)", () => {
   test("S1-D5: row checkbox hit area >= 44x44, checkbox keeps its size", async ({
     page,
   }) => {
-    await openViewThenMobile(page, /商品/);
+    await openViewAtMobile(page, /商品/);
     const wraps = page.locator(".product-table .row-select-wrap");
     await expect(wraps.first()).toBeVisible();
     const rows = await wraps.evaluateAll((els) =>
@@ -160,8 +166,10 @@ test.describe("WS1 S12 button min-height floor (coarse pointer)", () => {
   test("taller button components keep their own min-height at 390x844", async ({
     page,
   }) => {
-    await page.goto("/");
+    // Size the viewport before the first render, so no desktop styles are
+    // ever applied to the Overview buttons measured below.
     await page.setViewportSize(MOBILE);
+    await page.goto("/");
     await expect
       .poll(() => page.evaluate((q) => matchMedia(q).matches, TOUCH_FLOOR))
       .toBe(true);
@@ -175,7 +183,7 @@ test.describe("WS1 S12 button min-height floor (coarse pointer)", () => {
     await expect(page.locator("button.workspace-switcher")).toBeVisible();
     await expectOwnTallerMinHeight(page, "button.workspace-switcher");
 
-    await openViewThenMobile(page, "站点生成");
+    await openViewAtMobile(page, "站点生成");
     await expect(page.locator(".template-card").first()).toBeVisible();
     await expectOwnTallerMinHeight(page, "button.template-card");
     await expectGenericButtonFloor(page);

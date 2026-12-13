@@ -1,9 +1,20 @@
-import type { StudioState } from "./model";
+import {
+  DEFAULT_SITE_ID,
+  findSite,
+  findSiteMetadata,
+  pruneProductFlags,
+  resolveSiteId,
+  type SiteDraft,
+  type SiteProductFlag,
+  type StudioState,
+} from "./model";
 import {
   parseServerWorkspace,
   parseServerWorkspaceWrite,
+  stripLocalMultiSiteFields,
   type ServerWorkspaceWrite,
 } from "./serverWorkspace";
+import type { ListingSource } from "./siteReconciler";
 
 export type ProviderId = "openai" | "anthropic" | "gemini" | "mock";
 export type ProviderChoice = ProviderId | "auto";
@@ -52,6 +63,8 @@ export type CloudSession = {
   role: Role;
   permissions: string[];
   revision?: number;
+  /** M2 (A1 L63): additive per-site grants from `GET /auth/me`; absent on older servers. */
+  siteRoles?: SiteRoleGrant[];
 };
 
 export type SuggestionTarget =
@@ -63,6 +76,8 @@ export type SuggestionTarget =
   | {
       kind: "site";
       field: "kicker" | "headline" | "description" | "cta";
+      /** M2-S6b (A1 L158): omitted (legacy callers) resolves to "site-default". */
+      siteId?: string;
     };
 
 export type SuggestionRecord = {
@@ -255,6 +270,12 @@ async function requestJson<T>(
     baseUrl?: string;
     fetchImpl?: typeof fetch;
     signal?: AbortSignal;
+    /** M2-S6b: a caller-owned key, resent unchanged on keyed retries. */
+    idempotencyKey?: string;
+    /** M2-S6b: strong `If-Match: "<rev>"` revision header. */
+    ifMatchRevision?: number;
+    /** M2-S6b: resolve `{ text, data }` with the exact response bytes. */
+    readText?: boolean;
   } = {},
 ): Promise<T> {
   const fetcher = options.fetchImpl ?? fetch;
@@ -266,8 +287,14 @@ async function requestJson<T>(
   if (options.token) {
     headers.Authorization = `Bearer ${options.token}`;
   }
-  if (options.idempotent) {
-    headers["Idempotency-Key"] = makeIdempotencyKey();
+  const idempotencyKey =
+    options.idempotencyKey ??
+    (options.idempotent ? makeIdempotencyKey() : undefined);
+  if (idempotencyKey !== undefined) {
+    headers["Idempotency-Key"] = idempotencyKey;
+  }
+  if (options.ifMatchRevision !== undefined) {
+    headers["If-Match"] = `"${options.ifMatchRevision}"`;
   }
 
   let res: Response;
@@ -298,10 +325,19 @@ async function requestJson<T>(
 
   const traceId = res.headers.get("X-Trace-Id") ?? undefined;
   let data: unknown = null;
+  let text = "";
   try {
-    data = await res.json();
+    if (options.readText) {
+      text = await res.text();
+      data = JSON.parse(text);
+    } else {
+      data = await res.json();
+    }
   } catch {
     data = null;
+  }
+  if (options.readText && res.ok) {
+    return { text, data } as T;
   }
 
   if (!res.ok) {
@@ -458,7 +494,7 @@ export async function pushWorkspace(
       method: "PUT",
       token: session.token,
       idempotent: true,
-      body: { state, expectedRevision, action },
+      body: { state: stripLocalMultiSiteFields(state), expectedRevision, action },
       baseUrl,
       fetchImpl,
     },
@@ -491,28 +527,22 @@ export async function approveProductOnServer(
   return parseServerWorkspaceWrite(raw, session.tenant.id);
 }
 
+/**
+ * Local data to the cloud (M2 row 8, framework L145/L179, A1 L93/L152).
+ * Every upload, a pure legacy v1 single-site state included, needs an explicit
+ * confirmation naming the destination site and its expected revision; without
+ * a valid one it refuses before any HTTP call. A confirmed upload is exactly
+ * one scoped PATCH /sites/:destinationSiteId through uploadLocalSiteToCloud.
+ */
 export async function migrateLocalBackupToServer(
   session: CloudSession,
   state: StudioState,
-  baseUrl = "",
-  fetchImpl?: typeof fetch,
-): Promise<ServerWorkspaceWrite> {
-  const raw = await requestJson<unknown>(
-    `/api/v1/tenants/${encodeURIComponent(session.tenant.id)}/migrate/import-backup`,
-    {
-      method: "POST",
-      token: session.token,
-      idempotent: true,
-      body: {
-        format: "businesshub-backup-v1",
-        exportedAt: new Date().toISOString(),
-        state,
-      },
-      baseUrl,
-      fetchImpl,
-    },
-  );
-  return parseServerWorkspaceWrite(raw, session.tenant.id);
+  baseUrl: string | undefined,
+  fetchImpl: typeof fetch | undefined,
+  confirmation: LocalSiteUploadConfirmation,
+): Promise<SiteWriteResponse> {
+  const confirmed = assertUploadConfirmation(confirmation);
+  return uploadLocalSiteToCloud(session, state, confirmed, { baseUrl: baseUrl ?? "", fetchImpl });
 }
 
 export async function fetchAiBudget(
@@ -934,4 +964,659 @@ export async function triggerServerAutomationNowApi(
 
 export function formatUsdFromMicros(micros: number): string {
   return `$${(micros / 1_000_000).toFixed(4)}`;
+}
+
+// ===== M2-S6b: per-site cloud sync (S3 grants, S4/S5a sites, S5b A1 L158) =====
+// Routes, query keys and closed bodies mirror server/src/app.ts and
+// server/src/contracts.ts at f60e191d. Local refusals carry statusCode 0 and
+// are thrown before any HTTP call.
+
+/** A1 L63: one per-site grant as listed by `GET /auth/me` (`siteRoles`). */
+export type SiteRoleGrant = {
+  siteId: string;
+  role?: Role;
+  permissions: string[];
+};
+
+export type AuthMeResponse = {
+  user: CloudUser;
+  tenant: TenantInfo;
+  role: Role;
+  permissions: string[];
+  /** Additive in M2; absent on older servers. */
+  siteRoles?: SiteRoleGrant[];
+};
+
+export type SiteRequestOptions = {
+  baseUrl?: string;
+  fetchImpl?: typeof fetch;
+  signal?: AbortSignal;
+};
+
+export type SiteTemplate = SiteDraft["template"];
+
+export type SiteListQuery = {
+  limit?: number;
+  cursor?: string;
+  listingState?: string;
+  lifecycleStatus?: string;
+  q?: string;
+};
+
+/** Closed body of `POST /sites` (`createSiteSchema`). */
+export type CreateSiteInput = {
+  name: string;
+  slug?: string;
+  template?: SiteTemplate;
+  sourceSiteId?: string;
+};
+
+/** Closed body of `PATCH /sites/:siteId` (`patchSiteSchema`). */
+export type PatchSiteInput = {
+  name?: string;
+  slug?: string;
+  draft?: SiteDraft;
+  productFlags?: SiteProductFlag[];
+  expectedRevision: number;
+};
+
+/** Pending local edits for one site, without the revision they were based on. */
+export type SiteEdits = Omit<PatchSiteInput, "expectedRevision">;
+
+export type CloudSiteRecord = { id: string; name: string; slug: string } & Record<
+  string,
+  unknown
+>;
+
+export type SiteDetailResponse = {
+  site: CloudSiteRecord;
+  draft: SiteDraft;
+  blockers: string[];
+  canRelist: boolean;
+  siteRevision: number;
+  effectiveProductIds: string[];
+  capabilities: unknown;
+  releases: unknown[];
+  restoreBackup?: unknown;
+  productFlags: SiteProductFlag[];
+  traceId?: string;
+};
+
+export type SiteListResponse = {
+  sites: CloudSiteRecord[];
+  nextCursor?: string | null;
+  traceId?: string;
+} & Record<string, unknown>;
+
+export type SiteWriteResponse = Partial<SiteDetailResponse> & Record<string, unknown>;
+
+export type SiteReleaseActionResponse = {
+  siteRevision: number;
+  release: { id: string; version: number; createdAt?: string } & Record<string, unknown>;
+  traceId?: string;
+} & Record<string, unknown>;
+
+export type SiteGrantResponse = Record<string, unknown>;
+
+export type SiteCommand = "archive" | "restore" | "delist" | "relist";
+
+const tenantBase = (session: CloudSession) =>
+  `/api/v1/tenants/${encodeURIComponent(session.tenant.id)}`;
+
+const sitePath = (session: CloudSession, siteId: string, suffix = "") =>
+  `${tenantBase(session)}/sites/${encodeURIComponent(siteId)}${suffix}`;
+
+function transport(options: SiteRequestOptions) {
+  return {
+    baseUrl: options.baseUrl,
+    fetchImpl: options.fetchImpl,
+    signal: options.signal,
+  };
+}
+
+function localRefusal(code: string, message: string): CloudApiError {
+  return new CloudApiError({ statusCode: 0, code, message, retryable: false });
+}
+
+export function isPositiveRevision(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
+}
+
+function requireRevision(value: unknown): number {
+  if (!isPositiveRevision(value)) {
+    throw localRefusal("INVALID_REVISION", "expectedRevision 必须是正整数");
+  }
+  return value;
+}
+
+function requireId(value: unknown, label: string): string {
+  if (typeof value !== "string" || value.trim() === "") {
+    throw localRefusal("INVALID_ID", `${label} 不能为空`);
+  }
+  return value;
+}
+
+function pickKeys(source: object, keys: readonly string[]): Record<string, unknown> {
+  const record = source as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const key of keys) {
+    if (record[key] !== undefined) out[key] = record[key];
+  }
+  return out;
+}
+
+const SERVER_SITE_DRAFT_KEYS = [
+  "brand",
+  "template",
+  "kicker",
+  "headline",
+  "description",
+  "cta",
+  "generated",
+  "productIds",
+  "radiusStyle",
+  "density",
+  "trustBadges",
+  "brandStory",
+  "faqItems",
+  "shippingPolicy",
+  "externalStoreUrl",
+] as const;
+
+/** Copies only the server `siteSchema` keys (strict on PATCH); FAQ items close to `{ q, a }`. */
+export function toServerSiteDraft(draft: SiteDraft): SiteDraft {
+  const out = pickKeys(draft, SERVER_SITE_DRAFT_KEYS);
+  const faq = (draft as unknown as { faqItems?: Array<{ q: string; a: string }> }).faqItems;
+  if (Array.isArray(faq)) out.faqItems = faq.map(({ q, a }) => ({ q, a }));
+  return out as unknown as SiteDraft;
+}
+
+function closeProductFlags(flags: readonly SiteProductFlag[]): SiteProductFlag[] {
+  return flags.map(({ productId, publicationState, featured }) => ({
+    productId,
+    publicationState,
+    featured,
+  }));
+}
+
+/** `GET /auth/me`; `siteRoles` is optional so older servers still type-check. */
+export async function fetchAuthMe(
+  session: CloudSession,
+  options: SiteRequestOptions = {},
+): Promise<AuthMeResponse> {
+  return requestJson("/api/v1/auth/me", { token: session.token, ...transport(options) });
+}
+
+/** S4 `GET /sites` with `limit`, `cursor`, `listingState`, `lifecycleStatus`, `q`. */
+export async function listSitesOnServer(
+  session: CloudSession,
+  query: SiteListQuery = {},
+  options: SiteRequestOptions = {},
+): Promise<SiteListResponse> {
+  const params = new URLSearchParams();
+  for (const key of ["limit", "cursor", "listingState", "lifecycleStatus", "q"] as const) {
+    const value = query[key];
+    if (value !== undefined && value !== "") params.set(key, String(value));
+  }
+  const search = params.toString();
+  return requestJson(`${tenantBase(session)}/sites${search ? `?${search}` : ""}`, {
+    token: session.token,
+    ...transport(options),
+  });
+}
+
+/** S4 `POST /sites`: the non-empty `Idempotency-Key` is mandatory and caller-owned. */
+export async function createSiteOnServer(
+  session: CloudSession,
+  input: CreateSiteInput,
+  idempotencyKey: string,
+  options: SiteRequestOptions = {},
+): Promise<SiteWriteResponse> {
+  if (typeof idempotencyKey !== "string" || idempotencyKey.trim() === "") {
+    throw localRefusal("MISSING_IDEMPOTENCY_KEY", "创建站点必须提供 Idempotency-Key");
+  }
+  return requestJson(`${tenantBase(session)}/sites`, {
+    method: "POST",
+    token: session.token,
+    idempotencyKey,
+    body: pickKeys(input, ["name", "slug", "template", "sourceSiteId"]),
+    ...transport(options),
+  });
+}
+
+function isRetryableCreateFailure(error: unknown): boolean {
+  if (!(error instanceof CloudApiError)) return false;
+  if (error.code === "IDEMPOTENCY_KEY_CONFLICT") return false;
+  return error.retryable === true || (error.statusCode >= 500 && error.retryable !== false);
+}
+
+/**
+ * S4 keyed retry: every attempt resends the exact same `Idempotency-Key`, so the
+ * server returns the original site once; 4xx such as 409
+ * IDEMPOTENCY_KEY_CONFLICT, 422 SLUG_DUPLICATE / SITE_LIMIT_EXCEEDED and 404
+ * SITE_NOT_FOUND surface at once.
+ */
+export async function createSiteWithRetry(
+  session: CloudSession,
+  input: CreateSiteInput,
+  options: SiteRequestOptions & { idempotencyKey?: string; maxAttempts?: number } = {},
+): Promise<{ result: SiteWriteResponse; idempotencyKey: string; attempts: number }> {
+  const idempotencyKey = options.idempotencyKey ?? makeIdempotencyKey();
+  const maxAttempts = Math.max(1, Math.floor(options.maxAttempts ?? 3));
+  for (let attempts = 1; ; attempts += 1) {
+    try {
+      const result = await createSiteOnServer(session, input, idempotencyKey, options);
+      return { result, idempotencyKey, attempts };
+    } catch (error) {
+      if (attempts >= maxAttempts || options.signal?.aborted || !isRetryableCreateFailure(error)) {
+        throw error;
+      }
+    }
+  }
+}
+
+/** S4 `GET /sites/:siteId` (site, draft, blockers, canRelist, siteRevision, ...). */
+export async function fetchSiteDetail(
+  session: CloudSession,
+  siteId: string,
+  options: SiteRequestOptions = {},
+): Promise<SiteDetailResponse> {
+  requireId(siteId, "siteId");
+  return requestJson(sitePath(session, siteId), { token: session.token, ...transport(options) });
+}
+
+/** S5a `PATCH /sites/:siteId` with a closed body; 409/422 surface as CloudApiError. */
+export async function patchSiteOnServer(
+  session: CloudSession,
+  siteId: string,
+  input: PatchSiteInput,
+  options: SiteRequestOptions = {},
+): Promise<SiteWriteResponse> {
+  requireId(siteId, "siteId");
+  const expectedRevision = requireRevision(input.expectedRevision);
+  const body = pickKeys(input, ["name", "slug"]);
+  if (input.draft !== undefined) body.draft = toServerSiteDraft(input.draft);
+  if (input.productFlags !== undefined) body.productFlags = closeProductFlags(input.productFlags);
+  body.expectedRevision = expectedRevision;
+  return requestJson(sitePath(session, siteId), {
+    method: "PATCH",
+    token: session.token,
+    body,
+    ...transport(options),
+  });
+}
+
+/** S5a lifecycle commands; relist requires `confirm: true` (Q7=A). */
+export async function runSiteCommandOnServer(
+  session: CloudSession,
+  siteId: string,
+  command: SiteCommand,
+  expectedRevision: number,
+  options: SiteRequestOptions & { confirm?: boolean } = {},
+): Promise<SiteWriteResponse> {
+  requireId(siteId, "siteId");
+  const revision = requireRevision(expectedRevision);
+  if (command === "relist" && options.confirm !== true) {
+    throw localRefusal("RELIST_CONFIRMATION_REQUIRED", "重新上架需要明确确认（confirm: true）");
+  }
+  const body =
+    command === "relist"
+      ? { expectedRevision: revision, confirm: true }
+      : { expectedRevision: revision };
+  return requestJson(sitePath(session, siteId, `/${command}`), {
+    method: "POST",
+    token: session.token,
+    body,
+    ...transport(options),
+  });
+}
+
+export function archiveSiteOnServer(
+  session: CloudSession,
+  siteId: string,
+  expectedRevision: number,
+  options: SiteRequestOptions = {},
+): Promise<SiteWriteResponse> {
+  return runSiteCommandOnServer(session, siteId, "archive", expectedRevision, options);
+}
+
+export function restoreSiteOnServer(
+  session: CloudSession,
+  siteId: string,
+  expectedRevision: number,
+  options: SiteRequestOptions = {},
+): Promise<SiteWriteResponse> {
+  return runSiteCommandOnServer(session, siteId, "restore", expectedRevision, options);
+}
+
+export function delistSiteOnServer(
+  session: CloudSession,
+  siteId: string,
+  expectedRevision: number,
+  options: SiteRequestOptions = {},
+): Promise<SiteWriteResponse> {
+  return runSiteCommandOnServer(session, siteId, "delist", expectedRevision, options);
+}
+
+export function relistSiteOnServer(
+  session: CloudSession,
+  siteId: string,
+  expectedRevision: number,
+  options: SiteRequestOptions & { confirm: true },
+): Promise<SiteWriteResponse> {
+  return runSiteCommandOnServer(session, siteId, "relist", expectedRevision, options);
+}
+
+export async function fetchListingSourceOnServer(
+  session: CloudSession,
+  options: SiteRequestOptions = {},
+): Promise<Record<string, unknown>> {
+  return requestJson(`${tenantBase(session)}/sites/listing-source`, {
+    token: session.token,
+    ...transport(options),
+  });
+}
+
+/** `PUT /sites/listing-source` with the closed `listingSourceSchema` body. */
+export async function putListingSourceOnServer(
+  session: CloudSession,
+  source: ListingSource,
+  options: SiteRequestOptions = {},
+): Promise<Record<string, unknown>> {
+  const body = {
+    schemaVersion: 1 as const,
+    revision: requireRevision(source.revision),
+    sites: source.sites.map(({ siteId, allowListing }) => ({ siteId, allowListing })),
+  };
+  return requestJson(`${tenantBase(session)}/sites/listing-source`, {
+    method: "PUT",
+    token: session.token,
+    body,
+    ...transport(options),
+  });
+}
+
+/** Q4=A `GET /sites/manifest[?download=1]`: the exact bytes plus the parsed manifest. */
+export async function fetchSiteManifestOnServer(
+  session: CloudSession,
+  options: SiteRequestOptions & { download?: boolean } = {},
+): Promise<{ bytes: string; manifest: unknown }> {
+  const raw = await requestJson<{ text: string; data: unknown }>(
+    `${tenantBase(session)}/sites/manifest${options.download ? "?download=1" : ""}`,
+    { token: session.token, readText: true, ...transport(options) },
+  );
+  return { bytes: raw.text, manifest: raw.data };
+}
+
+const grantPath = (session: CloudSession, siteId: string, memberId?: string) =>
+  sitePath(
+    session,
+    siteId,
+    memberId === undefined ? "/members" : `/members/${encodeURIComponent(memberId)}/role`,
+  );
+
+export async function listSiteMembersOnServer(
+  session: CloudSession,
+  siteId: string,
+  options: SiteRequestOptions = {},
+): Promise<SiteGrantResponse> {
+  requireId(siteId, "siteId");
+  return requestJson(grantPath(session, siteId), { token: session.token, ...transport(options) });
+}
+
+export async function getSiteMemberRoleOnServer(
+  session: CloudSession,
+  siteId: string,
+  memberId: string,
+  options: SiteRequestOptions = {},
+): Promise<SiteGrantResponse> {
+  requireId(siteId, "siteId");
+  requireId(memberId, "memberId");
+  return requestJson(grantPath(session, siteId, memberId), {
+    token: session.token,
+    ...transport(options),
+  });
+}
+
+export async function putSiteMemberRoleOnServer(
+  session: CloudSession,
+  siteId: string,
+  memberId: string,
+  role: Role,
+  expectedRevision: number,
+  options: SiteRequestOptions = {},
+): Promise<SiteGrantResponse> {
+  requireId(siteId, "siteId");
+  requireId(memberId, "memberId");
+  return requestJson(grantPath(session, siteId, memberId), {
+    method: "PUT",
+    token: session.token,
+    body: { role, expectedRevision: requireRevision(expectedRevision) },
+    ...transport(options),
+  });
+}
+
+/** A1 L63: the revision travels as a strong `If-Match: "<rev>"` header. */
+export async function deleteSiteMemberRoleOnServer(
+  session: CloudSession,
+  siteId: string,
+  memberId: string,
+  expectedRevision: number,
+  options: SiteRequestOptions = {},
+): Promise<SiteGrantResponse> {
+  requireId(siteId, "siteId");
+  requireId(memberId, "memberId");
+  return requestJson(grantPath(session, siteId, memberId), {
+    method: "DELETE",
+    token: session.token,
+    ifMatchRevision: requireRevision(expectedRevision),
+    ...transport(options),
+  });
+}
+
+/** S5b (A1 L158): save a release; body revision and `If-Match` carry the same value. */
+export async function createSiteReleaseOnServer(
+  session: CloudSession,
+  siteId: string,
+  expectedRevision: number,
+  options: SiteRequestOptions = {},
+): Promise<SiteReleaseActionResponse> {
+  requireId(siteId, "siteId");
+  const revision = requireRevision(expectedRevision);
+  return requestJson(sitePath(session, siteId, "/releases"), {
+    method: "POST",
+    token: session.token,
+    body: { expectedRevision: revision },
+    ifMatchRevision: revision,
+    ...transport(options),
+  });
+}
+
+/** S5b (A1 L158): restore a saved release under the common revision check. */
+export async function restoreSiteReleaseOnServer(
+  session: CloudSession,
+  siteId: string,
+  releaseId: string,
+  expectedRevision: number,
+  options: SiteRequestOptions = {},
+): Promise<SiteReleaseActionResponse> {
+  requireId(siteId, "siteId");
+  requireId(releaseId, "releaseId");
+  const revision = requireRevision(expectedRevision);
+  return requestJson(
+    sitePath(session, siteId, `/releases/${encodeURIComponent(releaseId)}/restore`),
+    {
+      method: "POST",
+      token: session.token,
+      body: { expectedRevision: revision },
+      ifMatchRevision: revision,
+      ...transport(options),
+    },
+  );
+}
+
+/** S5b: the site an AI target addresses; an omitted `siteId` means "site-default". */
+export function suggestionTargetSiteId(target: SuggestionTarget): string | undefined {
+  return target.kind === "site" ? resolveSiteId(target.siteId) : undefined;
+}
+
+export const READINESS_SITE_KEY_PREFIX = "readiness:site:";
+
+export function readinessKeyForSite(siteId?: string): string {
+  return `${READINESS_SITE_KEY_PREFIX}${resolveSiteId(siteId)}`;
+}
+
+/** S5b: "readiness" and "readiness:site" alias "readiness:site:site-default". */
+export function normalizeReadinessKey(
+  key: string,
+): { dedupeKey: string; linkedSiteId: string } | null {
+  if (key === "readiness" || key === "readiness:site") {
+    return { dedupeKey: readinessKeyForSite(DEFAULT_SITE_ID), linkedSiteId: DEFAULT_SITE_ID };
+  }
+  if (key.startsWith(READINESS_SITE_KEY_PREFIX)) {
+    const siteId = key.slice(READINESS_SITE_KEY_PREFIX.length);
+    if (siteId !== "") return { dedupeKey: key, linkedSiteId: siteId };
+  }
+  return null;
+}
+
+/** M2 row 8 / A1 L93: the explicit destination and revision a person confirmed. */
+export type LocalSiteUploadConfirmation = {
+  destinationSiteId: string;
+  expectedRevision: number;
+  confirmed: true;
+  localSiteId?: string;
+};
+
+function assertUploadConfirmation(
+  confirmation: LocalSiteUploadConfirmation | null | undefined,
+): LocalSiteUploadConfirmation {
+  const c = (confirmation ?? {}) as Partial<Record<keyof LocalSiteUploadConfirmation, unknown>>;
+  if (c.confirmed !== true) {
+    throw localRefusal("UPLOAD_NOT_CONFIRMED", "上传到云端前需要明确确认目标站点与版本");
+  }
+  if (typeof c.destinationSiteId !== "string" || c.destinationSiteId.trim() === "") {
+    throw localRefusal("UPLOAD_DESTINATION_REQUIRED", "必须明确选择云端目标站点");
+  }
+  if (!isPositiveRevision(c.expectedRevision)) {
+    throw localRefusal("INVALID_REVISION", "必须确认目标站点当前的版本号");
+  }
+  if (
+    c.localSiteId !== undefined &&
+    (typeof c.localSiteId !== "string" || c.localSiteId.trim() === "")
+  ) {
+    throw localRefusal("INVALID_ID", "本地站点 ID 不能为空");
+  }
+  return confirmation as LocalSiteUploadConfirmation;
+}
+
+/**
+ * The PATCH body of a confirmed upload: only the selected local site's draft,
+ * its pruned productFlags and the confirmed revision. listingSource, site
+ * metadata, grants, listing decisions and sibling sites never leave the device.
+ */
+export function buildLocalSiteUpload(
+  state: StudioState,
+  confirmation: LocalSiteUploadConfirmation,
+): PatchSiteInput {
+  const confirmed = assertUploadConfirmation(confirmation);
+  const localId = resolveSiteId(confirmed.localSiteId);
+  const local = findSite(state, localId);
+  if (!local) throw localRefusal("SITE_NOT_FOUND", `本地站点 "${localId}" 不存在`);
+  const upload: PatchSiteInput = {
+    draft: toServerSiteDraft(local.draft),
+    expectedRevision: confirmed.expectedRevision,
+  };
+  const flags = pruneProductFlags(
+    findSiteMetadata(state, localId)?.productFlags,
+    local.draft.productIds,
+    state.products.map((p) => p.id),
+  );
+  if (flags.length > 0) upload.productFlags = closeProductFlags(flags);
+  return upload;
+}
+
+/** Explicit local-to-cloud upload; refuses before any HTTP call unless confirmed. */
+export async function uploadLocalSiteToCloud(
+  session: CloudSession,
+  state: StudioState,
+  confirmation: LocalSiteUploadConfirmation,
+  options: SiteRequestOptions = {},
+): Promise<SiteWriteResponse> {
+  const upload = buildLocalSiteUpload(state, confirmation);
+  return patchSiteOnServer(session, confirmation.destinationSiteId, upload, options);
+}
+
+export function isVersionConflict(error: unknown): error is CloudApiError {
+  return (
+    error instanceof CloudApiError &&
+    error.statusCode === 409 &&
+    error.code === "VERSION_CONFLICT"
+  );
+}
+
+export type SitePatchOutcome =
+  | { status: "saved"; result: SiteWriteResponse }
+  | {
+      status: "reapplied";
+      result: SiteWriteResponse;
+      retainedEdits: SiteEdits;
+      reloaded: SiteDetailResponse;
+    }
+  | {
+      status: "conflict";
+      retainedEdits: SiteEdits;
+      reloaded: SiteDetailResponse;
+      error: CloudApiError;
+    };
+
+function cloneEdits(edits: SiteEdits): SiteEdits {
+  return JSON.parse(JSON.stringify(edits)) as SiteEdits;
+}
+
+/**
+ * 409 VERSION_CONFLICT reload-then-reapply: the pending edits are retained
+ * (never discarded), the site is reloaded for its fresh siteRevision, and the
+ * retained edits are reapplied on it when `reapply` allows; otherwise the
+ * retained edits and the reloaded detail go back to the caller to confirm.
+ */
+export async function patchSiteWithConflictRetention(
+  session: CloudSession,
+  siteId: string,
+  edits: SiteEdits,
+  expectedRevision: number,
+  options: SiteRequestOptions & {
+    reapply?: boolean | ((reloaded: SiteDetailResponse, retainedEdits: SiteEdits) => boolean);
+  } = {},
+): Promise<SitePatchOutcome> {
+  const retainedEdits = cloneEdits(edits);
+  try {
+    const result = await patchSiteOnServer(
+      session,
+      siteId,
+      { ...cloneEdits(retainedEdits), expectedRevision },
+      options,
+    );
+    return { status: "saved", result };
+  } catch (error) {
+    if (!isVersionConflict(error)) throw error;
+    const reloaded = await fetchSiteDetail(session, siteId, options);
+    const reapply =
+      typeof options.reapply === "function"
+        ? options.reapply(reloaded, cloneEdits(retainedEdits))
+        : options.reapply === true;
+    if (!reapply) return { status: "conflict", retainedEdits, reloaded, error };
+    try {
+      const result = await patchSiteOnServer(
+        session,
+        siteId,
+        { ...cloneEdits(retainedEdits), expectedRevision: reloaded.siteRevision },
+        options,
+      );
+      return { status: "reapplied", result, retainedEdits, reloaded };
+    } catch (again) {
+      if (!isVersionConflict(again)) throw again;
+      return { status: "conflict", retainedEdits, reloaded, error: again };
+    }
+  }
 }

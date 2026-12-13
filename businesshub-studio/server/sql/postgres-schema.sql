@@ -240,6 +240,24 @@ CREATE TABLE IF NOT EXISTS sites (
 CREATE INDEX IF NOT EXISTS idx_sites_tenant_name ON sites(tenant_id, name, id);
 CREATE INDEX IF NOT EXISTS idx_sites_tenant_listing ON sites(tenant_id, listing_state, lifecycle_status, name, id);
 
+CREATE TABLE IF NOT EXISTS site_listing_sources (
+  tenant_id TEXT PRIMARY KEY NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  revision BIGINT NOT NULL CHECK (revision > 0),
+  sites_json JSONB NOT NULL CHECK (jsonb_typeof(sites_json) = 'array'),
+  updated_at TIMESTAMPTZ NOT NULL,
+  updated_by TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS site_product_flags (
+  tenant_id TEXT NOT NULL,
+  site_id TEXT NOT NULL,
+  product_id TEXT NOT NULL,
+  publication_state TEXT NOT NULL DEFAULT 'assigned'
+    CHECK (publication_state IN ('assigned','published','excluded')),
+  featured BOOLEAN NOT NULL DEFAULT FALSE,
+  PRIMARY KEY (tenant_id, site_id, product_id),
+  FOREIGN KEY (tenant_id, site_id) REFERENCES sites(tenant_id, id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS site_role_bindings (
   tenant_id TEXT NOT NULL,
   site_id TEXT NOT NULL,

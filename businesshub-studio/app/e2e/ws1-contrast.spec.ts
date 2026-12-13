@@ -190,10 +190,246 @@ test.describe("WS1 P0-1 (3): control boundary contrast >= 3.0", () => {
     await page.getByLabel("新商家租户名称").fill("WS1 Contrast Tenant");
     await page.getByRole("button", { name: "创建租户并登录" }).click();
     await expect(page.locator(".demo-banner")).toContainText("双轨云端模式");
-    await page.getByRole("button", { name: "将当前本地数据迁入服务端" }).click();
+    await expect(page.getByTestId("cloud-revision-badge")).toHaveText("r1");
+    await page.getByRole("button", { name: "同步当前改动到服务端" }).click();
     await expect(page.getByTestId("cloud-revision-badge")).toHaveText("r2");
 
     const select = page.locator(".cloud-form-grid select").first();
     await assertBoundary(page, select, ".cloud-form-grid select");
+  });
+});
+
+type TextContrastSample = {
+  text: string;
+  selector: string;
+  ratio: number;
+  threshold: number;
+  fg: string;
+  bg: string;
+};
+
+async function measureSurfaceTextContrast(
+  page: Page,
+  testId: string,
+): Promise<{ samples: TextContrastSample[]; minRatio: number }> {
+  const container = page.getByTestId(testId);
+  await expect(container).toBeVisible();
+
+  const rawSamples = await container.evaluate((root) => {
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    const out: Array<{
+      text: string;
+      selector: string;
+      color: string;
+      opacity: number;
+      bgLayers: string[];
+      fontSize: number;
+      fontWeight: number;
+    }> = [];
+
+    const describeEl = (el: Element): string => {
+      const tag = el.tagName.toLowerCase();
+      const cls =
+        typeof el.className === "string" && el.className.trim()
+          ? `.${el.className.trim().split(/\s+/).slice(0, 2).join(".")}`
+          : "";
+      return `${tag}${cls}`;
+    };
+
+    let node: Node | null;
+    while ((node = walker.nextNode())) {
+      const text = node.nodeValue?.trim() ?? "";
+      if (!text) continue;
+      const el = node.parentElement;
+      if (!el) continue;
+
+      const cs = getComputedStyle(el);
+      if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity) === 0) {
+        continue;
+      }
+      if (
+        el.closest('.sr-only, :disabled, [aria-disabled="true"], [inert], fieldset:disabled') ||
+        (cs.position === "absolute" && cs.width === "1px" && cs.height === "1px")
+      ) {
+        continue;
+      }
+
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      const rect = range.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) continue;
+
+      const bgLayers: string[] = [];
+      let effectiveOpacity = 1;
+      for (let p: Element | null = el; p; p = p.parentElement) {
+        const pcs = getComputedStyle(p);
+        effectiveOpacity *= parseFloat(pcs.opacity || "1");
+        const bg = pcs.backgroundColor;
+        if (bg && bg !== "transparent" && !/rgba?\([^)]+,\s*0(?:\.0+)?\)$/.test(bg)) {
+          bgLayers.unshift(bg);
+        }
+      }
+      if (effectiveOpacity === 0) continue;
+
+      const fontSize = parseFloat(cs.fontSize);
+      const parsedWeight = parseInt(cs.fontWeight, 10);
+      const fontWeight = Number.isNaN(parsedWeight)
+        ? cs.fontWeight === "bold"
+          ? 700
+          : 400
+        : parsedWeight;
+
+      out.push({
+        text: text.slice(0, 32),
+        selector: describeEl(el),
+        color: cs.color,
+        opacity: effectiveOpacity,
+        bgLayers,
+        fontSize,
+        fontWeight,
+      });
+    }
+    return out;
+  });
+
+  const samples: TextContrastSample[] = rawSamples.map((item) => {
+    let bg = WHITE;
+    for (const layer of item.bgLayers) {
+      bg = over(parseColor(layer), bg);
+    }
+    const fgRaw = parseColor(item.color);
+    const fg = over({ ...fgRaw, a: fgRaw.a * item.opacity }, bg);
+    const ratio = contrast(fg, bg);
+    const isLarge = item.fontSize >= 24 || (item.fontSize >= 18.66 && item.fontWeight >= 700);
+    const threshold = isLarge ? 3.0 : 4.5;
+    return {
+      text: item.text,
+      selector: item.selector,
+      ratio,
+      threshold,
+      fg: item.color,
+      bg: item.bgLayers[item.bgLayers.length - 1] ?? "rgb(255, 255, 255)",
+    };
+  });
+
+  const minRatio = samples.reduce((min, s) => Math.min(min, s.ratio), Infinity);
+  return { samples, minRatio };
+}
+
+test.describe("M2-S9 site surfaces: AA contrast + keyboard", () => {
+  test("AA text contrast: site-overview", async ({ page }) => {
+    await resetIsolatedStorage(page);
+    const { samples, minRatio } = await measureSurfaceTextContrast(page, "site-overview");
+    expect(samples.length).toBeGreaterThan(0);
+    test.info().annotations.push({
+      type: "min-contrast",
+      description: `site-overview: ${minRatio.toFixed(2)}:1 (n=${samples.length})`,
+    });
+    for (const s of samples) {
+      expect(
+        s.ratio,
+        `site-overview ${s.selector} ("${s.text}") fg=${s.fg} bg=${s.bg}`,
+      ).toBeGreaterThanOrEqual(s.threshold);
+    }
+  });
+
+  for (const surfaceId of ["site-workspace", "site-directory", "site-assortment"] as const) {
+    test(`AA text contrast: ${surfaceId}`, async ({ page }) => {
+      await resetIsolatedStorage(page);
+      await openView(page, "站点生成");
+      await expect(page.getByTestId("site-workspace")).toBeVisible();
+      await page.getByRole("button", { name: "新建站点" }).click();
+      const formDialog = page.getByTestId("site-form-dialog");
+      await formDialog.getByLabel("站点名称").fill("第二测试站点");
+      await formDialog.getByLabel("站点标识（slug）").fill("second-site");
+      await formDialog.getByRole("button", { name: "保存", exact: true }).click();
+      await expect(page.locator(".site-row", { hasText: "second-site" })).toBeVisible();
+
+      const { samples, minRatio } = await measureSurfaceTextContrast(page, surfaceId);
+      expect(samples.length, `${surfaceId} visible text nodes`).toBeGreaterThan(0);
+      test.info().annotations.push({
+        type: "min-contrast",
+        description: `${surfaceId}: ${minRatio.toFixed(2)}:1 (n=${samples.length})`,
+      });
+      for (const s of samples) {
+        expect(
+          s.ratio,
+          `${surfaceId} ${s.selector} ("${s.text}") fg=${s.fg} bg=${s.bg}`,
+        ).toBeGreaterThanOrEqual(s.threshold);
+      }
+    });
+  }
+
+  test("keyboard navigation into site-directory, focus indicator, and site switch via Enter", async ({
+    page,
+  }) => {
+    await resetIsolatedStorage(page);
+    await openView(page, "站点生成");
+    await expect(page.getByTestId("site-workspace")).toBeVisible();
+
+    // Create a second site so there is a non-active row with a switch button
+    await page.getByRole("button", { name: "新建站点" }).click();
+    const formDialog = page.getByTestId("site-form-dialog");
+    await formDialog.getByLabel("站点名称").fill("键盘测试站点");
+    await formDialog.getByLabel("站点标识（slug）").fill("kbd-site");
+    await formDialog.getByRole("button", { name: "保存", exact: true }).click();
+    await expect(page.locator(".site-row", { hasText: "kbd-site" })).toBeVisible();
+
+    const initialActiveId = await page
+      .locator('.site-row[aria-current="true"]')
+      .getAttribute("data-site-id");
+    expect(initialActiveId).toBeTruthy();
+
+    // Start from the workspace toolbar so Tab moves sequentially into site-directory
+    await page.getByTestId("site-manifest-export").focus();
+
+    let enteredDirectory = false;
+    let reachedSwitchButton = false;
+
+    for (let step = 0; step < 50; step++) {
+      await page.keyboard.press("Tab");
+      const focusInfo = await page.evaluate(() => {
+        const el = document.activeElement as HTMLElement | null;
+        if (!el) return null;
+        const cs = getComputedStyle(el);
+        const inDirectory = Boolean(el.closest('[data-testid="site-directory"]'));
+        const inRow = Boolean(el.closest(".site-row"));
+        return {
+          inDirectory,
+          inRow,
+          tag: el.tagName.toLowerCase(),
+          text: el.textContent?.trim() ?? "",
+          outlineWidth: parseFloat(cs.outlineWidth || "0"),
+          boxShadow: cs.boxShadow,
+        };
+      });
+      expect(focusInfo).not.toBeNull();
+      if (!focusInfo) break;
+
+      if (focusInfo.inDirectory) {
+        enteredDirectory = true;
+        const hasFocusIndicator =
+          focusInfo.outlineWidth > 0 ||
+          (focusInfo.boxShadow !== "none" && focusInfo.boxShadow !== "");
+        expect(
+          hasFocusIndicator,
+          `Focused control ${focusInfo.tag} ("${focusInfo.text}") inside site-directory must have visible focus indicator`,
+        ).toBe(true);
+
+        if (focusInfo.inRow && focusInfo.tag === "button" && focusInfo.text === "切换站点") {
+          reachedSwitchButton = true;
+          break;
+        }
+      }
+    }
+
+    expect(enteredDirectory, "Tab should move focus into site-directory").toBe(true);
+    expect(reachedSwitchButton, "Tab should reach a site row 切换站点 button").toBe(true);
+
+    await page.keyboard.press("Enter");
+    await expect(page.locator('.site-row[aria-current="true"]')).not.toHaveAttribute(
+      "data-site-id",
+      initialActiveId!,
+    );
   });
 });

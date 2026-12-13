@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ServerOptions } from "../src/app.js";
 import { readShopifyConfig, validateCredentialKeys } from "../src/modules/shopify/credentials.js";
 import * as startupConfig from "../src/startup-config.js";
+import { createListingTick } from "../src/modules/workspace/listingScheduler.js";
 import { syntheticPricedModels } from "./synthetic-model-prices.js";
 
 const entryUrl = new URL("../src/index.ts", import.meta.url);
@@ -24,7 +25,11 @@ const catalog = [{ provider: "openai", region: "global", models: syntheticPriced
 async function start(entry: string, env: NodeJS.ProcessEnv = {}, existingPaths: string[] = []) {
   const handlers = new Map<string, () => void>();
   const exit = vi.fn();
-  const repo = { close: vi.fn(async () => {}) };
+  const repo = {
+    close: vi.fn(async () => {}),
+    listListingSourceTenants: vi.fn(async () => ["fixture-tenant"]),
+    reconcileStoredListing: vi.fn(async (_tenantId: string) => {}),
+  };
   const connect = vi.fn(async (_url: string, _schema: string) => repo);
   const openSqlite = vi.fn();
   const errors = vi.fn();
@@ -47,11 +52,14 @@ async function start(entry: string, env: NodeJS.ProcessEnv = {}, existingPaths: 
       PostgresRepository: { connect },
       SqliteRepository: class {
         close = repo.close;
+        listListingSourceTenants = repo.listListingSourceTenants;
+        reconcileStoredListing = repo.reconcileStoredListing;
         constructor(path: string) { openSqlite(path); }
       },
     }],
     ["./modules/shopify/credentials.js", { readShopifyConfig, validateCredentialKeys }],
     ["./startup-config.js", startupConfig],
+    ["./modules/workspace/listingScheduler.js", { createListingTick }],
   ]);
 
   // Run the real entry point with fake I/O and process state. Expose its startup promise.
@@ -72,6 +80,9 @@ async function start(entry: string, env: NodeJS.ProcessEnv = {}, existingPaths: 
 
   expect(errors).not.toHaveBeenCalled();
   expect(server.listen).toHaveBeenCalledTimes(1);
+  expect(repo.listListingSourceTenants).toHaveBeenCalledTimes(1);
+  expect(repo.reconcileStoredListing).toHaveBeenCalledExactlyOnceWith("fixture-tenant");
+  expect(repo.reconcileStoredListing).toHaveBeenCalledBefore(server.listen);
   return { handlers, exit, repo, connect, openSqlite, timer, clearInterval, server, createBusinessHubServer, warn, fileExists,
     finishHttpClose: () => finishHttpClose?.() };
 }

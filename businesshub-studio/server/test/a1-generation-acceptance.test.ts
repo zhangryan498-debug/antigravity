@@ -318,13 +318,9 @@ describe("B3 authenticated acceptance and captured generation (offline)", () => 
     expect(attempt).not.toHaveBeenCalled(); expect(f.transport).not.toHaveBeenCalled();
   });
 
-  it.each(paths.flatMap(path => [true, false].map(explicit => ({ path, explicit }))))("rolls back SQLite and reuses the last slot: $path explicit=$explicit", async ({ path, explicit }) => {
+  it.each(paths.flatMap(path => [true, false].map(explicit => ({ path, explicit }))))("rolls back SQLite and accepts the retry: $path explicit=$explicit", async ({ path, explicit }) => {
     const f = await fixture();
     await f.repo.acceptAiModelPreference({ ...f.scope, model: second });
-    const budget = new AiRequestBudget();
-    for (let i = 0; i < 59; i++) budget.consume(f.tenant.id);
-    const reserve = budget.reserve.bind(budget);
-    vi.spyOn(AiRequestBudget.prototype, "reserve").mockImplementation(reserve);
     const attempt = vi.spyOn(f.repo, "recordAiAttempt");
     const exec = f.repo.db.exec.bind(f.repo.db);
     const statements: string[] = [];
@@ -342,41 +338,52 @@ describe("B3 authenticated acceptance and captured generation (offline)", () => 
     expect(attempt).not.toHaveBeenCalled(); expect(f.transport).not.toHaveBeenCalled();
     expect((await f.request(path, { ...f.input(path), fields: ["description"] })).status).toBe(201);
     expect(f.transport).toHaveBeenCalledTimes(1);
-    expect(() => reserve(f.tenant.id)).toThrow("limit reached");
   });
 
-  it.each(["tenant", "global"].flatMap(limit => paths.flatMap(path => [true, false].map(explicit => ({ limit, path, explicit })))))("rejects local $limit 429 before acceptance: $path explicit=$explicit", async ({ limit, path, explicit }) => {
-    const f = await fixture();
-    await f.repo.acceptAiModelPreference({ ...f.scope, model: first });
+  it.each(["tenant", "global"].flatMap(limit => paths.flatMap(path => [true, false].map(explicit => ({ limit, path, explicit })))))("accepts past the former $limit limit: $path explicit=$explicit", async ({ limit, path, explicit }) => {
+    const providersModule = await import("../src/modules/ai/providers.js");
     const budget = new AiRequestBudget();
-    const reserve = budget.reserve.bind(budget);
-    if (limit === "tenant") for (let i = 0; i < 59; i++) budget.consume(f.tenant.id);
-    else for (let i = 0; i < 1023; i++) budget.consume(`occupied-${i}`);
-    const freeOne = reserve(limit === "tenant" ? f.tenant.id : "last-occupied");
-    vi.spyOn(AiRequestBudget.prototype, "reserve").mockImplementation(reserve);
-    const accept = vi.spyOn(f.repo, "acceptAiModelPreference");
-    const attempt = vi.spyOn(f.repo, "recordAiAttempt");
-    const response = await f.request(path, f.input(path, explicit ? second.modelId : undefined));
-    expect(response.status).toBe(429); expect(response.body.error.code).toBe("PROVIDER_RATE_LIMITED");
-    expect(await f.repo.getAiModelPreference(f.scope)).toEqual({ ...f.scope, ...first });
-    expect(await f.repo.getTodayAiSpendMicros(f.tenant.id)).toBe(0);
-    expect(accept).not.toHaveBeenCalled(); expect(attempt).not.toHaveBeenCalled(); expect(f.transport).not.toHaveBeenCalled();
-    freeOne();
-    expect(() => reserve(f.tenant.id)).not.toThrow();
-    expect(() => reserve(limit === "tenant" ? f.tenant.id : "new-tenant")).toThrow();
+    vi.spyOn(providersModule, "AiRequestBudget").mockImplementation(() => budget);
+    const generate = vi.spyOn(providersModule, "runValidatedSuggestionGeneration");
+    const reserve = vi.spyOn(budget, "reserve");
+    const consume = vi.spyOn(budget, "consume");
+    const f = await fixture("ordinary", "openai", "in-process");
+    vi.spyOn(Date, "now").mockReturnValue(Date.now());
+
+    const count = limit === "tenant" ? 60 : 1024;
+    const priorSend = vi.fn(async () => Response.json(usageEnvelope("openai", first.modelId, 10, 5)));
+    const { state } = await f.repo.getWorkspace(f.tenant.id);
+    for (let i = 0; i < count; i++) {
+      if (limit === "tenant") {
+        expect((await f.request(paths[0], f.input(paths[0]))).status).toBe(201);
+      } else {
+        await providersModule.runValidatedSuggestionGeneration("openai", { kind: "site", field: "headline" }, state,
+          { openaiApiKey: "fixture", openaiModel: first.modelId }, { tenantId: "occupied-" + i, requestBudget: budget, fetchImpl: priorSend });
+      }
+    }
+    const sent = f.transport.mock.calls.length;
+    expect(sent + priorSend.mock.calls.length).toBe(limit === "tenant" ? 60 : 1024);
+    const priorIds = new Set(generate.mock.calls.map(call => call[4].tenantId));
+    expect(priorIds.size).toBe(limit === "tenant" ? 1 : 1024);
+    expect(priorIds.has(f.tenant.id)).toBe(limit === "tenant");
+    const spend = await f.repo.getTodayAiSpendMicros(f.tenant.id);
+    const response = await f.request(path, { ...f.input(path, explicit ? second.modelId : undefined), fields: ["description"] });
+    expect(response.status).toBe(201);
+    expect(generate.mock.lastCall?.[4]).toMatchObject({ tenantId: f.tenant.id });
+    expect(generate.mock.lastCall?.[4].requestBudget).toBe(budget);
+    expect(await f.repo.getAiModelPreference(f.scope)).toEqual(explicit ? { ...f.scope, ...second } : null);
+    expect(await f.repo.getTodayAiSpendMicros(f.tenant.id) - spend).toBe(explicit ? 85 : 55);
+    expect(f.transport.mock.calls.length - sent).toBe(1);
+    expect(reserve).not.toHaveBeenCalled();
+    expect(consume).not.toHaveBeenCalled();
   });
 
-  it("releases only its reservation, once, and never deletes a replacement window", () => {
+  it("keeps legacy reserve and release calls usable", () => {
     const budget = new AiRequestBudget();
-    const release = budget.reserve("concurrent");
-    budget.consume("concurrent"); release(); release();
-    for (let i = 1; i < 60; i++) budget.consume("concurrent");
-    expect(() => budget.consume("concurrent")).toThrow("limit reached");
-    const now = Date.now(); const clock = vi.spyOn(Date, "now").mockReturnValue(now);
-    const stale = budget.reserve("expired"); clock.mockReturnValue(now + 60_001);
-    budget.consume("expired"); stale();
-    for (let i = 1; i < 60; i++) budget.consume("expired");
-    expect(() => budget.consume("expired")).toThrow("limit reached");
+    const release = budget.reserve("tenant");
+    budget.consume("tenant");
+    release();
+    release();
   });
 
   it.each([403, 429, 503].flatMap(status => paths.flatMap(path => [true, false].map(explicit => ({ status, path, explicit })))))("preserves acceptance after upstream $status: $path explicit=$explicit", async ({ status, path, explicit }) => {
@@ -543,7 +550,7 @@ describe("B3 authenticated acceptance and captured generation (offline)", () => 
     const response = await f.request(paths[1], { maxProducts: 2, model: second.modelId });
     expect(response.status).toBe(502);
     expect(await f.repo.getAiModelPreference(f.scope)).toEqual({ ...f.scope, ...second });
-    expect(f.transport).toHaveBeenCalledTimes(2); expect(reserve).toHaveBeenCalledTimes(2);
+    expect(f.transport).toHaveBeenCalledTimes(2); expect(reserve).not.toHaveBeenCalled();
     expect(accept).toHaveBeenCalledTimes(1);
     expect(await f.repo.listSuggestions(f.tenant.id, 50)).toHaveLength(1);
   });
@@ -557,7 +564,7 @@ describe("B3 authenticated acceptance and captured generation (offline)", () => 
     expect((await f.request(paths[1], { maxProducts: 2 })).status).toBe(201);
     expect(f.models.length).toBeGreaterThan(1); expect(new Set(f.models)).toEqual(new Set([first.modelId]));
     expect(accept).toHaveBeenCalledTimes(1); expect(settings).not.toHaveBeenCalled();
-    expect(reserve).toHaveBeenCalledTimes(f.transport.mock.calls.length);
+    expect(reserve).not.toHaveBeenCalled();
   });
 });
 

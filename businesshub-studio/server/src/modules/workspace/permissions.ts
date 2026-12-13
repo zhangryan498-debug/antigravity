@@ -7,6 +7,7 @@ export class WorkspaceChangeError extends Error {
     readonly code: string,
     message: string,
     readonly deniedAreas?: Permission[],
+    readonly blockers?: string[],
   ) { super(message); }
 }
 
@@ -27,8 +28,11 @@ export function authorizeWorkspaceChange(role: Role, current: StudioState, next:
   const oldProducts = new Map(current.products.map(product => [product.id, product]));
   const newProducts = new Map(next.products.map(product => [product.id, product]));
   const existingSiteProducts = new Set(current.site.productIds);
-  if (next.site.productIds.some(id => !existingSiteProducts.has(id) && !newProducts.has(id))) {
-    throw new WorkspaceChangeError(422, "VALIDATION_FAILED", "新增的站点商品必须属于当前工作区");
+  if (new Set(next.site.productIds).size !== next.site.productIds.length) {
+    throw new WorkspaceChangeError(422, "VALIDATION_FAILED", "站点商品 ID 不得重复");
+  }
+  if (next.site.productIds.some(id => !existingSiteProducts.has(id) && newProducts.get(id)?.status !== "ready")) {
+    throw new WorkspaceChangeError(422, "VALIDATION_FAILED", "新增的站点商品必须属于当前工作区且已就绪");
   }
   if (current.products.some(product => !newProducts.has(product.id))) required.add("catalog:delete");
   for (const product of next.products) {
@@ -95,13 +99,14 @@ export function legacyRows(current: StudioState, visible: Set<string>, next?: St
   const refuse = () => { throw new WorkspaceChangeError(403, "PERMISSION_DENIED", "Scoped records are read-only"); };
   const tasks = new Map(current.tasks.map(t => [t.id, scopeOf(t, new Map())]));
   function rows<T extends LinkedRow>(stored: T[], supplied?: T[]): T[] {
-    const protectedRows = new Map(stored.filter(row => scopeOf(row, tasks).length).map(row => [row.id, row]));
+    const protectedRow = (row: T) => scopeOf(row, tasks).length > 0 || row.dedupeKey?.startsWith("listing:site:");
+    const protectedRows = new Map(stored.filter(protectedRow).map(row => [row.id, row]));
     const readable = (row: T) => scopeOf(row, tasks).every(id => visible.has(id));
     if (!supplied) return stored.filter(readable);
     const seen = new Set<string>();
     for (const row of supplied) {
       const original = protectedRows.get(row.id);
-      if (seen.has(row.id) || (original ? !readable(original) || !isDeepStrictEqual(original, row) : scopeOf(row, tasks).length > 0)) refuse();
+      if (seen.has(row.id) || (original ? !readable(original) || !isDeepStrictEqual(original, row) : protectedRow(row))) refuse();
       seen.add(row.id);
     }
     // Keep persisted sibling positions and order while replacing the editable rows in client order.

@@ -64,6 +64,22 @@ export const templateSchema = z.enum([
   "monochrome",
   "botanica",
 ]);
+export const listingSourceSchema = z.object({
+  schemaVersion: z.literal(1),
+  revision: z.number().int().safe().positive(),
+  sites: z.array(z.object({siteId: z.string().min(1), allowListing: z.boolean()}).strict())
+    .refine(entries => new Set(entries.map(e => e.siteId)).size === entries.length, "Duplicate site ID"),
+}).strict();
+export type ListingSource = z.infer<typeof listingSourceSchema>;
+
+export const createSiteSchema = z.object({
+  name: z.string().trim().min(1).max(80),
+  slug: z.string().min(2).max(64).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/).optional(),
+  template: templateSchema.optional(),
+  sourceSiteId: z.string().min(1).optional(),
+}).strict();
+export type CreateSite = z.infer<typeof createSiteSchema>;
+
 export type TemplateId = z.infer<typeof templateSchema>;
 
 export const faqItemSchema = z.object({
@@ -88,6 +104,16 @@ export const siteSchema = z.object({
   shippingPolicy: z.string().max(1200).optional(),
   externalStoreUrl: z.string().max(300).optional(),
 });
+export const patchSiteSchema = createSiteSchema.pick({name:true, slug:true}).partial().extend({
+  expectedRevision: z.number().int().safe().positive().optional(),
+  draft: siteSchema.extend({faqItems:z.array(faqItemSchema.strict()).max(6).optional()}).strict().optional(),
+  productFlags: z.array(z.object({
+    productId: z.string().min(1),
+    publicationState: z.enum(["assigned","published","excluded"]),
+    featured: z.boolean(),
+  }).strict()).optional(),
+}).strict();
+export type PatchSite = z.infer<typeof patchSiteSchema>;
 export type SiteDraft = z.infer<typeof siteSchema>;
 
 export const taskSchema = z.object({
@@ -143,6 +169,8 @@ export const runSchema = z.object({
 });
 
 export const releaseSchema = z.object({
+  selectedProductIds: z.array(z.string()).optional(),
+  productFlags: patchSiteSchema.shape.productFlags,
   siteId: z.string().optional(),
   id: z.string(),
   version: z.number().int().positive(),
@@ -152,6 +180,7 @@ export const releaseSchema = z.object({
 });
 
 export const restoreBackupSchema = z.object({
+  productFlags: patchSiteSchema.shape.productFlags,
   siteId: z.string().optional(),
   savedAt: z.string(),
   targetVersion: z.number().int().positive(),
@@ -317,6 +346,7 @@ export const suggestionTargetSchema = z.discriminatedUnion("kind", [
   }),
   z.object({
     kind: z.literal("site"),
+    siteId: z.string().min(1).optional(),
     field: z.enum(["kicker", "headline", "description", "cta"]),
   }),
 ]);

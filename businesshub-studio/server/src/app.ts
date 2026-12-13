@@ -11,6 +11,9 @@ import { outboundClient, OutboundRequestError, type OutboundClient } from "./mod
 import { legacyRows, permitsSiteReferences, WorkspaceChangeError } from "./modules/workspace/permissions.js";
 import { ShopifyCredentialError, validateCredentialKeys, type CredentialKeys } from "./modules/shopify/credentials.js";
 import {
+  createSiteSchema,
+  patchSiteSchema,
+  listingSourceSchema,
   backupEnvelopeSchema,
   batchGenerateInputSchema,
   generateSuggestionInputSchema,
@@ -164,11 +167,11 @@ async function readRawBody(req: IncomingMessage): Promise<Buffer> {
 
 async function readJsonBody(
   req: IncomingMessage,
+  requireValue = false,
 ): Promise<unknown> {
   const rawBuf = await readRawBody(req);
-  if (rawBuf.length === 0) return {};
   const raw = rawBuf.toString("utf-8").trim();
-  if (!raw) return {};
+  if (!raw && !requireValue) return {};
   try {
     return JSON.parse(raw);
   } catch {
@@ -267,12 +270,6 @@ export async function executeServerAutomationRun(opts: {
         task.autoResolvedAt = now;
         autoResolvedTasks += 1;
       }
-    } else if (task.dedupeKey === "readiness:site") {
-      if (nextState.site.generated && nextState.site.productIds.length > 0) {
-        task.state = "done";
-        task.autoResolvedAt = now;
-        autoResolvedTasks += 1;
-      }
     }
   }
 
@@ -341,27 +338,31 @@ export async function executeServerAutomationRun(opts: {
         }
       }
     } else if (wf.id === "readiness") {
-      scanned = 1;
-      if (!nextState.site.generated || nextState.site.productIds.length === 0) {
-        const dedupeKey = "readiness:site";
-        const exists = defaultTasks.some(
-          (t) => t.dedupeKey === dedupeKey && t.state !== "done",
-        );
-        if (exists) {
-          deduped += 1;
-        } else {
-          const tid = `t-srv-${randomBytes(4).toString("hex")}`;
-          nextState.tasks.unshift({
-            id: tid,
-            title: "检查独立站门面选品与首版生成状态",
-            source: wf.name,
-            state: "todo",
-            priority: "normal",
-            dedupeKey,
-            linkedView: "site",
-          });
-          newTaskIds.push(tid);
+      const result = await repo.siteRegistry({tenantId,actorId,traceId:"readiness",action:{kind:"readiness",scheduled:triggerSource === "scheduler"}});
+      const sites = result.sites as {id:string;ready:boolean}[];
+      scanned = sites.length;
+      for (const site of sites) {
+        const key = "readiness:site:" + site.id;
+        const open = nextState.tasks.filter(task => task.state !== "done" &&
+          (!task.linkedSiteId || task.linkedSiteId === site.id) && (!task.siteId || task.siteId === site.id) &&
+          (task.dedupeKey === key || (site.id === "site-default" && ["readiness","readiness:site"].includes(task.dedupeKey ?? ""))));
+        for (const [index,task] of open.entries()) {
+          task.dedupeKey = key;
+          task.linkedSiteId = site.id;
+          if (site.ready && index === 0) {
+            task.state = "done";
+            task.autoResolvedAt = now;
+            autoResolvedTasks++;
+          } else if (index > 0) {
+            task.state = "done";
+          }
         }
+        if (!site.ready && !open.length) {
+          const id = "t-srv-" + randomBytes(4).toString("hex");
+          nextState.tasks.unshift({id,title:"检查独立站门面选品与首版生成状态",source:wf.name,state:"todo",priority:"normal",
+            dedupeKey:key,linkedSiteId:site.id,linkedView:"site"});
+          newTaskIds.push(id);
+        } else if (!site.ready) deduped++;
       }
     }
 
@@ -1132,6 +1133,70 @@ export function createBusinessHubServer(options: ServerOptions) {
               [...original.state.tasks,...original.state.runs].some(row => hiddenIds.has(row.id))) return workspaceResponse({...current,state:projected});
           return workspaceResponse({...original,state:filtered});
         };
+        if (method === "GET" && subPath === "/sites/manifest") {
+          const {session} = await requireTenantAccess(req, tenantId, "workspace:read");
+          const manifest = await repo.siteRegistry({tenantId, actorId: session.user.id, traceId, action: {kind: "manifest"}});
+          res.setHeader("Content-Type", "application/json; charset=utf-8");
+          res.setHeader("Cache-Control", "private, no-store");
+          if (url.searchParams.get("download") === "1") res.setHeader("Content-Disposition", 'attachment; filename="sites-index.json"');
+          res.end(JSON.stringify(manifest) + "\n");
+          return;
+        }
+        if (subPath === "/sites/listing-source" && (method === "GET" || method === "PUT")) {
+          const {session} = await requireTenantAccess(req,tenantId,"tenant:manage");
+          const source = method === "PUT" ? listingSourceSchema.parse(await readJsonBody(req,true)) : undefined;
+          const result = await repo.siteRegistry({tenantId,actorId:session.user.id,traceId,action:{kind:"listingSource",source}});
+          res.setHeader("Cache-Control","private, no-store");
+          sendJson(req,res,200,{...result,traceId},traceId);
+          return;
+        }
+        const releaseCommand = /^\/sites\/([^/]+)\/releases(?:\/([^/]+)\/restore)?$/.exec(subPath);
+        const siteCommand = /^\/sites\/([^/]+)\/(archive|restore|delist|relist)$/.exec(subPath);
+        const detail = /^\/sites\/([^/]+)$/.exec(subPath);
+        if ((subPath === "/sites" && ["GET","POST"].includes(method)) ||
+            (detail && ["GET","PATCH"].includes(method) && decodeURIComponent(detail[1]) !== "manifest") || ((siteCommand || releaseCommand) && method === "POST")) {
+          const {session} = await requireTenantAccess(req,tenantId,method === "POST" && !siteCommand && !releaseCommand ? "site:create" : "workspace:read");
+          let action: Parameters<Repository["siteRegistry"]>[0]["action"];
+          if (method === "POST" && !siteCommand && !releaseCommand) {
+            if (!idemKey) throw new HttpError(400,"MISSING_IDEMPOTENCY_KEY","Idempotency-Key required");
+            const body = createSiteSchema.parse(await readJsonBody(req));
+            action = {kind:"create",body,key:idemKey,digest:requestDigest(body),path};
+          } else if (releaseCommand || siteCommand || (detail && method === "PATCH")) {
+            const kind = siteCommand?.[2] as "archive" | "restore" | "delist" | "relist";
+            const revisionBody = z.object({expectedRevision:z.number().int().safe().positive().optional()});
+            const schema = kind === "relist" ? revisionBody.extend({confirm:z.literal(true)}) : revisionBody;
+            const raw = await readJsonBody(req);
+            const patch = siteCommand || releaseCommand ? undefined : patchSiteSchema.parse(raw);
+            const {expectedRevision} = patch ?? schema.strict().parse(raw);
+            const header = req.headers["if-match"];
+            if (header !== undefined && (typeof header !== "string" || !/^"[0-9]+"$/.test(header))) throw new HttpError(400,"INVALID_REVISION","Invalid If-Match");
+            const revision = typeof header === "string" ? Number(header.slice(1,-1)) : expectedRevision;
+            if (revision === undefined) throw new HttpError(400,"MISSING_REVISION","Revision required");
+            if (!Number.isSafeInteger(revision) || revision < 1 || (expectedRevision !== undefined && revision !== expectedRevision)) throw new HttpError(400,"INVALID_REVISION","Invalid revision");
+            action = releaseCommand ? {kind:"release",siteId:decodeURIComponent(releaseCommand[1]),
+              releaseId:releaseCommand[2] && decodeURIComponent(releaseCommand[2]),revision} : patch ? {kind:"patch",siteId:decodeURIComponent(detail![1]),revision,body:patch} :
+              {kind,siteId:decodeURIComponent(siteCommand![1]),revision};
+          } else if (detail) {
+            action = {kind:"detail",siteId:decodeURIComponent(detail[1])};
+          } else {
+            const params = url.searchParams;
+            const limit = Number(params.get("limit") ?? 25);
+            if (!Number.isSafeInteger(limit) || limit < 1 || limit > 50) throw new HttpError(400,"INVALID_LIMIT","Limit must be between 1 and 50");
+            let after: [string,string] | undefined;
+            if (params.has("cursor")) {
+              try {
+                const cursor = params.get("cursor")!;
+                const decoded = Buffer.from(cursor,"base64url");
+                if (decoded.toString("base64url") !== cursor) throw Error();
+                after = z.tuple([z.string(),z.string()]).parse(JSON.parse(decoded.toString()));
+              } catch { throw new HttpError(400,"INVALID_CURSOR","Invalid cursor"); }
+            }
+            action = {kind:"list",limit,after,q:params.get("q") ?? undefined,listing:params.get("listingState") ?? undefined,lifecycle:params.get("lifecycleStatus") ?? undefined};
+          }
+          const result = await repo.siteRegistry({tenantId,actorId:session.user.id,traceId,action});
+          sendJson(req,res,action.kind === "create" ? 201 : 200,{...result,traceId},traceId);
+          return;
+        }
         const grant = /^\/sites\/([^/]+)\/members(?:\/([^/]+)\/role)?$/.exec(subPath);
         if (grant && (method === "GET" || (grant[2] && (method === "PUT" || method === "DELETE")))) {
           const {session} = await requireTenantAccess(req,tenantId,"tenant:manage");
@@ -1500,9 +1565,7 @@ export function createBusinessHubServer(options: ServerOptions) {
           );
           const authorizeGeneration = async (kind: string, targetSiteId = "site-default") => {
             if (kind === "site") {
-              const roles = await repo.listSiteRoles(tenantId, session.user.id);
-              const permissions = roles.find(row => row.siteId === targetSiteId)?.permissions ?? [];
-              if (permissions.includes("site:write") && permissions.includes("ai:generate")) return;
+              return repo.getSiteGenerationDraft(tenantId, targetSiteId, session.user.id);
             } else if (kind === "product" && hasPermission(role,"ai:generate")) return;
             throw new HttpError(403,"PERMISSION_DENIED","Generation denied");
           };
@@ -1526,7 +1589,7 @@ export function createBusinessHubServer(options: ServerOptions) {
             }
           }
           const input = generateSuggestionInputSchema.parse(requestBody);
-          await authorizeGeneration(input.target.kind);
+          const siteDraft = await authorizeGeneration(input.target.kind, input.target.kind === "site" ? input.target.siteId : undefined);
           const tenant = (await repo.getTenant(tenantId))!;
           if (tenant.aiCircuitOpen) {
             throw new HttpError(
@@ -1545,6 +1608,7 @@ export function createBusinessHubServer(options: ServerOptions) {
           }
 
           const ws = await repo.getWorkspace(tenantId);
+          if (siteDraft) ws.state.site = siteDraft;
           const selected = await prepareAiGeneration(repo, tenantId, session.user.id, generation.order, input, getProviderConfig(), options);
           buildSafePrompts({ target: input.target, state: ws.state, maxChars: 1 });
           const { draft, target } = input;
@@ -1826,10 +1890,10 @@ export function createBusinessHubServer(options: ServerOptions) {
           }
 
           if (suggestion.target.kind === "product" && !hasPermission(role,"ai:accept")) throw new HttpError(403,"PERMISSION_DENIED","Product action denied");
-          if (suggestion.siteId && suggestion.siteId !== "site-default") throw new HttpError(403,"PERMISSION_DENIED","Scoped action required");
           if (suggestion.target.kind === "site") {
-            const access = await siteAccess(session.user.id);
-            if (!access.permissions.includes("site:write") || !access.permissions.includes("ai:accept")) throw new HttpError(403,"PERMISSION_DENIED","Site action denied");
+            const roles = await repo.listSiteRoles(tenantId,session.user.id);
+            const rights = roles.find(r => r.siteId === (suggestion.siteId ?? "site-default"))?.permissions ?? [];
+            if (!rights.includes("site:write") || !rights.includes("ai:accept")) throw new HttpError(403,"PERMISSION_DENIED","Site action denied");
           }
           if (action === "reject") {
             if (suggestion.reviewStatus !== "pending") {
@@ -1864,6 +1928,11 @@ export function createBusinessHubServer(options: ServerOptions) {
             .object({ force: z.boolean().optional() })
             .parse(await readJsonBody(req));
 
+          if (suggestion.target.kind === "site") {
+            const site = await repo.siteRegistry({tenantId,actorId:session.user.id,traceId,action:{kind:"suggestion",siteId:suggestion.siteId ?? "site-default",id:suggestionId,decision:action,force:actionBody.force}});
+            sendJson(req,res,200,{site,suggestion:await repo.getSuggestion(tenantId,suggestionId),workspace:await project(await repo.getWorkspace(tenantId),session.user.id)},traceId);
+            return;
+          }
           const ws = await repo.getWorkspace(tenantId);
           const nextState: StudioState = JSON.parse(JSON.stringify(ws.state));
 
@@ -1894,10 +1963,6 @@ export function createBusinessHubServer(options: ServerOptions) {
               if (prod.status === "ready") {
                 prod.status = "review";
               }
-            } else {
-              const siteField = suggestion.target.field;
-              previousValue = nextState.site[siteField];
-              nextState.site[siteField] = suggestion.content;
             }
             const savedWs = await repo.saveWorkspace({
               tenantId,
@@ -1978,24 +2043,6 @@ export function createBusinessHubServer(options: ServerOptions) {
                 prod.status = suggestion.previousStatus;
               }
               prod.updatedAt = new Date().toISOString();
-            } else {
-              const siteField = suggestion.target.field;
-              if (
-                !actionBody.force &&
-                nextState.site[siteField] !== suggestion.content
-              ) {
-                throw new HttpError(
-                  409,
-                  "REVOKE_CONFLICT",
-                  "该站点字段在采纳后已被后续编辑或其他建议更新，已拦截自动回退以防覆盖最新修改",
-                  {
-                    currentValue: nextState.site[siteField],
-                    acceptedValue: suggestion.content,
-                    restoreValue: restoreVal,
-                  },
-                );
-              }
-              nextState.site[siteField] = restoreVal;
             }
             const savedWs = await repo.saveWorkspace({
               tenantId,
@@ -2620,6 +2667,7 @@ export function createBusinessHubServer(options: ServerOptions) {
       }
       if (err instanceof WorkspaceChangeError) {
         sendJson(req, res, err.statusCode, { error: { code: err.code, message: err.message,
+          ...(err.blockers ? {blockers:err.blockers} : {}),
           ...(err.deniedAreas ? { details: { deniedAreas: err.deniedAreas } } : {}) } }, traceId);
         return;
       }

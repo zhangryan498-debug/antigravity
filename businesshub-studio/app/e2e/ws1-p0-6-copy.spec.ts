@@ -161,10 +161,12 @@ test.describe("WS1 P0-6 copy.md Section 1 strings render byte-exact", () => {
     await page.goto("/");
     await gotoCloud(page);
     await registerTenant(page);
+    await expect(page.getByTestId("cloud-revision-badge")).toHaveText("r1");
     await page
-      .getByRole("button", { name: "将当前本地数据迁入服务端" })
+      .getByRole("button", { name: "同步当前改动到服务端" })
       .click();
-    await expect(page.getByText(/已将本地工作区迁入服务端/)).toBeVisible();
+    await expect(page.getByTestId("cloud-revision-badge")).toHaveText("r2");
+    await expect(page.getByText(/已同步到服务端版本 r2/)).toBeVisible();
 
     await page.getByLabel("建议目标类型").selectOption("product");
     await page.getByLabel("目标商品").selectOption("p-tote");

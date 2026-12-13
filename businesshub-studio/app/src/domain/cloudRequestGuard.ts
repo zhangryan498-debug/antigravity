@@ -148,3 +148,28 @@ export class SiteRequestFence {
 
 /** The app-wide site fence, chained to the session guard. */
 export const siteRequestFence = new SiteRequestFence(cloudRequestGuard);
+
+/** M2-S6b: a fenced request's outcome; late success and late failure both read as discarded. */
+export type FencedResult<T> = { status: "applied"; value: T } | { status: "discarded" };
+
+/**
+ * M2-S6b: runs a site sync request (detail, save, manifest, ...) under `fence`.
+ * Its value comes back only while the ticket is current; a late response or a
+ * late rejection after an account, tenant or site switch, or sign-out (null),
+ * is dropped instead of being returned or thrown.
+ */
+export async function runFencedResult<T>(
+  request: () => Promise<T>,
+  fence: SiteRequestFence = siteRequestFence,
+): Promise<FencedResult<T>> {
+  const ticket = fence.begin();
+  let value: T;
+  try {
+    value = await request();
+  } catch (error) {
+    if (!fence.isCurrent(ticket)) return { status: "discarded" };
+    throw error;
+  }
+  if (!fence.isCurrent(ticket)) return { status: "discarded" };
+  return { status: "applied", value };
+}

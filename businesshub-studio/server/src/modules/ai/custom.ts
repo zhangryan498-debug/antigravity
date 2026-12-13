@@ -1,10 +1,11 @@
 import { isIP } from "node:net";
 import type { LookupAddress } from "node:dns";
-import { customModelSchema, customConfigSchema, customGenerationSchema, type CustomConfig, type CustomProtocol } from "../../contracts.js";
-import { isPublicAddress } from "../outbound.js";
+import { TARGET_FIELD_MAX_LENGTH, customModelSchema, customConfigSchema, customGenerationSchema, type CustomConfig, type CustomProtocol } from "../../contracts.js";
+import { buildSafePrompts, MAX_OUTPUT_TOKENS, validateSuggestionOutput, type GenerationContext } from "./providers.js";
+import { isPublicAddress, type OutboundClient } from "../outbound.js";
 
 export class CustomInputError extends Error {
-  constructor(readonly statusCode: number, readonly code: string) { super(code); }
+  constructor(readonly statusCode: number, readonly code: string, readonly retryable = false) { super(code); }
 }
 
 function reject(code = "VALIDATION_FAILED"): never { throw new CustomInputError(422, code); }
@@ -76,18 +77,12 @@ export interface ModelListFetcher {
 }
 
 // The caller supplies the checked transport and handles persistence after success.
-export async function discoverCustomModels(input: unknown, fetchList: ModelListFetcher, policy: LocalPolicy = {}) {
+export async function discoverCustomModels(input: unknown, fetchList: ModelListFetcher | OutboundClient, policy: LocalPolicy = {}) {
   const config = validateCustomConfig(input, policy);
-  const anthropic = config.protocol === "anthropic-messages";
   const gemini = config.protocol === "gemini-generate-content";
-  const headers: Record<string, string> = { "Accept-Encoding": "identity" };
-  if (anthropic) headers["anthropic-version"] = "2023-06-01";
-  if (config.apiKey) {
-    if (anthropic) headers["x-api-key"] = config.apiKey;
-    else if (gemini) headers["x-goog-api-key"] = config.apiKey;
-    else headers.Authorization = "Bearer " + config.apiKey;
-  }
-  const response = await fetchList({ method: "GET", url: config.baseUrl + (anthropic ? "/v1/models" : "/models"), headers });
+  const response = typeof fetchList === "function"
+    ? await legacyList(config, fetchList)
+    : await checkedCustomList(config, fetchList);
   const entries = field(response, gemini ? "models" : "data");
   if (!Array.isArray(entries)) throw new CustomInputError(502, "PROVIDER_MODEL_LIST_INVALID");
   const ids = new Set<string>();
@@ -104,4 +99,141 @@ export async function discoverCustomModels(input: unknown, fetchList: ModelListF
 function field(value: unknown, key: string): unknown {
   return typeof value === "object" && value !== null && Object.hasOwn(value, key)
     ? (value as Record<string, unknown>)[key] : undefined;
+}
+
+function legacyList(config: CustomConfig, fetchList: ModelListFetcher) {
+  const anthropic = config.protocol === "anthropic-messages";
+  const gemini = config.protocol === "gemini-generate-content";
+  const headers: Record<string, string> = { "Accept-Encoding": "identity" };
+  if (anthropic) headers["anthropic-version"] = "2023-06-01";
+  if (config.apiKey) {
+    if (anthropic) headers["x-api-key"] = config.apiKey;
+    else if (gemini) headers["x-goog-api-key"] = config.apiKey;
+    else headers.Authorization = "Bearer " + config.apiKey;
+  }
+  return fetchList({ method: "GET", url: config.baseUrl + (anthropic ? "/v1/models" : "/models"), headers });
+}
+
+async function readCustomJson(response: Response, action: "generation" | "discovery"): Promise<unknown> {
+  if (!response.ok) {
+    const status = response.status;
+    if (action === "generation" && [400, 404, 422].includes(status)) {
+      // The checked transport has already bounded the body. Only the exact indicator is public.
+      const body: unknown = await response.json().catch(() => undefined);
+      if (field(field(body, "error"), "code") === "model_not_found") {
+        throw new CustomInputError(502, "PROVIDER_MODEL_NOT_FOUND");
+      }
+    }
+    throw new CustomInputError(502, "PROVIDER_HTTP_ERROR", status === 429 || status >= 500);
+  }
+  const invalidCode = action === "generation" ? "OUTPUT_SCHEMA_INVALID" : "PROVIDER_MODEL_LIST_INVALID";
+  try { return await response.json(); }
+  catch { throw new CustomInputError(502, invalidCode); }
+}
+
+async function checkedCustomList(config: CustomConfig, client: OutboundClient) {
+  const response = await client.requestCustom({
+    baseUrl: config.baseUrl, path: config.protocol === "anthropic-messages" ? "v1/models" : "models", protocol: config.protocol,
+    action: "discovery", apiKey: config.apiKey ?? null,
+  });
+  return readCustomJson(response, "discovery");
+}
+
+function customUsage(value: unknown, config: CustomConfig, model: string) {
+  const countFields = {
+    "openai-compatible": ["prompt_tokens", "completion_tokens"],
+    "anthropic-messages": ["input_tokens", "output_tokens"],
+    "gemini-generate-content": ["promptTokenCount", "candidatesTokenCount"],
+  }[config.protocol];
+  const input = field(value, countFields[0]);
+  const output = field(value, countFields[1]);
+  if ((value === undefined || (value !== null && typeof value === "object" && !Array.isArray(value))) &&
+      input === undefined && output === undefined) {
+    return { usageStatus: "absent", usageReturned: false, spendCalculated: false };
+  }
+  if (typeof input !== "number" || !Number.isSafeInteger(input) || input < 0 ||
+      typeof output !== "number" || !Number.isSafeInteger(output) || output < 0) {
+    return { usageStatus: "malformed_usage", usageNotice: "malformed usage", spendCalculated: false };
+  }
+  const price = config.prices.find(row => row.model === model);
+  const counts = { usageStatus: "returned", usageReturned: true, inputTokens: input, outputTokens: output };
+  if (price?.inputUsdPerMillion == null || price.outputUsdPerMillion == null) {
+    return { ...counts, spendCalculated: false };
+  }
+  const costUsd = input / 1e6 * price.inputUsdPerMillion + output / 1e6 * price.outputUsdPerMillion;
+  return Number.isFinite(costUsd) ? { ...counts, spendCalculated: true, costUsd } : { ...counts, spendCalculated: false };
+}
+
+export async function generateCustomOpenAi(configInput: unknown, generationInput: unknown,
+  context: Omit<GenerationContext, "maxChars">, client: OutboundClient, policy: LocalPolicy = {}) {
+  return generateCustom("openai-compatible", configInput, generationInput, context, client, policy);
+}
+
+export async function generateCustomAnthropic(configInput: unknown, generationInput: unknown,
+  context: Omit<GenerationContext, "maxChars">, client: OutboundClient, policy: LocalPolicy = {}) {
+  return generateCustom("anthropic-messages", configInput, generationInput, context, client, policy);
+}
+
+export async function generateCustomGemini(configInput: unknown, generationInput: unknown,
+  context: Omit<GenerationContext, "maxChars">, client: OutboundClient, policy: LocalPolicy = {}) {
+  return generateCustom("gemini-generate-content", configInput, generationInput, context, client, policy);
+}
+
+async function generateCustom(protocol: CustomProtocol, configInput: unknown, generationInput: unknown,
+  context: Omit<GenerationContext, "maxChars">, client: OutboundClient, policy: LocalPolicy = {}) {
+  const config = validateCustomConfig(configInput, policy);
+  if (config.protocol !== protocol) return reject();
+  const { model, reasoningEffort } = validateCustomGeneration(generationInput, config);
+  const maxChars = TARGET_FIELD_MAX_LENGTH[context.target.kind + "." + context.target.field];
+  const { systemPrompt, userPrompt } = buildSafePrompts({ ...context, maxChars });
+  const anthropic = protocol === "anthropic-messages";
+  const userMessage = { role: "user", content: userPrompt };
+  const gemini = protocol === "gemini-generate-content";
+  const fields = anthropic
+    ? { system: systemPrompt, messages: [userMessage], ...(reasoningEffort && { output_config: { effort: reasoningEffort } }) }
+    : { messages: [{ role: "system", content: systemPrompt }, userMessage], ...(reasoningEffort && { reasoning_effort: reasoningEffort }) };
+  const body = gemini ? {
+    systemInstruction: { parts: [{ text: systemPrompt }] },
+    contents: [{ role: "user", parts: [{ text: userPrompt }] }],
+    generationConfig: {
+      temperature: 0.4, maxOutputTokens: MAX_OUTPUT_TOKENS, responseMimeType: "application/json",
+      ...(reasoningEffort && { thinkingConfig: { thinkingLevel: reasoningEffort } }),
+    },
+  } : { model, max_tokens: MAX_OUTPUT_TOKENS, ...fields };
+  const path = gemini ? "models/" + encodeURIComponent(model) + ":generateContent"
+    : anthropic ? "v1/messages" : "chat/completions";
+  const response = await client.requestCustom({
+    baseUrl: config.baseUrl, protocol, apiKey: config.apiKey ?? null,
+    action: "generation", path, body: JSON.stringify(body),
+  });
+  const data = await readCustomJson(response, "generation");
+  const returnedModel = field(data, gemini ? "modelVersion" : "model");
+  if (typeof returnedModel !== "string" || !returnedModel.trim()) throw new CustomInputError(502, "PROVIDER_IDENTITY_INVALID");
+  const blocks = field(data, gemini ? "candidates" : anthropic ? "content" : "choices");
+  let content: unknown;
+  if (Array.isArray(blocks)) {
+    if (gemini) {
+      const parts = field(field(blocks[0], "content"), "parts");
+      if (Array.isArray(parts)) {
+        const texts = parts.filter(part => field(part, "thought") !== true).map(part => field(part, "text"));
+        if (texts.every(text => typeof text === "string")) content = texts.join("");
+      }
+    } else if (anthropic) {
+      const texts = blocks.filter(block => field(block, "type") === "text").map(block => field(block, "text"));
+      if (texts.every(text => typeof text === "string")) content = texts.join("");
+    } else {
+      content = field(field(blocks[0], "message"), "content");
+    }
+  }
+  let raw: unknown;
+  if (typeof content === "string") {
+    try { raw = JSON.parse(content); }
+    catch { /* The shared validator rejects malformed content. */ }
+  }
+  const output = validateSuggestionOutput(raw, maxChars);
+  return { output, requestedModel: model, returnedModel,
+    identityStatus: model === returnedModel ? "verified" : "unverified_model_identity",
+    ...(model !== returnedModel && { identityNotice: "unverified model identity" }),
+    ...customUsage(field(data, gemini ? "usageMetadata" : "usage"), config, model),
+  };
 }

@@ -310,7 +310,7 @@ async function openGeneration(page: Page) {
   const badge = page.getByTestId("cloud-revision-badge");
   await expect(badge).toHaveText(`r${serverRevision}`);
   if (serverRevision === 1) {
-    await page.getByRole("button", { name: "将当前本地数据迁入服务端" }).click();
+    await page.getByRole("button", { name: "同步当前改动到服务端" }).click();
     await expect(badge).toHaveText("r2");
   }
   await page.getByLabel("目标商品").selectOption("p-shirt");

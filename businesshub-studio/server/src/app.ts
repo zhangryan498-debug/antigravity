@@ -812,7 +812,7 @@ export function createBusinessHubServer(options: ServerOptions) {
         (method === "PATCH" && /^\/api\/v1\/tenants\/[^/]+\/ai\/custom-configs\/[a-f0-9]{32}\/[1-9]\d*$/.test(path));
       const customTest = (method === "GET" || method === "POST") &&
         /^\/api\/v1\/tenants\/[^/]+\/ai\/custom-configs\/([a-f0-9]{32})\/([1-9]\d*)\/test$/.exec(path);
-      if (!customSave && !(customTest && method === "POST")) checkRateLimit(`ip:${clientIp}`, rateLimitMax);
+      if (!customSave && !customTest) checkRateLimit(`ip:${clientIp}`, rateLimitMax);
 
       // 1. Health & Provider Readiness (不泄漏任何密钥原文！)
       if (method === "GET" && path === "/api/v1/health") {

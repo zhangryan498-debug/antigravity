@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type FormEvent } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent, useMemo } from "react";
 import { BusyLabel, SkeletonRegion } from "./AsyncFeedback";
 import { EmptyState } from "./EmptyState";
 import { formatDemoConnectError } from "./p14ErrorCopy";
@@ -188,6 +188,13 @@ const PROTECTED_ROW_LABELS: Record<string, string> = {
   owner: "租户所有者",
   admin: "租户管理员",
 };
+
+/** m2-ui-copy-spec §3.6 boundary lines; the anti-lockout line is SITE_ROLE_ANTI_LOCKOUT_COPY. */
+const SITE_ROLE_BOUNDARY_COPY = [
+  "除默认站点外，其余站点在显式授予单站成员权限前对非管理员隐藏；单站授权将替换而非叠加租户角色投影。",
+  "商品运营（merchandiser）在站点维度为只读，未获授予含站点写入权限的角色前不可生成站点文案。",
+  "单站角色仅作用于所选站点，不会授予租户管理（tenant:manage）、主目录管理、自动化、新建或归档站点与发布回滚权限。",
+] as const;
 
 export function SiteRoleGrantsPanel({
   session,
@@ -409,6 +416,11 @@ export function SiteRoleGrantsPanel({
           </button>
         </div>
       </div>
+      {SITE_ROLE_BOUNDARY_COPY.map((line) => (
+        <p key={line} className="field-hint">
+          {line}
+        </p>
+      ))}
       <p className="field-hint">{SITE_ROLE_ANTI_LOCKOUT_COPY}</p>
       {banner && (
         <div className="m2-notice" role="alert" data-testid="site-role-error">
@@ -604,6 +616,9 @@ export function CloudWorkbench({
   onToast,
   serverSnapshot,
   onServerSnapshot,
+  activeSiteId,
+  onRefreshCloudAccess,
+  onSiteRevoked,
 }: {
   localState: StudioState;
   session: CloudSession | null;
@@ -617,6 +632,12 @@ export function CloudWorkbench({
     message: string,
   ) => void;
   onToast: (msg: string) => void;
+  /** M2-S8: App's active site; seeds the single-site role panel. */
+  activeSiteId?: string;
+  /** M2-S8: re-reads GET /auth/me so siteRoles reflect the latest grants. */
+  onRefreshCloudAccess?: () => Promise<void>;
+  /** M2-S8: a site answered 404 SITE_NOT_FOUND; App falls back to a visible site. */
+  onSiteRevoked?: (siteId: string) => void;
 }) {
   const [health, setHealth] = useState<HealthInfo | null>(null);
   const [healthError, setHealthError] = useState<string>("");
@@ -1159,28 +1180,64 @@ export function CloudWorkbench({
     view: CloudRoleErrorView;
     retry: () => void;
   } | null>(null);
-
-  const handleGenerateSuggestion = async (e: FormEvent) => {
-    e.preventDefault();
+  // M2-S8: members seen through upsertMember in this session, plus the signed-in
+  // user, so the role panel can show emails and apply anti-lockout by role.
+  const memberCacheKey = session ? `${session.tenant.id}:${session.user.id}` : "";
+  const [memberCache, setMemberCache] = useState<{
+    key: string;
+    members: Record<string, KnownTenantMember>;
+  }>({ key: "", members: {} });
+  const knownMembers = useMemo<Record<string, KnownTenantMember>>(() => {
+    if (!session) return {};
+    const cached = memberCache.key === memberCacheKey ? memberCache.members : {};
+    return {
+      ...cached,
+      [session.user.id]: {
+        email: session.user.email,
+        displayName: session.user.displayName || undefined,
+        role: session.role,
+      },
+    };
+  }, [session, memberCache, memberCacheKey]);
+  // M2-S8: explicit refresh after a site AI conflict or permission change:
+  // reload suggestions, then re-read GET /auth/me. Never runs on its own.
+  const refreshSiteAi = () => {
+    setSiteAiError(null);
     if (!session) return;
+    void (async () => {
+      await refreshTenantResources(session);
+      await onRefreshCloudAccess?.();
+    })().catch((err: unknown) => {
+      setSiteAiError({ view: formatCloudRoleError(err, "site"), retry: refreshSiteAi });
+    });
+  };
+
+  const handleGenerateSuggestion = (e: FormEvent) => {
+    e.preventDefault();
     if (targetScope === "site" && !canGenerateSelectedSiteAi) return;
+    const target: SuggestionTarget =
+      targetScope === "product"
+        ? {
+            kind: "product",
+            productId: selectedProductId,
+            field: productField,
+          }
+        : {
+            kind: "site",
+            field: siteField,
+            siteId: selectedAiSiteId,
+          };
+    void runGenerateSuggestion(target);
+  };
+
+  // M2-S8: the target is captured so an explicit retry replays the same request.
+  const runGenerateSuggestion = async (target: SuggestionTarget) => {
+    if (!session) return;
     const busyLock = claimBusy("generate");
     if (!busyLock) return;
     setErrorBanner("");
     const ticket = beginRequest();
     try {
-      const target: SuggestionTarget =
-        targetScope === "product"
-          ? {
-              kind: "product",
-              productId: selectedProductId,
-              field: productField,
-            }
-          : {
-              kind: "site",
-              field: siteField,
-              siteId: selectedAiSiteId,
-            };
       setSiteAiError(null);
       const res = submitValue(
         await models.controller.submit(
@@ -1204,7 +1261,20 @@ export function CloudWorkbench({
       );
     } catch (err) {
       if (!isLive(ticket)) return;
-      setErrorBanner(err instanceof Error ? err.message : "文案建议生成失败");
+      if (target.kind === "site") {
+        // M2-S8: canonical site copy only, never err.message or the site ID.
+        const view = formatCloudRoleError(err, "site");
+        if (view.siteRevoked) onSiteRevoked?.(target.siteId ?? DEFAULT_SITE_ID);
+        setSiteAiError({
+          view,
+          retry: () => {
+            setSiteAiError(null);
+            void runGenerateSuggestion(target);
+          },
+        });
+      } else {
+        setErrorBanner(err instanceof Error ? err.message : "文案建议生成失败");
+      }
     } finally {
       releaseBusy(busyLock);
     }
@@ -1259,6 +1329,7 @@ export function CloudWorkbench({
     if (!busyLock) return;
     setErrorBanner("");
     const ticket = beginRequest();
+    if (sug.target.kind === "site") setSiteAiError(null);
     try {
       const res = await actOnSuggestion(session, sug.id, action, { force });
       ensureLive(ticket);
@@ -1312,7 +1383,22 @@ export function CloudWorkbench({
       await refreshTenantResources(activeSession);
     } catch (err) {
       if (!isLive(ticket)) return;
-      if (err instanceof CloudApiError && err.code === "REVOKE_CONFLICT") {
+      if (sug.target.kind === "site") {
+        // M2-S8: canonical site copy only, never err.message or the site ID.
+        const view = formatCloudRoleError(err, "site");
+        if (view.siteRevoked) onSiteRevoked?.(sug.target.siteId ?? DEFAULT_SITE_ID);
+        if (err instanceof CloudApiError && err.code === "REVOKE_CONFLICT") {
+          setRevokeConflictPrompt({ sug, message: view.message });
+        } else {
+          setSiteAiError({
+            view,
+            retry: () => {
+              setSiteAiError(null);
+              void handleSuggestionAction(sug, action, force);
+            },
+          });
+        }
+      } else if (err instanceof CloudApiError && err.code === "REVOKE_CONFLICT") {
         setRevokeConflictPrompt({
           sug,
           message: err.message,
@@ -1630,12 +1716,23 @@ export function CloudWorkbench({
     try {
       const res = await upsertMember(session, built.input);
       ensureLive(ticket);
+      setMemberCache((prev) => ({
+        key: memberCacheKey,
+        members: {
+          ...(prev.key === memberCacheKey ? prev.members : {}),
+          [res.member.userId]: {
+            email: res.member.email,
+            displayName: res.member.displayName || undefined,
+            role: res.member.role,
+          },
+        },
+      }));
       setMemberEmail("");
       setMemberPassword("");
       await refreshTenantResources(session);
       ensureLive(ticket);
       onToast(
-        `已将成员 ${res.member.email} 设为 ${ROLE_LABELS[res.member.role]}`,
+        `已将成员 ${res.member.email} 设为 ${ROLE_LABELS[res.member.role]}（成员 ID：${res.member.userId}）`,
       );
     } catch (err) {
       if (!isLive(ticket)) return;
@@ -1819,6 +1916,18 @@ export function CloudWorkbench({
             <p>{revokeConflictPrompt.message}</p>
           </div>
           <div className="modal-actions">
+            {revokeConflictPrompt.sug.target.kind === "site" && (
+              <button
+                type="button"
+                className="button button-secondary"
+                onClick={() => {
+                  setRevokeConflictPrompt(null);
+                  refreshSiteAi();
+                }}
+              >
+                刷新站点权限与建议
+              </button>
+            )}
             <button
               type="button"
               className="button button-secondary"
@@ -2538,6 +2647,25 @@ export function CloudWorkbench({
                 </select>
               </label>
 
+              {siteAiError && (
+                <div className="m2-notice" role="alert" data-testid="site-ai-error">
+                  <p>{siteAiError.view.message}</p>
+                  {siteAiError.view.canRetry && (
+                    <button
+                      type="button"
+                      className="button button-secondary m2-retry"
+                      onClick={siteAiError.retry}
+                    >
+                      重试
+                    </button>
+                  )}
+                  {siteAiError.view.canRefresh && (
+                    <button type="button" className="button button-secondary" onClick={refreshSiteAi}>
+                      刷新站点权限与建议
+                    </button>
+                  )}
+                </div>
+              )}
               {targetScope === "product" ? (
                 <>
                   <label>
@@ -2592,20 +2720,6 @@ export function CloudWorkbench({
                   <p className="field-hint" data-testid="site-ai-denied">
                     当前角色在该站点无生成站点 AI 内容的权限，请联系租户管理员。
                   </p>
-                )}
-                {siteAiError && (
-                  <div className="m2-notice" role="alert">
-                    <p>{siteAiError.view.message}</p>
-                    {siteAiError.view.canRetry && (
-                      <button
-                        type="button"
-                        className="button button-secondary m2-retry"
-                        onClick={siteAiError.retry}
-                      >
-                        重试
-                      </button>
-                    )}
-                  </div>
                 )}
                 <label>
                   <span>站点首屏字段</span>
@@ -2821,9 +2935,18 @@ export function CloudWorkbench({
               <SiteRoleGrantsPanel
                 session={session}
                 sites={visibleSites}
-                initialSiteId={selectedAiSiteId}
+                initialSiteId={
+                  activeSiteId !== undefined && visibleSites.some((s) => s.id === activeSiteId)
+                    ? activeSiteId
+                    : selectedAiSiteId
+                }
+                knownMembers={knownMembers}
                 onToast={onToast}
-                onRefreshAccess={() => refreshTenantResources(session)}
+                onRefreshAccess={async () => {
+                  await refreshTenantResources(session);
+                  await onRefreshCloudAccess?.();
+                }}
+                onSiteRevoked={onSiteRevoked}
               />
             </section>
           )}

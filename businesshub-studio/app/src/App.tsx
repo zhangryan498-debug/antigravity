@@ -10,7 +10,7 @@ import {
   SiteOverviewSummary,
   SiteWorkspace,
 } from "./features";
-import { CloudWorkbench } from "./cloudFeatures";
+import { CloudWorkbench, mergeAuthMeIntoSession } from "./cloudFeatures";
 import { ApiSettingsSection } from "./DefaultModelSettings";
 import { EmptyState } from "./EmptyState";
 import { Icon, type IconName } from "./Icon";
@@ -21,8 +21,12 @@ import {
   logoutSession,
   saveCloudSession,
   type CloudSession,
+  fetchAuthMe,
+  CloudApiError,
 } from "./domain/cloudClient";
 import { cloudRequestGuard } from "./domain/cloudRequestGuard";
+import { formatSiteError } from "./p14ErrorCopy";
+import { resolveActiveSiteAfterRefresh } from "./domain/memberForm";
 import { downloadShopifyCsvFile, exportShopifyCsv } from "./domain/shopifyCsv";
 import {
   useEffect,
@@ -179,6 +183,8 @@ function App() {
   });
   // U-01 round 2: the session in effect NOW (not a render closure). Updated
   // synchronously on every change so a late response can compare against it.
+  // M2-S8: no visible site is left for this account (all grants revoked).
+  const [cloudSiteAccessDenied, setCloudSiteAccessDenied] = useState(false);
   const cloudSessionRef = useRef<CloudSession | null>(cloudSession);
   const handleCloudSessionChange = (next: CloudSession | null) => {
     // U-13: invalidate requests of the old session before anything re-renders.
@@ -186,8 +192,90 @@ function App() {
     cloudSessionRef.current = next;
     setCloudSession(next);
     if (next) saveCloudSession(next);
-    else clearCloudSession();
+    else {
+      clearCloudSession();
+      setCloudSiteAccessDenied(false);
+    }
   };
+  // M2-S8: re-read GET /auth/me so role, permissions and siteRoles match the
+  // server. An answer for a replaced or logged-out session is dropped.
+  const refreshCloudAccess = async (): Promise<void> => {
+    const started = cloudSessionRef.current;
+    if (!started) return;
+    const ticket = cloudRequestGuard.begin();
+    try {
+      const me = await fetchAuthMe(started);
+      const current = cloudSessionRef.current;
+      if (!cloudRequestGuard.isCurrent(ticket) || !current) return;
+      if (!isSameCloudSession(started, current)) return;
+      const merged = mergeAuthMeIntoSession(current, me);
+      if (merged !== current) handleCloudSessionChange(merged);
+    } catch (err) {
+      if (!cloudRequestGuard.isCurrent(ticket)) return;
+      if (err instanceof CloudApiError && err.statusCode === 401) {
+        handleCloudSessionChange(null);
+      }
+      showToast(formatSiteError(err));
+    }
+  };
+  type CloudSiteRoles = NonNullable<CloudSession["siteRoles"]>;
+  // M2-S8: when the active site is no longer visible, drop its unsaved edits
+  // and fall back to a visible site. Copy never names the hidden site.
+  const applyCloudSiteVisibility = (siteRoles: CloudSiteRoles, notFound: boolean) => {
+    const resolution = resolveActiveSiteAfterRefresh(siteActiveId, siteRoles, { notFound });
+    if (!resolution.revoked) {
+      setCloudSiteAccessDenied(false);
+      return;
+    }
+    setBuilderPending(null);
+    setSitePendingOrder(null);
+    setBuilderEpoch((epoch) => epoch + 1);
+    if (resolution.activeSiteId !== null) {
+      setSiteActiveId(resolution.activeSiteId);
+      setCloudSiteAccessDenied(false);
+    } else {
+      setCloudSiteAccessDenied(true);
+    }
+    showToast(formatSiteError("SITE_NOT_FOUND"));
+  };
+  // M2-S8: a request on a site answered 404 SITE_NOT_FOUND.
+  const handleCloudSiteRevoked = (revokedSiteId: string) => {
+    const siteRoles = cloudSessionRef.current?.siteRoles;
+    if (siteRoles !== undefined && revokedSiteId === siteActiveId) {
+      applyCloudSiteVisibility(
+        siteRoles.filter((grant) => grant.siteId !== revokedSiteId),
+        true,
+      );
+    }
+    void refreshCloudAccess();
+  };
+  // Effects reach the latest handlers through a ref, so they run only when
+  // the session or its siteRoles change.
+  const cloudAccessHandlers = useRef({
+    apply: applyCloudSiteVisibility,
+    refresh: refreshCloudAccess,
+  });
+  useEffect(() => {
+    cloudAccessHandlers.current = {
+      apply: applyCloudSiteVisibility,
+      refresh: refreshCloudAccess,
+    };
+  });
+  const hydratedAccessKey = useRef<string | null>(null);
+  useEffect(() => {
+    if (!cloudSession || cloudSession.siteRoles !== undefined) return;
+    const key = cloudSessionIdentity(cloudSession);
+    if (hydratedAccessKey.current === key) return;
+    hydratedAccessKey.current = key;
+    void cloudAccessHandlers.current.refresh();
+  }, [cloudSession]);
+  const cloudSiteRoles = cloudSession?.siteRoles;
+  const appliedSiteRoles = useRef<CloudSiteRoles | undefined>(undefined);
+  useEffect(() => {
+    if (cloudSiteRoles === undefined || appliedSiteRoles.current === cloudSiteRoles) return;
+    appliedSiteRoles.current = cloudSiteRoles;
+    cloudAccessHandlers.current.apply(cloudSiteRoles, false);
+  }, [cloudSiteRoles]);
   // U-01 round 2: last server workspace seen for a session, as
   // syncComparableJson. Shared by the cloud page (unsynced badge) and the
   // catalog approve (which must not run on unsynced local edits).
@@ -1551,6 +1639,10 @@ const createTask = (input: TaskInput) => {
             />
             <SiteOverviewSummary
               state={studio}
+              cloudSession={cloudSession}
+              cloudAccessDenied={cloudSiteAccessDenied}
+              onRefreshCloudAccess={refreshCloudAccess}
+              onCloudSiteRevoked={handleCloudSiteRevoked}
               onOpenSite={(id, opener) => {
                 setSiteFocus({ id, nonce: Date.now(), opener });
                 setView("site");
@@ -1671,9 +1763,17 @@ const createTask = (input: TaskInput) => {
               })}
               onRevertBackup={guardDefaultSiteAction(siteActiveId, onRevertRestore, undefined)}
               onNavigateProducts={openProductsWithPreset}
+              cloudSession={cloudSession}
+              cloudAccessDenied={cloudSiteAccessDenied}
+              onRefreshCloudAccess={refreshCloudAccess}
+              onCloudSiteRevoked={handleCloudSiteRevoked}
             />
             <SiteWorkspace
               state={studio}
+              cloudSession={cloudSession}
+              cloudAccessDenied={cloudSiteAccessDenied}
+              onRefreshCloudAccess={refreshCloudAccess}
+              onCloudSiteRevoked={handleCloudSiteRevoked}
               focus={siteFocus}
               onCommit={commitPersistFirst}
               onToast={showToast}
@@ -1747,6 +1847,9 @@ const createTask = (input: TaskInput) => {
                 if (commit(nextState)) showToast(msg);
               }}
               onToast={showToast}
+              activeSiteId={siteActiveId}
+              onRefreshCloudAccess={refreshCloudAccess}
+              onSiteRevoked={handleCloudSiteRevoked}
             />
           )}
           {view === "cloud" && cloudSession && <ApiSettingsSection session={cloudSession} />}

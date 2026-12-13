@@ -2755,6 +2755,11 @@ export function Builder({
   initialPending?: SiteDraft | null;
   /** R1#4: reports edits against the clean baseline (null when clean). */
   onPendingChange?: (pending: SiteDraft | null) => void;
+  /** M2-S8: cloud site access from App; Slice 2c wires the per-site gating. */
+  cloudSession?: CloudSession | null;
+  cloudAccessDenied?: boolean;
+  onRefreshCloudAccess?: () => Promise<void>;
+  onCloudSiteRevoked?: (siteId: string) => void;
 }) {
   const readyProducts = state.products.filter((p) => p.status === "ready");
   const pendingProducts = state.products.filter(
@@ -5271,6 +5276,11 @@ export function SiteWorkspace({
   onReplaceBuilderPending: (next: SiteDraft) => void;
   /** R1#4 r3: a cancelled Overview jump returns to Overview and refocuses its opener. */
   onReturnToOverview?: (opener: string) => void;
+  /** M2-S8: cloud site access from App; Slice 2c wires the per-site gating. */
+  cloudSession?: CloudSession | null;
+  cloudAccessDenied?: boolean;
+  onRefreshCloudAccess?: () => Promise<void>;
+  onCloudSiteRevoked?: (siteId: string) => void;
 }) {
   const copy = SITE_WORKSPACE_COPY;
   const [addOpen, setAddOpen] = useState(false);
@@ -5708,6 +5718,11 @@ export function SiteOverviewSummary({
   state: StudioState;
   /** opener: the control's stable identity, refocused if the jump is cancelled. */
   onOpenSite: (siteId: string, opener: string) => void;
+  /** M2-S8: cloud site access from App; Slice 2c wires the per-site gating. */
+  cloudSession?: CloudSession | null;
+  cloudAccessDenied?: boolean;
+  onRefreshCloudAccess?: () => Promise<void>;
+  onCloudSiteRevoked?: (siteId: string) => void;
 }) {
   const copy = SITE_WORKSPACE_COPY;
   const headingId = useId();

@@ -43,3 +43,31 @@ export async function readTenantAiContext(repo: Repository, tenantId: string, co
 export function maskedAiCredential(settings: StoredTenantAiSettings | null) {
   return { configured: Boolean(settings), masked: settings ? "********" : null };
 }
+
+export type CustomCredentialContext = {
+  tenantId: string;
+  userId: string;
+  configRef: string;
+  revision: number;
+  protocol: string;
+  baseUrl: string;
+};
+
+export function sealCustomCredential(context: CustomCredentialContext, apiKey: string, keys?: CredentialKeys) {
+  if (!apiKey.trim()) throw new AiSettingsError("LLM_CREDENTIAL_UNAVAILABLE");
+  try { return encryptCredential(JSON.stringify({ purpose: "custom-ai", ...context, apiKey }), keys); }
+  catch { throw new AiSettingsError("LLM_CREDENTIAL_KEY_UNAVAILABLE"); }
+}
+
+export function openCustomCredential(context: CustomCredentialContext, encrypted: string, keys?: CredentialKeys): string {
+  try {
+    const value = JSON.parse(decryptCredential(encrypted, keys));
+    if (value.purpose !== "custom-ai" || value.tenantId !== context.tenantId ||
+        value.userId !== context.userId || value.configRef !== context.configRef ||
+        value.revision !== context.revision || value.protocol !== context.protocol ||
+        value.baseUrl !== context.baseUrl || typeof value.apiKey !== "string" || !value.apiKey.trim()) {
+      throw new Error();
+    }
+    return value.apiKey;
+  } catch { throw new AiSettingsError("LLM_CREDENTIAL_UNAVAILABLE"); }
+}

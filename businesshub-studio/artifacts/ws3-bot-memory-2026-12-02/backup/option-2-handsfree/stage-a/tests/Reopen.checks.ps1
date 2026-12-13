@@ -1,5 +1,7 @@
 $ErrorActionPreference = 'Stop'
-function Test-ReopenSource([string]$Source, [switch]$SkipDigest) {
+function Test-ReopenSource([byte[]]$Bytes, [switch]$SkipDigest) {
+    if ($Bytes -contains 13 -or ($Bytes.Length -ge 3 -and $Bytes[0] -eq 239 -and $Bytes[1] -eq 187 -and $Bytes[2] -eq 191)) { return $false }
+    try { $Source=[Text.UTF8Encoding]::new($false,$true).GetString($Bytes) } catch { return $false }
     $tokens=$null; $errors=$null
     $tree=[Management.Automation.Language.Parser]::ParseInput($Source,[ref]$tokens,[ref]$errors)
     if ($errors.Count) { return $false }
@@ -15,7 +17,8 @@ function Test-ReopenSource([string]$Source, [switch]$SkipDigest) {
         if ($node -is [Management.Automation.Language.RedirectionAst]) { return $false }
         if ($node -is [Management.Automation.Language.CommandAst] -and ($node.InvocationOperator -ne [Management.Automation.Language.TokenKind]::Unknown -or $node.GetCommandName() -cnotin $commands)) { return $false }
         if ($node -is [Management.Automation.Language.VariableExpressionAst] -and $node.VariablePath.UserPath -match ':') { return $false }
-        if ($node -is [Management.Automation.Language.InvokeMemberExpressionAst] -and $node.Extent.Text -cnotin @('$Record.Contains($Key)','$safe.utc.AddSeconds(120)','[object]::Equals($Record[$Key], $Expected)','[string]::IsNullOrWhiteSpace($pins.publisher)')) { return $false }
+        if ($node -is [Management.Automation.Language.InvokeMemberExpressionAst] -and $node.Extent.Text -cnotin @('$Record.Contains($Key)','$safeUtc.AddSeconds(120)','[object]::Equals($Record[$Key], $Expected)','[string]::IsNullOrWhiteSpace($pins.publisher)')) { return $false }
+        if ($node -is [Management.Automation.Language.AttributeAst] -and $node.Extent.Text -cne '[CmdletBinding()]') { return $false }
         if ($node -is [Management.Automation.Language.TypeExpressionAst] -or $node -is [Management.Automation.Language.ConvertExpressionAst]) {
             $type=if ($node -is [Management.Automation.Language.TypeExpressionAst]) { $node.TypeName.FullName } else { $node.Type.TypeName.FullName }
             if ($type -cnotin @('Collections.IDictionary','object','string','int','datetime','CmdletBinding')) { return $false }
@@ -23,12 +26,17 @@ function Test-ReopenSource([string]$Source, [switch]$SkipDigest) {
     }
     if ($SkipDigest) { return $true }
     $sha=[Security.Cryptography.SHA256]::Create()
-    try { $digest=([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Source.Replace("`r`n","`n"))))).Replace('-','') } finally { $sha.Dispose() }
-    return $digest -ceq '5CC63790239C33F5D59823790765DAA374B71C919BA9E930BE78CEF7F9F3D961'
+    try { $digest=([BitConverter]::ToString($sha.ComputeHash($Bytes))).Replace('-','') } finally { $sha.Dispose() }
+    return $digest -ceq 'DEF25D82070D67672C16AFB8BB456DA7FB042F1CCD78842DA2BB33DC2677BF33'
 }
-$source=[IO.File]::ReadAllText("$PSScriptRoot\..\package\Reopen.ps1")
-if (!(Test-ReopenSource $source)) { throw 'Package source admission failed' }
+$bytes=[IO.File]::ReadAllBytes("$PSScriptRoot\..\package\Reopen.ps1")
+if (!(Test-ReopenSource $bytes)) { throw 'Package source admission failed' }
+$source=[Text.Encoding]::UTF8.GetString($bytes)
+foreach ($badBytes in @(([byte[]](239,187,191) + $bytes), ($bytes + [byte]13))) {
+    if (Test-ReopenSource $badBytes -SkipDigest) { throw 'Invalid package encoding accepted' }
+}
 $negative=@(
+    $source.Replace('[CmdletBinding()]','[System.Diagnostics.DebuggerStepThrough()]'),
     ($source+"`nGet-Date"),
     $source.Replace("throw 'Return claim unavailable'", 'Get-Date'),
     $source.Replace("throw 'Return claim unavailable'", '& $x'),
@@ -36,14 +44,28 @@ $negative=@(
     $source.Replace("throw 'Return claim unavailable'", "'x' > x"),
     $source.Replace("throw 'Return claim unavailable'", "[IO.File]::Delete('x')")
 )
-foreach ($bad in $negative) { if (Test-ReopenSource $bad -SkipDigest) { throw 'Source gate negative control accepted' } }
+foreach ($bad in $negative) { if (Test-ReopenSource ([Text.Encoding]::UTF8.GetBytes($bad)) -SkipDigest) { throw 'Source gate negative control accepted' } }
 . ([scriptblock]::Create($source))
 function Enter-StageAReopen { $script:trace.Add('claim'); return $script:claim }
-function Read-StageAReopenSafety($Run,$Attempt) { $script:trace.Add("safety:$Run`:$Attempt"); return $script:safety[$Attempt-1] }
-function Request-StageAReopen($Run,$Attempt) { $script:trace.Add("launch:$Run`:$Attempt"); $script:effects.launches++ }
+function Read-StageAReopenSafety($Run,$Attempt) { $script:trace.Add("safety:$Run`:$Attempt"); if (($name -eq 'MutateFirst' -and $Attempt -eq 1) -or ($name -eq 'MutateRetry' -and $Attempt -eq 2)) {
+        $script:claim.preQuit.rawSha256='b'*64
+        $script:safety[$Attempt-1].pins.rawSha256='b'*64
+    }
+    return $script:safety[$Attempt-1]
+}
+function Request-StageAReopen($Run,$Attempt) { $script:trace.Add("launch:$Run`:$Attempt"); $script:effects.launches++
+    if ($name -eq 'MutateIdentity') {
+        foreach ($key in 'image','sid') {
+            $script:claim.preQuit[$key]='changed'
+            $script:health[0][$key]='changed'
+        }
+    }
+    if ($name -eq 'Advance') { $script:safety[0].utc=$script:safety[0].utc.AddSeconds(150) }
+}
 function Read-StageAReopenHealth($Run,$Attempt,$DeadlineUtc) {
     $script:trace.Add("health:$Run`:$Attempt")
-    if ($DeadlineUtc -ne $script:safety[$Attempt-1].utc.AddSeconds(120)) { throw 'Bad deadline' }
+    $script:observedDeadlines.Add($DeadlineUtc)
+    if ($name -eq 'Rewind') { $script:safety[0].utc=$t }
     return $script:health[$Attempt-1]
 }
 function Assert-Check($Condition,$Message) { if (!$Condition) { throw $Message } }
@@ -53,7 +75,13 @@ $cases.MissingLoopback='REOPEN_FAILED'; $cases.UnresponsiveSurvivor='REOPEN_FAIL
 $cases.DuplicateMain='REOPEN_FAILED'; $cases.StaleCreation='REOPEN_FAILED'; $cases.RetryChangedPins='REOPEN_FAILED'
 $cases.DeadlineBoundary='Ready'; $cases.AckIndependent='Ready'
 foreach ($key in 'independentLimitedWatcher','coverageComplete','writersDrained','profileSafe','zeroProfileWrites','containmentVerified','signInSafetyVerified','holdDisabled','guardProcesses','taskInstances','hungWriters') { $cases["Safety-$key"]='REOPEN_FAILED' }
+$beforeSafety='ReasonAbort','ReasonSuccess','ReasonMixed','ReasonInt','ClaimRun','MissingHash','BadHash','BadUtcKind'
+$beforeLaunch='MutateFirst','ShadowWrong','ShadowNull','StaleSafety','SafetyRun','SafetyAttempt','SurvivorOnSuccess'
+$afterLaunch='MixedState','ExitMain','ExitMissing','ExitApps','ReadyExited','MutateIdentity','Advance','Rewind',
+             'EarlyDwell','LateDwell','HealthRun','HealthAttempt','HealthCoverage','MutateRetry','RetrySurvivor'
+foreach ($case in ($beforeSafety+$beforeLaunch+$afterLaunch)) { $cases[$case]='REOPEN_FAILED' }
 foreach ($name in $cases.Keys) {
+    $script:observedDeadlines=[Collections.Generic.List[datetime]]::new()
     $script:effects=@{outsideWrites=0;privilegedCalls=0;launches=0}
     $script:trace=[Collections.Generic.List[string]]::new()
     try {
@@ -71,8 +99,8 @@ foreach ($name in $cases.Keys) {
         switch -Wildcard ($name) {
             'Abort' { $script:claim.reason='Abort' }
             'SupervisorLoss' { $script:claim.reason='SupervisorLoss' }
-            'Survivor' { $script:safety[0].population='OriginalMain'; $script:health[0].pid=42; $script:health[0].createdUtc=$t }
-            'WrongSurvivor' { $script:safety[0].population='OriginalMain'; $script:health[0].createdUtc=$t }
+            'Survivor' { $script:claim.reason='Abort'; $script:safety[0].population='OriginalMain'; $script:health[0].pid=42; $script:health[0].createdUtc=$t }
+            'WrongSurvivor' { $script:claim.reason='Abort'; $script:safety[0].population='OriginalMain'; $script:health[0].createdUtc=$t }
             'Retry' { $script:health[0].state='Exited' }
             'Exhaust' { $script:health[0].state='Exited'; $script:health[1].state='Exited' }
             'ExitUnverified' { $script:health[0].state='Exited'; $script:health[0].attemptExitVerified=$false }
@@ -90,12 +118,47 @@ foreach ($name in $cases.Keys) {
             'Dwell' { $script:health[0].sameMainThroughoutDwell=$false }
             'Identity' { $script:health[0].sid='wrong' }
             'MissingLoopback' { $script:health[0].loopbackAppReadyForMain=$false }
-            'UnresponsiveSurvivor' { $script:safety[0].population='OriginalMain'; $script:health[0].pid=42; $script:health[0].createdUtc=$t; $script:health[0].responsiveThroughoutDwell=$false }
+            'UnresponsiveSurvivor' { $script:claim.reason='Abort'; $script:safety[0].population='OriginalMain'; $script:health[0].pid=42; $script:health[0].createdUtc=$t; $script:health[0].responsiveThroughoutDwell=$false }
             'PartialPopulation' { $script:safety[0].population='Partial' }
             'DuplicateMain' { $script:health[0].mainCount=2 }
             'StaleCreation' { $script:health[0].createdUtc=$t }
             'RetryChangedPins' { $script:health[0].state='Exited'; $script:safety[1].pins.rawSha256=('b'*64) }
             'DeadlineBoundary' { $script:health[0].utc=$script:safety[0].utc.AddSeconds(120) }
+            'AckIndependent' {
+                foreach ($record in $script:claim,$script:health[0]) {
+                    $record.handbackAck='verified'; $record.deliveryToRyan='verified'
+                    $record.release='LIVE'; $record.pendingDelivery=$false
+                }
+            }
+            'ReasonAbort' { $script:claim.reason=@('Abort') }
+            'ReasonSuccess' { $script:claim.reason=@('Success') }
+            'ReasonMixed' { $script:claim.reason=@('Abort','Bogus') }
+            'ReasonInt' { $script:claim.reason=1 }
+            'ClaimRun' { $script:claim.runId='invalid' }
+            'MissingHash' { $pins.Remove('rawSha256') }
+            'BadHash' { $pins.rawSha256='invalid' }
+            'BadUtcKind' { $pins.originalUtc=[datetime]::SpecifyKind($t,'Unspecified') }
+            'ShadowWrong' { $pins['Keys']=@(); $script:safety[0].pins=@{image='wrong'} }
+            'ShadowNull' { $pins['Keys']=@(); $script:safety[0].pins=$null }
+            'StaleSafety' { $script:safety[0].utc=$t }
+            'SafetyRun' { $script:safety[0].runId='other' }
+            'SafetyAttempt' { $script:safety[0].attempt=2 }
+            'SurvivorOnSuccess' { $script:safety[0].population='OriginalMain'; $script:health[0].pid=42; $script:health[0].createdUtc=$t }
+            'MutateRetry' { $script:health[0].state='Exited' }
+            'RetrySurvivor' { $script:claim.reason='Abort'; $script:health[0].state='Exited'; $script:safety[1].population='OriginalMain' }
+            'ReadyExited' { $script:health[0].attemptExitVerified=$true }
+            'Advance' {
+                $start=$script:safety[0].utc
+                $script:health[0].createdUtc=$start.AddSeconds(151)
+                $script:health[0].dwellStartUtc=$start.AddSeconds(152)
+                $script:health[0].utc=$start.AddSeconds(155)
+            }
+            'Rewind' { $script:health[0].createdUtc=$t; $script:health[0].dwellStartUtc=$t; $script:health[0].utc=$t.AddSeconds(5) }
+            'EarlyDwell' { $script:health[0].dwellStartUtc=$t }
+            'LateDwell' { $script:health[0].dwellStartUtc=$script:health[0].utc }
+            'HealthRun' { $script:health[0].runId='other' }
+            'HealthAttempt' { $script:health[0].attempt=2 }
+            'HealthCoverage' { $script:health[0].coverageComplete=$false }
             'Pin-*' { $script:safety[0].pins.Remove($name.Substring(4)) }
             'Safety-*' { $script:safety[0].Remove($name.Substring(7)) }
         }
@@ -106,10 +169,30 @@ foreach ($name in $cases.Keys) {
                 $sample.attemptExitVerified=($name -ne 'ExitUnverified')
             }
         }
+        if ($name -in 'MixedState','ExitMain','ExitMissing','ExitApps') {
+            $exitSample=$script:health[0]
+            $exitSample.state='Exited'; $exitSample.attemptExitVerified=$true
+            $exitSample.mainCount=0; $exitSample.appProcesses=0
+            switch ($name) {
+                MixedState { $exitSample.state=@('Ready','Exited') }
+                ExitMain { $exitSample.mainCount=1 }
+                ExitMissing { $exitSample.Remove('mainCount') }
+                ExitApps { $exitSample.appProcesses=1 }
+            }
+        }
         $result=Invoke-StageAReopen
         Assert-Check ($result.status -ceq $cases[$name]) "$name status $($result.status)"
-        $expectedLaunches=if ($name -in 'Retry','Exhaust') {2} elseif ($name -in 'Success','Abort','SupervisorLoss','Late','Dwell','Identity','SealIncident','AnchorIncident','ExitUnverified','StaleRetry','MissingLoopback','DuplicateMain','StaleCreation','RetryChangedPins','DeadlineBoundary','AckIndependent') {1} else {0}
+        $expectedLaunches=if ($name -in 'Retry','Exhaust') {2} elseif ($name -in $afterLaunch -or $name -in 'Success','Abort','SupervisorLoss','Late','Dwell','Identity','SealIncident','AnchorIncident','ExitUnverified','StaleRetry','MissingLoopback','DuplicateMain','StaleCreation','RetryChangedPins','DeadlineBoundary','AckIndependent') {1} else {0}
         Assert-Check ($script:effects.launches -eq $expectedLaunches) "$name launches $($script:effects.launches)"
+        if ($name -in $beforeSafety) { Assert-Check ($script:trace.Count -eq 1) "$name reached safety" }
+        if ($name -in $afterLaunch -and $name -notin 'MutateRetry','RetrySurvivor') {
+            Assert-Check ($script:trace -notcontains "safety:$run`:2") "$name reached retry safety"
+        }
+        for ($j=0; $j -lt $script:observedDeadlines.Count; $j++) {
+            Assert-Check ($script:observedDeadlines[$j] -eq $t.AddSeconds(120+10*($j+1))) "$name shifted deadline"
+        }
+        if ($name -eq 'Advance') { Assert-Check ($script:observedDeadlines.Count -eq 1) 'Missing health deadline' }
+        if ($result.status -ceq 'REOPEN_FAILED') { Assert-Check $result.protectedIncidentOnly "$name unprotected failure" }
         Assert-Check ($result.attempts -eq $expectedLaunches) "$name attempts"
         Assert-Check ($result.release -ceq 'HOLD' -and $result.handbackAck -ceq 'unverified' -and $result.deliveryToRyan -ceq 'unverified' -and $result.pendingDelivery) "$name delivery"
         if ($name -in 'SealIncident','AnchorIncident','Exhaust') { Assert-Check $result.protectedIncidentOnly "$name incident" }

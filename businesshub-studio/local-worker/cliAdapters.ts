@@ -1,5 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { closed, decodeSuggestion, isoTimestamp, type Amount, type CliId, type Invoke, type Limits,
+import { closed, consistentQuotaAmounts, decodeSuggestion, isoTimestamp, validAmount, type CliId, type Invoke, type Limits,
   type Reading, type Reason, type Reply, type Request, type WindowResult } from "./cliContract";
 import type { CatalogEntry } from "./cliCatalog";
 
@@ -11,11 +11,6 @@ export const privatePorts: Readonly<Record<CliId, AdmittedPort | null>> = Object
 function label(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0 &&
     !Array.from(value).some(c => c.charCodeAt(0) < 32 || c.charCodeAt(0) === 127);
-}
-
-function amount(value: unknown): value is Amount {
-  return closed(value, ["value", "unit"]) && typeof value.value === "number" && Number.isFinite(value.value)
-    && value.value >= 0 && label(value.unit) && (!["%", "percent"].includes(value.unit) || value.value <= 100);
 }
 
 const reasons: readonly Reason[] = ["cli_not_installed", "cli_not_authenticated", "native_quota_unsupported",
@@ -30,7 +25,7 @@ function windowResult(value: unknown): WindowResult | undefined {
     return { status: "exhausted", ...(window ? { window } : {}), ...resets };
   if (!window) return undefined;
   if (closed(value, ["window", "status", "usage", "remaining"], ["resetsAt"]) && value.status === "ok"
-      && amount(value.usage) && amount(value.remaining) && value.usage.unit === value.remaining.unit
+      && validAmount(value.usage) && validAmount(value.remaining) && consistentQuotaAmounts(value.usage, value.remaining)
       && (!("resetsAt" in value) || resets.resetsAt)) {
     if (value.remaining.value === 0) return { status: "exhausted", window, ...resets };
     return { status: "ok", window, usage: value.usage, remaining: value.remaining, ...resets };

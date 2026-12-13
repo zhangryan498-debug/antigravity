@@ -75,9 +75,10 @@ const request = {
 
 describe("Gate 2 public catalog", () => {
   it("publishes exactly nine blocked entries in signed order", () => {
-    expect(cliCatalog.map(entry => entry.cli)).toEqual([
-      "codex", "antigravity", "claude-code", "workbuddy", "qoder",
-      "kimi-code", "opencode", "command-code", "hermes",
+    expect(cliCatalog.map(({ cli, displayName }) => [cli, displayName])).toEqual([
+      ["codex", "Codex"], ["antigravity", "Antigravity"], ["claude-code", "Claude Code"],
+      ["workbuddy", "Workbuddy"], ["qoder", "Qoder"], ["kimi-code", "Kimi Code"],
+      ["opencode", "OpenCode"], ["command-code", "Command Code"], ["hermes", "Hermes"],
     ]);
     for (const entry of cliCatalog) {
       expect(entry.nativeInvokeSupported).toBe(false);
@@ -94,6 +95,17 @@ describe("Gate 2 public catalog", () => {
 });
 
 describe("worker request validation", () => {
+  it.each([
+    ["product", "description", 3000], ["product", "seoTitle", 70], ["site", "kicker", 100],
+    ["site", "headline", 160], ["site", "description", 600], ["site", "cta", 60],
+  ] as const)("enforces the %s.%s limit of %i characters", (kind, field, limit) => {
+    const target = kind === "product" ? { kind, productId: "fixture", field } : { kind, field };
+    for (const maxChars of [limit - 1, limit, limit + 1])
+      expect(validRequest({ ...request, prompt: { target, maxChars } }, limits)).toBe(maxChars === limit);
+    const content = "x".repeat(limit);
+    expect(decodeSuggestion({ content }, limit)).toEqual({ content });
+    expect(() => decodeSuggestion({ content: content + "x" }, limit)).toThrow("max_length");
+  });
   it("validates closed variants and target-specific lengths", () => {
     expect(validRequest(request, limits)).toBe(true);
     expect(validRequest({ ...request, model: undefined }, limits)).toBe(false);
@@ -174,7 +186,7 @@ import { decodeQuota, dispatchNative, fixtureAdapter, privatePorts } from "../..
 import type { Invoke } from "../../local-worker/cliContract";
 
 describe("offline native port", () => {
-  const entry = { cli: "codex" as const, displayName: "Codex", models: ["fixture"], defaultEfforts: [],
+  const entry = { cli: "codex" as const, displayName: "Codex", models: ["fixture"], defaultEfforts: ["small"],
     perModelEfforts: { fixture: ["small"] }, nativeInvokeSupported: true, nativeQuotaSupported: true };
   const invoke: Invoke = { op: "invoke", cli: "codex", requestId: "unit",
     prompt: { target: { kind: "product", productId: "private-product", field: "seoTitle" }, maxChars: 70 } };
@@ -211,8 +223,45 @@ describe("offline native port", () => {
       else expect(result).toHaveProperty("effectiveModel", effectiveModel);
     }
   });
+  it("sends only allowed prompt fields and independently omits unset flags", async () => {
+    const calls: { argv: readonly string[]; prompt: unknown }[] = [];
+    const adapter = fixtureAdapter(() => ({ executable: "fixture-only", args: ["structured"],
+      modelFlag: "--model", effortFlag: "--effort" }), {
+      start(_binary, argv, options, emit) {
+        calls.push({ argv, prompt: JSON.parse(options.stdin) });
+        emit("stdout", Buffer.from('{"suggestion":{"content":"draft"}}'));
+        return { finished: Promise.resolve("ok"), terminateTree: vi.fn() };
+      },
+    });
+    const signal = new AbortController().signal;
+    const product = { ...invoke.prompt, tone: " calm ", language: " en ",
+      draft: { name: " Sample ", category: " Garden " } };
+    const site = { target: { kind: "site", field: "headline" } as const, maxChars: 160, language: " fr " };
+    expect((await adapter({ ...invoke, prompt: product, model: "fixture" }, entry, limits, signal)).ok).toBe(true);
+    expect((await adapter({ ...invoke, prompt: site, reasoningEffort: "small" }, entry, limits, signal)).ok).toBe(true);
+    expect(calls).toEqual([
+      { argv: ["structured", "--model", "fixture"], prompt: { target: { kind: "product", field: "seoTitle" },
+        maxChars: 70, tone: "calm", language: "en", draft: { name: "Sample", category: "Garden" } } },
+      { argv: ["structured", "--effort", "small"], prompt: { target: site.target, maxChars: 160, language: "fr" } },
+    ]);
+  });
+  it("refuses unsupported synthetic capabilities before resolving vectors or starting execution", async () => {
+    const vectors = vi.fn(() => { throw new Error("unexpected vector lookup"); });
+    const start = vi.fn(() => { throw new Error("unexpected execution"); });
+    const adapter = fixtureAdapter(vectors, { start });
+    const disabled = { ...entry, nativeInvokeSupported: false, nativeQuotaSupported: false };
+    const signal = new AbortController().signal;
+    expect(await adapter(invoke, disabled, limits, signal)).toMatchObject({ ok: false,
+      error: { code: "CLI_NATIVE_OUTPUT_UNSUPPORTED" } });
+    expect(await adapter({ op: "readQuota", requestId: "q", cli: "codex", trigger: "manual" },
+      disabled, limits, signal)).toMatchObject({ ok: true, reading: {
+      submissionBlocked: false, outputSource: "none", unreadableReason: "native_quota_unsupported" } });
+    expect(vectors).not.toHaveBeenCalled();
+    expect(start).not.toHaveBeenCalled();
+  });
   it("terminates the owned child immediately on cancellation and combined output overflow", async () => {
-    for (const reason of ["cancel", "cap"]) {
+    const quota: ReadQuota = { op: "readQuota", requestId: "unit", cli: "codex", trigger: "manual" };
+    for (const unit of [invoke, quota]) for (const reason of ["cancel", "cap"]) {
       const controller = new AbortController();
       let finish!: (status: "ok") => void;
       const finished = new Promise<"ok">(resolve => { finish = resolve; });
@@ -221,25 +270,28 @@ describe("offline native port", () => {
       const adapter = fixtureAdapter(() => ({ executable: "fixture-only", args: [] }), {
         start(_binary, _args, _options, emit) { write = emit; return { finished, terminateTree }; },
       });
-      const call = adapter(invoke, entry, limits, controller.signal);
+      const call = adapter(unit, entry, limits, controller.signal);
       if (reason === "cancel") controller.abort();
       else {
         write("stdout", Buffer.alloc(limits.maxOutputBytes));
         write("stderr", Buffer.alloc(1));
       }
       expect(terminateTree).toHaveBeenCalledTimes(1);
-      await expect(call).resolves.toMatchObject({ ok: false,
-        error: { code: reason === "cancel" ? "CLI_CANCELLED" : "CLI_OUTPUT_TOO_LARGE" } });
+      const expected = reason === "cap" && unit.op === "readQuota"
+        ? { ok: true, reading: { submissionBlocked: false, outputSource: "none", unreadableReason: "output_too_large" } }
+        : { ok: false, error: { code: reason === "cancel" ? "CLI_CANCELLED" : "CLI_OUTPUT_TOO_LARGE" } };
+      await expect(call).resolves.toMatchObject(expected);
     }
   });
   it("preserves healthy siblings and drops stale counts on an exhausted or malformed window", () => {
     const refreshedAt = "2026-12-01T01:02:03.000Z";
     const stamp = Date.parse(refreshedAt);
     const healthy = { status: "ok", window: "day", usage: { value: 0, unit: "%" }, remaining: { value: 100, unit: "%" } };
-    const empty = { ...healthy, window: "week", remaining: { value: 0, unit: "%" } };
+    const empty = { ...healthy, window: "week", usage: { value: 100, unit: "%" },
+      remaining: { value: 0, unit: "%" }, resetsAt: refreshedAt };
     const malformed = { ...healthy, window: "month", remaining: { value: Infinity, unit: "%" } };
     expect(decodeQuota({ refreshedAt, windows: [healthy, empty, malformed] }, stamp, stamp))
-      .toMatchObject({ windows: [healthy, { window: "week", status: "exhausted" },
+      .toMatchObject({ windows: [healthy, { window: "week", status: "exhausted", resetsAt: refreshedAt },
         { window: "month", status: "unreadable", unreadableReason: "parse_error" }] });
     expect(decodeQuota({ refreshedAt, windows: [healthy] }, stamp + 1, stamp + 2)).toMatchObject({ outputSource: "none" });
   });
@@ -252,6 +304,18 @@ describe("received quota envelope", () => {
   const reading = { submissionBlocked: false, refreshedAt: "2024-02-29T00:00:00Z", outputSource: "native_structured",
     windows: [{ status: "exhausted", window: "week" }] };
   const reply = { cli: "codex", requestId: "one", op: "readQuota", ok: true, reading };
+  it.each(["%", "percent"])("rejects contradictory %s balances and preserves independent windows", unit => {
+    const healthy = { status: "ok", window: "day", usage: { value: 0, unit }, remaining: { value: 100, unit } };
+    const bad = { ...healthy, window: "week", usage: { value: 90, unit }, remaining: { value: 90, unit } };
+    const credits = { ...bad, window: "credits", usage: { value: 90, unit: "credits" }, remaining: { value: 90, unit: "credits" } };
+    const native = { ...reading, windows: [healthy, bad, credits] };
+    expect(validReply({ ...reply, reading: native }, query, limits)).toBe(false);
+    const stamp = Date.parse(reading.refreshedAt);
+    const decoded = decodeQuota({ refreshedAt: reading.refreshedAt, windows: native.windows }, stamp, stamp);
+    expect(decoded).toEqual({ ...native, windows: [healthy,
+      { status: "unreadable", window: "week", unreadableReason: "parse_error" }, credits] });
+    expect(validReply({ ...reply, reading: decoded }, query, limits)).toBe(true);
+  });
   it("requires closed variants, valid dates, and exact correlation", () => {
     expect(validReply(reply, query, limits)).toBe(true);
     for (const bad of [
@@ -322,10 +386,19 @@ describe("native adapter failures and diagnostics", () => {
         } });
         await expect(adapter(invoke, entry, limits, new AbortController().signal)).resolves.toMatchObject(
           failure ? { ok: false, error: { code: "CLI_OUTPUT_SCHEMA_INVALID", failedCheck: failure } } : { ok: true });
-        const abort = new AbortController();
-        abort.abort();
-        await expect(adapter(invoke, entry, limits, abort.signal)).resolves.toMatchObject({ error: { code: "CLI_CANCELLED" } });
       }
+      const abort = new AbortController();
+      let finish!: (value: "ok") => void;
+      const finished = new Promise<"ok">(resolve => { finish = resolve; });
+      const terminateTree = vi.fn(() => finish("ok"));
+      const active = fixtureAdapter(vector, { start(_bin, _args, _options, write) {
+        write("stderr", Buffer.from("private diagnostic"));
+        return { finished, terminateTree };
+      } });
+      const pending = active(invoke, entry, limits, abort.signal);
+      abort.abort();
+      expect(terminateTree).toHaveBeenCalledOnce();
+      await expect(pending).resolves.toMatchObject({ error: { code: "CLI_CANCELLED" } });
       for (const log of logs) expect(log).not.toHaveBeenCalled();
     } finally { for (const log of logs) log.mockRestore(); }
   });

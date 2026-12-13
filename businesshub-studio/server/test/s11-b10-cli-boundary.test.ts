@@ -431,6 +431,38 @@ describe('P5 non-CLI copy preservation (partial)', () => {
   });
 });
 
+describe('P5 guarded custom acceptance', () => {
+  it('accepts a valid request and refuses a disallowed model before transport', async () => {
+    const { runAcceptedCustomGeneration } = await import('../src/modules/ai/acceptance');
+    const { createDefaultStudioSeed } = await import('../src/contracts');
+    const actor = { tenantId: 'tenant_fixture', userId: 'user_fixture' };
+    const settings = { name: 'Fixture', baseUrl: 'https://gateway.example/v1', consentCategories: ['site'],
+      defaultModelId: 'Vendor/Model', supportsReasoningEffort: false, prices: [], presetModels: [] };
+    const customAi = vi.fn(async ({ action }: { action: { kind: string } }) => {
+      if (action.kind === 'settings') return settings;
+      if (action.kind === 'resolve') return { protocol: 'openai-compatible', baseUrl: settings.baseUrl, apiKey: 'synthetic-key' };
+      if (action.kind === 'attempt') return { spendMicros: 250000 };
+      throw new Error('Unexpected action');
+    });
+    const requestCustom = vi.fn(async (_request: unknown) => Response.json({ model: 'Vendor/Model',
+      choices: [{ message: { content: JSON.stringify({ content: 'Fixture', rationale: 'Synthetic' }) } }] }));
+    const context = { target: { kind: 'site', field: 'headline' } as const, state: createDefaultStudioSeed() };
+    const selection = { configRef: 'cfg_1', revision: 1, model: 'Vendor/Model' };
+    const run = (model: string) => runAcceptedCustomGeneration({ customAi } as never, actor,
+      { ...selection, model }, context, { requestCustom } as never);
+    await expect(run('bad?model')).rejects.toMatchObject({ code: 'LLM_MODEL_NOT_ALLOWED' });
+    expect(customAi).not.toHaveBeenCalled();
+    expect(requestCustom).not.toHaveBeenCalled();
+    await expect(run(selection.model)).resolves.toMatchObject({ requestedModel: selection.model,
+      returnedModel: selection.model, output: { content: 'Fixture' }, spendCalculated: true, costUsd: 0.25 });
+    expect(customAi.mock.calls.map(([call]) => call.action.kind)).toEqual(['settings', 'resolve', 'attempt']);
+    expect(customAi.mock.calls[0][0]).toMatchObject({ ...actor, action: { kind: 'settings', configRef: 'cfg_1', revision: 1 } });
+    expect(customAi.mock.calls[2][0]).toMatchObject({ ...actor, action: { kind: 'attempt', requested: selection.model, returned: selection.model } });
+    expect(requestCustom).toHaveBeenCalledOnce();
+    expect(requestCustom.mock.calls[0][0]).toMatchObject({ baseUrl: settings.baseUrl, protocol: 'openai-compatible', action: 'generation', path: 'chat/completions' });
+    expect((await p6).attempts).toEqual([]);
+  });
+});
 describe('P5 guarded route rejection', () => {
   it('rejects an unlisted model for generation and settings', async () => {
     const { Readable } = await import('node:stream');

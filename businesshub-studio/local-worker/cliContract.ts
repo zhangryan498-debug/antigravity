@@ -227,9 +227,13 @@ const quotaReasons: readonly Reason[] = ["cli_not_installed", "cli_not_authentic
 function readableLabel(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0 && !controls(value);
 }
-function validAmount(value: unknown): value is Amount {
+export function validAmount(value: unknown): value is Amount {
   return closed(value, ["unit", "value"]) && readableLabel(value.unit) && typeof value.value === "number"
     && Number.isFinite(value.value) && value.value >= 0 && (!["%", "percent"].includes(value.unit) || value.value <= 100);
+}
+export function consistentQuotaAmounts(usage: Amount, remaining: Amount): boolean {
+  return usage.unit === remaining.unit
+    && (!["%", "percent"].includes(usage.unit) || usage.value + remaining.value === 100);
 }
 function validWindow(value: unknown): boolean {
   if (closed(value, ["status", "window", "unreadableReason"]))
@@ -239,7 +243,7 @@ function validWindow(value: unknown): boolean {
       && (!("resetsAt" in value) || isoTimestamp(value.resetsAt));
   return closed(value, ["status", "window", "usage", "remaining"], ["resetsAt"]) && value.status === "ok"
     && readableLabel(value.window) && validAmount(value.usage) && validAmount(value.remaining)
-    && value.usage.unit === value.remaining.unit && value.remaining.value > 0
+    && consistentQuotaAmounts(value.usage, value.remaining) && value.remaining.value > 0
     && (!("resetsAt" in value) || isoTimestamp(value.resetsAt));
 }
 

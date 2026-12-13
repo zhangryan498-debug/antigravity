@@ -2919,13 +2919,19 @@ export async function runAppCloudHydration({
     return gate.isLatest(ticket) && current && isSameCloudSession(started, current) ? current : null;
   };
   try {
-    const hydrated = await hydrateCloudSites(started, read, now);
-    const sites = hydrated.state;
+    const batch = await fetchCloudSiteBatch(started, {});
+    if (!live()) return false;
+    const before = read();
     let failed = false;
-    const next = extend ? await extend(sites).catch(() => {
+    const extended = extend ? await extend(before).catch(() => {
       failed = true;
-      return sites;
-    }) : sites;
+      return before;
+    }) : before;
+    // A workflow or task can change while the manager source GET is pending.
+    // Fold the site batch and only the returned source into the latest studio.
+    const latest = read();
+    const hydrated = foldCloudSiteBatch(started, batch, latest, now);
+    const next = extended === before ? hydrated.state : { ...hydrated.state, listingSource: extended.listingSource };
     const current = live();
     if (!current) return false;
     if (cloudSiteViewKey(current) === cloudSiteViewKey(started)) hydrated.publishViews();
@@ -3063,6 +3069,13 @@ export async function hydrateCloudSites(
   now: string,
   options: cloudSites.SiteRequestOptions = {},
 ): Promise<CloudSiteHydration> {
+  const batch = await fetchCloudSiteBatch(session, options);
+  return foldCloudSiteBatch(session, batch, typeof state === "function" ? state() : state, now);
+}
+
+type CloudSiteBatch = { ids: string[]; complete: boolean; answers: ServerSiteAnswer[] };
+
+async function fetchCloudSiteBatch(session: CloudSession, options: cloudSites.SiteRequestOptions): Promise<CloudSiteBatch> {
   const ids: string[] = [];
   let cursor: string | undefined;
   let complete = false;
@@ -3084,8 +3097,16 @@ export async function hydrateCloudSites(
   }
   const answers: ServerSiteAnswer[] = [];
   for (const id of ids) answers.push(await cloudSites.fetchSiteDetail(session, id, options));
-  let next = typeof state === "function" ? state() : state;
-  if (complete) next = pruneCloudSiblings(next, ids);
+  return { ids, complete, answers };
+}
+
+function foldCloudSiteBatch(
+  session: CloudSession,
+  { ids, complete, answers }: CloudSiteBatch,
+  state: StudioState,
+  now: string,
+): CloudSiteHydration {
+  let next = complete ? pruneCloudSiblings(state, ids) : state;
   const viewKey = cloudSiteViewKey(session);
   // Role 1 r3 Item 2: side-effect-free on cloudSiteViews. A late or out-of-session answer the
   // caller discards can neither overwrite current rows nor evict another session's views.
@@ -3155,7 +3176,7 @@ export function applyServerListingSource(
 }
 
 // Keep display metadata tied to its accepted snapshot, outside the closed backup schema.
-const sourceDetails = new WeakMap<CloudListingSource, { scope: string; by: string; at: string }>();
+const sourceDetails = new WeakMap<CloudListingSource, { scope: string | null; by: string; at: string }>();
 
 /** M2-S8b Slice 1d: managers hydrate the listing source; non-managers make no request. */
 export async function hydrateCloudListingSource(
@@ -6925,7 +6946,13 @@ export function SiteWorkspace({
       return;
     }
     // `state` is this render's committed studio, not the one at file selection.
-    const result = listingImport.confirm(state, onCommit, at);
+    const result = listingImport.confirm(state, (next) => {
+      if (!onCommit(next)) return false;
+      if (next.listingSource && next.listingSource !== state.listingSource) {
+        sourceDetails.set(next.listingSource, { scope: null, by: "本地用户", at });
+      }
+      return true;
+    }, at);
     if (!result?.ok) return;
     setActionError(null);
     setVetoQuery("");
@@ -7012,7 +7039,7 @@ export function SiteWorkspace({
   const sourceBusy = sourcePending || sourceStatus === "loading";
   const sourceStageHint = useStageHint(sourceBusy);
   const source = state.listingSource;
-  const savedDetails = source && cloudSession ? sourceDetails.get(source) : undefined;
+  const savedDetails = source ? sourceDetails.get(source) : undefined;
   const details = savedDetails?.scope === viewKey ? savedDetails : undefined;
   const upload = (
     <button

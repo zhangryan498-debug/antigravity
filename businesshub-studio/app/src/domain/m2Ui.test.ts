@@ -1373,7 +1373,8 @@ describe("M2-S7 R1#2 · listing-source staging and confirmation", () => {
     expect(onSourceFile).toMatch(/listingImport\.select\(file\)/);
     expect(onSourceFile).not.toMatch(/replaceLocalListingSource|onCommit|run\(/);
     expect(features).not.toMatch(/m2Store\.replaceLocalListingSource\(/);
-    expect(workspace).toMatch(/listingImport\.confirm\(state, onCommit, at\)/);
+    expect(workspace).toMatch(/listingImport\.confirm\(state, \(next\) => \{\s+if \(!onCommit\(next\)\) return false;/);
+    expect(workspace).toMatch(/next\.listingSource !== state\.listingSource\) \{\s+sourceDetails\.set\(next\.listingSource, \{ scope: null, by: "本地用户", at \}\)/);
     expect(workspace).toMatch(/<ListingSourceConfirmDialog\b[\s\S]*?onConfirm=\{confirmSource\}[\s\S]*?onCancel=\{\(\) => listingImport\.cancel\(\)\}/);
     expect(workspace).toMatch(/listingImport\.unmount\(\)/);
   });

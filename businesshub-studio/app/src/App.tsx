@@ -487,6 +487,7 @@ function App() {
   /** 返回是否已写入本地；false 时已显示错误，调用方不得再报成功或继续后续动作。 */
   const commit = (rawNext: StudioState): boolean => {
     const next = stampOnboardingMeta(rawNext);
+    studioRef.current = next;
     setStudio(next);
     const outcome = attemptSave(() => saveState(next));
     if (!outcome.ok) {
@@ -520,6 +521,7 @@ function App() {
       return;
     }
     const prevTasks = studio.tasks;
+    studioRef.current = next;
     setStudio(next);
     window.clearTimeout(toastTimer.current);
     setToast(message);

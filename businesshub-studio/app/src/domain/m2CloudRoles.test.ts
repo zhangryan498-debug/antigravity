@@ -901,12 +901,16 @@ afterEach(() => {
 // ---- per-component mounts ------------------------------------------------------
 
 type PanelProps = Parameters<typeof SiteRoleGrantsPanel>[0];
-async function mountPanel(overrides: Partial<PanelProps> = {}) {
+function stubWindowTimers() {
   // The panel's slow-load timer is the only window access; node has no window.
   vi.stubGlobal("window", {
     setTimeout: globalThis.setTimeout.bind(globalThis),
     clearTimeout: globalThis.clearTimeout.bind(globalThis),
   });
+}
+
+async function mountPanel(overrides: Partial<PanelProps> = {}) {
+  stubWindowTimers();
   const props: PanelProps = {
     session: session("owner"),
     sites: [
@@ -2886,6 +2890,7 @@ describe("M2-S8b Slice 1d: listing source, delist/relist reconcile, pull preserv
 // ---- M2-S8b Slice 1e: F1 SiteWorkspace cloud flows through the hook harness ----------------
 
 describe("M2-S8b Slice 1e: SiteWorkspace F1 cloud flows (hook harness)", () => {
+  beforeEach(stubWindowTimers);
   const R = 7;
   let c = {} as typeof import("./cloudClient");
   const passThrough = () => [
@@ -3900,6 +3905,33 @@ describe("Role 1 r3 Item 2: a discarded hydration never publishes or evicts clou
     return { a, b };
   }
   beforeEach(() => clearCloudSiteViews());
+
+  it.each([false, true])("folds sites onto concurrent edits when the source GET fails=%s", async (failed) => {
+    const s = cloud("owner");
+    const base = fixture();
+    let studio = base;
+    const c = await import("./cloudClient");
+    m(c.listSitesOnServer).mockResolvedValueOnce(listing);
+    m(fetchSiteDetail).mockResolvedValueOnce(answerFor(base, 7, [2, 1]));
+    const status = vi.fn();
+    const workflows = base.workflows.map((flow) => ({ ...flow, enabled: !flow.enabled }));
+    const source = { schemaVersion: 1 as const, revision: 3, sites: [] };
+    const accepted = await runAppCloudHydration({
+      gate: createCloudHydrationGate(), started: s, now: NOW,
+      read: () => studio, currentSession: () => s, onSourceLoad: status,
+      extend: async (snapshot) => {
+        studio = { ...studio, workflows };
+        if (failed) throw new Error("source unavailable");
+        return { ...snapshot, listingSource: source };
+      },
+      accept: (next) => { studio = next; },
+    });
+    expect(accepted).toBe(true);
+    expect(studio.workflows).toEqual(workflows);
+    expect(revisionB(studio)).toBe(7);
+    expect(studio.listingSource).toEqual(failed ? base.listingSource : source);
+    expect(status).toHaveBeenCalledWith(failed ? "failed" : "ready");
+  });
 
   it("hydrateCloudSites writes no view until publishViews; an answer without releases keeps the published rows", async () => {
     const s = cloud("owner");

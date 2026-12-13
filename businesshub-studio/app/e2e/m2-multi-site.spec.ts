@@ -650,7 +650,7 @@ async function openCloudDirectory(page: Page) {
   await expect(row(page, "default-site")).toBeVisible();
 }
 
-async function cloudSignIn(ctx: BrowserContext, tenant: CloudTenant, errors: string[]) {
+async function cloudSignIn(ctx: BrowserContext, tenant: CloudTenant, errors: string[], openDirectory = true) {
   const page = await ctx.newPage();
   page.on("pageerror", (e) => errors.push(e.message));
   await page.goto("/");
@@ -669,7 +669,7 @@ async function cloudSignIn(ctx: BrowserContext, tenant: CloudTenant, errors: str
   );
   expect(token).toBeTruthy();
   await cloudPull(page);
-  await openCloudDirectory(page);
+  if (openDirectory) await openCloudDirectory(page);
   return page;
 }
 
@@ -1184,8 +1184,18 @@ test.describe("M2-S9 local source veto and manifest (Slice 2B)", () => {
     await expect(sourcePanel).toContainText("尚未上传收录数据源");
     await expect(sourcePanel).toContainText("上传商户 UTF-8 JSON 数据源后，系统将按配置生效禁收规则并每 15 分钟自动对账。");
     await expect(sourcePanel.getByRole("button", { name: "上传并替换数据源" })).toBeEnabled();
-    await uploadListingSource(page, 1, [{ siteId: alphaId, allowListing: false }, { siteId: bravoId, allowListing: true }], false);
-    await expect(sourcePanel).toContainText("数据源版本 v1 · 更新人 本地用户 · 更新时间（UTC）—");
+    const firstTime = "2030-01-01T12:00:00.123Z";
+    const nextTime = "2030-01-01T12:03:00.456Z";
+    const firstSites = [{ siteId: alphaId, allowListing: false }, { siteId: bravoId, allowListing: true }];
+    const firstStamp = "数据源版本 v1 · 更新人 本地用户 · 更新时间（UTC）" + firstTime;
+    await page.clock.setFixedTime(new Date(firstTime));
+    await uploadListingSource(page, 1, firstSites, false);
+    await expect(sourcePanel).toContainText(firstStamp);
+    await page.clock.setFixedTime(new Date(nextTime));
+    await uploadListingSource(page, 1, firstSites, false);
+    await expect(sourcePanel).toContainText(firstStamp);
+    await uploadListingSource(page, 1, [], false);
+    await expect(sourcePanel).toContainText(firstStamp);
     await sourcePanel.getByRole("searchbox").fill("no-match");
     await expect(sourcePanel).toContainText("未找到匹配的禁收记录");
     await expect(sourcePanel).toContainText("当前搜索或筛选条件下没有匹配的站点禁收记录，请调整条件后查看。");
@@ -1197,6 +1207,7 @@ test.describe("M2-S9 local source veto and manifest (Slice 2B)", () => {
     expect((await downloadSitesIndex(page)).parsed).toStrictEqual(bravoOnly);
 
     await uploadListingSource(page, 2, [{ siteId: alphaId, allowListing: true }, { siteId: bravoId, allowListing: true }], false);
+    await expect(sourcePanel).toContainText("数据源版本 v2 · 更新人 本地用户 · 更新时间（UTC）" + nextTime);
     await expectListing(page, "s9-alpha", "held");
     await filterListing(page, "relistRequired", ["s9-alpha"], ["s9-bravo"]);
     expect((await downloadSitesIndex(page)).parsed).toStrictEqual(bravoOnly);
@@ -1210,6 +1221,45 @@ test.describe("M2-S9 local source veto and manifest (Slice 2B)", () => {
     expect(errors).toEqual([]);
   });
 });
+for (const outcome of ["success", "failure"] as const) {
+  test(`M2-S10a workflow edits survive source GET ${outcome} and another save`, async ({ browser, context }) => {
+    const tenant = await registerCloudTenant(browser, "workflow-" + Date.now());
+    const errors: string[] = [];
+    const page = await cloudSignIn(context, tenant, errors, false);
+    // A second site makes completion observable even when the source GET fails.
+    const created = await page.request.post(`${API}/tenants/${tenant.tenantId}/sites`, {
+      headers: { authorization: `Bearer ${tenant.token}`, "Idempotency-Key": "workflow-" + Date.now() },
+      data: { name: "Automation sibling" },
+    });
+    expect(created.ok()).toBeTruthy();
+    let release!: () => void;
+    const hold = new Promise<void>((resolve) => { release = resolve; });
+    await page.route("**/sites/listing-source", async (route) => {
+      await hold;
+      if (outcome === "failure") return route.fulfill({ status: 503, json: { error: { code: "SERVICE_UNAVAILABLE" } } });
+      await route.continue();
+    }, { times: 1 });
+    const started = page.waitForRequest((r) => r.method() === "GET" && r.url().endsWith("/sites/listing-source"));
+    const toggles = page.locator(".automation-row-btns .button-secondary");
+    try {
+      await openView(page, /运营自动化/);
+      await started;
+      await expect(toggles.first()).toHaveText("暂停");
+      await toggles.first().click();
+      await expect(toggles.first()).toHaveText("启用");
+    } finally {
+      release();
+    }
+    await expect(page.getByText("覆盖 2 个启用站点", { exact: true })).toBeVisible();
+    await expect(toggles.first()).toHaveText("启用");
+    await toggles.nth(1).click();
+    await expect(toggles.first()).toHaveText("启用");
+    const saved = await page.evaluate((key) => JSON.parse(localStorage.getItem(key)!).workflows, KEY);
+    expect(saved.slice(0, 2)).toMatchObject([{ enabled: false }, { enabled: false }]);
+    expect(errors).toEqual([]);
+  });
+}
+
 test("M2-S10a manager source retry, busy state and server provenance", async ({ browser, context }) => {
   const tenant = await registerCloudTenant(browser, "source-" + Date.now());
   const errors: string[] = [];

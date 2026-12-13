@@ -102,3 +102,115 @@ export type Reply = Generated | QuotaReply | Failed;
 export type LocalFailure =
   | { code: "INVALID_REQUEST" | "CLI_UNSUPPORTED" | "ACCESS_DENIED" | "BRIDGE_BODY_TOO_LARGE" | "CLI_CONCURRENCY_LIMITED" }
   | { code: "BRIDGE_UNAVAILABLE"; delivery: "unsent" | "unknown" };
+
+import { cliCatalog } from "./cliCatalog";
+
+export const TARGET_FIELD_MAX_LENGTH = Object.freeze({
+  "product.description": 3000, "product.seoTitle": 70,
+  "site.kicker": 100, "site.headline": 160, "site.description": 600, "site.cta": 60,
+});
+
+const bounds = {
+  maxRequestIdChars: [32, 128, 256], maxIdentifierChars: [64, 128, 256],
+  maxPromptContextChars: [512, 4096, 16384], maxRequestBodyBytes: [4096, 65536, 262144],
+  maxOutputBytes: [65536, 1048576, 6291456], invokeTimeoutMs: [5000, 120000, 300000],
+  quotaTimeoutMs: [2000, 15000, 60000], maxConcurrentInvokePerCli: [1, 1, 2],
+  maxConcurrentInvokeGlobal: [1, 3, 9], maxConcurrentQuotaPerCli: [1, 1, 2],
+  maxConcurrentQuotaGlobal: [1, 3, 9], pairingBootstrapTtlMs: [60000, 300000, 600000],
+  pairingTokenTtlMs: [300000, 28800000, 43200000],
+} as const;
+export type Limits = Readonly<Record<keyof typeof bounds, number>>;
+
+export function closed(value: unknown, required: readonly string[], optional: readonly string[] = []):
+    value is Record<string, unknown> {
+  if (value === null || typeof value !== "object") return false;
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) return false;
+  return required.every(key => Object.hasOwn(value, key)) && Reflect.ownKeys(value).every(key => {
+    if (typeof key !== "string" || (!required.includes(key) && !optional.includes(key))) return false;
+    const descriptor = Object.getOwnPropertyDescriptor(value, key);
+    return descriptor?.enumerable && Object.hasOwn(descriptor, "value") && descriptor.value !== undefined;
+  });
+}
+
+export function parseLimits(input: unknown = {}): Limits {
+  const keys = Object.keys(bounds) as (keyof Limits)[];
+  if (!closed(input, [], keys)) throw new Error("INVALID_REQUEST");
+  const result = {} as Record<keyof Limits, number>;
+  for (const key of keys) {
+    const [min, fallback, max] = bounds[key];
+    const value = Object.hasOwn(input, key) ? input[key] : fallback;
+    if (typeof value !== "number" || !Number.isInteger(value) || value < min || value > max)
+      throw new Error("INVALID_REQUEST");
+    result[key] = value;
+  }
+  return Object.freeze(result);
+}
+
+function controls(value: string, allowNewline = false): boolean {
+  return Array.from(value).some(c => {
+    const code = c.charCodeAt(0);
+    return code === 127 || (code < 32 && !(allowNewline && code === 10));
+  });
+}
+function identifier(value: unknown, limit: number, allowEmpty = false): value is string {
+  return typeof value === "string" && (allowEmpty || value.trim().length > 0)
+    && value.length <= limit && !controls(value);
+}
+function boundedText(value: unknown, min: number, max: number): boolean {
+  return typeof value === "string" && !controls(value)
+    && value.trim().length >= min && value.trim().length <= max;
+}
+function validPrompt(value: unknown, limits: Limits): boolean {
+  if (!closed(value, ["target", "maxChars"], ["draft", "tone", "language"])) return false;
+  const target = value.target;
+  if (closed(target, ["kind", "productId", "field"])) {
+    if (target.kind !== "product" || !identifier(target.productId, limits.maxIdentifierChars)) return false;
+  } else if (!closed(target, ["kind", "field"]) || target.kind !== "site") return false;
+  if (typeof target.field !== "string") return false;
+  const field = String(target.kind) + "." + target.field;
+  if (!Object.hasOwn(TARGET_FIELD_MAX_LENGTH, field) ||
+      value.maxChars !== TARGET_FIELD_MAX_LENGTH[field as keyof typeof TARGET_FIELD_MAX_LENGTH]) return false;
+  if ("draft" in value && (target.kind !== "product" || !closed(value.draft, ["name", "category"])
+      || !boundedText(value.draft.name, 2, 120) || !boundedText(value.draft.category, 1, 80))) return false;
+  return (!("tone" in value) || boundedText(value.tone, 0, 80))
+    && (!("language" in value) || boundedText(value.language, 0, 20))
+    && JSON.stringify(value).length <= limits.maxPromptContextChars;
+}
+
+export function validRequest(value: unknown, limits: Limits): value is Request {
+  if (closed(value, ["op", "cli", "requestId", "trigger"])) {
+    if (value.op !== "readQuota" || value.trigger !== "manual") return false;
+  } else if (closed(value, ["op", "cli", "requestId", "prompt"], ["model", "reasoningEffort"])) {
+    if (value.op !== "invoke" || !validPrompt(value.prompt, limits)) return false;
+    for (const key of ["model", "reasoningEffort"]) {
+      if (Object.hasOwn(value, key) && !identifier(value[key], limits.maxIdentifierChars, true)) return false;
+    }
+  } else return false;
+  return identifier(value.requestId, limits.maxRequestIdChars) && typeof value.cli === "string"
+    && !controls(value.cli) && cliCatalog.some(entry => entry.cli === value.cli);
+}
+
+export function decodeSuggestion(value: unknown, maxChars: number): Suggestion {
+  if (!closed(value, ["content"], ["rationale"]) || typeof value.content !== "string"
+      || controls(value.content, true) || !value.content.trim()) throw new Error("output_schema");
+  if (value.content.trim().length > maxChars) throw new Error("max_length");
+  const content = value.content.trim();
+  if (!("rationale" in value)) return { content };
+  if (typeof value.rationale !== "string" || controls(value.rationale, true)
+      || value.rationale.trim().length > 300) throw new Error("output_schema");
+  return { content, rationale: value.rationale.trim() };
+}
+
+export const failureHttpStatus = Object.freeze({
+  INVALID_REQUEST: 400, ACCESS_DENIED: 403, BRIDGE_BODY_TOO_LARGE: 413,
+  LLM_MODEL_NOT_ALLOWED: 422, CLI_REASONING_EFFORT_NOT_ALLOWED: 422,
+  CLI_NATIVE_OUTPUT_UNSUPPORTED: 422, CLI_CONCURRENCY_LIMITED: 429, CLI_CANCELLED: 499,
+  CLI_OUTPUT_SCHEMA_INVALID: 502, CLI_OUTPUT_TOO_LARGE: 502, CLI_PROCESS_ERROR: 502,
+  CLI_NOT_AUTHENTICATED: 502, CLI_NOT_INSTALLED: 503, CLI_TIMEOUT: 504,
+} satisfies Record<Refusal["code"] | InvokeFailure["code"], number>);
+
+export const ingressFailure = Object.freeze({
+  400: "INVALID_REQUEST", 401: "ACCESS_DENIED", 403: "ACCESS_DENIED",
+  404: "INVALID_REQUEST", 405: "INVALID_REQUEST", 413: "BRIDGE_BODY_TOO_LARGE", 415: "INVALID_REQUEST",
+} as const);

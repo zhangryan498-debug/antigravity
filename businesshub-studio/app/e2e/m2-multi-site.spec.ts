@@ -540,15 +540,16 @@ test.describe("M2-S9 real-backend multi-site", () => {
         data: { name: `Cap ${i}` },
       });
       if (res.status() === 422) {
-        expect(((await res.json()) as { code?: string; error?: { code?: string } }).error?.code ??
-          ((await res.json()) as { code?: string }).code).toBe("SITE_LIMIT_EXCEEDED");
+        const body = (await res.json()) as { code?: string; error?: { code?: string } };
+        expect(body.error?.code ?? body.code).toBe("SITE_LIMIT_EXCEEDED");
         break;
       }
       expect(res.status(), await res.text()).toBe(201);
       created += 1;
     }
-    expect(created).toBeGreaterThan(0);
-    expect(created).toBeLessThanOrEqual(50);
+    // The default site counts toward the 50 non-archived sites (repository.ts checkCapacity),
+    // so exactly 49 creates succeed and the 50th is refused.
+    expect(created).toBe(49);
 
     // Client 1 (browser): sign in and try one more create.
     await page.goto("/");
@@ -913,5 +914,271 @@ test.describe("M2-S9 real-backend two-client multi-site (Slice 2A-bis)", () => {
       await s.ctx2.close();
       await s.ctx1.close();
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Slice 2B: source veto and human recovery, and sites-index.json contents.
+// A merchant listing-source file replaced through the UI vetoes Site A; clearing
+// the veto holds A as RELIST_REQUIRED (no silent auto-relist) until a person
+// confirms 确认重新收录. The downloaded manifest bytes are checked at every step.
+
+interface ManifestEntry {
+  siteId: string;
+  slug: string;
+  name: string;
+  releaseId: string;
+  releaseVersion: number;
+}
+type SourceEntry = { siteId: string; allowListing: boolean };
+type ListingView = "listed" | "vetoed" | "held";
+
+const manifestEntry = (siteId: string, slug: string, name: string, releaseId: unknown = expect.any(String)) => ({
+  siteId,
+  slug,
+  name,
+  releaseId,
+  releaseVersion: 1,
+});
+
+async function uploadListingSource(page: Page, revision: number, sites: SourceEntry[], cloud: boolean) {
+  const put = cloud
+    ? page.waitForResponse((r) => /\/sites\/listing-source$/.test(r.url()) && r.request().method() === "PUT")
+    : null;
+  await page.getByTestId("listing-source-input").setInputFiles({
+    name: `listing-source-r${revision}.json`,
+    mimeType: "application/json",
+    buffer: Buffer.from(JSON.stringify({ schemaVersion: 1, revision, sites }), "utf8"),
+  });
+  const dialog = page.getByTestId("listing-source-confirm");
+  await expect(dialog).toBeVisible();
+  await expect(dialog).toContainText(`文件：listing-source-r${revision}.json`);
+  await expect(dialog).toContainText(`版本：${revision}`);
+  await expect(dialog).toContainText(`站点条目：${sites.length}`);
+  await dialog.getByRole("button", { name: "确认替换", exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  if (put) {
+    const res = await put;
+    expect(res.status(), await res.text()).toBe(200);
+    expect(JSON.parse(res.request().postData() ?? "null")).toMatchObject({ schemaVersion: 1, revision });
+  }
+}
+
+async function expectListing(page: Page, slug: string, view: ListingView) {
+  const r = row(page, slug);
+  await expect(r).toBeVisible();
+  if (view === "listed") {
+    await expect(r).toContainText("已收录");
+    await expect(r).not.toContainText("已移出收录");
+    await expect(r).not.toContainText("商户数据源禁收");
+    await expect(r).not.toContainText("待人工确认重新收录");
+    await expect(r.getByRole("button", { name: "确认重新收录" })).toHaveCount(0);
+  } else {
+    await expect(r).toContainText("已移出收录");
+    await expect(r).not.toContainText(/(^|[^出])已收录/);
+    if (view === "vetoed") {
+      await expect(r).toContainText("商户数据源禁收");
+      await expect(r).not.toContainText("待人工确认重新收录");
+    } else {
+      await expect(r).toContainText("待人工确认重新收录");
+      await expect(r).not.toContainText("商户数据源禁收");
+      await expect(r.getByRole("button", { name: "确认重新收录" })).toBeVisible();
+    }
+  }
+}
+
+async function filterListing(page: Page, value: string, visible: string[], hidden: string[]) {
+  await directory(page).getByLabel("收录状态").selectOption(value);
+  for (const slug of visible) await expect(row(page, slug)).toBeVisible();
+  for (const slug of hidden) await expect(row(page, slug)).toHaveCount(0);
+  await directory(page).getByLabel("收录状态").selectOption("all");
+}
+
+/** Clicks 导出 sites-index.json and returns the downloaded UTF-8 bytes, parsed. */
+async function downloadSitesIndex(page: Page) {
+  const pending = page.waitForEvent("download");
+  await page.getByTestId("site-manifest-export").click();
+  const download = await pending;
+  expect(download.suggestedFilename()).toBe("sites-index.json");
+  const raw = readFileSync(await download.path());
+  expect([...raw.subarray(0, 3)]).not.toEqual([0xef, 0xbb, 0xbf]);
+  const text = raw.toString("utf8");
+  const parsed = JSON.parse(text) as { schemaVersion: number; sites: ManifestEntry[] };
+  // Deterministic serialisation: compact JSON plus one trailing newline.
+  expect(text).toBe(`${JSON.stringify(parsed)}\n`);
+  return { text, parsed };
+}
+
+async function apiManifest(ctx: BrowserContext, tenant: CloudTenant) {
+  const res = await ctx.request.get(`${API}/tenants/${tenant.tenantId}/sites/manifest?download=1`, {
+    headers: { authorization: `Bearer ${tenant.token}` },
+  });
+  expect(res.status()).toBe(200);
+  expect(res.headers()["content-disposition"]).toContain('filename="sites-index.json"');
+  return res.text();
+}
+
+async function relistSite(page: Page, slug: string, siteId: string | null) {
+  const relisted = siteId
+    ? page.waitForResponse(
+        (r) => r.url().endsWith(`/sites/${encodeURIComponent(siteId)}/relist`) && r.request().method() === "POST",
+      )
+    : null;
+  await row(page, slug).getByRole("button", { name: "确认重新收录" }).click();
+  const dialog = page.getByTestId("site-relist-dialog");
+  await expect(dialog).toBeVisible();
+  const confirm = dialog.locator(".button-primary");
+  await expect(confirm).toBeEnabled();
+  await confirm.click();
+  await expect(dialog).toHaveCount(0);
+  if (relisted) {
+    const res = await relisted;
+    expect(res.status(), await res.text()).toBeLessThan(300);
+    expect(JSON.parse(res.request().postData() ?? "null")).toMatchObject({ confirm: true });
+  }
+}
+
+test.describe("M2-S9 real-backend source veto and manifest (Slice 2B)", () => {
+  test.beforeEach(() => {
+    test.setTimeout(300_000);
+  });
+
+  test("two clients: UI source veto, held RELIST_REQUIRED, human re-list; manifest bytes track each step", async ({ browser }) => {
+    const s = await cloudAB(browser);
+    const nameA = `S9 Cloud Alpha ${s.id}`;
+    const nameB = `S9 Cloud Bravo ${s.id}`;
+    try {
+      // Initial: A and B published and listed; default site (no release) is not in the manifest.
+      await openCloudDirectory(s.c1);
+      await expectListing(s.c1, s.a, "listed");
+      await expectListing(s.c1, s.b, "listed");
+      const m0 = await downloadSitesIndex(s.c1);
+      expect(m0.parsed).toStrictEqual({
+        schemaVersion: 1,
+        sites: [manifestEntry(s.alphaId, s.a, nameA), manifestEntry(s.bravoId, s.b, nameB)],
+      });
+      const [alphaRelease, bravoRelease] = m0.parsed.sites.map((e) => e.releaseId);
+      expect(alphaRelease).not.toBe(bravoRelease);
+      expect(await apiManifest(s.ctx2, s.tenant)).toBe(m0.text);
+      expect(await apiManifest(s.ctx2, s.tenant)).toBe(m0.text);
+
+      // Source veto through the UI file replacement: A vetoed, B unaffected.
+      await uploadListingSource(s.c1, 1, [
+        { siteId: s.alphaId, allowListing: false },
+        { siteId: s.bravoId, allowListing: true },
+      ], true);
+      await openCloudDirectory(s.c1);
+      await expectListing(s.c1, s.a, "vetoed");
+      await expectListing(s.c1, s.b, "listed");
+      await filterListing(s.c1, "delisted", [s.a], [s.b]);
+      await filterListing(s.c1, "relistRequired", [], [s.a, s.b]);
+      const vetoed = { schemaVersion: 1, sites: [manifestEntry(s.bravoId, s.b, nameB, bravoRelease)] };
+      const m1 = await downloadSitesIndex(s.c1);
+      expect(m1.parsed).toStrictEqual(vetoed);
+      expect(await apiManifest(s.ctx2, s.tenant)).toBe(m1.text);
+      await cloudRefresh(s.c2);
+      await expectListing(s.c2, s.a, "vetoed");
+      await expectListing(s.c2, s.b, "listed");
+
+      // Source clears the veto: A is held as RELIST_REQUIRED, not silently re-listed.
+      await uploadListingSource(s.c1, 2, [
+        { siteId: s.alphaId, allowListing: true },
+        { siteId: s.bravoId, allowListing: true },
+      ], true);
+      await openCloudDirectory(s.c1);
+      await expectListing(s.c1, s.a, "held");
+      await expectListing(s.c1, s.b, "listed");
+      await filterListing(s.c1, "relistRequired", [s.a], [s.b, "default-site"]);
+      await expect(row(s.c1, s.b).getByRole("button", { name: "确认重新收录" })).toHaveCount(0);
+      const m2 = await downloadSitesIndex(s.c1);
+      expect(m2.parsed).toStrictEqual(vetoed);
+      expect(m2.text).toBe(m1.text);
+
+      // Human confirmed recovery: A re-listed with its original release.
+      await relistSite(s.c1, s.a, s.alphaId);
+      await openCloudDirectory(s.c1);
+      await expectListing(s.c1, s.a, "listed");
+      await expectListing(s.c1, s.b, "listed");
+      await filterListing(s.c1, "relistRequired", [], [s.a, s.b]);
+      await filterListing(s.c1, "listed", [s.a, s.b], []);
+      const m3 = await downloadSitesIndex(s.c1);
+      expect(m3.parsed).toStrictEqual({
+        schemaVersion: 1,
+        sites: [manifestEntry(s.alphaId, s.a, nameA, alphaRelease), manifestEntry(s.bravoId, s.b, nameB, bravoRelease)],
+      });
+      expect(m3.text).toBe(m0.text);
+
+      // Client 2 observes the recovered state and downloads identical bytes.
+      await cloudRefresh(s.c2);
+      await expectListing(s.c2, s.a, "listed");
+      await filterListing(s.c2, "relistRequired", [], [s.a, s.b]);
+      expect((await downloadSitesIndex(s.c2)).text).toBe(m0.text);
+
+      // Archived sites leave the manifest.
+      const archived = s.c1.waitForResponse(
+        (r) => r.url().endsWith(`/sites/${encodeURIComponent(s.bravoId)}/archive`) && r.request().method() === "POST",
+      );
+      await row(s.c1, s.b).getByRole("button", { name: "归档站点" }).click();
+      await s.c1.getByTestId("site-archive-dialog").locator(".m2-button-danger").click();
+      expect((await archived).status()).toBeLessThan(300);
+      const m4 = await downloadSitesIndex(s.c1);
+      expect(m4.parsed).toStrictEqual({ schemaVersion: 1, sites: [manifestEntry(s.alphaId, s.a, nameA, alphaRelease)] });
+      expect(await apiManifest(s.ctx2, s.tenant)).toBe(m4.text);
+      expect(s.errors).toEqual([]);
+    } finally {
+      await s.ctx2.close();
+      await s.ctx1.close();
+    }
+  });
+});
+
+test.describe("M2-S9 local source veto and manifest (Slice 2B)", () => {
+  test("local: source veto, held RELIST_REQUIRED, human re-list; sites-index.json tracks each step", async ({ page }) => {
+    test.setTimeout(150_000);
+    const errors: string[] = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    await persistSeed(page);
+    await openView(page, /站点生成/);
+    await createSite(page, "S9 Alpha", "s9-alpha");
+    await createSite(page, "S9 Bravo", "s9-bravo");
+    for (const [slug, product, title] of [
+      ["s9-alpha", "Aster Daily Tote", "Alpha local listing"],
+      ["s9-bravo", "Moss Candle No. 3", "Bravo local listing"],
+    ] as const) {
+      await switchTo(page, slug);
+      await addToAssortment(page, product);
+      await buildSiteDraft(page, product, title);
+      await saveSnapshot(page);
+    }
+    const { sites } = await storedSites(page);
+    const alphaId = sites.find((x) => x.slug === "s9-alpha")!.id;
+    const bravoId = sites.find((x) => x.slug === "s9-bravo")!.id;
+    await expectListing(page, "s9-alpha", "listed");
+    await expectListing(page, "s9-bravo", "listed");
+    const m0 = await downloadSitesIndex(page);
+    expect(m0.parsed).toStrictEqual({
+      schemaVersion: 1,
+      sites: [manifestEntry(alphaId, "s9-alpha", "S9 Alpha"), manifestEntry(bravoId, "s9-bravo", "S9 Bravo")],
+    });
+    const bravoOnly = { schemaVersion: 1, sites: [manifestEntry(bravoId, "s9-bravo", "S9 Bravo", m0.parsed.sites[1].releaseId)] };
+
+    await uploadListingSource(page, 1, [{ siteId: alphaId, allowListing: false }, { siteId: bravoId, allowListing: true }], false);
+    await expectListing(page, "s9-alpha", "vetoed");
+    await expectListing(page, "s9-bravo", "listed");
+    await filterListing(page, "delisted", ["s9-alpha"], ["s9-bravo"]);
+    expect((await downloadSitesIndex(page)).parsed).toStrictEqual(bravoOnly);
+
+    await uploadListingSource(page, 2, [{ siteId: alphaId, allowListing: true }, { siteId: bravoId, allowListing: true }], false);
+    await expectListing(page, "s9-alpha", "held");
+    await filterListing(page, "relistRequired", ["s9-alpha"], ["s9-bravo"]);
+    expect((await downloadSitesIndex(page)).parsed).toStrictEqual(bravoOnly);
+
+    await relistSite(page, "s9-alpha", null);
+    await expectListing(page, "s9-alpha", "listed");
+    await page.reload();
+    await openView(page, /站点生成/);
+    await expectListing(page, "s9-alpha", "listed");
+    expect((await downloadSitesIndex(page)).text).toBe(m0.text);
+    expect(errors).toEqual([]);
   });
 });

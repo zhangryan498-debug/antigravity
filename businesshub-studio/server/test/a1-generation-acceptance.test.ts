@@ -343,7 +343,7 @@ describe("B3 authenticated acceptance and captured generation (offline)", () => 
   it.each(["tenant", "global"].flatMap(limit => paths.flatMap(path => [true, false].map(explicit => ({ limit, path, explicit })))))("accepts past the former $limit limit: $path explicit=$explicit", async ({ limit, path, explicit }) => {
     const providersModule = await import("../src/modules/ai/providers.js");
     const budget = new AiRequestBudget();
-    vi.spyOn(providersModule, "AiRequestBudget").mockImplementation(() => budget);
+    vi.spyOn(providersModule, "AiRequestBudget").mockImplementation(function () { return budget; });
     const generate = vi.spyOn(providersModule, "runValidatedSuggestionGeneration");
     const reserve = vi.spyOn(budget, "reserve");
     const consume = vi.spyOn(budget, "consume");

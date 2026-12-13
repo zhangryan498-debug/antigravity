@@ -2691,8 +2691,9 @@ textarea {
 .m2-site-overview-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; margin: 0; }
 .m2-site-overview-stats div { display: grid; gap: 2px; }
 .m2-site-overview-stats dd { margin: 0; font-size: 1.25rem; font-weight: 600; }
-.m2-site-overview-list { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.m2-site-overview-list { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; min-width: 0; }
 .m2-site-overview-list li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+.m2-site-overview-list li > span { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
 .m2-site-form { display: grid; gap: 12px; }
 .m2-site-form label { display: grid; gap: 4px; }
 

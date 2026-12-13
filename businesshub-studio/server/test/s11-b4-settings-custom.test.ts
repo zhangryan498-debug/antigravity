@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { expect, it, vi } from "vitest";
 import { SqliteRepository } from "../src/db/repository.js";
 import { privateSettings } from "../src/modules/ai/settings.js";
+import { OutboundRequestError } from "../src/modules/outbound.js";
 import { outboundFixture } from "./helpers/outbound-fixture.js";
 
 it.each(["success", "stale rotation", "stale reconnect", "malformed", "empty", "revoke", "delete", "remove"] as const)(
@@ -64,6 +65,36 @@ it.each(["success", "stale rotation", "stale reconnect", "malformed", "empty", "
         expect(repo.db.prepare("SELECT count(*) AS n FROM custom_ai_configs").get()?.n).toBe(0);
       }
       expect(send).toHaveBeenCalledTimes(outcome === "empty" || outcome === "malformed" || outcome.startsWith("stale") ? 1 : 0);
+    } finally { await repo.close(); }
+  });
+
+it.each(["openai-compatible", "anthropic-messages", "gemini-generate-content"])(
+  "preserves omitted settings on %s partial edits", async protocol => {
+    const repo = new SqliteRepository();
+    try {
+      const {tenant, user} = await repo.registerUserWithTenant({email: "edit@fixture.invalid", password: randomUUID(),
+        displayName: "Owner", tenantName: "Edits"});
+      await repo.customAi({tenantId: tenant.id, userId: user.id,
+        action: {kind: "policy", enabled: true, timezone: "UTC", ceilingMicros: null}});
+      const keys = {activeVersion: "1", keys: {"1": randomUUID()}};
+      const wire = outboundFixture({chunks: [Buffer.from(JSON.stringify(protocol === "gemini-generate-content"
+        ? {models: [{name: "models/listed"}]} : {data: [{id: "listed"}]}))]});
+      const call = (method: string, target?: {configRef: string; revision: number}, body?: unknown) =>
+        privateSettings(repo, tenant.id, user.id, method, target, body, wire.client, keys);
+      const created = await call("POST", undefined, {configName: "Initial", baseUrl: "https://provider.example", apiKey: randomUUID(),
+        protocol, presetModels: ["manual"], supportsReasoningEffort: true, reasoningEffort: "high"});
+      const target = {configRef: String(created?.configRef), revision: 1};
+      for (const [body, presets, calls] of [
+        [{configName: "Renamed"}, ["manual", "listed"], 1],
+        [{presetModels: ["explicit"]}, ["explicit"], 1],
+        [{reconnect: true}, ["explicit", "listed"], 2],
+      ] as const) {
+        const saved = await call("PATCH", target, body);
+        target.revision = Number(saved?.revision);
+        expect(await call("GET", target)).toMatchObject({protocol, presetModels: presets, supportsReasoningEffort: true,
+          reasoningEffort: "high", hasCredential: true});
+        expect(wire.calls).toHaveLength(calls);
+      }
     } finally { await repo.close(); }
   });
 
@@ -152,10 +183,21 @@ it("enforces owner scope and revision retirement through authenticated HTTP save
     expect(wire.calls).toHaveLength(1);
     const snapshot = () => repo.db.prepare("SELECT * FROM custom_ai_configs").all();
     const saved = snapshot();
-    for (const [body, status, code] of [["{}", 502, "PROVIDER_MODEL_LIST_INVALID"], ['{"data":[]}', 422, "PROVIDER_MODEL_LIST_EMPTY"]] as const) {
-      reply.chunks = [Buffer.from(body)];
-      expect((await request("PATCH", path(), status, {apiKey: randomUUID()})).error.code).toBe(code);
+    for (const [failure, status, code, retryable] of [
+      [new OutboundRequestError("OUTBOUND_DESTINATION_DENIED", 422, "denied"), 422, "OUTBOUND_DESTINATION_DENIED", false],
+      [new OutboundRequestError("PROVIDER_TIMEOUT", 504, "timeout"), 504, "PROVIDER_TIMEOUT", true],
+      [new Response(null, {status: 503}), 502, "PROVIDER_HTTP_ERROR", true],
+      [new Response(null, {status: 401}), 502, "PROVIDER_HTTP_ERROR", false],
+      [Response.json({}), 502, "PROVIDER_MODEL_LIST_INVALID", false],
+      [Response.json({data: []}), 422, "PROVIDER_MODEL_LIST_EMPTY", false],
+    ] as const) {
+      const discovery = vi.spyOn(wire.client, "requestCustom");
+      if (failure instanceof Error) discovery.mockRejectedValueOnce(failure);
+      else discovery.mockResolvedValueOnce(failure);
+      const response = await request("PATCH", path(), status, {apiKey: randomUUID()});
+      expect(response.error).toMatchObject({code, retryable});
       expect(snapshot()).toEqual(saved);
+      discovery.mockRestore();
     }
     for (const [protocol, list, model] of [
       ["anthropic-messages", '{"data":[{"id":"anthropic"}]}', "anthropic"],
@@ -171,7 +213,7 @@ it("enforces owner scope and revision retirement through authenticated HTTP save
       const resolved = await repo.customAi({tenantId: tenant.id, userId: user.id, action: {kind: "resolve", configRef, revision}}, keys);
       expect(resolved.apiKey).toBe(replacement);
     }
-    expect(wire.calls).toHaveLength(5);
+    expect(wire.calls).toHaveLength(3);
     const heldUrl = "https://dashscope.aliyuncs.com";
     const resolveKey = async (ref: string, rev: number) => (await repo.customAi({
       tenantId: tenant.id, userId: user.id, action: {kind: "resolve", configRef: ref, revision: rev},
@@ -224,7 +266,7 @@ it("enforces owner scope and revision retirement through authenticated HTTP save
     }
     repo.db.prepare("UPDATE custom_ai_audit SET expires_at=?").run(new Date(0).toISOString());
     expect((await request("GET", auditPath, 200)).rows).toEqual([]);
-    expect(wire.calls).toHaveLength(5);
+    expect(wire.calls).toHaveLength(3);
   } finally {
     await new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections(); });
     await repo.close();

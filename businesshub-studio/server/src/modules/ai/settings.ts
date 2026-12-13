@@ -3,7 +3,7 @@ import { z } from "zod";
 import { customConfigSchema } from "../../contracts.js";
 import { CustomInputError, validateCustomConfig } from "./custom.js";
 import { heldCustomHost, listModelsForCustomSave } from "./models.js";
-import type { OutboundClient } from "../outbound.js";
+import { OutboundRequestError, type OutboundClient } from "../outbound.js";
 import { decryptCredential, encryptCredential, validateCredentialKeys, type CredentialKeys } from "../shopify/credentials.js";
 import type { Repository, StoredTenantAiSettings } from "../../db/repository.js";
 import { configuredAiRoute, resolveTenantAiModelContext, type AiModelConfiguration, type AiRouteConfiguration, type QualifiedModelList } from "./configuration.js";
@@ -78,7 +78,11 @@ export function openCustomCredential(context: CustomCredentialContext, encrypted
   } catch { throw new AiSettingsError("LLM_CREDENTIAL_UNAVAILABLE"); }
 }
 
-const privateEdit = customConfigSchema.partial().omit({ prices: true }).extend({
+const privateEdit = customConfigSchema.omit({ prices: true }).extend({
+  protocol: customConfigSchema.shape.protocol.removeDefault(),
+  presetModels: customConfigSchema.shape.presetModels.removeDefault(),
+  supportsReasoningEffort: customConfigSchema.shape.supportsReasoningEffort.removeDefault(),
+}).partial().extend({
   apiKey: customConfigSchema.shape.apiKey.nullable(),
   reconnect: z.literal(true).optional(),
 }).strict();
@@ -141,8 +145,11 @@ export async function privateSettings(repo: Repository, tenantId: string, userId
   if (discover) {
     try { models = await listModelsForCustomSave(config, client, changed); }
     catch (error) {
-      if (error instanceof CustomInputError && error.code === "PROVIDER_MODEL_LIST_EMPTY") throw error;
-      throw new CustomInputError(502, "PROVIDER_MODEL_LIST_INVALID");
+      if (error instanceof OutboundRequestError) {
+        const retryable = error.code === "PROVIDER_TIMEOUT" || error.code === "OUTBOUND_NETWORK_ERROR";
+        throw new CustomInputError(error.statusCode, error.code, retryable);
+      }
+      throw error;
     }
   }
   if (target && input.apiKey !== undefined && models === null) throw new AiSettingsError("CONFIG_UNAVAILABLE");

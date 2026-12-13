@@ -2711,7 +2711,7 @@ export function createBusinessHubServer(options: ServerOptions) {
         return;
       }
       if (err instanceof CustomInputError) {
-        sendJson(req, res, err.statusCode, { error: { code: err.code, message: err.code } }, traceId);
+        sendJson(req, res, err.statusCode, { error: { code: err.code, message: err.code, retryable: err.retryable } }, traceId);
         return;
       }
       if (err instanceof AiSettingsError && ["PERMISSION_DENIED", "CONFIG_UNAVAILABLE", "CREDENTIAL_REENTRY_REQUIRED", "VALIDATION_FAILED"].includes(err.code)) {

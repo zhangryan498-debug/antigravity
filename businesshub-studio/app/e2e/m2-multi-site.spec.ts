@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, readdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test, expect, type Page } from "@playwright/test";
+import { test, expect, type Browser, type BrowserContext, type Page } from "@playwright/test";
 
 /**
  * M2-S9 (a1-converged.md L155): multi-site flows end to end.
@@ -585,5 +585,333 @@ test.describe("M2-S9 real-backend multi-site", () => {
     }
     await expect(directory(page).getByRole("listitem")).toHaveCount(before);
     await expect(directory(page)).not.toContainText("超出上限站点");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Slice 2A-bis (real backend, two isolated browser contexts on one tenant):
+// A/B products, headings, previews, isolated release restore, rapid switches
+// and the cloud dirty-switch dialog. Client 1 writes through the UI; Client 2
+// reloads, pulls and switches to observe what the server holds.
+
+const SESSION_KEY = "businesshub-cloud-session:v1";
+
+interface CloudTenant {
+  email: string;
+  token: string;
+  tenantId: string;
+}
+
+async function registerCloudTenant(browser: Browser, id: string): Promise<CloudTenant> {
+  const ctx = await browser.newContext();
+  try {
+    const email = `m2s9-ab-${id}@fixture.example`;
+    const reg = await ctx.request.post(`${API}/auth/register`, {
+      data: { email, password: PASS, displayName: "M2S9 AB", tenantName: `M2S9 ab ${id.slice(-6)}` },
+    });
+    expect(reg.status(), await reg.text()).toBe(201);
+    const body = (await reg.json()) as { token: string; tenant: { id: string } };
+    return { email, token: body.token, tenantId: body.tenant.id };
+  } finally {
+    await ctx.close();
+  }
+}
+
+async function cloudPull(page: Page) {
+  const pulled = page.waitForResponse((r) => /\/workspace$/.test(r.url()) && r.request().method() === "GET");
+  await page.getByRole("button", { name: "从服务端拉取最新工作区" }).click();
+  expect((await pulled).status()).toBe(200);
+  await expect(page.getByText(/已拉取服务端工作区版本 r\d+/)).toBeVisible();
+}
+
+async function openCloudDirectory(page: Page) {
+  await openView(page, /站点生成/);
+  const refresh = directory(page).getByRole("button", { name: /刷新站点目录/ });
+  await expect(refresh).toBeEnabled({ timeout: 15_000 });
+  await refresh.click();
+  await expect(refresh).toBeEnabled({ timeout: 15_000 });
+  await expect(directory(page)).not.toHaveAttribute("aria-busy", "true");
+  await expect(row(page, "default-site")).toBeVisible();
+}
+
+async function cloudSignIn(ctx: BrowserContext, tenant: CloudTenant, errors: string[]) {
+  const page = await ctx.newPage();
+  page.on("pageerror", (e) => errors.push(e.message));
+  await page.goto("/");
+  await openView(page, /云端与 AI/);
+  await expect(page.getByTestId("server-health-badge")).toContainText("服务端已就绪");
+  await page.getByRole("tab", { name: "登录已有租户" }).click();
+  await page.getByLabel("邮箱账号").fill(tenant.email);
+  await page.getByLabel("登录密码（至少 8 位）").fill(PASS);
+  const login = page.waitForResponse((r) => r.url().endsWith("/api/v1/auth/login") && r.request().method() === "POST");
+  await page.getByRole("button", { name: "登录服务端" }).click();
+  expect((await login).status()).toBe(200);
+  await expect(page.getByTestId("cloud-revision-badge")).toBeVisible();
+  const token = await page.evaluate(
+    (k) => (JSON.parse(sessionStorage.getItem(k) ?? "null") as { token?: string } | null)?.token,
+    SESSION_KEY,
+  );
+  expect(token).toBeTruthy();
+  await cloudPull(page);
+  await openCloudDirectory(page);
+  return page;
+}
+
+/** Client 2 re-reads the server: reload (session kept per tab), pull, refresh the directory. */
+async function cloudRefresh(page: Page) {
+  await page.reload();
+  await openView(page, /云端与 AI/);
+  await expect(page.getByTestId("cloud-revision-badge")).toBeVisible();
+  await cloudPull(page);
+  await openCloudDirectory(page);
+}
+
+async function cloudCreateSite(page: Page, name: string, slug: string) {
+  const created = page.waitForResponse((r) => /\/sites$/.test(r.url()) && r.request().method() === "POST");
+  await directory(page).getByRole("button", { name: "新建站点" }).click();
+  const form = page.getByTestId("site-form-dialog");
+  await form.getByLabel("站点名称", { exact: true }).fill(name);
+  await form.getByLabel("站点标识（slug）", { exact: true }).fill(slug);
+  await form.getByRole("button", { name: "保存", exact: true }).click();
+  const res = await created;
+  expect(res.status(), await res.text()).toBe(201);
+  await expect(form).toHaveCount(0);
+  await expect(row(page, slug)).toBeVisible();
+  return ((await res.json()) as { site: { id: string } }).site.id;
+}
+
+const sitePatched = (page: Page, siteId: string) =>
+  page.waitForResponse(
+    (r) => r.url().includes(`/sites/${encodeURIComponent(siteId)}`) && r.request().method() === "PATCH" && r.status() < 300,
+  );
+
+async function cloudSwitchTo(page: Page, slug: string) {
+  // The current site's row has no 切换站点 button.
+  if ((await row(page, slug).getAttribute("aria-current")) !== "true") await switchButton(page, slug).click();
+  await expect(row(page, slug)).toHaveAttribute("aria-current", "true");
+  await expect(page.getByTestId("builder-cloud-unresolved")).toHaveCount(0);
+}
+
+/** Client 1: assign one product, set the heading, Save (server PATCH), publish a release. */
+async function cloudBuildAndPublish(page: Page, siteId: string, product: string, title: string) {
+  await addToAssortment(page, product);
+  await saveAssortmentIfDirty(page);
+  await headline(page).fill(title);
+  await expect(previewHeading(page)).toHaveText(title);
+  const saved = sitePatched(page, siteId);
+  await page.getByRole("button", { name: "生成并保存草稿" }).click();
+  await saved;
+  await expect(page.getByTestId("builder-cloud-error")).toHaveCount(0);
+  await expectSiteShows(page, title, product);
+  const released = page.waitForResponse(
+    (r) => /\/releases$/.test(r.url()) && r.request().method() === "POST",
+  );
+  const publish = page.getByTestId("builder-cloud-publish");
+  await expect(publish).toBeEnabled();
+  await publish.click();
+  const res = await released;
+  expect(res.status(), await res.text()).toBe(200);
+  await expect(page.getByTestId("builder-cloud-error")).toHaveCount(0);
+}
+
+async function expectSiteShows(page: Page, title: string, product: string, other?: string) {
+  await expect(headline(page)).toHaveValue(title);
+  await expect(previewHeading(page)).toHaveText(title);
+  await expect(previewCards(page)).toHaveCount(1);
+  await expect(previewCards(page).first()).toContainText(product);
+  await expect(assortmentList(page)).toContainText(product);
+  if (other) {
+    await expect(assortmentList(page)).not.toContainText(other);
+    await expect(previewCards(page).first()).not.toContainText(other);
+  }
+}
+
+async function siteDetail(ctx: BrowserContext, tenant: CloudTenant, siteId: string) {
+  const res = await ctx.request.get(`${API}/tenants/${tenant.tenantId}/sites/${encodeURIComponent(siteId)}`, {
+    headers: { authorization: `Bearer ${tenant.token}` },
+  });
+  expect(res.status(), await res.text()).toBe(200);
+  // traceId is per request; everything else must be byte-for-byte stable.
+  const { traceId: _traceId, ...detail } = (await res.json()) as Record<string, unknown>;
+  return detail;
+}
+
+function findKey(value: unknown, key: string): unknown {
+  if (!value || typeof value !== "object") return undefined;
+  if (key in (value as Record<string, unknown>)) return (value as Record<string, unknown>)[key];
+  for (const child of Object.values(value as Record<string, unknown>)) {
+    const hit = findKey(child, key);
+    if (hit !== undefined) return hit;
+  }
+  return undefined;
+}
+
+async function masterProducts(ctx: BrowserContext, tenant: CloudTenant) {
+  const res = await ctx.request.get(`${API}/tenants/${tenant.tenantId}/workspace`, {
+    headers: { authorization: `Bearer ${tenant.token}` },
+  });
+  expect(res.status(), await res.text()).toBe(200);
+  const products = findKey(await res.json(), "products");
+  expect(Array.isArray(products)).toBe(true);
+  return products;
+}
+
+/** Shared setup: fresh tenant, two signed-in clients, Client 1 builds and publishes A and B. */
+async function cloudAB(browser: Browser) {
+  const id = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+  const tenant = await registerCloudTenant(browser, id);
+  const ctx1 = await browser.newContext();
+  const ctx2 = await browser.newContext();
+  const errors: string[] = [];
+  const c1 = await cloudSignIn(ctx1, tenant, errors);
+  const c2 = await cloudSignIn(ctx2, tenant, errors);
+  await cloudSwitchTo(c2, "default-site");
+  const defaultHeadline = await headline(c2).inputValue();
+
+  const a = `s9a-${id.slice(-6)}`;
+  const b = `s9b-${id.slice(-6)}`;
+  const alphaId = await cloudCreateSite(c1, `S9 Cloud Alpha ${id}`, a);
+  const bravoId = await cloudCreateSite(c1, `S9 Cloud Bravo ${id}`, b);
+  await cloudSwitchTo(c1, a);
+  await cloudBuildAndPublish(c1, alphaId, "Aster Daily Tote", `Alpha cloud ${id}`);
+  await cloudSwitchTo(c1, b);
+  await cloudBuildAndPublish(c1, bravoId, "Moss Candle No. 3", `Bravo cloud ${id}`);
+  return { id, tenant, ctx1, ctx2, c1, c2, a, b, alphaId, bravoId, defaultHeadline, errors };
+}
+
+test.describe("M2-S9 real-backend two-client multi-site (Slice 2A-bis)", () => {
+  test.beforeEach(() => {
+    test.setTimeout(240_000);
+  });
+
+  test("two clients: A/B products, headings, previews with zero bleed; isolated release restore", async ({ browser }) => {
+    const s = await cloudAB(browser);
+    const alpha1 = `Alpha cloud ${s.id}`;
+    const bravo1 = `Bravo cloud ${s.id}`;
+    try {
+      // Client 2 observes both sites and an untouched default site.
+      await cloudRefresh(s.c2);
+      await cloudSwitchTo(s.c2, s.a);
+      await expectSiteShows(s.c2, alpha1, "Aster Daily Tote", "Moss Candle No. 3");
+      await cloudSwitchTo(s.c2, s.b);
+      await expectSiteShows(s.c2, bravo1, "Moss Candle No. 3", "Aster Daily Tote");
+      await cloudSwitchTo(s.c2, "default-site");
+      await expect(headline(s.c2)).toHaveValue(s.defaultHeadline);
+      await expect(previewHeading(s.c2)).not.toHaveText(alpha1);
+      await expect(previewHeading(s.c2)).not.toHaveText(bravo1);
+
+      const bravoBefore = await siteDetail(s.ctx1, s.tenant, s.bravoId);
+      const productsBefore = await masterProducts(s.ctx1, s.tenant);
+
+      // Client 1 mutates Site A, saves, then restores A's published release through the UI.
+      await cloudSwitchTo(s.c1, s.a);
+      await headline(s.c1).fill(`Alpha mutated ${s.id}`);
+      const saved = sitePatched(s.c1, s.alphaId);
+      await s.c1.getByRole("button", { name: "生成并保存草稿" }).click();
+      await saved;
+      await expect(previewHeading(s.c1)).toHaveText(`Alpha mutated ${s.id}`);
+      const restoreButtons = s.c1.getByTestId("release-history-panel").getByRole("button", { name: /^恢复版本 #\d+$/ });
+      await expect(restoreButtons).toHaveCount(1);
+      const restored = s.c1.waitForResponse(
+        (r) => /\/releases\/[^/]+\/restore$/.test(r.url()) && r.request().method() === "POST",
+      );
+      await restoreButtons.first().click();
+      await s.c1.getByTestId("confirm-restore-btn").click();
+      const res = await restored;
+      expect(res.status(), await res.text()).toBeLessThan(300);
+      await expectSiteShows(s.c1, alpha1, "Aster Daily Tote", "Moss Candle No. 3");
+      await expect(s.c1.getByTestId("builder-cloud-error")).toHaveCount(0);
+
+      // Site B, its revision and the master catalog are untouched on the server.
+      expect(await siteDetail(s.ctx1, s.tenant, s.bravoId)).toEqual(bravoBefore);
+      expect(await masterProducts(s.ctx1, s.tenant)).toEqual(productsBefore);
+
+      // Client 2 sees A reverted, B unchanged, default untouched.
+      await cloudRefresh(s.c2);
+      await cloudSwitchTo(s.c2, s.a);
+      await expectSiteShows(s.c2, alpha1, "Aster Daily Tote", "Moss Candle No. 3");
+      await cloudSwitchTo(s.c2, s.b);
+      await expectSiteShows(s.c2, bravo1, "Moss Candle No. 3", "Aster Daily Tote");
+      await cloudSwitchTo(s.c2, "default-site");
+      await expect(headline(s.c2)).toHaveValue(s.defaultHeadline);
+      expect(s.errors).toEqual([]);
+    } finally {
+      await s.ctx2.close();
+      await s.ctx1.close();
+    }
+  });
+
+  test("real backend: rapid switches settle on the last site; cloud dirty switch Esc/Cancel/Discard/Save", async ({ browser }) => {
+    const s = await cloudAB(browser);
+    const alpha1 = `Alpha cloud ${s.id}`;
+    const bravo1 = `Bravo cloud ${s.id}`;
+    try {
+      // Rapid clicks across A / B / default: the last click wins, no stale hydration overwrite.
+      for (const slug of [s.a, s.b, "default-site", s.a, s.b, "default-site", s.b, s.a]) {
+        await switchButton(s.c1, slug).click();
+      }
+      await expect(row(s.c1, s.a)).toHaveAttribute("aria-current", "true");
+      await expectSiteShows(s.c1, alpha1, "Aster Daily Tote", "Moss Candle No. 3");
+      for (const slug of [s.b, s.a, "default-site", s.a, s.b]) {
+        await switchButton(s.c1, slug).click();
+      }
+      await expect(row(s.c1, s.b)).toHaveAttribute("aria-current", "true");
+      await expectSiteShows(s.c1, bravo1, "Moss Candle No. 3", "Aster Daily Tote");
+
+      // Dirty edit on A: Esc and Cancel keep it with focus on the opener.
+      await cloudSwitchTo(s.c1, s.a);
+      await headline(s.c1).fill(`Unsaved Alpha ${s.id}`);
+      const dialog = s.c1.getByRole("dialog", { name: "当前站点有未保存的更改" });
+      await switchButton(s.c1, s.b).click();
+      await expect(dialog).toBeVisible();
+      await s.c1.keyboard.press("Escape");
+      await expect(dialog).toHaveCount(0);
+      await expect(switchButton(s.c1, s.b)).toBeFocused();
+      await expect(row(s.c1, s.a)).toHaveAttribute("aria-current", "true");
+      await expect(headline(s.c1)).toHaveValue(`Unsaved Alpha ${s.id}`);
+      await switchButton(s.c1, s.b).click();
+      await dialog.getByRole("button", { name: "取消" }).click();
+      await expect(dialog).toHaveCount(0);
+      await expect(switchButton(s.c1, s.b)).toBeFocused();
+      await expect(headline(s.c1)).toHaveValue(`Unsaved Alpha ${s.id}`);
+
+      // Discard drops it: nothing is PATCHed and A still shows its saved heading.
+      let alphaPatches = 0;
+      s.c1.on("request", (r) => {
+        if (r.method() === "PATCH" && r.url().includes(`/sites/${encodeURIComponent(s.alphaId)}`)) alphaPatches += 1;
+      });
+      await switchButton(s.c1, s.b).click();
+      await dialog.getByRole("button", { name: "放弃更改并切换" }).click();
+      await expect(row(s.c1, s.b)).toHaveAttribute("aria-current", "true");
+      await expectSiteShows(s.c1, bravo1, "Moss Candle No. 3");
+      await cloudSwitchTo(s.c1, s.a);
+      await expect(headline(s.c1)).toHaveValue(alpha1);
+      expect(alphaPatches).toBe(0);
+
+      // Save persists to the server, and Client 2 observes it after a refresh.
+      const savedTitle = `Saved Alpha ${s.id}`;
+      await headline(s.c1).fill(savedTitle);
+      const saved = sitePatched(s.c1, s.alphaId);
+      await switchButton(s.c1, s.b).click();
+      await dialog.getByRole("button", { name: "保存并切换" }).click();
+      await saved;
+      await expect(row(s.c1, s.b)).toHaveAttribute("aria-current", "true");
+      await expect(headline(s.c1)).toHaveValue(bravo1);
+      await cloudSwitchTo(s.c1, s.a);
+      await expect(headline(s.c1)).toHaveValue(savedTitle);
+
+      await cloudRefresh(s.c2);
+      await cloudSwitchTo(s.c2, s.a);
+      await expect(headline(s.c2)).toHaveValue(savedTitle);
+      await expect(previewHeading(s.c2)).toHaveText(savedTitle);
+      await cloudSwitchTo(s.c2, s.b);
+      await expectSiteShows(s.c2, bravo1, "Moss Candle No. 3", "Aster Daily Tote");
+      await cloudSwitchTo(s.c2, "default-site");
+      await expect(headline(s.c2)).toHaveValue(s.defaultHeadline);
+      expect(s.errors).toEqual([]);
+    } finally {
+      await s.ctx2.close();
+      await s.ctx1.close();
+    }
   });
 });

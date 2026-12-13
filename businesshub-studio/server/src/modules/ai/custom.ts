@@ -82,7 +82,7 @@ export async function discoverCustomModels(input: unknown, fetchList: ModelListF
   const gemini = config.protocol === "gemini-generate-content";
   const response = typeof fetchList === "function"
     ? await legacyList(config, fetchList)
-    : await checkedOpenAiList(config, fetchList);
+    : await checkedCustomList(config, fetchList);
   const entries = field(response, gemini ? "models" : "data");
   if (!Array.isArray(entries)) throw new CustomInputError(502, "PROVIDER_MODEL_LIST_INVALID");
   const ids = new Set<string>();
@@ -131,18 +131,18 @@ async function readCustomJson(response: Response, action: "generation" | "discov
   catch { throw new CustomInputError(502, invalidCode); }
 }
 
-async function checkedOpenAiList(config: CustomConfig, client: OutboundClient) {
-  if (config.protocol !== "openai-compatible") return reject();
+async function checkedCustomList(config: CustomConfig, client: OutboundClient) {
+  if (config.protocol === "gemini-generate-content") return reject();
   const response = await client.requestCustom({
-    baseUrl: config.baseUrl, path: "models", protocol: config.protocol,
+    baseUrl: config.baseUrl, path: config.protocol === "anthropic-messages" ? "v1/models" : "models", protocol: config.protocol,
     action: "discovery", apiKey: config.apiKey ?? null,
   });
   return readCustomJson(response, "discovery");
 }
 
 function customUsage(value: unknown, config: CustomConfig, model: string) {
-  const input = field(value, "prompt_tokens");
-  const output = field(value, "completion_tokens");
+  const input = field(value, config.protocol === "anthropic-messages" ? "input_tokens" : "prompt_tokens");
+  const output = field(value, config.protocol === "anthropic-messages" ? "output_tokens" : "completion_tokens");
   if ((value === undefined || (value !== null && typeof value === "object" && !Array.isArray(value))) &&
       input === undefined && output === undefined) {
     return { usageStatus: "absent", usageReturned: false, spendCalculated: false };
@@ -162,23 +162,44 @@ function customUsage(value: unknown, config: CustomConfig, model: string) {
 
 export async function generateCustomOpenAi(configInput: unknown, generationInput: unknown,
   context: Omit<GenerationContext, "maxChars">, client: OutboundClient, policy: LocalPolicy = {}) {
+  return generateCustom("openai-compatible", configInput, generationInput, context, client, policy);
+}
+
+export async function generateCustomAnthropic(configInput: unknown, generationInput: unknown,
+  context: Omit<GenerationContext, "maxChars">, client: OutboundClient, policy: LocalPolicy = {}) {
+  return generateCustom("anthropic-messages", configInput, generationInput, context, client, policy);
+}
+
+async function generateCustom(protocol: "openai-compatible" | "anthropic-messages", configInput: unknown, generationInput: unknown,
+  context: Omit<GenerationContext, "maxChars">, client: OutboundClient, policy: LocalPolicy = {}) {
   const config = validateCustomConfig(configInput, policy);
-  if (config.protocol !== "openai-compatible") return reject();
+  if (config.protocol !== protocol) return reject();
   const { model, reasoningEffort } = validateCustomGeneration(generationInput, config);
   const maxChars = TARGET_FIELD_MAX_LENGTH[context.target.kind + "." + context.target.field];
   const { systemPrompt, userPrompt } = buildSafePrompts({ ...context, maxChars });
+  const anthropic = protocol === "anthropic-messages";
+  const userMessage = { role: "user", content: userPrompt };
+  const fields = anthropic
+    ? { system: systemPrompt, messages: [userMessage], ...(reasoningEffort && { output_config: { effort: reasoningEffort } }) }
+    : { messages: [{ role: "system", content: systemPrompt }, userMessage], ...(reasoningEffort && { reasoning_effort: reasoningEffort }) };
   const response = await client.requestCustom({
-    baseUrl: config.baseUrl, protocol: config.protocol, apiKey: config.apiKey ?? null,
-    action: "generation", path: "chat/completions", body: JSON.stringify({
-      model, messages: [{ role: "system", content: systemPrompt }, { role: "user", content: userPrompt }],
-      max_tokens: MAX_OUTPUT_TOKENS, ...(reasoningEffort && { reasoning_effort: reasoningEffort }),
-    }),
+    baseUrl: config.baseUrl, protocol, apiKey: config.apiKey ?? null,
+    action: "generation", path: anthropic ? "v1/messages" : "chat/completions",
+    body: JSON.stringify({ model, max_tokens: MAX_OUTPUT_TOKENS, ...fields }),
   });
   const data = await readCustomJson(response, "generation");
   const returnedModel = field(data, "model");
   if (typeof returnedModel !== "string" || !returnedModel.trim()) throw new CustomInputError(502, "PROVIDER_IDENTITY_INVALID");
-  const choices = field(data, "choices");
-  const content = field(field(Array.isArray(choices) ? choices[0] : undefined, "message"), "content");
+  const blocks = field(data, anthropic ? "content" : "choices");
+  let content: unknown;
+  if (Array.isArray(blocks)) {
+    if (anthropic) {
+      const texts = blocks.filter(block => field(block, "type") === "text").map(block => field(block, "text"));
+      if (texts.every(text => typeof text === "string")) content = texts.join("");
+    } else {
+      content = field(field(blocks[0], "message"), "content");
+    }
+  }
   let raw: unknown;
   if (typeof content === "string") {
     try { raw = JSON.parse(content); }

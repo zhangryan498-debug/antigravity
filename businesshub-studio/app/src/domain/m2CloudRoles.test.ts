@@ -49,7 +49,9 @@ import {
   cloudSiteViewKey,
   createCloudSite,
   editPatchBody,
+  createCloudHydrationGate,
   hydrateCloudSites,
+  runAppCloudHydration,
   mergeReleaseHistoryRows,
   patchCloudSiteDraft,
   runCloudSiteRestore,
@@ -2607,8 +2609,13 @@ describe("M2-S8b Slice 1c: fixes A-D, cloud hydration and cloud saves", () => {
     const features = fs.readFileSync(new URL("../features.tsx", import.meta.url), "utf8");
     const app = fs.readFileSync(new URL("../App.tsx", import.meta.url), "utf8");
     // App: hydrate on session / unresolved selection / refreshCloudAccess; stale answers dropped.
-    expect(app).toMatch(/hydrateCloudSites\(started, \(\) => studioRef\.current/);
-    expect(app).toMatch(/seq !== hydrateSeq\.current \|\| !current \|\| !isSameCloudSession\(started, current\)/);
+    // Role 1 r4 Item 2: App owns one hydration gate, hydrates through runAppCloudHydration and
+    // hands the same gate to SiteWorkspace.
+    expect(app).toMatch(/const hydrationGateRef = useRef<CloudHydrationGate>\(createCloudHydrationGate\(\)\);/);
+    expect(app).toMatch(/await runAppCloudHydration\(\{\s+gate: hydrationGateRef\.current,\s+started,\s+read: \(\) => studioRef\.current,/);
+    expect(app).toMatch(/currentSession: \(\) => cloudSessionRef\.current,/);
+    expect(app.match(/cloudHydrationGate=\{hydrationGateRef\.current\}/g)?.length).toBe(1);
+    expect(app).not.toMatch(/hydrateSeq/);
     // Slice 2b: passive hydration is gated to the Sites view / multi-site state and stays in memory.
     expect(app).toMatch(/handleCloudSessionChange\(merged\);\s+if \(siteHydrationWantedRef\.current\(\)\) void hydrateSitesRef\.current\(\);/);
     expect(app).toMatch(/view === "site" \|\| siteActiveId !== DEFAULT_SITE_ID \|\| activeSiteUnresolved/);
@@ -2848,16 +2855,28 @@ describe("M2-S8b Slice 1d: listing source, delist/relist reconcile, pull preserv
     expect(hydrate).toMatch(/applyServerSite\(next, answer, now, viewKey, staged\)/);
     expect(hydrate).not.toMatch(/rememberCloudSiteView/);
     expect(hydrate).toMatch(/return \{ state: next, publishViews \};/);
-    expect(app).toMatch(
-      /isSameCloudSession\(started, current\)\) return;\s+\/\/[^\n]*\n\s+if \(cloudSiteViewKey\(current\) === cloudSiteViewKey\(started\)\) hydrated\.publishViews\(\);/,
+    // Role 1 r4 Item 2: the App runner and confirmSource both require the newest shared ticket.
+    const runner = features.slice(
+      features.indexOf("export async function runAppCloudHydration("),
+      features.indexOf("export async function hydrateCloudSites("),
     );
-    expect(app.match(/publishViews\(\)/g)?.length).toBe(1);
+    expect(runner).toMatch(/const ticket = gate\.issue\(\);/);
+    expect(runner).toMatch(/return gate\.isLatest\(ticket\) && current && isSameCloudSession\(started, current\) \? current : null;/);
+    expect(runner).toMatch(
+      /if \(!current\) return false;\s+if \(cloudSiteViewKey\(current\) === cloudSiteViewKey\(started\)\) hydrated\.publishViews\(\);\s+accept\(next\);/,
+    );
+    expect(runner).toMatch(/if \(live\(\)\) fail\?\.\(err\);/);
+    expect(app).not.toMatch(/publishViews/);
+    expect(features).toMatch(/const hydrationGate = cloudHydrationGate \?\? localHydrationGate;/);
+    expect(features).not.toMatch(/sourceHydrateSeq/);
+    expect(ws).toMatch(/const mine = hydrationGate\.issue\(\);/);
     expect(ws).toMatch(
-      /if \(epoch !== scopeEpoch\.current \|\| seq !== sourceHydrateSeq\.current\) return;\s+publishViews\(\);\s+if \(next !== stateRef\.current && onCommit\(next\)\) stateRef\.current = next;/,
+      /if \(epoch !== scopeEpoch\.current \|\| !hydrationGate\.isLatest\(mine\)\) return;\s+publishViews\(\);\s+if \(next !== stateRef\.current && onCommit\(next\)\) stateRef\.current = next;/,
     );
+    expect(ws).toMatch(/if \(epoch !== scopeEpoch\.current \|\| \(ticket !== null && !hydrationGate\.isLatest\(ticket\)\)\) return;/);
     expect(ws.match(/publishViews\(\)/g)?.length).toBe(1);
     // App: listing source hydration is manager-gated inside hydrateCloudListingSource.
-    expect(app).toMatch(/await hydrateCloudListingSource\(started, sites\)/);
+    expect(app).toMatch(/extend: \(sites\) => hydrateCloudListingSource\(started, sites\),/);
     expect(app).toMatch(/cloudSessionRef\.current && hasSiblings\s+\? preserveCloudSites\(studioRef\.current, nextState\)/);
     expect(app).toMatch(/cloudSessionRef\.current && \(siteActiveId !== DEFAULT_SITE_ID \|\| hasSiblings\)\)\s+void hydrateSitesRef\.current\(\);/);
   });
@@ -3386,6 +3405,98 @@ describe("M2-S8b Slice 1e: SiteWorkspace F1 cloud flows (hook harness)", () => {
     for (const fn of siteApis()) expect(m(fn)).not.toHaveBeenCalled();
     expect(transport).not.toHaveBeenCalled();
   });
+
+  // ---- Role 1 r4 Item 2: App and confirmSource hydrations share App's ticket gate ----------
+  describe("Role 1 r4 Item 2: mixed App / SiteWorkspace hydration order (shared gate)", () => {
+    const rows = (versions: number[]) => versions.map((v) => ({ id: `rel-${v}`, version: v, createdAt: NOW }));
+    const listingB = { sites: [{ id: "site-b", name: "B", slug: "b-store" }], nextCursor: null };
+    const versionsOf = (s: CloudSession) =>
+      cloudSiteView(cloudSiteViewKey(s), "site-b")
+        ?.releases?.map((r) => r.version)
+        .sort((x, y) => y - x);
+    const tick = () => new Promise<void>((done) => setTimeout(done, 0));
+    function setup() {
+      const s = cloud("owner");
+      const state = fixture();
+      const gate = createCloudHydrationGate();
+      m(c.putListingSourceOnServer).mockImplementation(async (_s: unknown, source: unknown) => source);
+      m(c.listSitesOnServer).mockResolvedValue(listingB);
+      const a = deferred<unknown>();
+      const b = deferred<unknown>();
+      m(c.fetchSiteDetail)
+        .mockImplementationOnce(() => a.promise)
+        .mockImplementationOnce(() => b.promise);
+      const h = mount(SiteWorkspace, workspaceProps(state, "site-b", s, { cloudHydrationGate: gate }));
+      let appStudio = state;
+      const appAccepted: StudioState[] = [];
+      // The production App runner on the same gate App passes to SiteWorkspace.
+      const app = () =>
+        runAppCloudHydration({
+          gate,
+          started: s,
+          read: () => appStudio,
+          now: NOW,
+          currentSession: () => s,
+          accept: (next) => {
+            appStudio = next;
+            appAccepted.push(next);
+          },
+        });
+      const answerB = (rev: number, versions: number[]) =>
+        answer(state, "site-b", rev, {}, { releases: rows(versions) });
+      const detailCalls = () => m(c.fetchSiteDetail).mock.calls.length;
+      return { s, h, a, b, app, appAccepted, appStudio: () => appStudio, answerB, detailCalls };
+    }
+
+    it("App A held -> SiteWorkspace B accepted -> late App A is dropped: rev 2, views [2, 1]", async () => {
+      const t = setup();
+      const calls0 = t.detailCalls();
+      const appA = t.app();
+      await tick();
+      expect(t.detailCalls()).toBe(calls0 + 1);
+      const confirm = await stageSource(t.h);
+      confirm();
+      await t.h.settle();
+      expect(t.detailCalls()).toBe(calls0 + 2);
+      t.b.resolve(t.answerB(2, [2, 1]));
+      await t.h.settle();
+      expect(commits(t.h)).toHaveLength(2);
+      expect(findSiteMetadata(lastCommit(t.h), "site-b")?.siteRevision).toBe(2);
+      expect(versionsOf(t.s)).toEqual([2, 1]);
+      t.a.resolve(t.answerB(1, [1]));
+      const lateA = await appA;
+      await t.h.settle();
+      expect(versionsOf(t.s)).toEqual([2, 1]);
+      expect(t.appAccepted).toHaveLength(0);
+      expect(lateA).toBe(false);
+      expect(commits(t.h)).toHaveLength(2);
+      expect(findSiteMetadata(lastCommit(t.h), "site-b")?.siteRevision).toBe(2);
+    });
+
+    it("SiteWorkspace A held -> App B accepted -> late SiteWorkspace A is dropped: rev 2, views [2, 1]", async () => {
+      const t = setup();
+      const calls0 = t.detailCalls();
+      const confirm = await stageSource(t.h);
+      confirm();
+      await t.h.settle();
+      expect(t.detailCalls()).toBe(calls0 + 1);
+      expect(commits(t.h)).toHaveLength(1);
+      const appB = t.app();
+      await tick();
+      expect(t.detailCalls()).toBe(calls0 + 2);
+      t.b.resolve(t.answerB(2, [2, 1]));
+      expect(await appB).toBe(true);
+      expect(findSiteMetadata(t.appStudio(), "site-b")?.siteRevision).toBe(2);
+      expect(versionsOf(t.s)).toEqual([2, 1]);
+      t.a.resolve(t.answerB(1, [1]));
+      await t.h.settle();
+      expect(versionsOf(t.s)).toEqual([2, 1]);
+      expect(commits(t.h)).toHaveLength(1);
+      expect(t.appAccepted).toHaveLength(1);
+      expect(findSiteMetadata(t.appStudio(), "site-b")?.siteRevision).toBe(2);
+      expect(directoryPanel(t.h).props.actionError).toBeNull();
+    });
+  });
 });
 
 // ===== Role 2 r1 (M2-S8b) remediation R1-R5 =====
@@ -3755,25 +3866,26 @@ describe("Role 1 r3 Item 2: a discarded hydration never publishes or evicts clou
     });
     return { promise, resolve };
   }
-  // Mirrors App hydrateCloudSiteState: one sequence, the session check, then publish and commit.
-  function appShell(initial: StudioState, signedIn: CloudSession) {
+  // Role 1 r4 Item 2: drives the production App runner (runAppCloudHydration) on a shared gate.
+  function appShell(initial: StudioState, signedIn: CloudSession, gate = createCloudHydrationGate()) {
     let studio = initial;
-    let seq = 0;
     let current: CloudSession | null = signedIn;
     return {
       studio: () => studio,
       switchTo: (next: CloudSession | null) => {
         current = next;
       },
-      hydrate: async (started: CloudSession) => {
-        seq += 1;
-        const mine = seq;
-        const { state, publishViews } = await hydrateCloudSites(started, () => studio, NOW);
-        if (mine !== seq || !current || cloudSiteViewKey(current) !== cloudSiteViewKey(started)) return false;
-        publishViews();
-        studio = state;
-        return true;
-      },
+      hydrate: (started: CloudSession) =>
+        runAppCloudHydration({
+          gate,
+          started,
+          read: () => studio,
+          now: NOW,
+          currentSession: () => current,
+          accept: (next) => {
+            studio = next;
+          },
+        }),
     };
   }
   async function primeOverlap() {

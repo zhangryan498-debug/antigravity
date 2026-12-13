@@ -1,3 +1,4 @@
+import { isSameCloudSession } from "./domain/cloudApproval";
 import { useEffect, useId, useMemo, useRef, useState, type ChangeEvent, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import * as m2Model from "./domain/model";
 import * as m2Store from "./domain/store";
@@ -2868,6 +2869,66 @@ type CloudSiteViewInput = Parameters<typeof rememberCloudSiteView>[2];
 export type StagedCloudSiteView = { siteId: string; view: CloudSiteViewInput };
 /** Role 1 r3 Item 2: hydrateCloudSites writes nothing to cloudSiteViews before publishViews. */
 export type CloudSiteHydration = { state: StudioState; publishViews: () => void };
+
+/**
+ * Role 1 r4 Item 2: one ticket counter shared by App and SiteWorkspace, which hydrate the same
+ * studio state and cloudSiteViews map; only the newest hydration from either caller may publish.
+ */
+export type CloudHydrationGate = { issue(): number; isLatest(ticket: number): boolean };
+export function createCloudHydrationGate(): CloudHydrationGate {
+  let latest = 0;
+  return {
+    issue: () => {
+      latest += 1;
+      return latest;
+    },
+    isLatest: (ticket) => ticket === latest,
+  };
+}
+
+/**
+ * Role 1 r4 Item 2: App's cloud site hydration. An answer is accepted only while its ticket is
+ * still the newest on the shared gate and the started session is current; views publish for the
+ * same view key, then accept runs in the same tick. A failure reaches fail only when accepted.
+ */
+export async function runAppCloudHydration({
+  gate,
+  started,
+  read,
+  now,
+  currentSession,
+  extend,
+  accept,
+  fail,
+}: {
+  gate: CloudHydrationGate;
+  started: CloudSession;
+  read: () => StudioState;
+  now: string;
+  currentSession: () => CloudSession | null;
+  extend?: (sites: StudioState) => Promise<StudioState>;
+  accept: (next: StudioState) => void;
+  fail?: (error: unknown) => void;
+}): Promise<boolean> {
+  const ticket = gate.issue();
+  const live = (): CloudSession | null => {
+    const current = currentSession();
+    return gate.isLatest(ticket) && current && isSameCloudSession(started, current) ? current : null;
+  };
+  try {
+    const hydrated = await hydrateCloudSites(started, read, now);
+    const sites = hydrated.state;
+    const next = extend ? await extend(sites).catch(() => sites) : sites;
+    const current = live();
+    if (!current) return false;
+    if (cloudSiteViewKey(current) === cloudSiteViewKey(started)) hydrated.publishViews();
+    accept(next);
+    return true;
+  } catch (err) {
+    if (live()) fail?.(err);
+    return false;
+  }
+}
 
 /** A view without a releases array keeps the rows published for this site at publish time. */
 function publishCloudSiteView(viewKey: string, siteId: string, view: CloudSiteViewInput): void {
@@ -6305,8 +6366,11 @@ export function SiteWorkspace({
   cloudAccessDenied = false,
   onRefreshCloudAccess,
   onCloudSiteRevoked,
+  cloudHydrationGate,
 }: {
   state: StudioState;
+  /** Role 1 r4 Item 2: App's shared hydration gate; a standalone mount falls back to its own. */
+  cloudHydrationGate?: CloudHydrationGate;
   /** linkedSiteId jump; a new nonce re-targets the active site. */
   focus?: { id: string; nonce: number; opener?: string } | null;
   onCommit: (next: StudioState) => boolean;
@@ -6392,8 +6456,9 @@ export function SiteWorkspace({
   // tenant, site or visibility change is discarded.
   const manifestSeq = useRef(0);
   const scopeEpoch = useRef(0);
-  /** Role 1 r3 Item 2: only the newest listing-source re-hydration may publish or commit. */
-  const sourceHydrateSeq = useRef(0);
+  /** Role 1 r4 Item 2: App's shared gate orders App and confirmSource hydrations together. */
+  const localHydrationGate = useRef(createCloudHydrationGate()).current;
+  const hydrationGate = cloudHydrationGate ?? localHydrationGate;
   const manifestScope = cloudSession
     ? [
         cloudSession.token,
@@ -6761,6 +6826,7 @@ export function SiteWorkspace({
       if (!parsed?.ok || !source) return;
       const attempt = () => {
         const epoch = scopeEpoch.current;
+        let ticket: number | null = null;
         setCloudRetry(null);
         cloudSites
           .putListingSourceOnServer(session, source)
@@ -6771,17 +6837,17 @@ export function SiteWorkspace({
             stateRef.current = folded;
             setActionError(null);
             setSourceInfo({ name: parsed.name, at: dateLabel(at) });
-            sourceHydrateSeq.current += 1;
-            const seq = sourceHydrateSeq.current;
+            const mine = hydrationGate.issue();
+            ticket = mine;
             return hydrateCloudSites(session, () => stateRef.current, now()).then(({ state: next, publishViews }) => {
-              // Role 1 r3 Item 2: an overlapping or out-of-scope refresh is dropped before it publishes.
-              if (epoch !== scopeEpoch.current || seq !== sourceHydrateSeq.current) return;
+              // Role 1 r4 Item 2: a newer App or confirmSource hydration (shared ticket) wins.
+              if (epoch !== scopeEpoch.current || !hydrationGate.isLatest(mine)) return;
               publishViews();
               if (next !== stateRef.current && onCommit(next)) stateRef.current = next;
             });
           })
           .catch((err: unknown) => {
-            if (epoch !== scopeEpoch.current) return;
+            if (epoch !== scopeEpoch.current || (ticket !== null && !hydrationGate.isLatest(ticket))) return;
             const view = formatCloudRoleError(err, "site");
             setActionError(view.message);
             setCloudRetry(() => (view.canRetry ? attempt : null));

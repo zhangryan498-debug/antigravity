@@ -12,10 +12,12 @@ import {
   applyServerSite,
   cloudSiteViewKey,
   hydrateCloudListingSource,
-  hydrateCloudSites,
   preserveCloudSites,
   patchCloudSiteDraft,
   cloudDefaultRevisionBump,
+  createCloudHydrationGate,
+  runAppCloudHydration,
+  type CloudHydrationGate,
 } from "./features";
 import { CloudWorkbench, mergeAuthMeIntoSession } from "./cloudFeatures";
 import { ApiSettingsSection } from "./DefaultModelSettings";
@@ -1094,38 +1096,37 @@ const createTask = (input: TaskInput) => {
     const bumped = cloudDefaultRevisionBump(current, nextState);
     if (bumped) handleCloudSessionChange(bumped);
   };
-  const hydrateSeq = useRef(0);
+  /** Role 1 r4 Item 2: one ticket gate for App and SiteWorkspace (passed as cloudHydrationGate). */
+  const hydrationGateRef = useRef<CloudHydrationGate>(createCloudHydrationGate());
   const hydrateCloudSiteState = async (explicit = false): Promise<void> => {
     const started = cloudSessionRef.current;
     if (!started) return;
-    hydrateSeq.current += 1;
-    const seq = hydrateSeq.current;
-    try {
-      const hydrated = await hydrateCloudSites(started, () => studioRef.current, new Date().toISOString());
-      const sites = hydrated.state;
+    await runAppCloudHydration({
+      gate: hydrationGateRef.current,
+      started,
+      read: () => studioRef.current,
+      now: new Date().toISOString(),
+      currentSession: () => cloudSessionRef.current,
       // M2-S8b Slice 1d: managers also hydrate the listing source; its failure keeps the sites.
-      const next = await hydrateCloudListingSource(started, sites).catch(() => sites);
-      const current = cloudSessionRef.current;
-      if (seq !== hydrateSeq.current || !current || !isSameCloudSession(started, current)) return;
-      // Role 1 r3 Item 2: views publish only for an accepted answer of this view key, before the commit.
-      if (cloudSiteViewKey(current) === cloudSiteViewKey(started)) hydrated.publishViews();
-      // M2-S8b Slice 2b: site-default's server revision is the workspace revision (GET /sites
-      // may reconcile and bump it), so later CloudWorkbench pushes never send a stale one.
-      syncCloudDefaultRevision(started, next);
-      if (next === studioRef.current) return;
-      if (explicit) {
-        commitPersistFirst(next);
-        return;
-      }
-      // Passive hydration is a read: memory only, never a localStorage write.
-      studioRef.current = next;
-      setStudio(next);
-    } catch (err) {
-      const current = cloudSessionRef.current;
-      if (seq !== hydrateSeq.current || !current || !isSameCloudSession(started, current)) return;
+      extend: (sites) => hydrateCloudListingSource(started, sites),
+      accept: (next) => {
+        // M2-S8b Slice 2b: site-default's server revision is the workspace revision (GET /sites
+        // may reconcile and bump it), so later CloudWorkbench pushes never send a stale one.
+        syncCloudDefaultRevision(started, next);
+        if (next === studioRef.current) return;
+        if (explicit) {
+          commitPersistFirst(next);
+          return;
+        }
+        // Passive hydration is a read: memory only, never a localStorage write.
+        studioRef.current = next;
+        setStudio(next);
+      },
       // A background hydration failure never replaces the active toast.
-      if (explicit) showToast(formatSiteError(err));
-    }
+      fail: (err) => {
+        if (explicit) showToast(formatSiteError(err));
+      },
+    });
   };
   hydrateSitesRef.current = hydrateCloudSiteState;
   /** M2-S8b Slice 2b: explicit Refresh in Sites/Builder re-reads access and re-hydrates. */
@@ -1991,6 +1992,7 @@ const createTask = (input: TaskInput) => {
             />
             <SiteWorkspace
               state={studio}
+              cloudHydrationGate={hydrationGateRef.current}
               cloudSession={cloudSession}
               cloudAccessDenied={cloudSiteAccessDenied}
               onRefreshCloudAccess={refreshCloudSites}

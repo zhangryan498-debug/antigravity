@@ -2918,6 +2918,10 @@ export function applyServerSite(
     const before = m2Model.findSiteMetadata(state, meta.siteId);
     return before ? { ...meta, siteRevision: before.siteRevision } : meta;
   };
+  // reconcileLocalSites re-derives the entry flag from the pre-answer metadata, so a
+  // restored sibling would stay archived; the server lifecycle wins for this entry.
+  if (archived !== undefined && next.sites)
+    next = { ...next, sites: next.sites.map((e) => (e.id === id ? { ...e, archived } : e)) };
   return {
     ...next,
     siteMetadata: (next.siteMetadata ?? []).map((meta) =>

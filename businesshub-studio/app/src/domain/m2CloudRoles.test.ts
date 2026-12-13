@@ -234,7 +234,23 @@ vi.mock("./cloudClient", async (importOriginal) => {
     "restoreSiteReleaseOnServer",
     "fetchSiteManifestOnServer",
   ];
-  return { ...actual, ...Object.fromEntries(names.map((name) => [name, vi.fn()])) };
+  // M2-S8b Slice 1e: spies that run the real client unless a test overrides them.
+  const passThrough = [
+    "listSitesOnServer",
+    "createSiteOnServer",
+    "createSiteWithRetry",
+    "patchSiteOnServer",
+    "archiveSiteOnServer",
+    "restoreSiteOnServer",
+    "fetchListingSourceOnServer",
+    "putListingSourceOnServer",
+  ];
+  const real = actual as unknown as Record<string, (...args: unknown[]) => unknown>;
+  return {
+    ...actual,
+    ...Object.fromEntries(passThrough.map((name) => [name, vi.fn(real[name])])),
+    ...Object.fromEntries(names.map((name) => [name, vi.fn()])),
+  };
 });
 
 const ALL_16 = [
@@ -2622,5 +2638,530 @@ describe("M2-S8b Slice 1d: listing source, delist/relist reconcile, pull preserv
     expect(app).toMatch(/await hydrateCloudListingSource\(started, sites\)/);
     expect(app).toMatch(/preserveCloudSites\(studioRef\.current, nextState\)/);
     expect(app).toMatch(/if \(cloudSessionRef\.current\) void hydrateSitesRef\.current\(\);/);
+  });
+});
+
+// ---- M2-S8b Slice 1e: F1 SiteWorkspace cloud flows through the hook harness ----------------
+
+describe("M2-S8b Slice 1e: SiteWorkspace F1 cloud flows (hook harness)", () => {
+  const R = 7;
+  let c = {} as typeof import("./cloudClient");
+  const passThrough = () => [
+    c.listSitesOnServer,
+    c.createSiteOnServer,
+    c.createSiteWithRetry,
+    c.patchSiteOnServer,
+    c.archiveSiteOnServer,
+    c.restoreSiteOnServer,
+    c.fetchListingSourceOnServer,
+    c.putListingSourceOnServer,
+  ];
+  const siteApis = () => [
+    ...passThrough(),
+    c.fetchSiteDetail,
+    c.delistSiteOnServer,
+    c.relistSiteOnServer,
+    c.createSiteReleaseOnServer,
+    c.restoreSiteReleaseOnServer,
+    c.fetchSiteManifestOnServer,
+  ];
+  const answer = (state: StudioState, id: string, rev: number, site: object = {}, extra: object = {}) =>
+    ({
+      site: { id, name: `N-${id}`, slug: `${id}-slug`, lifecycleStatus: "active", ...site },
+      draft: { ...structuredClone(state.site), productIds: [] },
+      siteRevision: rev,
+      productFlags: [],
+      blockers: [],
+      canRelist: false,
+      effectiveProductIds: [],
+      capabilities: {},
+      releases: [],
+      ...extra,
+    }) as never;
+  // replaceListingSource only accepts the next revision after the current snapshot.
+  const SOURCE_REVISION = (fixture().listingSource?.revision ?? 0) + 1;
+  const SOURCE = {
+    schemaVersion: 1,
+    revision: SOURCE_REVISION,
+    sites: [
+      { siteId: "site-a", allowListing: true },
+      { siteId: "site-b", allowListing: false },
+    ],
+  };
+  const sourceFile = () => ({
+    name: "listing-source.json",
+    arrayBuffer: async () => new TextEncoder().encode(JSON.stringify(SOURCE)).buffer,
+  });
+  function deferred<T>() {
+    let resolve: (value: T) => void = () => undefined;
+    let reject: (reason: unknown) => void = () => undefined;
+    const promise = new Promise<T>((ok, fail) => {
+      resolve = ok;
+      reject = fail;
+    });
+    return { promise, resolve, reject };
+  }
+  type H = Handle<WorkspaceProps>;
+  const commits = (h: H) => m(h.props.onCommit).mock.calls.map(([next]) => next as StudioState);
+  const lastCommit = (h: H): StudioState => {
+    const all = commits(h);
+    const last = all[all.length - 1];
+    if (!last) throw new Error("nothing committed");
+    return last;
+  };
+  const dirCall = (h: H, name: string, ...args: unknown[]) =>
+    (directoryPanel(h).props[name] as (...a: unknown[]) => void)(...args);
+  const assortment = (h: H) =>
+    find(
+      h,
+      (el) => typeof el.props.onFlagChange === "function" && typeof el.props.onReorder === "function",
+      "SiteAssortmentPanel",
+    );
+  const flag = (h: H, productId: string) =>
+    (assortment(h).props.onFlagChange as (id: string, patch: object) => void)(productId, { featured: true });
+  const saveOrder = (h: H) => (assortment(h).props.onSave as () => void)();
+  const siteForm = (h: H) =>
+    find(h, (el) => el.type === "form" && el.props.className === "m2-site-form", "site form");
+  const formInput = (h: H, index: number): El => {
+    const el = walk(siteForm(h).props.children).filter((n) => n.type === "input")[index];
+    if (!el) throw new Error(`site form input ${index}`);
+    return el;
+  };
+  const hasForm = (h: H) => nodes(h).some((el) => el.type === "form" && el.props.className === "m2-site-form");
+  const formError = (h: H) => nodes(h).find((el) => el.type === "p" && el.props.className === "field-error");
+  async function fillAndSubmit(h: H, name: string, slug?: string) {
+    change(formInput(h, 0), name);
+    h.flush();
+    if (slug !== undefined) {
+      change(formInput(h, 1), slug);
+      h.flush();
+    }
+    submit(siteForm(h));
+    await h.settle();
+  }
+  // Walk the element tree: html() would server-render SiteDialog's document.body portal.
+  const hasRetry = (h: H) => nodes(h).some((el) => el.props['data-testid'] === "site-workspace-cloud-retry");
+  async function clickRetry(h: H) {
+    click(find(byTestId(h, "site-workspace-cloud-retry"), (el) => el.type === "button", "retry button"));
+    await h.settle();
+  }
+  async function stageSource(h: H) {
+    fire(byTestId(h, "listing-source-input"), "onChange", { currentTarget: { files: [sourceFile()], value: "x" } });
+    await h.settle();
+    const dialog = find(
+      h,
+      (el) => "staged" in el.props && typeof el.props.onConfirm === "function",
+      "listing source confirm dialog",
+    );
+    return () => (dialog.props.onConfirm as () => void)();
+  }
+  function dirtySwitchSave(h: H) {
+    const dialog = find(
+      h,
+      (el) => typeof el.type === "function" && (el.type as { name?: string }).name === "SiteDirtySwitchDialog",
+      "SiteDirtySwitchDialog",
+    );
+    const props = dialog.props as Record<string, unknown>;
+    const pick = ["onChoose", "onChoice", "onResolve", "onSelect"]
+      .map((key) => props[key])
+      .find((value) => typeof value === "function") as ((choice: string) => void) | undefined;
+    if (pick) pick("save");
+    else (props.onSave as () => void)();
+  }
+  const siteBDraft = (state: StudioState) =>
+    state.sites?.find((entry) => entry.id === "site-b")?.draft ?? state.site;
+  const edited = (state: StudioState) => ({ ...structuredClone(siteBDraft(state)), headline: "已编辑标题" });
+  const firstB = (state: StudioState) => String(siteBDraft(state).productIds[0]);
+
+  beforeEach(async () => {
+    c = await import("./cloudClient");
+    for (const fn of passThrough()) m(fn).mockReset();
+    // Not in the global CLIENT_FNS reset; clear history so earlier describes do not leak calls.
+    m(c.fetchSiteManifestOnServer).mockClear();
+    m(c.fetchSiteDetail).mockImplementation(async (_s: unknown, id: unknown) => answer(fixture(), String(id), R));
+  });
+  afterEach(() => {
+    for (const fn of passThrough()) m(fn).mockReset();
+    clearCloudSiteViews();
+  });
+
+  it("create: createSiteWithRetry gets the typed name/slug; a draft-less answer is completed by GET detail and committed", async () => {
+    const s = cloud("owner");
+    m(c.createSiteWithRetry).mockResolvedValue({ result: { site: { id: "site-new", name: "新店", slug: "new-shop" } } });
+    const h = mount(SiteWorkspace, workspaceProps(fixture(), "site-b", s));
+    dirCall(h, "onCreate");
+    h.flush();
+    await fillAndSubmit(h, "新店", "new-shop");
+    expect(m(c.createSiteWithRetry)).toHaveBeenCalledTimes(1);
+    expect(m(c.createSiteWithRetry).mock.calls[0][0]).toBe(s);
+    expect(m(c.createSiteWithRetry).mock.calls[0][1]).toEqual({ name: "新店", slug: "new-shop" });
+    expect(m(c.fetchSiteDetail)).toHaveBeenCalledWith(s, "site-new", expect.anything());
+    const next = lastCommit(h);
+    expect(next.sites?.some((entry) => entry.id === "site-new")).toBe(true);
+    expect(findSiteMetadata(next, "site-new")?.siteRevision).toBe(R);
+    expect(hasForm(h)).toBe(false);
+  });
+
+  it("edit: patchSiteOnServer gets editPatchBody (unchanged slug omitted) at the live revision; the answer is committed", async () => {
+    const s = cloud("owner");
+    const state = fixture();
+    m(c.patchSiteOnServer).mockResolvedValue(answer(state, "site-b", R + 1, { name: "B 店二", slug: "b-store" }));
+    const h = mount(SiteWorkspace, workspaceProps(state, "site-b", s));
+    dirCall(h, "onEdit", "site-b");
+    h.flush();
+    await fillAndSubmit(h, "B 店二");
+    expect(m(c.fetchSiteDetail)).toHaveBeenCalledWith(s, "site-b");
+    expect(m(c.patchSiteOnServer)).toHaveBeenCalledWith(s, "site-b", { name: "B 店二", expectedRevision: R });
+    expect(findSiteMetadata(lastCommit(h), "site-b")?.siteRevision).toBe(R + 1);
+    expect(hasForm(h)).toBe(false);
+    m(c.patchSiteOnServer).mockClear();
+    dirCall(h, "onEdit", "site-b");
+    h.flush();
+    await fillAndSubmit(h, "B 店三", "b-three");
+    expect(m(c.patchSiteOnServer)).toHaveBeenCalledWith(s, "site-b", {
+      name: "B 店三",
+      slug: "b-three",
+      expectedRevision: R,
+    });
+  });
+
+  it("archive / restore: archiveSiteOnServer / restoreSiteOnServer get the live revision; the folded lifecycle is committed", async () => {
+    const s = cloud("owner");
+    const state = fixture();
+    m(c.archiveSiteOnServer).mockResolvedValue(answer(state, "site-a", R + 1, { lifecycleStatus: "archived" }));
+    m(c.restoreSiteOnServer).mockResolvedValue(answer(state, "site-arch", R + 1, { lifecycleStatus: "active" }));
+    const h = mount(SiteWorkspace, workspaceProps(state, "site-b", s));
+    dirCall(h, "onArchive", "site-a");
+    await h.settle();
+    expect(m(c.archiveSiteOnServer)).toHaveBeenCalledWith(s, "site-a", R);
+    const archived = lastCommit(h);
+    expect(findSiteMetadata(archived, "site-a")?.lifecycleStatus).toBe("archived");
+    expect(archived.sites?.find((e) => e.id === "site-a")?.archived).toBe(true);
+    dirCall(h, "onRestore", "site-arch");
+    await h.settle();
+    expect(m(c.restoreSiteOnServer)).toHaveBeenCalledWith(s, "site-arch", R);
+    expect(directoryPanel(h).props.actionError).toBeNull();
+    expect(commits(h)).toHaveLength(2);
+    const restored = lastCommit(h);
+    expect(findSiteMetadata(restored, "site-arch")?.lifecycleStatus).toBe("active");
+    expect(restored.sites?.find((e) => e.id === "site-arch")?.archived).toBeFalsy();
+    expect(findSiteMetadata(restored, "site-arch")?.siteRevision).toBe(R + 1);
+  });
+
+  it("product flags: patchSiteOnServer gets productFlags at the live revision; the selected flag is committed", async () => {
+    const s = cloud("owner");
+    const state = fixture();
+    const first = firstB(state);
+    m(c.patchSiteOnServer).mockResolvedValue(
+      answer(state, "site-b", R + 1, {}, {
+        draft: structuredClone(siteBDraft(state)),
+        productFlags: [{ productId: first, publicationState: "published", featured: true }],
+      }),
+    );
+    const h = mount(SiteWorkspace, workspaceProps(state, "site-b", s));
+    flag(h, first);
+    await h.settle();
+    const [, siteId, body] = m(c.patchSiteOnServer).mock.calls[0] as [
+      unknown,
+      string,
+      { productFlags: unknown[]; expectedRevision: number },
+    ];
+    expect(siteId).toBe("site-b");
+    expect(body.expectedRevision).toBe(R);
+    expect(body.productFlags).toContainEqual(expect.objectContaining({ productId: first, featured: true }));
+    expect(findSiteMetadata(lastCommit(h), "site-b")?.productFlags).toContainEqual(
+      expect.objectContaining({ productId: first, featured: true }),
+    );
+  });
+
+  it("saveOrder: the staged Builder draft is PATCHed at the live revision; pending edits clear only after the commit", async () => {
+    const s = cloud("owner");
+    const state = fixture();
+    const late = deferred<unknown>();
+    m(c.patchSiteOnServer).mockReturnValue(late.promise);
+    const h = mount(SiteWorkspace, workspaceProps(state, "site-b", s, { builderPending: edited(state) }));
+    saveOrder(h);
+    await h.settle();
+    expect(m(c.patchSiteOnServer).mock.calls[0][1]).toBe("site-b");
+    const body = m(c.patchSiteOnServer).mock.calls[0][2] as { draft: unknown; expectedRevision: number };
+    expect(body.expectedRevision).toBe(R);
+    expect(JSON.stringify(body.draft)).toContain("已编辑标题");
+    expect(m(h.props.onCommit)).not.toHaveBeenCalled();
+    expect(m(h.props.onDiscardBuilder)).not.toHaveBeenCalled();
+    late.resolve(answer(state, "site-b", R + 1));
+    await h.settle();
+    expect(findSiteMetadata(lastCommit(h), "site-b")?.siteRevision).toBe(R + 1);
+    expect(m(h.props.onPendingOrderChange)).toHaveBeenCalledWith(null);
+    expect(m(h.props.onDiscardBuilder)).toHaveBeenCalledTimes(1);
+  });
+
+  it("dirty-switch Save: PATCHes the pending draft first, then switches to the target", async () => {
+    const s = cloud("owner");
+    const state = fixture();
+    m(c.patchSiteOnServer).mockResolvedValue(answer(state, "site-b", R + 1));
+    const h = mount(SiteWorkspace, workspaceProps(state, "site-b", s, { builderPending: edited(state) }));
+    dirCall(h, "onSwitch", "site-a");
+    h.flush();
+    expect(m(h.props.onActiveSiteChange)).not.toHaveBeenCalled();
+    dirtySwitchSave(h);
+    await h.settle();
+    expect(m(c.patchSiteOnServer)).toHaveBeenCalledTimes(1);
+    expect((m(c.patchSiteOnServer).mock.calls[0][2] as { expectedRevision: number }).expectedRevision).toBe(R);
+    expect(m(h.props.onActiveSiteChange)).toHaveBeenCalledWith("site-a");
+    expect(m(c.patchSiteOnServer).mock.invocationCallOrder[0]).toBeLessThan(
+      m(h.props.onActiveSiteChange).mock.invocationCallOrder[0],
+    );
+    expect(findSiteMetadata(commits(h)[0], "site-b")?.siteRevision).toBe(R + 1);
+  });
+
+  it("onDelist: delistSiteOnServer at the live revision; a site-less answer is completed by GET detail and folded", async () => {
+    const s = cloud("owner");
+    const state = fixture();
+    m(c.fetchSiteDetail)
+      .mockResolvedValueOnce(answer(state, "site-b", R))
+      .mockResolvedValueOnce(answer(state, "site-b", R + 1, { listingState: "delisted", listingReason: "MANUAL_HOLD" }));
+    m(c.delistSiteOnServer).mockResolvedValue({});
+    const h = mount(SiteWorkspace, workspaceProps(state, "site-b", s));
+    dirCall(h, "onDelist", "site-b");
+    await h.settle();
+    expect(m(c.delistSiteOnServer)).toHaveBeenCalledWith(s, "site-b", R);
+    expect(m(c.fetchSiteDetail)).toHaveBeenCalledTimes(2);
+    const meta = findSiteMetadata(lastCommit(h), "site-b");
+    expect(meta?.siteRevision).toBe(R + 1);
+    expect(meta?.listing).toMatchObject({ state: "delisted", source: "manual", reason: "MANUAL_HOLD" });
+    expect(directoryPanel(h).props.actionError).toBeNull();
+  });
+
+  it("onRelist: relistSiteOnServer with confirm; a full answer is folded without a second GET", async () => {
+    const s = cloud("owner");
+    const state = heldOnB(fixture());
+    m(c.relistSiteOnServer).mockResolvedValue(
+      answer(state, "site-b", R + 1, { listingState: "listed", listingReason: null }),
+    );
+    const h = mount(SiteWorkspace, workspaceProps(state, "site-b", s));
+    dirCall(h, "onRelist", "site-b", { confirm: true });
+    await h.settle();
+    expect(m(c.relistSiteOnServer)).toHaveBeenCalledWith(s, "site-b", R, { confirm: true });
+    expect(m(c.fetchSiteDetail)).toHaveBeenCalledTimes(1);
+    const meta = findSiteMetadata(lastCommit(h), "site-b");
+    expect(meta?.listing.state).toBe("listed");
+    expect(meta?.siteRevision).toBe(R + 1);
+  });
+
+  it("confirmSource (cloud): PUT first, fold the returned source, then re-hydrate through GET /sites", async () => {
+    const s = cloud("owner");
+    const state = fixture();
+    m(c.putListingSourceOnServer).mockImplementation(async (_s: unknown, source: unknown) => source);
+    m(c.listSitesOnServer).mockResolvedValue({
+      sites: [
+        { id: "site-default", name: "Main", slug: "main" },
+        { id: "site-b", name: "B", slug: "b-store" },
+      ],
+      nextCursor: null,
+    });
+    const h = mount(SiteWorkspace, workspaceProps(state, "site-b", s));
+    const confirm = await stageSource(h);
+    expect(m(c.putListingSourceOnServer)).not.toHaveBeenCalled();
+    confirm();
+    await h.settle();
+    expect(m(c.putListingSourceOnServer)).toHaveBeenCalledTimes(1);
+    expect(m(c.putListingSourceOnServer).mock.calls[0][0]).toBe(s);
+    expect(m(c.putListingSourceOnServer).mock.calls[0][1]).toMatchObject({ revision: SOURCE_REVISION });
+    expect(m(c.listSitesOnServer)).toHaveBeenCalled();
+    expect(m(c.putListingSourceOnServer).mock.invocationCallOrder[0]).toBeLessThan(
+      m(c.listSitesOnServer).mock.invocationCallOrder[0],
+    );
+    const all = commits(h);
+    expect(all).toHaveLength(2);
+    expect(all[0]?.listingSource).toMatchObject({ revision: SOURCE_REVISION });
+    expect(all[1]?.sites?.some((e) => e.id === "site-a")).toBe(false);
+    expect(findSiteMetadata(all[1], "site-b")?.siteRevision).toBe(R);
+  });
+
+  it("confirmSource (cloud): a failed PUT leaves local state untouched and offers 重试, which replays only the PUT", async () => {
+    const s = cloud("owner");
+    m(c.putListingSourceOnServer)
+      .mockRejectedValueOnce(apiError(0, "NETWORK_UNREACHABLE"))
+      .mockImplementationOnce(async (_s: unknown, source: unknown) => source);
+    m(c.listSitesOnServer).mockResolvedValue({ sites: [], nextCursor: null });
+    const h = mount(SiteWorkspace, workspaceProps(fixture(), "site-b", s));
+    const confirm = await stageSource(h);
+    confirm();
+    await h.settle();
+    expect(m(h.props.onCommit)).not.toHaveBeenCalled();
+    expect(m(c.listSitesOnServer)).not.toHaveBeenCalled();
+    expect(directoryPanel(h).props.actionError).toBe(SITE_NETWORK_ERROR_COPY);
+    expect(hasRetry(h)).toBe(true);
+    await clickRetry(h);
+    expect(m(c.putListingSourceOnServer)).toHaveBeenCalledTimes(2);
+    expect(m(c.putListingSourceOnServer).mock.calls[1]).toEqual(m(c.putListingSourceOnServer).mock.calls[0]);
+    expect(commits(h)[0]?.listingSource).toMatchObject({ revision: SOURCE_REVISION });
+    expect(hasRetry(h)).toBe(false);
+  });
+
+  it("a session change while create / delist / confirmSource is in flight drops the late answer (no onCommit, no error)", async () => {
+    const state = fixture();
+    async function expectDropped(start: (h: H) => Promise<void>, release: () => void) {
+      const s = cloud("owner");
+      const h = mount(SiteWorkspace, workspaceProps(state, "site-b", s));
+      await start(h);
+      h.props.cloudSession = { ...s, token: "t-next" };
+      h.rerender();
+      release();
+      await h.settle();
+      expect(m(h.props.onCommit)).not.toHaveBeenCalled();
+      expect(directoryPanel(h).props.actionError).toBeNull();
+      expect(hasRetry(h)).toBe(false);
+    }
+    const created = deferred<unknown>();
+    m(c.createSiteWithRetry).mockReturnValueOnce(created.promise);
+    await expectDropped(
+      async (h) => {
+        dirCall(h, "onCreate");
+        h.flush();
+        await fillAndSubmit(h, "迟到店", "late-shop");
+        expect(m(c.createSiteWithRetry)).toHaveBeenCalledTimes(1);
+      },
+      () => created.resolve({ result: { site: { id: "site-late", name: "迟到店", slug: "late-shop" }, draft: structuredClone(state.site) } }),
+    );
+    const delisted = deferred<unknown>();
+    m(c.delistSiteOnServer).mockReturnValueOnce(delisted.promise);
+    await expectDropped(
+      async (h) => {
+        dirCall(h, "onDelist", "site-b");
+        await h.settle();
+        expect(m(c.delistSiteOnServer)).toHaveBeenCalledTimes(1);
+      },
+      () => delisted.reject(apiError(0, "NETWORK_UNREACHABLE")),
+    );
+    const put = deferred<unknown>();
+    m(c.putListingSourceOnServer).mockReturnValueOnce(put.promise);
+    await expectDropped(
+      async (h) => {
+        const confirm = await stageSource(h);
+        confirm();
+        await h.settle();
+        expect(m(c.putListingSourceOnServer)).toHaveBeenCalledTimes(1);
+      },
+      () => put.resolve(SOURCE),
+    );
+    expect(m(c.listSitesOnServer)).not.toHaveBeenCalled();
+  });
+
+  it("403 / 422 SLUG_DUPLICATE / 422 SITE_LIMIT_EXCEEDED keep the open form and its typed input; nothing is committed or retried", async () => {
+    const s = cloud("owner");
+    const cases = [
+      ["edit", apiError(403, "PERMISSION_DENIED")],
+      ["create", apiError(422, "SLUG_DUPLICATE")],
+      ["create", apiError(422, "SITE_LIMIT_EXCEEDED")],
+    ] as const;
+    for (const [mode, error] of cases) {
+      m(c.patchSiteOnServer).mockRejectedValueOnce(error);
+      m(c.createSiteWithRetry).mockRejectedValueOnce(error);
+      const h = mount(SiteWorkspace, workspaceProps(fixture(), "site-b", s));
+      if (mode === "edit") dirCall(h, "onEdit", "site-b");
+      else dirCall(h, "onCreate");
+      h.flush();
+      await fillAndSubmit(h, "保留的名称", "kept-slug");
+      expect(mode === "edit" ? m(c.patchSiteOnServer) : m(c.createSiteWithRetry)).toHaveBeenCalledTimes(1);
+      expect(hasForm(h), error.code).toBe(true);
+      expect(formInput(h, 0).props.value).toBe("保留的名称");
+      expect(formInput(h, 1).props.value).toBe("kept-slug");
+      expect(formError(h), error.code).toBeDefined();
+      expect(m(h.props.onCommit)).not.toHaveBeenCalled();
+      expect(hasRetry(h), error.code).toBe(false);
+      m(c.patchSiteOnServer).mockReset();
+      m(c.createSiteWithRetry).mockReset();
+    }
+  });
+
+  it("404 SITE_NOT_FOUND on archive calls onCloudSiteRevoked; 409 VERSION_CONFLICT on saveOrder keeps pendingOrder and Builder edits", async () => {
+    const s = cloud("owner");
+    const state = fixture();
+    m(c.archiveSiteOnServer).mockRejectedValueOnce(apiError(404, "SITE_NOT_FOUND"));
+    const a = mount(SiteWorkspace, workspaceProps(state, "site-b", s));
+    dirCall(a, "onArchive", "site-a");
+    await a.settle();
+    expect(m(a.props.onCloudSiteRevoked)).toHaveBeenCalledWith("site-a");
+    expect(m(a.props.onCommit)).not.toHaveBeenCalled();
+    expect(directoryPanel(a).props.actionError).toBeTruthy();
+    expect(hasRetry(a)).toBe(false);
+
+    m(c.patchSiteOnServer).mockRejectedValueOnce(apiError(409, "VERSION_CONFLICT"));
+    const order = [...siteBDraft(state).productIds];
+    const b = mount(
+      SiteWorkspace,
+      workspaceProps(state, "site-b", s, { builderPending: edited(state), pendingOrder: order }),
+    );
+    saveOrder(b);
+    await b.settle();
+    expect(m(c.patchSiteOnServer)).toHaveBeenCalledTimes(1);
+    expect(m(b.props.onCommit)).not.toHaveBeenCalled();
+    expect(m(b.props.onPendingOrderChange)).not.toHaveBeenCalled();
+    expect(m(b.props.onDiscardBuilder)).not.toHaveBeenCalled();
+    expect(directoryPanel(b).props.actionError).toBeTruthy();
+    expect(hasRetry(b)).toBe(false);
+  });
+
+  it("NETWORK_UNREACHABLE on a product flag shows 重试; one click replays the same PATCH and commits", async () => {
+    const s = cloud("owner");
+    const state = fixture();
+    const first = firstB(state);
+    m(c.patchSiteOnServer)
+      .mockRejectedValueOnce(apiError(0, "NETWORK_UNREACHABLE"))
+      .mockResolvedValueOnce(answer(state, "site-b", R + 1));
+    const h = mount(SiteWorkspace, workspaceProps(state, "site-b", s));
+    flag(h, first);
+    await h.settle();
+    expect(m(h.props.onCommit)).not.toHaveBeenCalled();
+    expect(directoryPanel(h).props.actionError).toBe(SITE_NETWORK_ERROR_COPY);
+    await clickRetry(h);
+    expect(m(c.patchSiteOnServer)).toHaveBeenCalledTimes(2);
+    expect(m(c.patchSiteOnServer).mock.calls[1]).toEqual(m(c.patchSiteOnServer).mock.calls[0]);
+    expect(m(h.props.onCommit)).toHaveBeenCalledTimes(1);
+    expect(hasRetry(h)).toBe(false);
+  });
+
+  it("local mode (cloudSession null): every SiteWorkspace write runs locally with zero site/listing-source server calls", async () => {
+    const transport = vi.fn(async () => new Response("{}", { status: 200 }));
+    vi.stubGlobal("fetch", transport);
+    const state = fixture();
+    const h = mount(SiteWorkspace, workspaceProps(state, "site-b", null, { builderPending: edited(state) }));
+    const committed = () => m(h.props.onCommit).mock.calls.length;
+    async function step(label: string, act: () => unknown) {
+      const before = committed();
+      await act();
+      await h.settle();
+      expect(committed(), label).toBe(before + 1);
+      expect(directoryPanel(h).props.actionError, label).toBeNull();
+    }
+    await step("create", async () => {
+      dirCall(h, "onCreate");
+      h.flush();
+      await fillAndSubmit(h, "本地新店", "local-shop");
+    });
+    await step("edit", async () => {
+      dirCall(h, "onEdit", "site-b");
+      h.flush();
+      await fillAndSubmit(h, "B 店本地", "b-local");
+    });
+    await step("archive", () => dirCall(h, "onArchive", "site-a"));
+    await step("restore", () => dirCall(h, "onRestore", "site-arch"));
+    await step("delist", () => dirCall(h, "onDelist", "site-b"));
+    await step("flags", () => flag(h, firstB(state)));
+    await step("saveOrder", () => saveOrder(h));
+    await step("confirmSource", async () => {
+      const confirm = await stageSource(h);
+      confirm();
+    });
+    // site-default carries the fixture's release, so its manual hold has no live blocker.
+    const base = fixture();
+    const heldDefault = okState(delistLocalSite(base, "site-default", revisionOf(base, "site-default"), NOW));
+    const held = mount(SiteWorkspace, workspaceProps(heldDefault, "site-default", null));
+    dirCall(held, "onRelist", "site-default", { confirm: true });
+    await held.settle();
+    expect(m(held.props.onCommit), `relist: ${String(directoryPanel(held).props.actionError)}`).toHaveBeenCalledTimes(1);
+    for (const fn of siteApis()) expect(m(fn)).not.toHaveBeenCalled();
+    expect(transport).not.toHaveBeenCalled();
   });
 });

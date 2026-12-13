@@ -1230,12 +1230,18 @@ test("M2-S10a manager source retry, busy state and server provenance", async ({ 
     buffer: Buffer.from(JSON.stringify({ schemaVersion: 1, revision: 1, sites: [] })),
   });
   await page.getByTestId("listing-source-confirm").getByRole("button", { name: "上传并替换数据源" }).click();
+  const stageHint = panel.getByRole("status").filter({ hasText: "正在校验数据源格式与站点收录规则，请稍候。" });
   try {
+    await expect(page.getByRole("button", { name: "校验并替换中…" })).toBeDisabled();
+    await expect(panel.locator('[aria-busy="true"]')).toBeVisible();
+    await expect(stageHint).toHaveCount(0);
+    await expect(stageHint).toBeVisible({ timeout: 5000 });
     await expect(page.getByRole("button", { name: "校验并替换中…" })).toBeDisabled();
     await expect(panel.locator('[aria-busy="true"]')).toBeVisible();
   } finally {
     release();
   }
+  await expect(stageHint).toHaveCount(0);
   await expect(panel).toContainText("数据源加载或提交失败");
   await expect(panel).toContainText("暂时无法读取或替换商户收录数据源，上一版已生效快照与站点草稿均未受影响。");
   await panel.getByRole("button", { name: "重新加载" }).click();

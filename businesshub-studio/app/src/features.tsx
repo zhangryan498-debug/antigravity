@@ -14,6 +14,7 @@ import {
   SiteDirectoryPanel,
   SiteStatusChip,
   SiteDirtySwitchDialog,
+  useStageHint,
   buildAssortmentItems,
   cloudSiteView,
   rememberCloudSiteView,
@@ -7009,6 +7010,7 @@ export function SiteWorkspace({
   };
 
   const sourceBusy = sourcePending || sourceStatus === "loading";
+  const sourceStageHint = useStageHint(sourceBusy);
   const source = state.listingSource;
   const savedDetails = source && cloudSession ? sourceDetails.get(source) : undefined;
   const details = savedDetails?.scope === viewKey ? savedDetails : undefined;
@@ -7063,6 +7065,11 @@ export function SiteWorkspace({
       <p className="m2-site-caption">{copy.manifestScope}</p>
       {canManageTenant && (
         <section aria-label="商户收录数据源" data-testid="listing-source-panel">
+          {sourceStageHint && (
+            <p className="field-hint" role="status">
+              正在校验数据源格式与站点收录规则，请稍候。
+            </p>
+          )}
           {sourceBusy ? <SkeletonRegion /> : sourceError ? (
             <div role="alert">
               <strong>数据源加载或提交失败</strong>

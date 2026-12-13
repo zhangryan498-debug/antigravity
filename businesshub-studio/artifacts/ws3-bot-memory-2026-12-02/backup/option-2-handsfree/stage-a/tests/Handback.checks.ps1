@@ -86,13 +86,15 @@ function Test-HandbackCase($case) {
         LookupPrivateDelivery={ param($route)
             $runtime.lookup++
             $receipt=$route.Clone(); $receipt.state=$runtime.ledger
+            $receipt.outcome=if ($runtime.payload) { $runtime.payload.outcome } else { $null }
+            if ($case -ceq 'foreign-outcome' -and $receipt.state -ceq 'confirmed') { $receipt.outcome='evidence-unverified' }
             if ($case -ceq 'foreign-receipt') { $receipt.decision='other' }
             $receipt
         }
         RoutePrivate={ param($route,$payload)
             $runtime.sends++; $runtime.payload=$payload; $runtime.route=$route
             if ($case -ceq 'failed-send') { throw 'offline' }
-            if ($case -ceq 'ambiguous') { $runtime.ledger='unknown' } else { $runtime.ledger='confirmed' }
+            if ($case -cin 'ambiguous','late-changed') { $runtime.ledger='unknown' } else { $runtime.ledger='confirmed' }
         }
     }
     if ($case -ceq 'offline') {
@@ -130,14 +132,22 @@ function Test-HandbackCase($case) {
         'pins' { $pins.probeSha256='wrong' }
         'hold' { $hold.legacyApproval='present' }
         'retirement-readback' { $wakeReadback.nextRunAt=$now }
+        'invalid-incident' { $disk["acks\$run-A.pending.json"].incident='private diagnostic' }
+        'invalid-prior' { $disk["acks\$run-A.pending.json"].prior.daily='unknown' }
+        'invalid-attempt' { $disk["acks\$run-A.pending.json"].attempt='invalid' }
+        'invalid-retired' { $disk["acks\$run-A.pending.json"].wakeRetired='true' }
+        'invalid-restored' { $disk["acks\$run-A.pending.json"].routinesRestored='true' }
         'private-delivery' { $event='completion' }
         'offline' { $runtime.online=$true }
     }
+    $disk=[Management.Automation.PSSerializer]::Deserialize([Management.Automation.PSSerializer]::Serialize($disk,8))
     $argsForWake=@($identity,$disk,$fixture.Watcher,$fixture.Plan,$he,$event,$now)
-    $reject=$case -cin 'pending-identity','pending-path','foreign-ack','foreign-receipt','retirement-readback'
+    $reject=$case -cin 'pending-identity','pending-path','foreign-ack','foreign-receipt','retirement-readback','invalid-incident','invalid-prior','invalid-attempt','invalid-retired','invalid-restored','foreign-outcome'
     try { $status=Invoke-StageAHandback @argsForWake }
     catch {
         if (!$reject) { throw }
+        if ($case -clike 'invalid-*') { Assert-HandbackTest ($runtime.sends -eq 0 -and $runtime.retires -eq 0 -and $runtime.restores -eq 0) 'invalid record caused effects'; return }
+        if ($case -ceq 'foreign-outcome') { Assert-HandbackTest ($runtime.retires -eq 0) 'foreign outcome retired wake'; return }
         if ($case -ceq 'retirement-readback') {
             Assert-HandbackTest (!$disk["acks\$run-A.handback-status.json"].wakeRetired) 'retired before readback'
         } else { Assert-HandbackTest ($runtime.sends -eq 0 -and $runtime.retires -eq 0) 'foreign identity used' }
@@ -161,25 +171,57 @@ function Test-HandbackCase($case) {
     Assert-HandbackFields $runtime.route @{owner='He';via='front-desk';recipient='Ryan';private=$true;thread=$id.thread;decision=$id.decision;run=$run}
     Assert-HandbackFields $runtime.payload @{run=$run;decision=$id.decision;outcome=$outcome;release='HOLD'}
     Assert-HandbackTest ($runtime.payload.Count -eq 4) 'allowlisted fields'
+    if ($case -cin 'confirmed-unknown','confirmed-absent','changed-marker','changed-freshness','late-changed','corrupt-confirmation') {
+        if ($case -ceq 'confirmed-unknown') { $runtime.ledger='unknown' }
+        if ($case -ceq 'confirmed-absent') { $runtime.ledger='absent' }
+        if ($case -cin 'changed-marker','late-changed') { $fixture.Files.Remove($id.marker) }
+        if ($case -ceq 'changed-freshness') { $case='stale' }
+        if ($case -ceq 'late-changed') { $runtime.ledger='confirmed' }
+        if ($case -ceq 'corrupt-confirmation') { $disk["acks\$run-A.pending.json"].confirmation.thread='foreign' }
+        $disk=[Management.Automation.PSSerializer]::Deserialize([Management.Automation.PSSerializer]::Serialize($disk,8))
+        $argsForWake=@($identity,$disk,$fixture.Watcher,$fixture.Plan,$he,$event,$now)
+        if ($case -ceq 'corrupt-confirmation') {
+            try { $null=Invoke-StageAHandback @argsForWake } catch {
+                Assert-HandbackTest ($runtime.sends -eq 1 -and $runtime.restores -eq 1 -and $runtime.retires -eq 1) 'corrupt proof caused repeat effects'
+                return
+            }
+            throw 'Foreign persisted confirmation accepted'
+        }
+        $status=Invoke-StageAHandback @argsForWake
+        $changed=$case -cin 'changed-marker','late-changed','stale'
+        Assert-HandbackTest ($runtime.sends -eq 1 -and $status.release -ceq 'HOLD') 'repeat sent or released'
+        Assert-HandbackTest ($status.deliveredOutcome -ceq 'verified' -and !$status.pendingDelivery) 'original confirmation lost'
+        if ($changed) { Assert-HandbackTest ($status.outcome -cne 'verified' -and $status.deliveryToRyan -ceq 'unverified') 'new incident attributed to original receipt' }
+        else { Assert-HandbackTest ($status.outcome -ceq 'verified' -and $status.deliveryToRyan -ceq 'verified') 'confirmed delivery lost on restart' }
+        return
+    }
     if ($case -cin 'failed-send','ambiguous') {
         Assert-HandbackTest ($status.deliveryToRyan -ceq 'unverified' -and $status.pendingDelivery -and !$status.wakeRetired -and $status.deliveryIncident) 'lost pending send'
         if ($case -ceq 'failed-send') { return }
+        $disk=[Management.Automation.PSSerializer]::Deserialize([Management.Automation.PSSerializer]::Serialize($disk,8))
+        $argsForWake=@($identity,$disk,$fixture.Watcher,$fixture.Plan,$he,$event,$now)
         $status=Invoke-StageAHandback @argsForWake
         Assert-HandbackTest ($runtime.sends -eq 1 -and $status.pendingDelivery) 'ambiguous send repeated'
         $runtime.ledger='confirmed'
+        $disk=[Management.Automation.PSSerializer]::Deserialize([Management.Automation.PSSerializer]::Serialize($disk,8))
+        $argsForWake=@($identity,$disk,$fixture.Watcher,$fixture.Plan,$he,$event,$now)
         $status=Invoke-StageAHandback @argsForWake
     }
     if ($case -ceq 'duplicate-wake') {
+        $disk=[Management.Automation.PSSerializer]::Deserialize([Management.Automation.PSSerializer]::Serialize($disk,8))
+        $argsForWake=@($identity,$disk,$fixture.Watcher,$fixture.Plan,$he,$event,$now)
         $status=Invoke-StageAHandback @argsForWake
         Assert-HandbackTest ($runtime.restores -eq 1 -and $runtime.retires -eq 1) 'duplicate side effect'
     }
     Assert-HandbackTest ($runtime.sends -eq 1 -and $status.deliveryToRyan -ceq 'verified' -and !$status.pendingDelivery -and $status.wakeRetired) 'delivery retirement'
 }
 
-foreach ($case in 'unverified-registration','private-delivery','older-pointer','offline','duplicate-wake','expiry',
+$failures=0
+foreach ($case in 'confirmed-unknown','confirmed-absent','changed-marker','changed-freshness','late-changed','invalid-incident','invalid-prior','invalid-attempt','invalid-retired','invalid-restored','foreign-outcome','unverified-registration','private-delivery','older-pointer','offline','duplicate-wake','expiry',
     'missing-marker','disk-full','pending-identity','pending-path','foreign-ack','foreign-receipt','wrong-marker',
     'control','payload','measurement-anchor','return-anchor','extra','pins','hold','stale','changed-exclusions',
-    'no-ack','failed-send','ambiguous','successor','retirement-readback') {
-    Test-HandbackCase $case
-    "PASS $case"
+    'no-ack','failed-send','ambiguous','successor','retirement-readback','corrupt-confirmation') {
+    try { Test-HandbackCase $case; "PASS $case" } catch { $failures++; "FAIL ${case}: $($_.Exception.Message)" }
 }
+
+if ($failures) { throw "$failures handback cases failed" }

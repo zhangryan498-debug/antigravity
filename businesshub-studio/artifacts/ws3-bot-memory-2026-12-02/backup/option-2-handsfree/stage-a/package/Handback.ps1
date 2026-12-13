@@ -32,6 +32,10 @@ function New-StageAHandback($Run,$Thread,$Decision,$Deadline,$Routines,$Records,
     $pending.deadlineTicks=$Deadline.UtcDateTime.Ticks
     $pending.prior=$prior
     $pending.attempt='unsent'
+    $pending.sentOutcome=$null
+    $pending.confirmation=$null
+    $pending.routinesRestored=$false
+    $pending.wakeRetired=$false
     $pending.incident=$null
     $Records.Add("acks\$Run-A.pending.json",$pending)
     return $id
@@ -66,13 +70,44 @@ function Invoke-StageAHandback($Identity,$Records,$Watcher,$Plan,$He,$Event,$Now
     Assert-HandbackFields $Identity $id
     Assert-HandbackFields $pending $id
     Assert-HandbackFields $pending @{owner='He'}
-    if ($pending.deadlineTicks -isnot [long] -or $pending.prior -isnot [Collections.IDictionary]) { throw 'Invalid pending record' }
+    $route=@{run=$run;decision=$id.decision;thread=$id.thread;via='front-desk';recipient='Ryan';private=$true;owner='He'}
+    $incidents=@('new-approved-window-required','evidence-unverified')
+    $outcomes=@('verified')+$incidents
+    if ($pending.deadlineTicks -isnot [long] -or $pending.deadlineTicks -lt 0 -or $pending.deadlineTicks -gt [datetime]::MaxValue.Ticks -or
+        $pending.prior -isnot [Collections.IDictionary] -or $pending.attempt -isnot [string] -or
+        $pending.attempt -cnotin 'unsent','uncertain','confirmed' -or
+        ($null -ne $pending.incident -and ($pending.incident -isnot [string] -or $pending.incident -cnotin $incidents))) {
+        throw 'Invalid pending record'
+    }
+    foreach ($flag in 'wakeRetired','routinesRestored') {
+        # Older pending records omit flags until their first successful action.
+        if ($pending.Contains($flag) -and $pending[$flag] -isnot [bool]) { throw 'Invalid pending flag' }
+    }
+    foreach ($key in $pending.prior.Keys) {
+        if ($key -isnot [string] -or [string]::IsNullOrWhiteSpace($key) -or $pending.prior[$key] -isnot [bool]) {
+            throw 'Invalid persisted routine state'
+        }
+    }
+    if ($pending.attempt -ceq 'unsent') {
+        if ($null -ne $pending.sentOutcome) { throw 'Unexpected sent outcome' }
+    } elseif ($pending.sentOutcome -isnot [string] -or $pending.sentOutcome -cnotin $outcomes) { throw 'Invalid sent outcome' }
+    if ($pending.attempt -ceq 'confirmed') {
+        Assert-HandbackFields $pending.confirmation $route
+        Assert-HandbackFields $pending.confirmation @{state='confirmed';outcome=$pending.sentOutcome}
+    } elseif ($null -ne $pending.confirmation) { throw 'Unexpected confirmation' }
     if ($Event -isnot [string] -or $Event -cnotin 'completion','deadline','healthy-start' -or
         $Now -isnot [datetimeoffset] -or ($Event -ceq 'deadline' -and $Now.UtcDateTime.Ticks -lt $pending.deadlineTicks)) { throw 'Invalid wake' }
     $statusKey="acks\$run-A.handback-status.json"
     # Only He-owned pending state can suppress a restoration or wake retirement.
     $status=@{run=$run; decision=$id.decision; outcome='incident'; release='HOLD'; handbackAck='unverified'
-        deliveryToRyan='unverified'; pendingDelivery=$true; wakeRetired=$false; routinesRestored=$false}
+        deliveredOutcome=$null; deliveryToRyan='unverified'; pendingDelivery=$true; wakeRetired=$false; routinesRestored=$false}
+
+    $ackKey="acks\$run-A.ack.json"
+    if ($Records.Contains($ackKey)) {
+        $ack=$id.Clone(); $ack.owner='He'
+        Assert-HandbackFields $Records[$ackKey] $ack
+        $status.handbackAck='verified'
+    }
 
     try {
         Assert-HandbackEvidence $run $Watcher $Plan
@@ -104,28 +139,32 @@ function Invoke-StageAHandback($Identity,$Records,$Watcher,$Plan,$He,$Event,$Now
         $pending.routinesRestored=$true
     }
 
-    $ackKey="acks\$run-A.ack.json"
-    if ($Records.Contains($ackKey)) {
-        $ack=$id.Clone(); $ack.owner='He'
-        Assert-HandbackFields $Records[$ackKey] $ack
-        $status.handbackAck='verified'
-    }
-    # The lookup is also required on the first wake, including after a crash
-    # between an external send and its receipt. Unknown never permits retry.
-    $route=@{run=$run;decision=$id.decision;thread=$id.thread;via='front-desk';recipient='Ryan';private=$true;owner='He'}
-    $receipt=& $He.LookupPrivateDelivery ($route.Clone())
-    Assert-HandbackFields $receipt $route
-    if ([object]::Equals($receipt.state,'absent') -and $pending.attempt -cne 'confirmed' -and $status.handbackAck -ceq 'verified') {
-        $pending.attempt='uncertain'
-        $payload=@{run=$run;decision=$id.decision;outcome=$status.outcome;release='HOLD'}
-        try { $null=& $He.RoutePrivate ($route.Clone()) $payload } catch { }
+    if ($pending.attempt -cne 'confirmed') {
         $receipt=& $He.LookupPrivateDelivery ($route.Clone())
         Assert-HandbackFields $receipt $route
+        $sameOutcome=$pending.attempt -ceq 'unsent' -or $pending.sentOutcome -ceq $status.outcome
+        if ([object]::Equals($receipt.state,'absent') -and $status.handbackAck -ceq 'verified' -and $sameOutcome) {
+            $pending.sentOutcome=$status.outcome
+            $pending.attempt='uncertain'
+            $payload=@{run=$run;decision=$id.decision;outcome=$pending.sentOutcome;release='HOLD'}
+            try { $null=& $He.RoutePrivate ($route.Clone()) $payload } catch { }
+            $receipt=& $He.LookupPrivateDelivery ($route.Clone())
+            Assert-HandbackFields $receipt $route
+        }
+        if ([object]::Equals($receipt.state,'confirmed')) {
+            if ($pending.attempt -cne 'uncertain') { throw 'Confirmation without a recorded send' }
+            Assert-HandbackFields $receipt @{outcome=$pending.sentOutcome}
+            $proof=$route.Clone()
+            $proof.state='confirmed'
+            $proof.outcome=$pending.sentOutcome
+            $pending.confirmation=$proof
+            $pending.attempt='confirmed'
+        }
     }
-    if ([object]::Equals($receipt.state,'confirmed')) {
-        $pending.attempt='confirmed'
-        $status.deliveryToRyan='verified'
+    if ($pending.attempt -ceq 'confirmed') {
+        $status.deliveredOutcome=$pending.confirmation.outcome
         $status.pendingDelivery=$false
+        if ($status.outcome -ceq $status.deliveredOutcome) { $status.deliveryToRyan='verified' }
     } elseif ($pending.attempt -ceq 'uncertain') { $status.deliveryIncident='delivery-unverified' }
 
     if ([object]::Equals($pending.wakeRetired,$true)) {

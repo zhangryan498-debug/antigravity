@@ -9,7 +9,7 @@ function Invoke-StageAWatcher {
     [CmdletBinding()] param()
     $ErrorActionPreference = 'Stop'
     $result = @{release='HOLD'; status='Incident'; measurementSealed=$false
-        markerPublished=$false; returnStatus='Blocked'; monitoredThroughHandback=$false}
+        returnSealed=$false; markerPublished=$false; returnStatus='Blocked'; monitoredThroughHandback=$false}
     try {
         $context = Enter-StageAWatcher
         $run = $context.runId
@@ -34,7 +34,15 @@ function Invoke-StageAWatcher {
         }
         function Read-StageAReopenSafety($Run,$Attempt) {
             $safe = Read-StageAWatcherSafety $Run $Attempt
-            if (!$watchMeasurementVerified -and ![object]::Equals($safe.sealState,'Failed')) {
+            if ($safe -isnot [Collections.IDictionary]) {
+                $watchOutcome.measurementSealed = $false
+                throw 'Missing safety record'
+            }
+            if (![object]::Equals($safe.sealState,'Verified') -or ![object]::Equals($safe.anchorState,'Verified')) {
+                $watchOutcome.measurementSealed = $false
+            }
+            if (!$watchOutcome.measurementSealed -and
+                (![object]::Equals($safe.sealState,'Failed') -or ![object]::Equals($safe.anchorState,'Failed'))) {
                 throw 'Missing independent incident safety path'
             }
             return $safe
@@ -63,31 +71,35 @@ function Invoke-StageAWatcher {
                                 throw 'Missing measurement seal'
                             }
                             $result.measurementSealed = $true
-                        } catch { $result.measurementSealed = $false }
+                        } catch { if (!$result.error) { $result.error = $_.Exception.Message } }
                     }
                 }
                 'BeforeReturn' {
                     $reason = if ($exited) { 'SupervisorLoss' } elseif ($result.measurementSealed) { 'Success' } else { 'Abort' }
-                    $watchMeasurementVerified = $result.measurementSealed
+                    # A13 has its own $result. Keep one watcher record across both attempts.
+                    $watchOutcome = $result
                     $return = Invoke-StageAReopen
                     $result.returnStatus = $return.status
                 }
                 'AfterReturn' {
-                    if ($result.measurementSealed -and [object]::Equals($return.status,'Ready') -and
-                        [object]::Equals($return.protectedIncidentOnly,$false)) {
-                        try {
+                    try {
+                        if ($result.measurementSealed) {
                             $returnSeal = Invoke-StageASeal $context.writer $context.watcher $run 'A-return' $context.plan
                             $returnDigest = $returnSeal.digest
                             if ($returnDigest -isnot [string] -or $returnDigest -cnotmatch '\A[0-9a-f]{64}\z') {
                                 throw 'Missing return seal'
                             }
+                            $result.returnSealed = $true
+                        }
+                        if ($result.returnSealed -and [object]::Equals($return.status,'Ready') -and
+                            [object]::Equals($return.protectedIncidentOnly,$false)) {
                             $marker = Invoke-StageAPublish $context.watcher $run $context.plan $context.io
                             if (![object]::Equals($marker.run,$run) -or ![object]::Equals($marker.stage,'A') -or
                                 ![object]::Equals($marker.measurementDigest,$measurementDigest) -or
                                 ![object]::Equals($marker.returnDigest,$returnDigest)) { throw 'Unverified marker' }
                             $result.markerPublished = $true
-                        } catch { $result.error = $_.Exception.Message }
-                    }
+                        }
+                    } catch { if (!$result.error) { $result.error = $_.Exception.Message } }
                 }
                 'Handback' {
                     $result.monitoredThroughHandback = $true
@@ -95,6 +107,6 @@ function Invoke-StageAWatcher {
                 }
             }
         }
-    } catch { $result.error = $_.Exception.Message }
+    } catch { if (!$result.error) { $result.error = $_.Exception.Message } }
     return $result
 }

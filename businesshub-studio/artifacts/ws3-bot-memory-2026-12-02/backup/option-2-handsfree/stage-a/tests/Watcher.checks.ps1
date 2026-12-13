@@ -5,6 +5,17 @@ $ErrorActionPreference = 'Stop'
 function Assert-Case($Condition,$Message) {
     if (!$Condition) { throw "$case / $variant - $Message" }
 }
+& {
+    foreach ($adapter in 'Enter-StageAWatcher','Read-StageAWatcherInterval','Claim-StageAWatcherReturn','Read-StageAWatcherSafety') {
+        $threw=$false
+        try { & $adapter } catch { $threw=$true }
+        Assert-Case $threw "$adapter accepted missing evidence"
+    }
+    $closed=Invoke-StageAWatcher
+    Assert-Case ($closed.release -ceq 'HOLD' -and $closed.returnStatus -ceq 'Blocked' -and
+        $closed.status -ceq 'Incident' -and !$closed.returnSealed -and !$closed.markerPublished -and
+        $closed.error -ceq 'Watcher context unavailable') 'Default watcher opened'
+}
 function Enter-StageAWatcher { return $broker }
 function Read-StageAWatcherInterval($Run,$Phase) {
     $trace.Add($Phase)
@@ -16,6 +27,16 @@ function Read-StageAWatcherInterval($Run,$Phase) {
     if ($case -ceq 'ContinuousHealthThroughHandback' -and $Phase -ceq $faultPhase) {
         if ($variant -ceq 'gap') { $sample.fromTick++ } else { $sample[$variant]=$false }
     }
+    if ($Phase -ceq 'BeforeReturn') {
+        switch ($variant) {
+            resurrection { $sample.supervisor='Healthy' }
+            zeroTick { $sample.toTick=$sample.fromTick }
+            backwardTick { $sample.toTick=$sample.fromTick-1L }
+            wrongWatcher { $sample.watcherPid++ }
+            wrongSupervisor { $sample.supervisorPid++ }
+        }
+    }
+    if ($variant -ceq 'doubleFault' -and $Phase -ceq 'Handback') { $sample.spaceHealthy=$false }
     return $sample
 }
 function Invoke-StageASeal($Writer,$Watcher,$Run,$Phase,$Plan) {
@@ -23,29 +44,40 @@ function Invoke-StageASeal($Writer,$Watcher,$Run,$Phase,$Plan) {
     if (![object]::ReferenceEquals($Writer,$writerView) -or ![object]::ReferenceEquals($Watcher,$watcherView) -or
         [object]::ReferenceEquals($Writer,$Watcher) -or $Run -cne $expectedRun) { throw 'Seal adapter substitution' }
     if ($Phase -ceq 'A' -and $failMeasurement) { throw 'Failed measurement' }
-    if ($Phase -ceq 'A-return' -and $variant -ceq 'badReturnAnchor') { throw 'Anchor readback failed' }
-    return @{digest='a'*64;head='b'*64}
+    if ($Phase -ceq 'A-return' -and $variant -cin 'badReturnAnchor','doubleFault') { throw 'Anchor readback failed' }
+    $digest=if ($Phase -ceq 'A') { 'a'*64 } else { 'c'*64 }
+    return @{digest=$digest;head='b'*64}
 }
 function Invoke-StageAPublish($Watcher,$Run,$Plan,$Io) {
     $trace.Add('marker')
     if (![object]::ReferenceEquals($Watcher,$watcherView) -or $Run -cne $expectedRun) { throw 'Wrong publisher' }
-    return @{run=$Run;stage='A';measurementDigest='a'*64;returnDigest='a'*64}
+    $marker=@{run=$Run;stage='A';measurementDigest='a'*64;returnDigest='c'*64}
+    if ($variant -cin 'measurementDigest','returnDigest') { $marker[$variant]='d'*64 }
+    return $marker
 }
 function Claim-StageAWatcherReturn($Run,$Reason) {
     $trace.Add("claim-$Reason")
+    if ($variant -ceq 'wrongReason') { $Reason='Abort' }
     return @{exclusiveClaim=$true;runId=$Run;reason=$Reason;preQuit=$pins}
 }
 function Read-StageAWatcherSafety($Run,$Attempt) {
     $trace.Add('safety')
     $seal = if (($failMeasurement -or $exitIndex -eq 0) -and $variant -cne 'falseVerified') { 'Failed' } else { 'Verified' }
-    return @{runId=$Run;attempt=$Attempt;pins=$pins.Clone();utc=$at;independentLimitedWatcher=$true
+    if ($variant -ceq 'nonDictionary') { return [pscustomobject]@{sealState='Verified';anchorState='Verified'} }
+    if ($variant -ceq 'downgrade' -or ($variant -ceq 'retryUpgrade' -and $Attempt -eq 1)) { $seal='Failed' }
+    $anchor=if ($variant -ceq 'mixedUnsealed') { 'Verified' } elseif ($variant -ceq 'mixedSealed') { 'Failed' } else { $seal }
+    return @{runId=$Run;attempt=$Attempt;pins=$pins.Clone();utc=$at.AddSeconds(10*($Attempt-1));independentLimitedWatcher=$true
         coverageComplete=$true;writersDrained=$true;profileSafe=($variant -cne 'unsafeProfile')
         zeroProfileWrites=$true;containmentVerified=$true;signInSafetyVerified=$true;holdDisabled=$true
-        guardProcesses=0;taskInstances=0;hungWriters=0;sealState=$seal;anchorState=$seal
+        guardProcesses=0;taskInstances=0;hungWriters=0;sealState=$seal;anchorState=$anchor
         independentIncidentSafety=($variant -cne 'unprovenIncident');population='Empty'}
 }
 function Request-StageAReopen($Run,$Attempt) { $trace.Add('launch') }
 function Read-StageAReopenHealth($Run,$Attempt,$DeadlineUtc) {
+    if ($variant -cin 'exhausted','retryUpgrade') {
+        return @{runId=$Run;attempt=$Attempt;coverageComplete=$true;utc=$at.AddSeconds(10*$Attempt-5)
+            state='Exited';attemptExitVerified=$true;appProcesses=0;mainCount=0}
+    }
     return @{runId=$Run;attempt=$Attempt;coverageComplete=$true;utc=$at.AddSeconds(5);state='Ready'
         mainCount=1;image=$pins.image;sid=$pins.sid;session=1;integrity=$pins.integrity
         sameMainThroughoutDwell=$true;responsiveThroughoutDwell=$true;loopbackAppReadyForMain=$true
@@ -65,6 +97,9 @@ $cases=[ordered]@{
     ContinuousHealthThroughHandback=@('gap','coverageComplete','sessionHealthy','timeHealthy','spaceHealthy','writersSafe','watcherHealthy')
     OnlySafeReturn=@('unsafeProfile','unprovenIncident','falseVerified')
     IndependentAnchors=@('valid','aliased','badReturnAnchor')
+    ContinuityNegatives=@('resurrection','zeroTick','backwardTick','wrongWatcher','wrongSupervisor','equalPids','unverified')
+    ReturnEvidence=@('exhausted','downgrade','retryUpgrade','mixedUnsealed','mixedSealed','wrongReason','nonDictionary')
+    ReturnDiagnostics=@('doubleFault','measurementDigest','returnDigest')
     NoProofRetry=@('sealFault')
     FailedMeasurementSuppressesMarker=@('sealFault')
 }
@@ -78,7 +113,10 @@ foreach ($case in $cases.Keys) {
                 independentLimitedWatcherVerified=$true;writer=$writerView;watcher=$watcherView;plan=@{};io=@{}}
             if ($variant -ceq 'aliased') { $broker.watcher=$writerView }
             $exitIndex=switch ($case) { 'ExitBeforeSealing' {0} 'ExitAfterSealing' {1} default {4} }
-            $failMeasurement=$variant -cin 'unprovenIncident','falseVerified','sealFault'
+            if ($variant -ceq 'equalPids') { $broker.watcherPid=$broker.supervisorPid }
+            if ($variant -ceq 'unverified') { $broker.independentLimitedWatcherVerified=$false }
+            if ($variant -ceq 'resurrection') { $exitIndex=0 }
+            $failMeasurement=$variant -cin 'mixedUnsealed', 'unprovenIncident','falseVerified','sealFault'
             $trace=[Collections.Generic.List[string]]::new()
             $outcome=Invoke-StageAWatcher
             Assert-Case ($outcome.release -ceq 'HOLD') 'Release escaped HOLD'
@@ -96,6 +134,9 @@ foreach ($case in $cases.Keys) {
                         $outcome.status -ceq 'Incident') "Continued after fault at $faultPhase"
                 }
                 'OnlySafeReturn' {
+                    $intact=$variant -ceq 'unsafeProfile'
+                    Assert-Case ($outcome.returnSealed -eq $intact -and $trace.Contains('seal-A-return') -eq $intact -and
+                        $outcome.status -ceq 'Incident' -and !$outcome.markerPublished) 'Incorrect incident seal'
                     Assert-Case ($trace.Contains('safety') -and !$trace.Contains('launch') -and !$trace.Contains('marker') -and
                         $outcome.returnStatus -ceq 'REOPEN_FAILED') 'Unsafe return'
                 }
@@ -104,10 +145,39 @@ foreach ($case in $cases.Keys) {
                         Assert-Case ($outcome.markerPublished -and $trace.Contains('seal-A') -and $trace.Contains('seal-A-return')) 'Missing independent seals'
                     } else { Assert-Case (!$trace.Contains('marker') -and !$outcome.markerPublished) 'Bad anchor published' }
                 }
+                'ContinuityNegatives' {
+                    $expected=if ($variant -cin 'equalPids','unverified') { 'Invalid broker context' } else { 'Lost watcher continuity' }
+                    Assert-Case ($outcome.error -ceq $expected -and !$outcome.monitoredThroughHandback -and
+                        !$trace.Contains('launch') -and !$trace.Contains('marker')) 'Accepted invalid continuity'
+                }
+                'ReturnEvidence' {
+                    $launches=@($trace | Where-Object { $_ -ceq 'launch' }).Count
+                    $expectedLaunches=switch ($variant) { exhausted {2} downgrade {1} retryUpgrade {1} default {0} }
+                    $expectedStatus=if ($variant -ceq 'downgrade') { 'Ready' } else { 'REOPEN_FAILED' }
+                    $intact=$variant -cin 'exhausted','wrongReason'
+                    Assert-Case ($launches -eq $expectedLaunches -and $outcome.returnStatus -ceq $expectedStatus -and
+                        $outcome.measurementSealed -eq $intact -and $outcome.returnSealed -eq $intact -and
+                        $trace.Contains('seal-A-return') -eq $intact -and !$trace.Contains('marker') -and
+                        !$outcome.markerPublished -and $outcome.status -ceq 'Incident') 'Incorrect incident recovery'
+                    if ($variant -ceq 'retryUpgrade') {
+                        Assert-Case (@($trace | Where-Object { $_ -ceq 'safety' }).Count -eq 2) 'Missing second observation'
+                    }
+                }
+                'ReturnDiagnostics' {
+                    if ($variant -ceq 'doubleFault') {
+                        Assert-Case ($outcome.error -ceq 'Anchor readback failed' -and !$outcome.returnSealed -and
+                            !$outcome.monitoredThroughHandback -and !$trace.Contains('marker')) 'Lost first failure'
+                    } else {
+                        Assert-Case ($outcome.returnSealed -and $outcome.error -ceq 'Unverified marker') 'Accepted digest mismatch'
+                    }
+                    Assert-Case (!$outcome.markerPublished -and $outcome.status -ceq 'Incident') 'Accepted failed return'
+                }
                 'NoProofRetry' {
                     Assert-Case (($trace -join ',') -ceq 'BeforeSeal,seal-A,BeforeReturn,claim-Abort,safety,launch,AfterReturn,Handback') 'Retried or resumed proof'
                 }
                 'FailedMeasurementSuppressesMarker' {
+                    Assert-Case ($outcome.error -ceq 'Failed measurement' -and !$outcome.returnSealed -and
+                        !$trace.Contains('seal-A-return')) 'Lost measurement failure'
                     Assert-Case (!$outcome.measurementSealed -and $outcome.returnStatus -ceq 'Ready' -and
                         $outcome.monitoredThroughHandback -and !$trace.Contains('marker') -and !$outcome.markerPublished) 'Published failed measurement'
                 }

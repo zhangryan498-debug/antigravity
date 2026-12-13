@@ -1,4 +1,5 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
+import { dispatchNative } from "./cliAdapters";
 import { cliCatalog, type CatalogEntry } from "./cliCatalog";
 import { parseLimits, validReply, validRequest, type CliId, type Limits, type Request, type Reply,
   type Target, type Refusal, type InvokeFailure } from "./cliContract";
@@ -126,7 +127,6 @@ export function createBridge(host: TrustedHost, settings: unknown = {}, hostFami
         || scope.filter(call => call.cli === cli).length >=
           (invoke ? limits.maxConcurrentInvokePerCli : limits.maxConcurrentQuotaPerCli))
       throw new BridgeFault("CLI_CONCURRENCY_LIMITED", 429);
-    if (!offline) throw new BridgeFault("CLI_NATIVE_OUTPUT_UNSUPPORTED", 422);
     const controller = new AbortController();
     const cancel = () => controller.abort();
     if (signal?.aborted) throw new BridgeFault("CLI_CANCELLED", 499);
@@ -134,7 +134,7 @@ export function createBridge(host: TrustedHost, settings: unknown = {}, hostFami
     pending.set(controller, { cli, op });
     try {
       const expected = structuredClone(body);
-      const reply = await offline.dispatch(structuredClone(expected), entry, limits, controller.signal);
+      const reply = await (offline?.dispatch ?? dispatchNative)(structuredClone(expected), entry, limits, controller.signal);
       const fresh = host.currentSession();
       if (!fresh || !sameSession(bound.session, fresh)) invalidate();
       if (controller.signal.aborted || active() !== bound) throw new BridgeFault("CLI_CANCELLED", 499);

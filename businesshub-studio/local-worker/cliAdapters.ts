@@ -1,8 +1,9 @@
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { closed, decodeSuggestion, isoTimestamp, type Amount, type CliId, type Invoke, type Limits,
   type Reading, type Reason, type Reply, type Request, type WindowResult } from "./cliContract";
 import type { CatalogEntry } from "./cliCatalog";
 
-export const privatePorts = Object.freeze({
+export const privatePorts: Readonly<Record<CliId, AdmittedPort | null>> = Object.freeze({
   codex: null, antigravity: null, "claude-code": null, workbuddy: null, qoder: null,
   "kimi-code": null, opencode: null, "command-code": null, hermes: null,
 } satisfies Record<CliId, null>);
@@ -87,8 +88,7 @@ const quotaReason = { CLI_TIMEOUT: "timeout", CLI_OUTPUT_TOO_LARGE: "output_too_
   CLI_PROCESS_ERROR: "process_error", CLI_NOT_INSTALLED: "cli_not_installed",
   CLI_NOT_AUTHENTICATED: "cli_not_authenticated" } as const;
 
-// Only an offline fixture supplies vectors until a signed amendment admits a native port.
-export function fixtureAdapter(vectors: (request: Request) => Vector, execution: Execution) {
+function makeAdapter(vectors: (request: Request) => Vector, execution: Execution) {
   return async (request: Request, entry: CatalogEntry, limits: Limits, signal: AbortSignal): Promise<Reply> => {
     const { op, cli, requestId } = request;
     const base = { cli, requestId };
@@ -170,4 +170,55 @@ export function fixtureAdapter(vectors: (request: Request) => Vector, execution:
         failedCheck: err instanceof Error && err.message === "max_length" ? "max_length" : "output_schema" } };
     }
   };
+}
+
+// A signed port must provide containment before launch. Its supervisor owns
+// this invocation and its descendants until empty, including after pipe close.
+interface AdmittedPort {
+  vectors: Partial<Record<Request["op"], Vector>>;
+  startOwned(launch: () => ChildProcessWithoutNullStreams): {
+    empty: Promise<void>;
+    terminateTree(graceMs: number): void;
+  };
+}
+
+function nativeExecution(port: AdmittedPort): Execution {
+  return { start(executable, argv, options, onData) {
+    let settle!: (value: Awaited<Child["finished"]>) => void;
+    const status = new Promise<Awaited<Child["finished"]>>(resolve => { settle = resolve; });
+    let ioFailure = false;
+    const tree = port.startOwned(() => {
+      const child = spawn(executable, argv, {
+        shell: false, windowsHide: true, env: options.env, stdio: "pipe",
+      });
+      child.once("error", (error: NodeJS.ErrnoException) =>
+        settle(error.code === "ENOENT" ? "not_installed" : "process_error"));
+      child.once("close", code => settle(code === 0 && !ioFailure ? "ok" : "process_error"));
+      for (const stream of [child.stdin, child.stdout, child.stderr])
+        stream.on("error", () => { ioFailure = true; });
+      child.stdout.on("data", (chunk: Buffer) => onData("stdout", chunk));
+      child.stderr.on("data", (chunk: Buffer) => onData("stderr", chunk));
+      child.stdin.end(options.stdin);
+      return child;
+    });
+    return {
+      finished: Promise.all([status, tree.empty]).then(([result]) => result),
+      terminateTree: () => tree.terminateTree(1000),
+    };
+  } };
+}
+
+export const fixtureAdapter = makeAdapter;
+
+export async function dispatchNative(request: Request, entry: CatalogEntry, limits: Limits,
+    signal: AbortSignal): Promise<Reply> {
+  const port = privatePorts[request.cli];
+  const vector = port?.vectors[request.op];
+  if (!port || !vector) {
+    const { cli, op, requestId } = request;
+    return op === "invoke"
+      ? { cli, op, requestId, ok: false, error: { code: "CLI_NATIVE_OUTPUT_UNSUPPORTED" } }
+      : { cli, op, requestId, ok: true, reading: unavailable("native_quota_unsupported") };
+  }
+  return makeAdapter(() => vector, nativeExecution(port))(request, entry, limits, signal);
 }

@@ -170,7 +170,7 @@ describe("operational gates with the signed catalog", () => {
   });
 });
 
-import { decodeQuota, fixtureAdapter, privatePorts } from "../../local-worker/cliAdapters";
+import { decodeQuota, dispatchNative, fixtureAdapter, privatePorts } from "../../local-worker/cliAdapters";
 import type { Invoke } from "../../local-worker/cliContract";
 
 describe("offline native port", () => {
@@ -178,6 +178,17 @@ describe("offline native port", () => {
     perModelEfforts: { fixture: ["small"] }, nativeInvokeSupported: true, nativeQuotaSupported: true };
   const invoke: Invoke = { op: "invoke", cli: "codex", requestId: "unit",
     prompt: { target: { kind: "product", productId: "private-product", field: "seoTitle" }, maxChars: 70 } };
+  it("keeps every unsigned private port closed even when a caller supplies enabled flags", async () => {
+    const signal = new AbortController().signal;
+    for (const { cli } of cliCatalog) {
+      const enabled = { ...entry, cli };
+      expect(privatePorts[cli]).toBeNull();
+      expect(await dispatchNative({ ...invoke, cli }, enabled, limits, signal))
+        .toMatchObject({ cli, ok: false, error: { code: "CLI_NATIVE_OUTPUT_UNSUPPORTED" } });
+      expect(await dispatchNative({ op: "readQuota", trigger: "manual", requestId: "quota", cli }, enabled, limits, signal))
+        .toMatchObject({ cli, ok: true, reading: { unreadableReason: "native_quota_unsupported", submissionBlocked: false } });
+    }
+  });
   it("omits unset overrides and keeps both missing and mismatched reported model identities", async () => {
     expect(Object.keys(privatePorts)).toEqual(cliCatalog.map(item => item.cli));
     for (const explicit of [false, true]) for (const effectiveModel of [undefined, "fixture", "another"]) {

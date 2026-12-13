@@ -3,13 +3,13 @@ import { request as httpsRequest } from "node:https";
 import { OutboundClient, OutboundRequestError } from "../outbound.js";
 import { customTestRequestSchema, customTestResponseSchema, customGenerationSchema } from "../../contracts.js";
 import { CustomInputError, generateCustomAnthropic, generateCustomGemini, generateCustomOpenAi,
-  sendCustomTest, qualifyCustomAction, validateCustomConfig } from "./custom.js";
+  sendCustomTest, qualifyCustomAction, validateCustomConfig, validateCustomGeneration } from "./custom.js";
 import { selectableAiModels } from "./models.js";
 import type { LlmProviderId } from "../../contracts.js";
 import type { AiModelAcceptance, Repository } from "../../db/repository.js";
 import type { AiModelConfiguration, AiRouteConfiguration, QualifiedModelList } from "./configuration.js";
 import { AiSettingsError, readTenantAiContext, resolveTenantAiCredential } from "./settings.js";
-import { selectProviderAdapter, type ProviderEnvConfig } from "./providers.js";
+import { LlmSuggestionError, selectProviderAdapter, type ProviderEnvConfig } from "./providers.js";
 import type { CredentialKeys } from "../shopify/credentials.js";
 
 export class AiGenerationSelectionError extends Error {
@@ -53,7 +53,7 @@ export async function prepareAiGeneration(repo: Repository, tenantId: string, us
 
 /** B7/B8 supply the authorized target and workspace state separately from the client selection. */
 export async function runAcceptedCustomGeneration(repo: Repository, actor: { tenantId: string; userId: string },
-  selection: unknown, context: Parameters<typeof generateCustomOpenAi>[2], client: Parameters<typeof generateCustomOpenAi>[3],
+  selection: unknown, context: Parameters<typeof generateCustomOpenAi>[2], transport: OutboundClient | TestTransport,
   keys?: CredentialKeys, policy?: Parameters<typeof validateCustomConfig>[1]) {
   const parsed = customGenerationSchema.safeParse(selection);
   if (!parsed.success) throw new CustomInputError(422,
@@ -73,10 +73,35 @@ export async function runAcceptedCustomGeneration(repo: Repository, actor: { ten
     prices: settings.prices, presetModels: settings.presetModels }, policy);
   const generate = { "openai-compatible": generateCustomOpenAi, "anthropic-messages": generateCustomAnthropic,
     "gemini-generate-content": generateCustomGemini }[config.protocol];
-  const result = await generate(config, parsed.data, context, client, policy);
-  const receipt = await repo.customAi({ ...actor, action: { kind: "attempt", configRef, revision,
-    requested: result.requestedModel, returned: result.returnedModel,
-    inputTokens: result.inputTokens ?? null, outputTokens: result.outputTokens ?? null } });
+  const selected = validateCustomGeneration(parsed.data, config);
+  let sent = false;
+  const client = "requestCustom" in transport ? transport : observedClient(transport, () => { sent = true; });
+  if (parsed.data.model !== undefined || parsed.data.reasoningEffort !== undefined) {
+    await repo.customAi({ ...actor, action: { kind: "pin", configRef, revision,
+      model: selected.model, effort: selected.reasoningEffort ?? null } });
+  }
+  let returned: string | null = null;
+  let inputTokens: number | null = null;
+  let outputTokens: number | null = null;
+  const attempt = { kind: "attempt", configRef, revision, requested: selected.model } as const;
+  let result: Awaited<ReturnType<typeof generate>>;
+  try {
+    result = await generate(config, parsed.data, context, client, policy, (id, usage) => {
+      sent = true;
+      returned = id?.slice(0, 256) ?? null;
+      inputTokens = usage.inputTokens ?? null;
+      outputTokens = usage.outputTokens ?? null;
+    });
+  } catch (err) {
+    const responseReceived = err instanceof CustomInputError && err.statusCode === 502;
+    if ((sent || responseReceived) &&
+        (err instanceof CustomInputError || err instanceof OutboundRequestError || err instanceof LlmSuggestionError)) {
+      await repo.customAi({ ...actor, action: { ...attempt, returned, inputTokens, outputTokens,
+        status: "failed", errorCode: err.code } });
+    }
+    throw err;
+  }
+  const receipt = await repo.customAi({ ...actor, action: { ...attempt, returned, inputTokens, outputTokens } });
   // A price can change during generation. Return the cost committed by the repository.
   const { costUsd: _estimate, ...output } = result;
   return typeof receipt.spendMicros === "number"
@@ -91,15 +116,28 @@ type SpendAlertRoute = { tenantId: string; userId: string; localDay: string; thr
 export type SpendAlertSinks = Record<SpendAlertChannel,
   (route: SpendAlertRoute, display: { totalSpendUsd: number }) => Promise<void>>;
 
+const alertDeliveries = new WeakMap<SpendAlertSinks, Map<string, Promise<void>>>();
+
 export async function dispatchCustomSpendAlerts(repo: Repository, actor: { tenantId: string; userId: string },
   sinks: SpendAlertSinks) {
   const { rows } = await repo.customAi({ ...actor, action: { kind: "alerts" } });
   if (!Array.isArray(rows)) throw new Error("Invalid spend alert receipt");
+  const deliveries = alertDeliveries.get(sinks) ?? new Map<string, Promise<void>>();
+  alertDeliveries.set(sinks, deliveries);
   for (const row of rows) {
     const route = { tenantId: actor.tenantId, userId: actor.userId, localDay: String(row.local_day), threshold: Number(row.threshold) };
     const display = { totalSpendUsd: Number(row.total_usd_micros) / 1e6 };
     for (const channel of ["in-app", "modal"] as const) {
-      await sinks[channel]({ ...route, channel }, display);
+      const key = JSON.stringify([route.tenantId, route.userId, route.localDay, route.threshold, channel]);
+      let delivery = deliveries.get(key);
+      if (!delivery) {
+        delivery = Promise.resolve().then(() => sinks[channel]({ ...route, channel }, display)).catch(error => {
+          deliveries.delete(key);
+          throw error;
+        });
+        deliveries.set(key, delivery);
+      }
+      await delivery;
     }
   }
 }
@@ -112,7 +150,7 @@ type TestBucket = { busy: boolean; sent: number[]; last?: { revision: number; ex
 const hourMs = 3_600_000;
 
 // Observe a flushed request or an early HTTP response. DNS and connection failures before send do not debit.
-function testClient(options: TestTransport, sent: () => void) {
+function observedClient(options: TestTransport, sent: () => void) {
   const observe = (request: typeof httpRequest) =>
     (url: RequestOptions, callback: (response: IncomingMessage) => void) => {
       const req = request(url, response => { sent(); callback(response); });
@@ -170,7 +208,7 @@ export class CustomTestAction {
     this.buckets.set(key, bucket);
     bucket.busy = true;
     let sent = false;
-    const client = testClient(this.transport, () => {
+    const client = observedClient(this.transport, () => {
       if (!sent) bucket.sent.push(this.now());
       sent = true;
     });

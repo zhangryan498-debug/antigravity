@@ -19,8 +19,7 @@ describe("S11-B7 single generation selection", () => {
   it.each([0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, "1", null])("rejects revision %s", revision => {
     expect(customGenerationSchema.safeParse({ ...ref, revision }).success).toBe(false);
   });
-  it.each([{ baseUrl: "https://fixture.invalid" }, { apiKey: "secret" }, { url: "x" }, { key: "x" }, { extra: true }])
-    ("rejects extra request fields %o", extra => {
+  it.each([{ baseUrl: "https://fixture.invalid" }, { apiKey: "secret" }, { url: "x" }, { key: "x" }, { extra: true }])("rejects extra request fields %o", extra => {
       expect(customGenerationSchema.safeParse({ ...ref, ...extra }).success).toBe(false);
     });
   it.each(["low", "medium", "high"])("accepts effort %s", reasoningEffort => {

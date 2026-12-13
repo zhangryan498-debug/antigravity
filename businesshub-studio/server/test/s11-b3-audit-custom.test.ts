@@ -1,6 +1,32 @@
 ﻿import { expect, it, vi } from 'vitest';
 import { SqliteRepository } from '../src/db/repository.js';
 
+it('records attempt failure independently of returned identity', async () => {
+  const repo = new SqliteRepository();
+  try {
+    const owner = await repo.registerUserWithTenant({ email: 'owner@audit.invalid', password: 'synthetic-password', displayName: 'Owner', tenantName: 'Audit' });
+    const actor = { tenantId: owner.tenant.id, userId: owner.user.id };
+    await repo.customAi({ ...actor, action: { kind: 'policy', enabled: true, ceilingMicros: null, timezone: 'UTC' } });
+    const created = await repo.customAi({ ...actor, action: { kind: 'create', name: 'Local', protocol: 'openai-compatible', baseUrl: 'http://localhost', apiKey: null } });
+    const attempt = { kind: 'attempt', configRef: String(created.configRef), revision: 1, requested: 'requested',
+      inputTokens: null, outputTokens: null } as const;
+    for (const outcome of [
+      { returned: 'returned', status: 'failed', errorCode: 'OUTPUT_SCHEMA_INVALID' },
+      { returned: undefined, status: 'succeeded' }, { returned: '  ', status: 'succeeded' },
+    ] as const) {
+      const result = await repo.customAi({ ...actor, action: { ...attempt, ...outcome } });
+      const saved = repo.db.prepare(`SELECT a.status, a.error_code, u.requested_id, u.returned_id, u.identity_status
+        FROM ai_attempts a JOIN custom_ai_attempt_refs r ON r.attempt_id=a.id
+        JOIN custom_ai_audit u ON u.audit_ref=r.audit_ref WHERE u.audit_ref=?`).get(String(result.auditRef));
+      expect(saved).toEqual({ status: 'failed', error_code: 'errorCode' in outcome ? outcome.errorCode : null,
+        requested_id: 'requested', returned_id: outcome.returned ?? null,
+        identity_status: outcome.returned?.trim() ? 'unverified model identity' : null });
+    }
+  } finally {
+    await repo.close();
+  }
+});
+
 it('keeps batch history opaque across revisions and audit expiry', async () => {
   const repo = new SqliteRepository();
   try {
@@ -9,6 +35,7 @@ it('keeps batch history opaque across revisions and audit expiry', async () => {
     const outsider = await repo.registerUserWithTenant({ email: 'outsider@audit.invalid', password: 'synthetic-password', displayName: 'Outsider', tenantName: 'Outside' });
     await repo.upsertMemberRole({ tenantId: owner.tenant.id, email: admin.user.email, role: 'admin' });
     vi.useFakeTimers();
+    await expect(repo.customAi({ tenantId: owner.tenant.id, userId: outsider.user.id, action: { kind: 'readPolicy' } })).rejects.toThrow('PERMISSION_DENIED');
     vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'));
     const tenantId = owner.tenant.id;
     const userId = owner.user.id;

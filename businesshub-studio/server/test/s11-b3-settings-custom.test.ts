@@ -39,7 +39,7 @@ describe('private custom settings', () => {
     }
     await expect(call({ kind: 'resolve', ...ref }, memberId)).rejects.toThrow('CONFIG_UNAVAILABLE');
     await call({ kind: 'consent', ...ref, category: 'products' });
-    await call({ kind: 'pin', ...ref, model: 'fixture', effort: 'high' });
+    await call({ kind: 'pin', ...ref, model: 'fixture', effort: null });
     const edit = { ...create, ...ref, kind: 'edit', name: 'Renamed', apiKey: undefined } as const;
     for (const patch of [{ baseUrl: 'https://other.invalid' }, { protocol: 'anthropic-messages' }]) {
       await expect(call({ ...edit, ...patch })).rejects.toThrow('CREDENTIAL_REENTRY_REQUIRED');
@@ -50,6 +50,70 @@ describe('private custom settings', () => {
     expect(repo.db.prepare('SELECT * FROM custom_ai_consents').all()).toHaveLength(1);
     await call({ ...edit, revision: 2, baseUrl: 'https://new.invalid', apiKey: randomUUID() });
     expect(repo.db.prepare('SELECT * FROM custom_ai_consents').all()).toHaveLength(0);
+  });
+
+  it('reads policy without writes and limits budget details by role', async () => {
+    const read = { kind: 'readPolicy' } as const;
+    const changes = () => repo.db.prepare('SELECT total_changes() AS n').get()?.n;
+    const before = changes();
+    expect(await call(read)).toEqual({ enabled: false, ceilingMicros: null, timezone: null });
+    expect(changes()).toBe(before);
+    await call(policy);
+    const budget = { enabled: true, ceilingMicros: 100, timezone: 'America/Denver' };
+    expect(await call(read)).toEqual(budget);
+    for (const role of ['admin', 'editor', 'operator', 'merchandiser', 'viewer', 'reviewer'] as const) {
+      const member = await repo.upsertMemberRole({ tenantId, email: role+'@fixture.invalid', role, password: randomUUID() });
+      const initial = changes();
+      if (role === 'viewer' || role === 'reviewer') {
+        await expect(call(read, member.userId)).rejects.toThrow('PERMISSION_DENIED');
+      } else {
+        expect(await call(read, member.userId)).toEqual(role === 'admin' ? budget : { enabled: true, ceilingMicros: null, timezone: null });
+      }
+      expect(changes()).toBe(initial);
+    }
+    await expect(call(read, randomUUID())).rejects.toThrow('PERMISSION_DENIED');
+  });
+
+  it('lets the config owner inspect and revoke a disabled config', async () => {
+    await call(policy);
+    const ref = { configRef: String((await call(create, memberId)).configRef), revision: 1 };
+    await call({ ...policy, enabled: false });
+    const changes = () => repo.db.prepare('SELECT total_changes() AS n').get()?.n;
+    const before = changes();
+    const settings = await call({ kind: 'settings', ...ref }, memberId);
+    expect(settings.hasCredential).toBe(true);
+    expect(settings).not.toHaveProperty('apiKey');
+    expect(settings).not.toHaveProperty('encrypted_credential');
+    expect(JSON.stringify(settings)).not.toContain(create.apiKey);
+    for (const action of [create, { ...create, kind: 'edit', ...ref }, { kind: 'resolve', ...ref },
+      { kind: 'attempt', ...ref, requested: 'm', inputTokens: null, outputTokens: null },
+      { kind: 'beginEdit', ...ref }, { kind: 'cancelEdit', ...ref }, { kind: 'pin', ...ref, model: 'm', effort: null },
+      { kind: 'consent', ...ref, category: 'products' }, { kind: 'price', ...ref, model: 'm', input: 0, output: 0 }] as const) {
+      await expect(call(action, memberId)).rejects.toThrow('PERMISSION_DENIED');
+    }
+    expect(changes()).toBe(before);
+    await call({ kind: 'revoke', ...ref }, memberId);
+    await expect(call({ kind: 'settings', ...ref }, memberId)).rejects.toThrow('CONFIG_UNAVAILABLE');
+  });
+
+  it('validates timezone, endpoint and pin effort', async () => {
+    await expect(call({ ...policy, timezone: 'Invalid/Zone' })).rejects.toThrow('VALIDATION_FAILED');
+    await call(policy);
+    const ref = { configRef: String((await call(create)).configRef), revision: 1 };
+    for (const action of [create, { ...create, ...ref, kind: 'edit' }] as const) {
+      for (const patch of [{ baseUrl: 'http://fixture.invalid/v1' }, { baseUrl: 'malformed' }, { apiKey: null }]) {
+        await expect(call({ ...action, ...patch })).rejects.toThrow('VALIDATION_FAILED');
+      }
+    }
+    for (const host of ['localhost', '127.0.0.1', '[::1]']) {
+      for (const apiKey of [null, create.apiKey]) {
+        expect(await call({ ...create, baseUrl: 'http://'+host+'/v1', apiKey })).toHaveProperty('configRef');
+      }
+    }
+    const pin = { kind: 'pin', ...ref, model: 'model' } as const;
+    await expect(call({ ...pin, effort: 'high' })).rejects.toThrow('VALIDATION_FAILED');
+    await call({ ...pin, effort: null });
+    expect((await call({ kind: 'settings', ...ref })).pin).toMatchObject({ reasoning_effort: null });
   });
 
   it('round-trips owner settings and retires only revision-changing edits', async () => {

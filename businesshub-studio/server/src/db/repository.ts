@@ -771,6 +771,7 @@ function pgSql(sql: string) { let index = 0; return sql.replace(/\?/g, () => "$"
 
 type CustomAction =
   | { kind: "policy"; enabled: boolean; ceilingMicros: number | null; timezone: string }
+  | { kind: "readPolicy" }
   | { kind: "audit" }
   | { kind: "alerts" }
   | { kind: "list" }
@@ -781,7 +782,8 @@ type CustomAction =
   | { kind: "price"; configRef: string; revision: number; model: string; input: number | null; output: number | null }
   | { kind: "pin"; configRef: string; revision: number; model: string; effort: "low" | "medium" | "high" | null }
   | { kind: "consent"; configRef: string; revision: number; category: string }
-  | { kind: "attempt"; configRef: string; revision: number; requested: string; returned: string | null;
+  | { kind: "attempt"; configRef: string; revision: number; requested: string; returned?: string | null;
+      status?: "succeeded" | "failed"; errorCode?: string | null;
       inputTokens: number | null; outputTokens: number | null; batch?: { ref: string; index: number } };
 
 type CustomInput = { tenantId: string; userId: string; action: CustomAction };
@@ -800,7 +802,8 @@ function* customOperation({ tenantId, userId, action }: CustomInput, keys?: Cred
   const [actor] = yield [`SELECT role FROM memberships JOIN tenants ON tenants.id=memberships.tenant_id
     WHERE tenant_id=? AND user_id=? AND memberships.status='active' AND tenants.status='active'`,tenantId,userId];
   const manager = actor && hasPermission(actor.role as Role, "tenant:manage");
-  if (!actor || ((action.kind === "policy" || action.kind === "audit" || action.kind === "alerts") ? !manager : !hasPermission(actor.role as Role,"ai:generate"))) {
+  const canUse = actor && (hasPermission(actor.role as Role, "ai:generate") || (action.kind === "readPolicy" && manager));
+  if (!actor || ((action.kind === "policy" || action.kind === "audit" || action.kind === "alerts") ? !manager : !canUse)) {
     throw new AiSettingsError("PERMISSION_DENIED");
   }
   if (action.kind === "alerts") {
@@ -817,7 +820,11 @@ function* customOperation({ tenantId, userId, action }: CustomInput, keys?: Cred
     return { rows };
   }
   if (action.kind === "policy") {
-    new Intl.DateTimeFormat("en", { timeZone: action.timezone });
+    try {
+      new Intl.DateTimeFormat("en", { timeZone: action.timezone });
+    } catch {
+      throw new AiSettingsError("VALIDATION_FAILED");
+    }
     if (action.ceilingMicros !== null && (!Number.isSafeInteger(action.ceilingMicros) || action.ceilingMicros <= 0)) throw new AiSettingsError("VALIDATION_FAILED");
     yield [`INSERT INTO custom_ai_workspace VALUES (?,?,?,?) ON CONFLICT (tenant_id) DO UPDATE SET
       enabled=excluded.enabled,ceiling_usd_micros=excluded.ceiling_usd_micros,timezone=excluded.timezone`,
@@ -825,7 +832,12 @@ function* customOperation({ tenantId, userId, action }: CustomInput, keys?: Cred
     return {};
   }
   const [policy] = yield ["SELECT * FROM custom_ai_workspace WHERE tenant_id=?",tenantId];
-  if (!policy?.enabled && action.kind !== "revoke") throw new AiSettingsError("PERMISSION_DENIED");
+  if (action.kind === "readPolicy") {
+    return { enabled: Boolean(policy?.enabled),
+      ceilingMicros: manager && policy?.ceiling_usd_micros != null ? Number(policy.ceiling_usd_micros) : null,
+      timezone: manager ? policy?.timezone ?? null : null };
+  }
+  if (!policy?.enabled && action.kind !== "settings" && action.kind !== "revoke") throw new AiSettingsError("PERMISSION_DENIED");
   const configRef = action.kind === "create" ? randomBytes(16).toString("hex") : action.configRef;
   if (!configRef) throw new AiSettingsError("CONFIG_UNAVAILABLE");
   const [config] = yield ["SELECT * FROM custom_ai_configs WHERE tenant_id=? AND user_id=? AND config_ref=?",tenantId,userId,configRef];
@@ -833,7 +845,11 @@ function* customOperation({ tenantId, userId, action }: CustomInput, keys?: Cred
   const revision = Number(config?.revision ?? 0);
   const context = { tenantId,userId,configRef,revision,baseUrl:String(config?.base_url),protocol:String(config?.protocol) };
   if (action.kind === "create" || action.kind === "edit") {
+    if (!URL.canParse(action.baseUrl)) throw new AiSettingsError("VALIDATION_FAILED");
     const url = new URL(action.baseUrl);
+    const isLoopback = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+    const keyless = action.apiKey === null || (action.apiKey === undefined && config?.encrypted_credential === null);
+    if (!isLoopback && (url.protocol === "http:" || keyless)) throw new AiSettingsError("VALIDATION_FAILED");
     if (!["http:","https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash ||
         !["openai-compatible","anthropic-messages","gemini-generate-content"].includes(action.protocol) || !action.name.trim()) throw new AiSettingsError("VALIDATION_FAILED");
     const recipientChanged = config && (action.baseUrl !== context.baseUrl || action.protocol !== context.protocol);
@@ -852,7 +868,6 @@ function* customOperation({ tenantId, userId, action }: CustomInput, keys?: Cred
       if (!config || recipientChanged) throw new AiSettingsError("CREDENTIAL_REENTRY_REQUIRED");
       candidate = config.encrypted_credential === null ? null : openCustomCredential(context,String(config.encrypted_credential),keys);
     }
-    if (candidate === null && !["localhost","127.0.0.1","[::1]"].includes(url.hostname)) throw new AiSettingsError("VALIDATION_FAILED");
     const encrypted = candidate === null ? null : sealCustomCredential({...context, revision:revision+1, baseUrl:action.baseUrl, protocol:action.protocol},candidate,keys);
     if (config) {
       yield ["DELETE FROM custom_ai_pins WHERE config_ref=?",configRef];
@@ -893,6 +908,7 @@ function* customOperation({ tenantId, userId, action }: CustomInput, keys?: Cred
     return {};
   }
   if (action.kind === "pin") {
+    if (action.effort !== null && !config.supports_reasoning_effort) throw new AiSettingsError("VALIDATION_FAILED");
     yield [`INSERT INTO custom_ai_pins VALUES (?,?,?,?,?,?) ON CONFLICT (tenant_id,user_id,config_ref,revision)
       DO UPDATE SET model_id=excluded.model_id,reasoning_effort=excluded.reasoning_effort`,tenantId,userId,configRef,revision,action.model,action.effort];
   }
@@ -911,9 +927,10 @@ function* customOperation({ tenantId, userId, action }: CustomInput, keys?: Cred
     const attemptId = randomBytes(16).toString("hex");
     const status = action.returned?.trim() && action.requested !== action.returned ? "unverified model identity" : null;
     yield [`INSERT INTO custom_ai_audit (audit_ref,tenant_id,config_ref,revision,endpoint_origin,requested_id,returned_id,identity_status,expires_at)
-      VALUES (?,?,?,?,?,?,?,?,?)`,auditRef,tenantId,configRef,revision,String(config.endpoint_origin),action.requested,action.returned,status,expires];
-    yield [`INSERT INTO ai_attempts (id, tenant_id, provider, model, status, created_at) VALUES (?,?,?,'custom',?,?)`,
-      attemptId,tenantId,`custom:${context.protocol}`,action.returned?.trim() ? "succeeded" : "failed",now.toISOString()];
+      VALUES (?,?,?,?,?,?,?,?,?)`,auditRef,tenantId,configRef,revision,String(config.endpoint_origin),action.requested,action.returned ?? null,status,expires];
+    const attemptStatus = action.returned?.trim() ? action.status ?? "succeeded" : "failed";
+    yield [`INSERT INTO ai_attempts (id, tenant_id, provider, model, status, error_code, created_at) VALUES (?,?,?,'custom',?,?,?)`,
+      attemptId,tenantId,`custom:${context.protocol}`,attemptStatus,action.errorCode ?? null,now.toISOString()];
     yield ["INSERT INTO custom_ai_attempt_refs VALUES (?,?)",attemptId,auditRef];
     if (action.batch) yield ["INSERT INTO custom_ai_batch_entries VALUES (?,?,?)",action.batch.ref,action.batch.index,auditRef];
     const [price] = yield ["SELECT * FROM custom_ai_prices WHERE config_ref=? AND model_id=?",configRef,action.requested];

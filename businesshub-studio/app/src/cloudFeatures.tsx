@@ -178,6 +178,21 @@ export function mergeAuthMeIntoSession(
   };
 }
 
+/**
+ * M2-S8: folds GET /auth/me into a new session before it is published, so the
+ * first tenant refresh finds nothing to change and never writes the session a
+ * second time. A non-401 failure keeps the workspace projection; the refresh
+ * retries it.
+ */
+async function withLiveSiteRoles(session: CloudSession): Promise<CloudSession> {
+  try {
+    return mergeAuthMeIntoSession(session, await fetchAuthMe(session));
+  } catch (err) {
+    if (err instanceof CloudApiError && err.statusCode === 401) throw err;
+    return session;
+  }
+}
+
 type SiteRoleMutation =
   | { kind: "grant"; userId: string; role: AssignableSiteRole }
   | { kind: "remove"; userId: string };
@@ -920,13 +935,14 @@ export function CloudWorkbench({
       ) {
         throw new TypeError();
       }
-      const enriched: CloudSession = {
+      const enriched = await withLiveSiteRoles({
         ...s,
         tenant: ws.tenant,
         role: ws.role,
         permissions: ws.permissions,
         revision: ws.revision,
-      };
+      });
+      ensureLive(ticket);
       onSessionChange(enriched);
       renewBusy(busyLock);
       ticket = beginRequest(); // the new session is now current
@@ -956,13 +972,14 @@ export function CloudWorkbench({
       ensureLive(ticket);
       const ws = await fetchWorkspace(s);
       ensureLive(ticket);
-      const enriched: CloudSession = {
+      const enriched = await withLiveSiteRoles({
         ...s,
         tenant: ws.tenant,
         role: ws.role,
         permissions: ws.permissions,
         revision: ws.revision,
-      };
+      });
+      ensureLive(ticket);
       onSessionChange(enriched);
       renewBusy(busyLock);
       ticket = beginRequest(); // the new session is now current

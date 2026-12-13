@@ -1460,6 +1460,27 @@ export function createBusinessHubServer(options: ServerOptions) {
           return;
         }
 
+        const customPolicy = subPath === "/ai/custom-policy";
+        const customAudit = subPath === "/ai/custom-audit";
+        if ((customPolicy && (method === "GET" || method === "PUT")) || (customAudit && method === "GET")) {
+          const {session} = await requireTenantAccess(req, tenantId, "tenant:manage");
+          if (url.search) throw new HttpError(422, "INVALID_AI_CONTEXT", "Model context is server-owned");
+          const actor = {tenantId, userId: session.user.id};
+          if (method === "PUT") {
+            const policy = z.object({
+              enabled: z.boolean(),
+              timezone: z.string().min(1),
+              ceilingMicros: z.number().int().safe().positive().nullable(),
+            }).strict().safeParse(await readJsonBody(req));
+            if (!policy.success) throw new CustomInputError(422, "VALIDATION_FAILED");
+            await repo.customAi({...actor, action: {kind: "policy", ...policy.data}});
+            sendJson(req, res, 200, policy.data, traceId);
+          } else {
+            const result = await repo.customAi({...actor, action: {kind: customAudit ? "audit" : "readPolicy"}});
+            sendJson(req, res, 200, result, traceId);
+          }
+          return;
+        }
         const customSettings = /^\/ai\/custom-configs(?:\/([a-f0-9]{32})\/([1-9]\d*))?$/.exec(subPath);
         if (customSettings && (customSettings[1] ? ["GET", "PATCH", "DELETE"] : ["GET", "POST"]).includes(method)) {
           const { session } = await requireTenantAccess(req, tenantId, "ai:generate");

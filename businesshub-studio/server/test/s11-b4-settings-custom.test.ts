@@ -198,6 +198,32 @@ it("enforces owner scope and revision retirement through authenticated HTTP save
     expect(await resolveKey(configRef, revision)).toBe(originalKey);
     await request("DELETE", path(), 200);
     expect((await request("GET", "", 200)).rows).toEqual([]);
+    const policy = {enabled: true, timezone: "America/Denver", ceilingMicros: 2000000};
+    const operator = await repo.upsertMemberRole({tenantId: tenant.id, email: "ops@fixture.invalid", role: "operator", password: randomUUID()});
+    const operatorToken = await repo.createSession(operator.userId, tenant.id);
+    const auditPath = "/../custom-audit";
+    const policyPath = "/../custom-policy";
+    await request("GET", auditPath, 401, undefined, "");
+    await request("GET", auditPath, 403, undefined, operatorToken);
+    await request("PUT", policyPath, 403, policy, operatorToken);
+    await request("PUT", policyPath, 422, {...policy, tenantId: tenant.id});
+    await request("PUT", policyPath, 422, {...policy, ceilingMicros: -1});
+    for (const token of [ownerToken, adminToken]) {
+      await request("PUT", policyPath, 200, policy, token);
+      const changes = () => repo.db.prepare("SELECT total_changes() AS n").get()?.n;
+      const before = changes();
+      expect(await request("GET", policyPath, 200, undefined, token)).toMatchObject(policy);
+      await request("GET", auditPath + "?userId=other", 422, undefined, token);
+      const audit = await request("GET", auditPath, 200, undefined, token);
+      expect(audit.rows).toHaveLength(2);
+      for (const row of audit.rows) {
+        expect(row).toEqual({audit_ref: expect.stringMatching(/^[a-f0-9]{32}$/), config_ref: expect.stringMatching(/^[a-f0-9]{32}$/),
+          endpoint_origin: expect.any(String), requested_id: null, returned_id: null, identity_status: null});
+      }
+      expect(changes()).toBe(before);
+    }
+    repo.db.prepare("UPDATE custom_ai_audit SET expires_at=?").run(new Date(0).toISOString());
+    expect((await request("GET", auditPath, 200)).rows).toEqual([]);
     expect(wire.calls).toHaveLength(5);
   } finally {
     await new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections(); });

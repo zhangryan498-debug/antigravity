@@ -1,0 +1,49 @@
+# WS3 bot memory backup · Role 1 cross-review, round 2
+
+## Conclusion
+
+REJECTED
+
+Both drafts cover the same current-memory files. Role 2's first-run guard can accept a backup with all topic, daily and conversation notes missing. Its copy order can also write excluded or sensitive material to disk before checking it. These issues require a revised design before setup.
+
+## Subject and review basis
+
+Ryan's D3 and its guardrails are in §D3 and lines 11–13 of the sibling decision record. I verified both draft identities before comparison.
+
+| Artifact under the backup folder | Bytes | SHA-256 |
+|---|---:|---|
+| role2/design.md · reviewed revision | 23,359 | D7F7C7DCE650F8AE4B30ED3148FC329C193243EE6ACBC1F2438C71AA348B6C36 |
+| role1/design.md · comparison revision | 16,992 | 6F95E624F9003F106AD031877FF280411A357A53EFB1CF47D5AE3DEB1211390E |
+
+I repeated the directory checks on Windows PowerShell 5.1.26100.9818 at 00:19:58 Jakarta time on 3 December 2026. The ten workspace folders matched Role 1's roster. The following commands used file metadata only. In the table, $r denotes the live data root and $ws one approved workspace directory.
+
+| Check | Result |
+|---|---|
+| Get-ChildItem "$r\workspaces\*\memory" -Recurse -Force -File | 0 rows |
+| Get-ChildItem -LiteralPath (Join-Path $ws.FullName 'memory') -Recurse -Force -File, summed across the ten workspaces | 28 files, all Markdown. A separate directory-by-directory walk also counted 28. |
+| One MEMORY.md per roster member, nested Markdown, root team-memory.json | 10 + 28 + 1 = **39** files, 857,094 bytes. The JSON alone was 45,995 bytes. |
+| Immediate journal file names and sizes | 10 roster-ID-named .ndjson files, 21,424,606 bytes total, ranging from 3,067 to 10,319,680 bytes. |
+| Local destination and root scheduled task | D:\omb-memory-backup absent. Zero tasks named OpenMausBot-MemoryBackup at the proposed task path. |
+
+## Numbered findings and remediation
+
+Each item identifies the section to revise in role2/design.md and a check for the merged design.
+
+1. **File set and journal** (§1, lines 13–37, O1–O2). Role 2's 35 equals Role 1's 10 standing files + 24 nested notes + 1 team file. The new listing changes only the note count. Pin the ten approved IDs and enumerate .md files at every depth under each memory directory, including its top level. Close O1 by excluding memory-journal and close O2 by excluding SOUL.md. D3 covers current memory. Journal names and sizes establish neither contents nor a dependency for restoring these three file classes. Verify exact roster membership and reject an unlisted workspace ID. Role 2's current allow pattern accepted an unlisted GUID in a string-only check.
+2. **Exclusions before any copy** (§2.1, lines 43–67, §4 steps 2–4). Both drafts exclude config.json and all its backups, all .env* files, hook-tokens, providers, key files and checkpoints from the intended payload. The rules differ: a nested providers directory passed Role 1's deny pattern and failed Role 2's in a string-only check. Use one case-insensitive, component-aware deny rule before opening a candidate or creating its destination. Combine the named directory exclusions with Role 1's password names, key containers and private-key filenames. Apply the same allow and deny rules at restore. Verify each excluded class at the root and beneath an otherwise allowed memory directory using fixtures. Expect zero excluded files read or staged.
+3. **Content gate and empty enumeration** (§§2.2–2.3, lines 70–92). With ten standing files and one team file, an empty first note enumeration still yields eleven files and passes the written count checks. Use literal per-workspace enumeration, stop on read errors, require all ten standing files, ten readable memory directories, one team file and a nonempty aggregate note class. Reconcile source and stage paths per bot and class. Hold unexpected loss against the previous successful inventory for review. Scan accepted bytes before writing, then scan staged files and manifest again. Use strict UTF-8, parse the team JSON and scan its decoded keys and values as well as raw text. Include both drafts' value patterns. Any hit, parse/read error or scan timeout blocks publication. Log counts only. Verify first-run empty notes, missing team file, invalid JSON and a synthetic positive in separate fixtures. Each must leave the previous version intact. A zero-hit pattern scan cannot certify arbitrary unlabeled text.
+4. **Snapshot consistency** (§4, lines 132–154). The JSON grew from 9,379 to 11,817 bytes across Role 2's observations. Its individual copy-hash-recheck is sound for one file. It can still combine different source sets. Replace the age-based lock with an exclusive run handle. Acquire short read handles for the whole candidate set in stable order, denying writes and deletion while held. Re-enumerate the exact path set and file identities once all handles are held. Copy the scanned default-stream bytes, hash the staged bytes, recheck source hashes and membership before release. On contention, a changed file or a changed set, discard the entire attempt and retry from enumeration, at most three attempts. Verify with a changing file and a file added during capture. Only a fully validated set may publish. This checks file-level stability across the capture window. Application transactions across notes remain unverified.
+5. **Restore must fail closed** (§6, lines 182–232). The example copies the tree before validating it, uses manifest paths before bounding them, and prints several failure counters without making the command fail. Validate the manifest schema, unique case-insensitive relative paths, roster, counts, sizes and SHA-256 values before writing. Reject traversal, alternate streams and reparse points in files and ancestor directories. Copy only verified default streams to a fresh, empty private directory outside live memory. Independently walk the result. Require identical manifest, payload and restored path sets, matching byte lengths and every hash, zero excluded entries and zero scan hits/errors. Return failure for any discrepancy. Retain the draft's altered/deleted/extra-file fixtures and add duplicate-path and linked-directory cases.
+6. **Schedule, retention and uninstall** (§§3–5, lines 95–129 and 156–177, §7, lines 234–243, O4–O6). Use the single schedule and retention rule below. Register an explicit least-privilege action only after approval. Drop forced task replacement and the unconditional execution-policy override. Verify the registered action, next trigger, missed-run setting, overlapping-run policy and installed script hash. Uninstall must disable the owned task, wait for active work to finish, then unregister it. Inventory the script, private staging, drill output, log, snapshots and granted permissions. Verify the root's actual children when snapshots are retained. Test-Path alone cannot list them.
+
+## Proposed converged design
+
+1. **Scope and gates.** Local only. Adopt the three file classes in finding 1, literal enumeration, and the pre-copy and post-copy gates in findings 2–3. Counts of 35 and 39 describe observations. Neither is a permanent quota. Leave role instructions, skills, runtime state, journals and all other roots outside the payload.
+2. **Destination and publication.** Adopt Role 2's D:\omb-memory-backup layout, outside source and repository. Restrict staging, snapshots, drill output and logs to the running account and designated restore administrators. Verify target volume, available space, access rights and encryption at setup. Physical independence of C: and D: is unverified. Record schema, sorted relative paths, byte lengths, SHA-256 and counts. After the copy-hash-recheck and empty-folder drill pass, rename the complete private staging directory into a new UTC-stamped snapshot on the same volume. Never replace an existing snapshot. Failed attempts preserve the previous verified version and skip pruning.
+3. **Schedule and retention.** Adopt Role 1's daily 03:15 Jakarta schedule (20:15 UTC on the preceding day) and retain the latest 30 verified daily versions. This bounds old memory retention and normally limits the gap to one day on an available, signed-in host. Use Role 2's Windows task name OpenMausBot-MemoryBackup and its fixed script under bin. Windows can run it while the app is unavailable. Use a non-elevated account, run when next available after a miss, skip overlaps and verify the approved script hash. Record a daily success or failure with time, status and counts. He reviews the last success and task result at the next project check. Prune only owned, verified versions after a successful new drill. Preserve the last verified version on any failure.
+4. **Restore and rollback.** Use finding 5 for each drill. A live restore requires Ryan's separate approval, a stopped app and a check for later forget requests. For uninstall, follow finding 6, reverse the access grants, and remove only verified setup-owned paths. Deletion of retained snapshots requires Ryan's explicit authorization. Verify task absence and either the precise retained snapshot inventory or absence of the dedicated root after authorized removal. Preserve the project review record.
+5. **Off-machine copy.** Private GitHub on Ryan's account — **needs confirmation**. Google Drive on Ryan's account — **needs confirmation**. Role 1's encrypted removable-media option also **needs confirmation**. No off-machine destination, credential, transfer schedule or provider retention policy is selected.
+
+## Verification boundary
+
+I examined the designs and decision record, compared the published expressions using plain strings, and listed live metadata. No live memory or journal contents were opened. No backup, restore, task registration, installation, pruning or repository build ran in this design review. Both reviewers must approve the same revised design before setup.

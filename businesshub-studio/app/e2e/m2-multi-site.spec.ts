@@ -520,9 +520,10 @@ test.describe("M2-S9 local multi-site (Slice 2A)", () => {
     await expect.poll(async () => (await stats())[3]).toBe(1);
     expect((await stats())[0]).toBe(3);
     await expect(readiness).toHaveCount(2);
+    await expect(overview).toBeVisible();
+    await expect(overview.locator(`[data-site-overview-opener="readiness:${bravo.id}"]`)).toHaveCount(0);
     await openView(page, /运营自动化/);
     await expect(page.getByText("覆盖 2 个启用站点", { exact: true })).toBeVisible();
-    await expect(overview.locator(`[data-site-overview-opener="readiness:${bravo.id}"]`)).toHaveCount(0);
   });
 });
 

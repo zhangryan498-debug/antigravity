@@ -1101,11 +1101,14 @@ const createTask = (input: TaskInput) => {
     hydrateSeq.current += 1;
     const seq = hydrateSeq.current;
     try {
-      const sites = await hydrateCloudSites(started, () => studioRef.current, new Date().toISOString());
+      const hydrated = await hydrateCloudSites(started, () => studioRef.current, new Date().toISOString());
+      const sites = hydrated.state;
       // M2-S8b Slice 1d: managers also hydrate the listing source; its failure keeps the sites.
       const next = await hydrateCloudListingSource(started, sites).catch(() => sites);
       const current = cloudSessionRef.current;
       if (seq !== hydrateSeq.current || !current || !isSameCloudSession(started, current)) return;
+      // Role 1 r3 Item 2: views publish only for an accepted answer of this view key, before the commit.
+      if (cloudSiteViewKey(current) === cloudSiteViewKey(started)) hydrated.publishViews();
       // M2-S8b Slice 2b: site-default's server revision is the workspace revision (GET /sites
       // may reconcile and bump it), so later CloudWorkbench pushes never send a stale one.
       syncCloudDefaultRevision(started, next);

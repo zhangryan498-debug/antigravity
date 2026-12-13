@@ -2863,6 +2863,21 @@ export function pruneCloudSiblings(state: StudioState, ids: readonly string[]): 
   return { ...state, sites, siteMetadata };
 }
 
+type CloudSiteViewInput = Parameters<typeof rememberCloudSiteView>[2];
+/** Role 1 r3 Item 2: one site view a hydration staged until its caller accepts the answer. */
+export type StagedCloudSiteView = { siteId: string; view: CloudSiteViewInput };
+/** Role 1 r3 Item 2: hydrateCloudSites writes nothing to cloudSiteViews before publishViews. */
+export type CloudSiteHydration = { state: StudioState; publishViews: () => void };
+
+/** A view without a releases array keeps the rows published for this site at publish time. */
+function publishCloudSiteView(viewKey: string, siteId: string, view: CloudSiteViewInput): void {
+  rememberCloudSiteView(
+    viewKey,
+    siteId,
+    view.releases ? view : { ...view, releases: cloudSiteView(viewKey, siteId)?.releases ?? [] },
+  );
+}
+
 /**
  * M2-S8b F1: folds one server site answer (GET detail or a write response) into the
  * local projection: draft, name/slug, lifecycle, live revision, listing and flags.
@@ -2873,6 +2888,7 @@ export function applyServerSite(
   answer: ServerSiteAnswer,
   now: string,
   viewKey: string | null = null,
+  stage: StagedCloudSiteView[] | null = null,
 ): StudioState {
   const record = answer.site;
   const id = typeof record?.id === "string" ? record.id : "";
@@ -2916,16 +2932,19 @@ export function applyServerSite(
     serverListingFields(record, priorListing, now),
   );
   if (viewKey) {
-    rememberCloudSiteView(viewKey, id, {
+    const view: CloudSiteViewInput = {
       blockers: Array.isArray(answer.blockers)
         ? answer.blockers.filter((b): b is string => typeof b === "string")
         : [],
       lifecycle: lifecycle.success ? lifecycle.data : null,
       releaseCount: Array.isArray(answer.releases) ? answer.releases.length : null,
-      releases: Array.isArray(answer.releases)
-        ? serverReleaseMetadata(answer.releases, now)
-        : (cloudSiteView(viewKey, id)?.releases ?? []),
-    });
+      // Role 1 r3 Item 2: no releases array keeps the published rows, read at publish time.
+      releases: Array.isArray(answer.releases) ? serverReleaseMetadata(answer.releases, now) : undefined,
+    };
+    // Role 1 r3 Item 2: a hydration stages its views; its caller publishes them only after
+    // the sequence and session (or scope epoch) checks accept the answer.
+    if (stage) stage.push({ siteId: id, view });
+    else publishCloudSiteView(viewKey, id, view);
   }
   const revision = answer.siteRevision;
   // Only this site's row changes; every other site's metadata (and revision) is kept as is.
@@ -2974,7 +2993,7 @@ export async function hydrateCloudSites(
   state: StudioState | (() => StudioState),
   now: string,
   options: cloudSites.SiteRequestOptions = {},
-): Promise<StudioState> {
+): Promise<CloudSiteHydration> {
   const ids: string[] = [];
   let cursor: string | undefined;
   let complete = false;
@@ -2999,8 +3018,17 @@ export async function hydrateCloudSites(
   let next = typeof state === "function" ? state() : state;
   if (complete) next = pruneCloudSiblings(next, ids);
   const viewKey = cloudSiteViewKey(session);
-  for (const answer of answers) next = applyServerSite(next, answer, now, viewKey);
-  return next;
+  // Role 1 r3 Item 2: side-effect-free on cloudSiteViews. A late or out-of-session answer the
+  // caller discards can neither overwrite current rows nor evict another session's views.
+  const staged: StagedCloudSiteView[] = [];
+  for (const answer of answers) next = applyServerSite(next, answer, now, viewKey, staged);
+  let published = false;
+  const publishViews = () => {
+    if (published) return;
+    published = true;
+    for (const { siteId, view } of staged) publishCloudSiteView(viewKey, siteId, view);
+  };
+  return { state: next, publishViews };
 }
 
 /** M2-S8b F1: keyed create; a response without a draft is completed by GET /sites/:id. */
@@ -6364,6 +6392,8 @@ export function SiteWorkspace({
   // tenant, site or visibility change is discarded.
   const manifestSeq = useRef(0);
   const scopeEpoch = useRef(0);
+  /** Role 1 r3 Item 2: only the newest listing-source re-hydration may publish or commit. */
+  const sourceHydrateSeq = useRef(0);
   const manifestScope = cloudSession
     ? [
         cloudSession.token,
@@ -6741,8 +6771,13 @@ export function SiteWorkspace({
             stateRef.current = folded;
             setActionError(null);
             setSourceInfo({ name: parsed.name, at: dateLabel(at) });
-            return hydrateCloudSites(session, () => stateRef.current, now()).then((next) => {
-              if (epoch === scopeEpoch.current && next !== stateRef.current) onCommit(next);
+            sourceHydrateSeq.current += 1;
+            const seq = sourceHydrateSeq.current;
+            return hydrateCloudSites(session, () => stateRef.current, now()).then(({ state: next, publishViews }) => {
+              // Role 1 r3 Item 2: an overlapping or out-of-scope refresh is dropped before it publishes.
+              if (epoch !== scopeEpoch.current || seq !== sourceHydrateSeq.current) return;
+              publishViews();
+              if (next !== stateRef.current && onCommit(next)) stateRef.current = next;
             });
           })
           .catch((err: unknown) => {

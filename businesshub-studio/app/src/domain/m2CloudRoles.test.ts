@@ -2355,7 +2355,7 @@ describe("M2-S8b F1: cloud site hydration and server writes", () => {
         ? detail("site-srv", siblingDraft, 7)
         : detail("site-default", seed.site, 3)) as never,
     );
-    const next = await hydrateCloudSites(session, seed, at, {
+    const { state: next } = await hydrateCloudSites(session, seed, at, {
       fetchImpl: fetchImpl as unknown as typeof fetch,
     });
     expect(calls.filter((u) => /\/sites(\?|$)/.test(u))).toHaveLength(2);
@@ -2531,7 +2531,7 @@ describe("M2-S8b Slice 1c: fixes A-D, cloud hydration and cloud saves", () => {
       (args[1] === "site-keep" ? detail("site-keep", blankDraft(seed), 5) : detail("site-default", seed.site, 3)) as never,
     );
     let reads = 0;
-    const next = await hydrateCloudSites(
+    const { state: next } = await hydrateCloudSites(
       sessionFor("u", "tok-c"),
       () => {
         reads += 1;
@@ -2839,6 +2839,23 @@ describe("M2-S8b Slice 1d: listing source, delist/relist reconcile, pull preserv
     expect(ws).toMatch(/\.putListingSourceOnServer\(session, source\)/);
     expect(ws).toMatch(/hydrateCloudSites\(session, \(\) => stateRef\.current, now\(\)\)/);
     expect(ws).not.toMatch(/fetchListingSourceOnServer/);
+    // Role 1 r3 Item 2: hydration stages its site views; App and confirmSource publish them only
+    // after the sequence and session (or scope epoch) checks, right before the commit.
+    const hydrate = features.slice(
+      features.indexOf("export async function hydrateCloudSites("),
+      features.indexOf("export async function createCloudSite("),
+    );
+    expect(hydrate).toMatch(/applyServerSite\(next, answer, now, viewKey, staged\)/);
+    expect(hydrate).not.toMatch(/rememberCloudSiteView/);
+    expect(hydrate).toMatch(/return \{ state: next, publishViews \};/);
+    expect(app).toMatch(
+      /isSameCloudSession\(started, current\)\) return;\s+\/\/[^\n]*\n\s+if \(cloudSiteViewKey\(current\) === cloudSiteViewKey\(started\)\) hydrated\.publishViews\(\);/,
+    );
+    expect(app.match(/publishViews\(\)/g)?.length).toBe(1);
+    expect(ws).toMatch(
+      /if \(epoch !== scopeEpoch\.current \|\| seq !== sourceHydrateSeq\.current\) return;\s+publishViews\(\);\s+if \(next !== stateRef\.current && onCommit\(next\)\) stateRef\.current = next;/,
+    );
+    expect(ws.match(/publishViews\(\)/g)?.length).toBe(1);
     // App: listing source hydration is manager-gated inside hydrateCloudListingSource.
     expect(app).toMatch(/await hydrateCloudListingSource\(started, sites\)/);
     expect(app).toMatch(/cloudSessionRef\.current && hasSiblings\s+\? preserveCloudSites\(studioRef\.current, nextState\)/);
@@ -3709,5 +3726,145 @@ describe("Role 1 r2 Item 2: the mounted Builder lists metadata-only versions and
     await h.settle();
     expect(m(restoreSiteReleaseOnServer).mock.lastCall?.[2]).toBe("rel-1");
     expect(onRestoreRelease).toHaveBeenCalledWith("rel-1", { id: "rel-3", version: 3, createdAt: NOW, draft: H1 }, 1);
+  });
+});
+
+// ===== Role 1 r3 Item 2: hydration stages site views; only an accepted answer publishes =====
+
+describe("Role 1 r3 Item 2: a discarded hydration never publishes or evicts cloud site views", () => {
+  const record = { id: "site-b", slug: "b-store", name: "B 店", lifecycleStatus: "draft" };
+  const listing = { sites: [{ id: "site-b", name: "B 店", slug: "b-store" }], nextCursor: null };
+  const rows = (versions: number[]) => versions.map((v) => ({ id: `rel-${v}`, version: v, createdAt: NOW }));
+  const answerFor = (state: StudioState, siteRevision: number, versions: number[] | null) =>
+    ({
+      site: record,
+      draft: structuredClone((state.sites ?? []).find((e) => e.id === "site-b")?.draft),
+      siteRevision,
+      ...(versions ? { releases: rows(versions) } : {}),
+    }) as never;
+  const versionsOf = (s: CloudSession) =>
+    cloudSiteView(cloudSiteViewKey(s), "site-b")
+      ?.releases?.map((r) => r.version)
+      .sort((x, y) => y - x);
+  const revisionB = (state: StudioState) => findSiteMetadata(state, "site-b")?.siteRevision;
+  const tick = () => new Promise<void>((done) => setTimeout(done, 0));
+  function deferred() {
+    let resolve: (value: unknown) => void = () => undefined;
+    const promise = new Promise<unknown>((ok) => {
+      resolve = ok;
+    });
+    return { promise, resolve };
+  }
+  // Mirrors App hydrateCloudSiteState: one sequence, the session check, then publish and commit.
+  function appShell(initial: StudioState, signedIn: CloudSession) {
+    let studio = initial;
+    let seq = 0;
+    let current: CloudSession | null = signedIn;
+    return {
+      studio: () => studio,
+      switchTo: (next: CloudSession | null) => {
+        current = next;
+      },
+      hydrate: async (started: CloudSession) => {
+        seq += 1;
+        const mine = seq;
+        const { state, publishViews } = await hydrateCloudSites(started, () => studio, NOW);
+        if (mine !== seq || !current || cloudSiteViewKey(current) !== cloudSiteViewKey(started)) return false;
+        publishViews();
+        studio = state;
+        return true;
+      },
+    };
+  }
+  async function primeOverlap() {
+    const c = await import("./cloudClient");
+    m(c.listSitesOnServer).mockResolvedValueOnce(listing).mockResolvedValueOnce(listing);
+    const a = deferred();
+    const b = deferred();
+    m(fetchSiteDetail)
+      .mockImplementationOnce(() => a.promise)
+      .mockImplementationOnce(() => b.promise);
+    return { a, b };
+  }
+  beforeEach(() => clearCloudSiteViews());
+
+  it("hydrateCloudSites writes no view until publishViews; an answer without releases keeps the published rows", async () => {
+    const s = cloud("owner");
+    const base = fixture();
+    const c = await import("./cloudClient");
+    m(c.listSitesOnServer).mockResolvedValueOnce(listing).mockResolvedValueOnce(listing);
+    m(fetchSiteDetail)
+      .mockResolvedValueOnce(answerFor(base, 2, [2, 1]))
+      .mockResolvedValueOnce(answerFor(base, 3, null));
+    const first = await hydrateCloudSites(s, base, NOW);
+    expect(cloudSiteView(cloudSiteViewKey(s), "site-b")).toBeUndefined();
+    first.publishViews();
+    expect(versionsOf(s)).toEqual([2, 1]);
+    const second = await hydrateCloudSites(s, first.state, NOW);
+    expect(revisionB(second.state)).toBe(3);
+    expect(cloudSiteView(cloudSiteViewKey(s), "site-b")?.releaseCount).toBe(2);
+    second.publishViews();
+    expect(versionsOf(s)).toEqual([2, 1]);
+    expect(cloudSiteView(cloudSiteViewKey(s), "site-b")?.releaseCount).toBeNull();
+  });
+
+  it("same session: request A (rev 1, [r1]) resolving after accepted B (rev 2, [r2, r1]) is discarded; views stay [2, 1], revision 2", async () => {
+    const s = cloud("owner");
+    const base = fixture();
+    const { a, b } = await primeOverlap();
+    const shell = appShell(base, s);
+    const requestA = shell.hydrate(s);
+    await tick();
+    const requestB = shell.hydrate(s);
+    await tick();
+    b.resolve(answerFor(base, 2, [2, 1]));
+    expect(await requestB).toBe(true);
+    expect(versionsOf(s)).toEqual([2, 1]);
+    expect(revisionB(shell.studio())).toBe(2);
+    a.resolve(answerFor(base, 1, [1]));
+    expect(await requestA).toBe(false);
+    expect(versionsOf(s)).toEqual([2, 1]);
+    expect(revisionB(shell.studio())).toBe(2);
+  });
+
+  it("session switch: session 1's late hydration neither writes its view nor evicts session 2's accepted rows", async () => {
+    const s1 = cloud("owner");
+    const s2: CloudSession = {
+      ...cloud("owner"),
+      token: "t2",
+      user: { ...s1.user, id: "u2" } as CloudSession["user"],
+    };
+    const base = fixture();
+    const { a, b } = await primeOverlap();
+    const shell = appShell(base, s1);
+    const requestA = shell.hydrate(s1);
+    await tick();
+    shell.switchTo(s2);
+    const requestB = shell.hydrate(s2);
+    await tick();
+    b.resolve(answerFor(base, 2, [2, 1]));
+    expect(await requestB).toBe(true);
+    a.resolve(answerFor(base, 1, [1]));
+    expect(await requestA).toBe(false);
+    expect(versionsOf(s2)).toEqual([2, 1]);
+    expect(cloudSiteView(cloudSiteViewKey(s1), "site-b")).toBeUndefined();
+    expect(revisionB(shell.studio())).toBe(2);
+  });
+
+  it("sign-out: a hydration resolving after sign-out publishes no view and commits nothing", async () => {
+    const s = cloud("owner");
+    const base = fixture();
+    const c = await import("./cloudClient");
+    m(c.listSitesOnServer).mockResolvedValueOnce(listing);
+    const a = deferred();
+    m(fetchSiteDetail).mockImplementationOnce(() => a.promise);
+    const shell = appShell(base, s);
+    const requestA = shell.hydrate(s);
+    await tick();
+    shell.switchTo(null);
+    a.resolve(answerFor(base, 1, [1]));
+    expect(await requestA).toBe(false);
+    expect(cloudSiteView(cloudSiteViewKey(s), "site-b")).toBeUndefined();
+    expect(shell.studio()).toBe(base);
   });
 });

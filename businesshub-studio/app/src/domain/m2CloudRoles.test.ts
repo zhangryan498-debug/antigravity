@@ -255,6 +255,7 @@ vi.mock("./cloudClient", async (importOriginal) => {
     "restoreSiteOnServer",
     "fetchListingSourceOnServer",
     "putListingSourceOnServer",
+    "migrateLocalBackupToServer",
   ];
   const real = actual as unknown as Record<string, (...args: unknown[]) => unknown>;
   return {
@@ -900,12 +901,16 @@ afterEach(() => {
 // ---- per-component mounts ------------------------------------------------------
 
 type PanelProps = Parameters<typeof SiteRoleGrantsPanel>[0];
-async function mountPanel(overrides: Partial<PanelProps> = {}) {
+function stubWindowTimers() {
   // The panel's slow-load timer is the only window access; node has no window.
   vi.stubGlobal("window", {
     setTimeout: globalThis.setTimeout.bind(globalThis),
     clearTimeout: globalThis.clearTimeout.bind(globalThis),
   });
+}
+
+async function mountPanel(overrides: Partial<PanelProps> = {}) {
+  stubWindowTimers();
   const props: PanelProps = {
     session: session("owner"),
     sites: [
@@ -2622,6 +2627,8 @@ describe("M2-S8b Slice 1c: fixes A-D, cloud hydration and cloud saves", () => {
     expect(app).toMatch(/if \(!siteHydrationWanted\) return;/);
     expect(app).toMatch(/\[cloudSession, siteActiveId, activeSiteUnresolved, siteHydrationWanted\]/);
     expect(app).toMatch(/studioRef\.current = next;\s+setStudio\(next\);/);
+    // Only the state declaration and the synchronous helper may use the raw setter.
+    expect(app.match(/\bsetStudio\b/g)).toHaveLength(2);
     expect(app).toMatch(/if \(explicit\) \{\s+commitPersistFirst\(next\);/);
     expect(app.match(/onRefreshCloudAccess=\{refreshCloudSites\}/g)?.length).toBe(2);
     expect(app).toMatch(/clearCloudSession\(\);\s+clearCloudSiteViews\(\);/);
@@ -2885,6 +2892,7 @@ describe("M2-S8b Slice 1d: listing source, delist/relist reconcile, pull preserv
 // ---- M2-S8b Slice 1e: F1 SiteWorkspace cloud flows through the hook harness ----------------
 
 describe("M2-S8b Slice 1e: SiteWorkspace F1 cloud flows (hook harness)", () => {
+  beforeEach(stubWindowTimers);
   const R = 7;
   let c = {} as typeof import("./cloudClient");
   const passThrough = () => [
@@ -3361,6 +3369,49 @@ describe("M2-S8b Slice 1e: SiteWorkspace F1 cloud flows (hook harness)", () => {
     expect(m(c.patchSiteOnServer).mock.calls[1]).toEqual(m(c.patchSiteOnServer).mock.calls[0]);
     expect(m(h.props.onCommit)).toHaveBeenCalledTimes(1);
     expect(hasRetry(h)).toBe(false);
+  });
+
+  it("keeps local upload UTC through cloned site commands only for the same scope and source", async () => {
+    const h = mount(SiteWorkspace, workspaceProps(fixture(), "site-default", null));
+    const confirm = await stageSource(h);
+    confirm();
+    await h.settle();
+    h.props.state = lastCommit(h);
+    h.rerender();
+    const stamp = h.html().match(/更新时间（UTC）[0-9T:.Z-]+/)?.[0];
+    expect(stamp).toBeTruthy();
+
+    async function check(action: string, id: string, ...args: unknown[]) {
+      const previous = h.props.state;
+      dirCall(h, action, id, ...args);
+      if (action === "onEdit") {
+        h.flush();
+        await fillAndSubmit(h, "A 店本地", "a-local");
+      }
+      await h.settle();
+      h.props.state = lastCommit(h);
+      expect(h.props.state.listingSource, action).not.toBe(previous.listingSource);
+      h.rerender();
+      expect(h.html(), action).toContain(stamp);
+    }
+    await check("onDelist", "site-default");
+    await check("onRelist", "site-default", { confirm: true });
+    await check("onEdit", "site-a");
+    await check("onArchive", "site-a");
+    await check("onRestore", "site-a");
+
+    const { preserveSourceDetails } = await import("../features");
+    const source = h.props.state.listingSource!;
+    for (const mismatch of ["scope", "revision", "site", "permission"]) {
+      const next = structuredClone(source);
+      if (mismatch === "revision") next.revision++;
+      if (mismatch === "site") next.sites[0].siteId = "site-default";
+      if (mismatch === "permission") next.sites[0].allowListing = false;
+      preserveSourceDetails(source, next, mismatch === "scope" ? "other" : null);
+      h.props.state = { ...h.props.state, listingSource: next };
+      h.rerender();
+      expect(h.html(), mismatch).toContain("更新时间（UTC）—");
+    }
   });
 
   it("local mode (cloudSession null): every SiteWorkspace write runs locally with zero site/listing-source server calls", async () => {
@@ -3900,6 +3951,33 @@ describe("Role 1 r3 Item 2: a discarded hydration never publishes or evicts clou
   }
   beforeEach(() => clearCloudSiteViews());
 
+  it.each([false, true])("folds sites onto concurrent edits when the source GET fails=%s", async (failed) => {
+    const s = cloud("owner");
+    const base = fixture();
+    let studio = base;
+    const c = await import("./cloudClient");
+    m(c.listSitesOnServer).mockResolvedValueOnce(listing);
+    m(fetchSiteDetail).mockResolvedValueOnce(answerFor(base, 7, [2, 1]));
+    const status = vi.fn();
+    const workflows = base.workflows.map((flow) => ({ ...flow, enabled: !flow.enabled }));
+    const source = { schemaVersion: 1 as const, revision: 3, sites: [] };
+    const accepted = await runAppCloudHydration({
+      gate: createCloudHydrationGate(), started: s, now: NOW,
+      read: () => studio, currentSession: () => s, onSourceLoad: status,
+      extend: async (snapshot) => {
+        studio = { ...studio, workflows };
+        if (failed) throw new Error("source unavailable");
+        return { ...snapshot, listingSource: source };
+      },
+      accept: (next) => { studio = next; },
+    });
+    expect(accepted).toBe(true);
+    expect(studio.workflows).toEqual(workflows);
+    expect(revisionB(studio)).toBe(7);
+    expect(studio.listingSource).toEqual(failed ? base.listingSource : source);
+    expect(status).toHaveBeenCalledWith(failed ? "failed" : "ready");
+  });
+
   it("hydrateCloudSites writes no view until publishViews; an answer without releases keeps the published rows", async () => {
     const s = cloud("owner");
     const base = fixture();
@@ -3978,5 +4056,62 @@ describe("Role 1 r3 Item 2: a discarded hydration never publishes or evicts clou
     expect(await requestA).toBe(false);
     expect(cloudSiteView(cloudSiteViewKey(s), "site-b")).toBeUndefined();
     expect(shell.studio()).toBe(base);
+  });
+});
+
+describe("DEF-COPY-02: default site upload copy uses 默认站点 and preserves protocol DEFAULT_SITE_ID", () => {
+  it("confirm, success toast, and 409 conflict banner show 默认站点 without site-default while keeping protocol params", async () => {
+    const c = await import("./cloudClient");
+    const s = cloud("owner");
+    const onToast = vi.fn();
+    const confirmSpy = vi.fn((_message?: string) => true);
+    vi.stubGlobal("window", { confirm: confirmSpy });
+    try {
+      m(fetchSiteDetail).mockResolvedValue({
+        site: { id: "site-default", name: "默认站点", slug: "default" },
+        draft: structuredClone(fixture().site),
+        siteRevision: 7,
+        releases: [],
+      });
+      m(c.migrateLocalBackupToServer).mockResolvedValueOnce({
+        revision: 8,
+        siteRevision: 8,
+      });
+
+      const h = await mountWorkbench(s, { onToast });
+      click(buttonIn(h, "将当前本地数据迁入服务端"));
+      await h.settle();
+
+      expect(m(fetchSiteDetail)).toHaveBeenCalledWith(s, "site-default");
+      expect(confirmSpy).toHaveBeenCalledTimes(1);
+      const confirmMsg = confirmSpy.mock.calls[0]?.[0] ?? "";
+      expect(confirmMsg).toContain("默认站点");
+      expect(confirmMsg).toContain("r7");
+      expect(confirmMsg).not.toContain("site-default");
+
+      expect(m(c.migrateLocalBackupToServer)).toHaveBeenCalledWith(
+        s,
+        expect.anything(),
+        undefined,
+        undefined,
+        { destinationSiteId: "site-default", expectedRevision: 7, confirmed: true },
+      );
+
+      const toastMsg = String(onToast.mock.calls[onToast.mock.calls.length - 1]?.[0] ?? "");
+      expect(toastMsg).toContain("默认站点");
+      expect(toastMsg).toContain("r8");
+      expect(toastMsg).not.toContain("site-default");
+
+      m(c.migrateLocalBackupToServer).mockRejectedValueOnce(apiError(409, "VERSION_CONFLICT"));
+      click(buttonIn(h, "将当前本地数据迁入服务端"));
+      await h.settle();
+
+      const banner = find(h, (el) => el.props["data-testid"] === "cloud-error-banner", "error banner");
+      const conflictMsg = textOf(banner.props.children);
+      expect(conflictMsg).toContain("默认站点");
+      expect(conflictMsg).not.toContain("site-default");
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

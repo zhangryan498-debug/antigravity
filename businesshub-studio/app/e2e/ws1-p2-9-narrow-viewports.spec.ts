@@ -678,3 +678,104 @@ test.describe("M2-S9 site surfaces at 390px", () => {
     await expectSurfaceFits390(page, "site-overview", "long-site:overview");
   });
 });
+
+for (const hasTouch of [false, true]) {
+  const mode = hasTouch ? "coarse" : "fine";
+  test.describe(`M2-S10a 390x844 ${mode} pointer form and role-panel controls`, () => {
+    test.use({ viewport: { width: 390, height: 844 }, hasTouch });
+
+    test(`site-form-dialog and site-role-panel controls >= 44px with zero overflow (${mode})`, async ({
+      page,
+    }) => {
+      await resetIsolatedStorage(page);
+      await settle(page);
+
+      // 1. Real site-form-dialog form.m2-site-form inputs at 390x844
+      await openViewNarrow(page, "站点生成");
+      await page.getByTestId("site-directory").getByRole("button", { name: "新建站点" }).click();
+      const formDialog = page.getByTestId("site-form-dialog");
+      await expect(formDialog).toBeVisible();
+      const siteFormControls = formDialog.locator("form.m2-site-form input, form.m2-site-form select");
+      const siteFormCount = await siteFormControls.count();
+      expect(siteFormCount, `${mode}: site-form controls count`).toBeGreaterThan(0);
+      for (let i = 0; i < siteFormCount; i++) {
+        const ctrl = siteFormControls.nth(i);
+        await ctrl.scrollIntoViewIfNeeded();
+        await expect(ctrl).toBeVisible();
+        const box = await ctrl.boundingBox();
+        expect(box, `${mode}: site-form control[${i}] box`).not.toBeNull();
+        expect(box!.height, `${mode}: site-form control[${i}] height >= 44`).toBeGreaterThanOrEqual(44);
+      }
+      expect(await page.evaluate(() => matchMedia("(pointer: coarse)").matches)).toBe(hasTouch);
+      const dialogOverflow = await pageOverflow(page);
+      expect(dialogOverflow.scrollWidth).toBeLessThanOrEqual(390);
+      expect(dialogOverflow.offenders, `${mode}: site-form-dialog overflow`).toEqual([]);
+      await formDialog.getByRole("button", { name: "取消", exact: true }).click();
+      await settle(page);
+
+      // 2. Register merchant tenant on 云端与 AI, add a member, grant site role, and check site-role-panel
+      await openViewNarrow(page, "云端与 AI");
+      await expect(page.getByTestId("server-health-badge")).toContainText("服务端已就绪");
+      const ts = `${Date.now()}-${mode}`;
+      await page.getByRole("tab", { name: "注册新商家租户" }).click();
+      await page.getByLabel("邮箱账号").fill(`s10a-${ts}@atelier.example`);
+      await page.getByLabel("登录密码（至少 8 位）").fill("StrongPass!2026");
+      await page.getByLabel("操作人姓名").fill("S10a Owner");
+      await page.getByLabel("新商家租户名称").fill("S10a Tenant");
+      await page.getByRole("button", { name: "创建租户并登录" }).click();
+      await expect(page.getByTestId("cloud-revision-badge")).toHaveText("r1");
+      await settle(page);
+
+      const memberForm = page.getByLabel("成员角色权限管理");
+      await expect(memberForm).toBeVisible();
+      const memberEmail = `s10a-member-${ts}@atelier.example`;
+      await memberForm.getByLabel("成员邮箱").fill(memberEmail);
+      await memberForm.getByLabel("分配角色").selectOption("editor");
+      await memberForm.getByLabel("初始密码（新成员适用）").fill("StrongPass!2026");
+      const memberRespPromise = page.waitForResponse(
+        (r) => r.request().method() === "POST" && r.url().includes("/members") && r.ok(),
+      );
+      await memberForm.getByRole("button", { name: "保存成员权限" }).click();
+      const memberResp = await memberRespPromise;
+      const memberJson = (await memberResp.json()) as { member?: { userId?: string } };
+      const userId = memberJson.member?.userId?.trim() ?? "";
+      await expect(page.getByText(`已将成员 ${memberEmail}`, { exact: false })).toBeVisible();
+      await settle(page);
+
+      expect(userId.length, `${mode}: member userId`).toBeGreaterThan(0);
+
+      const rolePanel = page.getByTestId("site-role-panel");
+      await expect(rolePanel).toBeVisible();
+      const grantForm = rolePanel.getByRole("form", { name: "授予站点角色" });
+      await grantForm.getByLabel("成员用户 ID").fill(userId);
+      await grantForm.locator('button[type="submit"]').click();
+      await expect(rolePanel.getByTestId(`site-role-row-${userId}`)).toBeVisible();
+      await settle(page);
+
+      const gridControls = rolePanel.locator(".cloud-form-grid input, .cloud-form-grid select");
+      await expect(gridControls, `${mode}: 5 site-role-panel .cloud-form-grid controls`).toHaveCount(5);
+      for (let i = 0; i < 5; i++) {
+        const ctrl = gridControls.nth(i);
+        await ctrl.scrollIntoViewIfNeeded();
+        await expect(ctrl).toBeVisible();
+        const box = await ctrl.boundingBox();
+        expect(box, `${mode}: cloud-form-grid[${i}] box`).not.toBeNull();
+        expect(box!.height, `${mode}: cloud-form-grid[${i}] height >= 44`).toBeGreaterThanOrEqual(44);
+      }
+
+      const memberSelects = rolePanel.locator('[data-testid^="site-role-row-"] .suggestion-actions select');
+      const selectCount = await memberSelects.count();
+      expect(selectCount, `${mode}: nonempty member role selects`).toBeGreaterThan(0);
+      for (let i = 0; i < selectCount; i++) {
+        const sel = memberSelects.nth(i);
+        await sel.scrollIntoViewIfNeeded();
+        await expect(sel).toBeVisible();
+        const box = await sel.boundingBox();
+        expect(box, `${mode}: member role select[${i}] box`).not.toBeNull();
+        expect(box!.height, `${mode}: member role select[${i}] height >= 44`).toBeGreaterThanOrEqual(44);
+      }
+
+      await expectSurfaceFits390(page, "site-role-panel", `${mode}:site-role-panel`);
+    });
+  });
+}

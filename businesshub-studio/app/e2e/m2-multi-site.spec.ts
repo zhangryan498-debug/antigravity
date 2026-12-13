@@ -501,6 +501,18 @@ test.describe("M2-S9 local multi-site (Slice 2A)", () => {
     await overview.locator(`[data-site-overview-opener="readiness:${bravo.id}"]`).click();
     await expect(row(page, "s9-bravo")).toHaveAttribute("aria-current", "true");
 
+    await headline(page).fill("S10a unsaved");
+    await openView(page, /任务/);
+    const taskJump = page.locator('[data-site-overview-opener="task:t-s9-linked"]');
+    await expect(taskJump).toHaveAccessibleName("前往关联站点");
+    await taskJump.click();
+    const prompt = page.getByRole("dialog", { name: "当前站点有未保存的更改" });
+    await prompt.getByRole("button", { name: "取消" }).click();
+    await expect(taskJump).toBeFocused();
+    await taskJump.click();
+    await prompt.getByRole("button", { name: "放弃更改并切换" }).click();
+    await expect(row(page, "s9-alpha")).toHaveAttribute("aria-current", "true");
+
     // Archiving Bravo moves it into the archived total and out of the readiness rows.
     await row(page, "s9-bravo").getByRole("button", { name: "归档站点" }).click();
     await page.getByTestId("site-archive-dialog").getByRole("button", { name: "确认归档" }).click();
@@ -508,7 +520,10 @@ test.describe("M2-S9 local multi-site (Slice 2A)", () => {
     await expect.poll(async () => (await stats())[3]).toBe(1);
     expect((await stats())[0]).toBe(3);
     await expect(readiness).toHaveCount(2);
+    await expect(overview).toBeVisible();
     await expect(overview.locator(`[data-site-overview-opener="readiness:${bravo.id}"]`)).toHaveCount(0);
+    await openView(page, /运营自动化/);
+    await expect(page.getByText("覆盖 2 个启用站点", { exact: true })).toBeVisible();
   });
 });
 
@@ -635,7 +650,7 @@ async function openCloudDirectory(page: Page) {
   await expect(row(page, "default-site")).toBeVisible();
 }
 
-async function cloudSignIn(ctx: BrowserContext, tenant: CloudTenant, errors: string[]) {
+async function cloudSignIn(ctx: BrowserContext, tenant: CloudTenant, errors: string[], openDirectory = true) {
   const page = await ctx.newPage();
   page.on("pageerror", (e) => errors.push(e.message));
   await page.goto("/");
@@ -654,7 +669,7 @@ async function cloudSignIn(ctx: BrowserContext, tenant: CloudTenant, errors: str
   );
   expect(token).toBeTruthy();
   await cloudPull(page);
-  await openCloudDirectory(page);
+  if (openDirectory) await openCloudDirectory(page);
   return page;
 }
 
@@ -955,7 +970,10 @@ async function uploadListingSource(page: Page, revision: number, sites: SourceEn
   await expect(dialog).toContainText(`文件：listing-source-r${revision}.json`);
   await expect(dialog).toContainText(`版本：${revision}`);
   await expect(dialog).toContainText(`站点条目：${sites.length}`);
-  await dialog.getByRole("button", { name: "确认替换", exact: true }).click();
+  await expect(dialog).toContainText("确认替换商户收录数据源");
+  await expect(dialog).toContainText("仅读取所选 UTF-8 JSON 文件内容并整份替换当前快照，不访问本地路径、外部链接或后台文件。");
+  await expect(dialog.getByRole("button", { name: "取消", exact: true })).toBeVisible();
+  await dialog.getByRole("button", { name: "上传并替换数据源", exact: true }).click();
   await expect(dialog).toHaveCount(0);
   if (put) {
     const res = await put;
@@ -1162,23 +1180,167 @@ test.describe("M2-S9 local source veto and manifest (Slice 2B)", () => {
     });
     const bravoOnly = { schemaVersion: 1, sites: [manifestEntry(bravoId, "s9-bravo", "S9 Bravo", m0.parsed.sites[1].releaseId)] };
 
-    await uploadListingSource(page, 1, [{ siteId: alphaId, allowListing: false }, { siteId: bravoId, allowListing: true }], false);
+    const sourcePanel = page.getByTestId("listing-source-panel");
+    await expect(sourcePanel).toContainText("尚未上传收录数据源");
+    await expect(sourcePanel).toContainText("上传商户 UTF-8 JSON 数据源后，系统将按配置生效禁收规则并每 15 分钟自动对账。");
+    await expect(sourcePanel.getByRole("button", { name: "上传并替换数据源" })).toBeEnabled();
+    const firstTime = "2030-01-01T12:00:00.123Z";
+    const nextTime = "2030-01-01T12:03:00.456Z";
+    const firstSites = [{ siteId: alphaId, allowListing: false }, { siteId: bravoId, allowListing: true }];
+    const firstStamp = "数据源版本 v1 · 更新人 本地用户 · 更新时间（UTC）" + firstTime;
+    await page.clock.setFixedTime(new Date(firstTime));
+    await uploadListingSource(page, 1, firstSites, false);
+    await expect(sourcePanel).toContainText(firstStamp);
+    await page.clock.setFixedTime(new Date(nextTime));
+    await uploadListingSource(page, 1, firstSites, false);
+    await expect(sourcePanel).toContainText(firstStamp);
+    await uploadListingSource(page, 1, [], false);
+    await expect(sourcePanel).toContainText(firstStamp);
+    await sourcePanel.getByRole("searchbox").fill("no-match");
+    await expect(sourcePanel).toContainText("未找到匹配的禁收记录");
+    await expect(sourcePanel).toContainText("当前搜索或筛选条件下没有匹配的站点禁收记录，请调整条件后查看。");
+    await sourcePanel.getByRole("button", { name: "清空筛选条件" }).click();
+    await expect(sourcePanel.getByRole("listitem")).toHaveText("S9 Alpha");
     await expectListing(page, "s9-alpha", "vetoed");
     await expectListing(page, "s9-bravo", "listed");
     await filterListing(page, "delisted", ["s9-alpha"], ["s9-bravo"]);
     expect((await downloadSitesIndex(page)).parsed).toStrictEqual(bravoOnly);
 
     await uploadListingSource(page, 2, [{ siteId: alphaId, allowListing: true }, { siteId: bravoId, allowListing: true }], false);
+    await expect(sourcePanel).toContainText("数据源版本 v2 · 更新人 本地用户 · 更新时间（UTC）" + nextTime);
     await expectListing(page, "s9-alpha", "held");
     await filterListing(page, "relistRequired", ["s9-alpha"], ["s9-bravo"]);
     expect((await downloadSitesIndex(page)).parsed).toStrictEqual(bravoOnly);
 
     await relistSite(page, "s9-alpha", null);
     await expectListing(page, "s9-alpha", "listed");
+    await expect(sourcePanel).toContainText("数据源版本 v2 · 更新人 本地用户 · 更新时间（UTC）" + nextTime);
     await page.reload();
     await openView(page, /站点生成/);
     await expectListing(page, "s9-alpha", "listed");
     expect((await downloadSitesIndex(page)).text).toBe(m0.text);
     expect(errors).toEqual([]);
   });
+});
+for (const outcome of ["success", "failure"] as const) {
+  test(`M2-S10a workflow edits survive source GET ${outcome} and another save`, async ({ browser, context }) => {
+    const tenant = await registerCloudTenant(browser, "workflow-" + Date.now());
+    const errors: string[] = [];
+    const page = await cloudSignIn(context, tenant, errors, false);
+    // A second site makes completion observable even when the source GET fails.
+    const created = await page.request.post(`${API}/tenants/${tenant.tenantId}/sites`, {
+      headers: { authorization: `Bearer ${tenant.token}`, "Idempotency-Key": "workflow-" + Date.now() },
+      data: { name: "Automation sibling" },
+    });
+    expect(created.ok()).toBeTruthy();
+    let release!: () => void;
+    const hold = new Promise<void>((resolve) => { release = resolve; });
+    await page.route("**/sites/listing-source", async (route) => {
+      await hold;
+      if (outcome === "failure") return route.fulfill({ status: 503, json: { error: { code: "SERVICE_UNAVAILABLE" } } });
+      await route.continue();
+    }, { times: 1 });
+    const started = page.waitForRequest((r) => r.method() === "GET" && r.url().endsWith("/sites/listing-source"));
+    const toggles = page.locator(".automation-row-btns .button-secondary");
+    try {
+      await openView(page, /运营自动化/);
+      await started;
+      await expect(toggles.first()).toHaveText("暂停");
+      await toggles.first().click();
+      await expect(toggles.first()).toHaveText("启用");
+    } finally {
+      release();
+    }
+    await expect(page.getByText("覆盖 2 个启用站点", { exact: true })).toBeVisible();
+    await expect(toggles.first()).toHaveText("启用");
+    await toggles.nth(1).click();
+    await expect(toggles.first()).toHaveText("启用");
+    const saved = await page.evaluate((key) => JSON.parse(localStorage.getItem(key)!).workflows, KEY);
+    expect(saved.slice(0, 2)).toMatchObject([{ enabled: false }, { enabled: false }]);
+    expect(errors).toEqual([]);
+  });
+}
+
+test("M2-S10a manager source retry, busy state and server provenance", async ({ browser, context }) => {
+  const tenant = await registerCloudTenant(browser, "source-" + Date.now());
+  const errors: string[] = [];
+  const page = await cloudSignIn(context, tenant, errors);
+  const panel = page.getByTestId("listing-source-panel");
+  await expect(panel).toContainText("尚未上传收录数据源");
+  let fail = true;
+  let release!: () => void;
+  const hold = new Promise<void>((resolve) => { release = resolve; });
+  await page.route("**/sites/listing-source", async (route) => {
+    if (route.request().method() === "PUT") {
+      await hold;
+      if (fail) return route.fulfill({ status: 503, json: { error: { code: "SERVICE_UNAVAILABLE" } } });
+    }
+    await route.continue();
+  });
+  await page.getByTestId("listing-source-input").setInputFiles({
+    name: "sample.json", mimeType: "application/json",
+    buffer: Buffer.from(JSON.stringify({ schemaVersion: 1, revision: 1, sites: [] })),
+  });
+  await page.getByTestId("listing-source-confirm").getByRole("button", { name: "上传并替换数据源" }).click();
+  const stageHint = panel.getByRole("status").filter({ hasText: "正在校验数据源格式与站点收录规则，请稍候。" });
+  try {
+    await expect(page.getByRole("button", { name: "校验并替换中…" })).toBeDisabled();
+    await expect(panel.locator('[aria-busy="true"]')).toBeVisible();
+    await expect(stageHint).toHaveCount(0);
+    await expect(stageHint).toBeVisible({ timeout: 5000 });
+    await expect(page.getByRole("button", { name: "校验并替换中…" })).toBeDisabled();
+    await expect(panel.locator('[aria-busy="true"]')).toBeVisible();
+  } finally {
+    release();
+  }
+  await expect(stageHint).toHaveCount(0);
+  await expect(panel).toContainText("数据源加载或提交失败");
+  await expect(panel).toContainText("暂时无法读取或替换商户收录数据源，上一版已生效快照与站点草稿均未受影响。");
+  await panel.getByRole("button", { name: "重新加载" }).click();
+  await expect(panel).toContainText("尚未上传收录数据源");
+  fail = false;
+  const accepted = page.waitForResponse((r) => r.url().endsWith("/sites/listing-source") && r.request().method() === "GET" && r.ok());
+  await uploadListingSource(page, 1, [], true);
+  const snapshot = await (await accepted).json();
+  await expect(panel).toContainText(`数据源版本 v1 · 更新人 M2S9 AB · 更新时间（UTC）${new Date(snapshot.updatedAt).toISOString()}`);
+  await expect(panel).not.toContainText(snapshot.updatedBy);
+  await page.route("**/sites/listing-source", (route) =>
+    route.fulfill({ status: 503, json: { error: { code: "SERVICE_UNAVAILABLE" } } }),
+  );
+  await openCloudDirectory(page);
+  await expect(panel).toContainText("数据源加载或提交失败");
+  await expect(panel).toContainText("数据源版本 v1");
+  await page.unroute("**/sites/listing-source");
+  await panel.getByRole("button", { name: "重新加载" }).click();
+  await expect(panel).toContainText("数据源版本 v1 · 更新人 M2S9 AB");
+  await expect(panel.getByRole("alert")).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+test("M2-S10a default site confirmation, success and conflict use the display name", async ({ browser, context }) => {
+  const tenant = await registerCloudTenant(browser, "copy-" + Date.now());
+  const page = await cloudSignIn(context, tenant, []);
+  await openView(page, /云端与 AI/);
+  const upload = page.getByRole("button", { name: "将当前本地数据迁入服务端" });
+  const messages: string[] = [];
+  page.on("dialog", async (dialog) => {
+    messages.push(dialog.message());
+    await dialog.accept();
+  });
+  await upload.click();
+  const toast = page.getByText(/已将本地站点数据上传到默认站点/);
+  await expect(toast).toBeVisible();
+  await expect(toast).not.toContainText("site-default");
+  await page.route("**/sites/site-default", (route) => route.request().method() === "PATCH"
+    ? route.fulfill({ status: 409, json: { error: { code: "VERSION_CONFLICT", message: "conflict" } } })
+    : route.continue());
+  await upload.click();
+  const banner = page.getByTestId("cloud-error-banner");
+  await expect(banner).toContainText("默认站点的版本已变化");
+  await expect(banner).not.toContainText("site-default");
+  expect(messages).toHaveLength(2);
+  for (const message of messages) {
+    expect(message).toContain("默认站点");
+    expect(message).not.toContain("site-default");
+  }
 });

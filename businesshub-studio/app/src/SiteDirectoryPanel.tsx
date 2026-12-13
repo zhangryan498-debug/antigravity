@@ -986,13 +986,12 @@ export const SITE_WORKSPACE_COPY = {
     "当前没有满足导出条件的已收录站点，已返回空清单（sites:[]）；请先确认站点启用、有发布快照且未被禁收或暂停。",
   exportManifestSuccess: (count: number) =>
     `已导出站点清单（sites-index.json），共包含 ${count} 个已收录站点。`,
-  // Copy gap (not in the S1 spec): overview readiness rows, the listing-source
-  // file control and the site form labels.
   readinessOpen: "待处理就绪任务",
   linkedTasks: "关联站点的待办",
   openSite: "前往站点",
-  replaceSource: "替换收录来源文件（JSON）",
-  sourceProvenance: (name: string, at: string) => `收录来源文件：${name} · ${at}`,
+  replaceSource: "上传并替换数据源",
+  sourceProvenance: (revision: number, by: string, at: string) =>
+    `数据源版本 v${revision} · 更新人 ${by} · 更新时间（UTC）${at}`,
   siteNameLabel: "站点名称",
   siteSlugLabel: "站点标识（slug）",
   siteFormHint: "站点标识仅支持小写英文字母、数字与短横线，长度 2–64 个字符。",
@@ -1595,14 +1594,13 @@ export function createListingSourceImport(onChange: (view: ListingSourceImportVi
 
 export type ListingSourceImport = ReturnType<typeof createListingSourceImport>;
 
-// Copy gap (not in the S1 spec): A1 L35 "The operator selects a file and confirms replacement."
 export const LISTING_SOURCE_CONFIRM_COPY = {
-  title: "确认替换收录来源文件",
-  body: "确认后将以此文件替换当前收录来源快照；取消则不做任何更改。",
+  title: "确认替换商户收录数据源",
+  body: "仅读取所选 UTF-8 JSON 文件内容并整份替换当前快照，不访问本地路径、外部链接或后台文件。",
   fileName: (name: string) => `文件：${name}`,
   revision: (revision: number | null) => `版本：${revision ?? "未标明"}`,
   entries: (entries: number | null) => `站点条目：${entries ?? "未标明"}`,
-  confirm: "确认替换",
+  confirm: SITE_WORKSPACE_COPY.replaceSource,
   cancel: "取消",
 } as const;
 

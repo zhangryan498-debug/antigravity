@@ -1373,7 +1373,8 @@ describe("M2-S7 R1#2 · listing-source staging and confirmation", () => {
     expect(onSourceFile).toMatch(/listingImport\.select\(file\)/);
     expect(onSourceFile).not.toMatch(/replaceLocalListingSource|onCommit|run\(/);
     expect(features).not.toMatch(/m2Store\.replaceLocalListingSource\(/);
-    expect(workspace).toMatch(/listingImport\.confirm\(state, onCommit, at\)/);
+    expect(workspace).toMatch(/listingImport\.confirm\(state, \(next\) => \{\s+if \(!onCommit\(next\)\) return false;/);
+    expect(workspace).toMatch(/next\.listingSource !== state\.listingSource\) \{\s+sourceDetails\.set\(next\.listingSource, \{ scope: null, by: "本地用户", at \}\)/);
     expect(workspace).toMatch(/<ListingSourceConfirmDialog\b[\s\S]*?onConfirm=\{confirmSource\}[\s\S]*?onCancel=\{\(\) => listingImport\.cancel\(\)\}/);
     expect(workspace).toMatch(/listingImport\.unmount\(\)/);
   });
@@ -1539,7 +1540,7 @@ describe("M2-S7 R1#4 · shared active site and dirty draft (Builder + SiteWorksp
   });
 });
 
-import { Builder, SiteOverviewSummary } from "../features";
+import { Builder, SiteOverviewSummary, resolveTaskJumpTarget, applyServerListingSource } from "../features";
 import {
   SITE_DEFAULT_ONLY_NOTE,
   SITE_EDIT_CLEAN as R5_CLEAN,
@@ -1869,5 +1870,29 @@ describe("M2-S8b F2 · per-site export, snapshots, history, restore and backup",
     expect(app).toMatch(/createSiteRelease\(base, siteActiveId, serverRelease\)/);
     expect(app).toMatch(/restoreSiteRelease\(base, siteActiveId, releaseId, serverRelease, targetVersion\)/);
     expect(app).toMatch(/revertSiteRestoreBackup\(studio, siteActiveId\)/);
+  });
+});
+
+describe("M2-S10a merchant source and linked tasks", () => {
+  it("uses the canonical replacement copy and clears a previous source on a null GET", () => {
+    expect(SITE_WORKSPACE_COPY.replaceSource).toBe("上传并替换数据源");
+    expect(LISTING_SOURCE_CONFIRM_COPY).toMatchObject({
+      title: "确认替换商户收录数据源",
+      body: "仅读取所选 UTF-8 JSON 文件内容并整份替换当前快照，不访问本地路径、外部链接或后台文件。",
+      confirm: "上传并替换数据源", cancel: "取消",
+    });
+    expect(SITE_WORKSPACE_COPY.sourceProvenance(3, "甲", "UTC")).toBe("数据源版本 v3 · 更新人 甲 · 更新时间（UTC）UTC");
+    const state = s2Expect(replaceLocalListingSource(s2WithSite(), r2Source(1, false), R2_NOW)).state;
+    expect(state.listingSource?.revision).toBe(1);
+    expect(applyServerListingSource(state, { source: null }).listingSource).toBeUndefined();
+  });
+
+  it.each(["readiness", "listing"])("resolves %s site keys with explicit links taking priority", (kind) => {
+    const state = s2WithSite();
+    const task = { ...state.tasks[0], linkedSiteId: undefined, dedupeKey: kind + ":site:site-east" };
+    const jump = resolveTaskJumpTarget(task, state);
+    expect(jump).toEqual({ label: "前往关联站点", view: "site", siteId: "site-east" });
+    expect(resolveTaskJumpTarget(task, state, () => false)).toBeNull();
+    expect(resolveTaskJumpTarget({ ...task, linkedSiteId: "site-default" }, state)?.siteId).toBe("site-default");
   });
 });

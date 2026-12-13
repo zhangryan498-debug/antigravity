@@ -1062,7 +1062,7 @@ export function CloudWorkbench({
       ensureLive(ticket);
       const expectedRevision = detail.siteRevision;
       const approved = window.confirm(
-        `确认将当前本地站点数据上传到云端站点 ${DEFAULT_SITE_ID}（预期站点版本 r${expectedRevision}）？`,
+        `确认将当前本地站点数据上传到默认站点（预期站点版本 r${expectedRevision}）？`,
       );
       ensureLive(ticket);
       if (!approved) return;
@@ -1083,14 +1083,14 @@ export function CloudWorkbench({
       await refreshTenantResources(nextSession);
       ensureLive(ticket);
       onToast(
-        `已将本地站点数据上传到云端站点 ${DEFAULT_SITE_ID}` +
+        `已将本地站点数据上传到默认站点` +
           (uploaded.siteRevision !== undefined ? `（站点版本 r${uploaded.siteRevision}）` : ""),
       );
     } catch (err) {
       if (!isLive(ticket)) return;
       if (isVersionConflict(err)) {
         setErrorBanner(
-          `云端站点 ${DEFAULT_SITE_ID} 的版本已变化，本次未上传任何内容；请重新确认最新版本后再上传`,
+          `默认站点的版本已变化，本次未上传任何内容；请重新确认最新版本后再上传`,
         );
       } else {
         setErrorBanner(err instanceof Error ? err.message : "本地数据迁入失败");

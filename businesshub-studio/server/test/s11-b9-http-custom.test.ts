@@ -1,4 +1,4 @@
-﻿import { randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import type { AddressInfo } from "node:net";
 import { expect, it } from "vitest";
 import { createBusinessHubServer } from "../src/app.js";
@@ -144,6 +144,3 @@ it("does not debit the shared IP limiter for Test POST", async () => {
     expect((await fetch(`${f.root}/api/v1/health`)).status).toBe(429);
   } finally { await f.close(); }
 });
-
-
-

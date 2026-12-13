@@ -286,8 +286,11 @@ test("restricted member: viewer A / editor B after grants, zero hidden reference
     expect(after.siteRoles.map((s) => s.siteId).sort()).toEqual(["site-default", siteA.id].sort());
     expect((await mreq.get(`${root}/sites/${siteB.id}`, { headers: auth(token) })).status()).toBe(404);
     const hiddenAfter = [...hiddenC, siteB.id, siteB.slug, `S9 Bravo ${id}`];
-    for (const path of ["/sites?limit=50", "/sites/manifest", "/workspace"]) {
-      const body = await (await mreq.get(root + path, { headers: auth(token) })).text();
+    const filteredReadPaths = ["/sites?limit=50", "/sites/manifest", "/workspace", "/suggestions"];
+    for (const path of filteredReadPaths) {
+      const res = await mreq.get(root + path, { headers: auth(token) });
+      expect(res.status(), path).toBe(200);
+      const body = await res.text();
       for (const word of hiddenAfter) expect(body, `${path} leaks ${word} after revoke`).not.toContain(word);
     }
     await page.reload();
@@ -305,6 +308,43 @@ test("restricted member: viewer A / editor B after grants, zero hidden reference
     // With B revoked every remaining row is read-only, so the panel-wide notice appears.
     await expect(page.getByTestId("site-directory-read-only")).toBeVisible();
     expect(errors).toEqual([]);
+
+    const freshMemberCtx = await browser.newContext();
+    try {
+      const freshPage = await freshMemberCtx.newPage();
+      const freshErrors: string[] = [];
+      freshPage.on("pageerror", (e) => freshErrors.push(e.message));
+      const headers = auth(await memberSignIn(freshPage, memberEmail));
+      const freshRequest = freshMemberCtx.request;
+
+      const freshMe = await ok<Me>(await freshRequest.get(`${API}/auth/me`, { headers }));
+      expect(freshMe.siteRoles.map((s) => s.siteId).sort()).toEqual(["site-default", siteA.id].sort());
+      expect(freshMe.siteRoles.find((s) => s.siteId === siteA.id)?.permissions).toEqual(["workspace:read"]);
+      for (const site of [siteB, siteC]) {
+        expect((await freshRequest.get(`${root}/sites/${site.id}`, { headers })).status(), site.id).toBe(404);
+      }
+      for (const path of filteredReadPaths) {
+        const res = await freshRequest.get(root + path, { headers });
+        expect(res.status(), path).toBe(200);
+        const body = await res.text();
+        for (const word of hiddenAfter) expect(body, `${path} leaks ${word} after fresh sign-in`).not.toContain(word);
+      }
+
+      await sweepViews(freshPage, hiddenAfter);
+      const freshDir = await openSiteDirectory(freshPage);
+      const freshAlpha = freshDir.locator(`li.site-row[data-site-id="${siteA.id}"]`);
+      await expect(freshAlpha).toContainText(`S9 Alpha ${id}`);
+      await expect(freshAlpha.locator(".site-row-main")).toContainText("只读");
+      for (const site of [siteB, siteC]) {
+        await expect(freshDir.locator(`li.site-row[data-site-id="${site.id}"]`)).toHaveCount(0);
+      }
+      await expect(freshDir.getByText(`S9 Bravo ${id}`)).toHaveCount(0);
+      await expect(freshDir.getByText(`S9 Charlie ${id}`)).toHaveCount(0);
+      await expect(freshPage.getByTestId("site-directory-read-only")).toBeVisible();
+      expect(freshErrors).toEqual([]);
+    } finally {
+      await freshMemberCtx.close();
+    }
   } finally {
     await memberCtx.close();
     await ownerCtx.close();

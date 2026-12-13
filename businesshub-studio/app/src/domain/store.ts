@@ -873,6 +873,13 @@ export function siteListingBlockers(state: StudioState, siteId: string): Listing
   });
 }
 
+export function listingTaskTitle(state: StudioState, siteId: string): string {
+  const name = findSiteMetadata(state, siteId)?.name.trim();
+  const fallback = siteId === DEFAULT_SITE_ID ? "默认站点" : "当前站点";
+  const label = name && name !== siteId && name !== DEFAULT_SITE_ID ? name : fallback;
+  return `站点「${label}」已移出收录，恢复后需人工确认重新收录`;
+}
+
 /** One `listing:site:<siteId>` task: upsert/reopen while delisted, done only on a confirmed re-list. */
 function applyListingTaskPlan(next: StudioState, plan: ListingTaskPlan): void {
   if (plan.kind === "none") return;
@@ -881,8 +888,10 @@ function applyListingTaskPlan(next: StudioState, plan: ListingTaskPlan): void {
     if (task) task.state = "done";
     return;
   }
+  const title = listingTaskTitle(next, plan.linkedSiteId);
   const description = plan.description.slice(0, 1000);
   if (task) {
+    task.title = title;
     task.description = description;
     task.linkedSiteId = plan.linkedSiteId;
     if (task.state === "done") task.state = "todo";
@@ -890,7 +899,7 @@ function applyListingTaskPlan(next: StudioState, plan: ListingTaskPlan): void {
   }
   next.tasks.unshift({
     id: `task-${crypto.randomUUID?.() ?? `${Date.now()}-${plan.dedupeKey}`}`,
-    title: `站点 ${plan.linkedSiteId} 已下架，确认后需人工重新上架`,
+    title,
     source: "listing",
     state: "todo",
     priority: "high",

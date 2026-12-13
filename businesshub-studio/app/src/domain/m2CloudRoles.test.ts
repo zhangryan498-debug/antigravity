@@ -1,0 +1,2168 @@
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
+import {
+  createElement,
+  Fragment,
+  isValidElement,
+  type FunctionComponent,
+  type ReactElement,
+  type ReactNode,
+} from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import {
+  SITE_FALLBACK_ERROR_COPY,
+  SITE_MANAGER_PERMISSION_DENIED_COPY,
+  SITE_NETWORK_ERROR_COPY,
+  renderSiteErrorCopy,
+} from "../p14ErrorCopy";
+import {
+  CloudApiError,
+  actOnSuggestion,
+  createSiteReleaseOnServer,
+  deleteSiteMemberRoleOnServer,
+  delistSiteOnServer,
+  fetchAiBudget,
+  fetchSiteManifestOnServer,
+  fetchAuthMe,
+  fetchHealth,
+  fetchSchedulerConfigApi,
+  fetchShopifyState,
+  fetchSiteDetail,
+  fetchWorkspace,
+  generateSuggestion,
+  getAiModels,
+  listAuditLogs,
+  listSiteMembersOnServer,
+  listSuggestions,
+  putSiteMemberRoleOnServer,
+  relistSiteOnServer,
+  restoreSiteReleaseOnServer,
+  type CloudSession,
+  type Role,
+  type SuggestionRecord,
+} from "./cloudClient";
+import { CloudWorkbench, SiteRoleGrantsPanel } from "../cloudFeatures";
+import { Builder, SiteOverviewSummary, SiteWorkspace } from "../features";
+import { SiteDirectoryPanel } from "../SiteDirectoryPanel";
+import { createSeed } from "./seed";
+import { archiveLocalSite, createLocalSite, delistLocalSite } from "./store";
+import { findSiteMetadata, type Release, type StudioState } from "./model";
+import { resetSessionModelController } from "./modelSelectorWiring";
+import {
+  ASSIGNABLE_SITE_ROLES,
+  MEMBER_PASSWORD_REQUIRED_PROMPT,
+  SITE_PERMISSIONS,
+  SITE_PERMISSION_LABELS,
+  SITE_ROLE_ANTI_LOCKOUT_COPY,
+  SITE_ROLE_LABELS,
+  SITE_ROLE_PERMISSIONS,
+  buildMemberUpsertInput,
+  buildSiteRoleDeleteInput,
+  buildSiteRoleGrantInput,
+  formatCloudRoleError,
+  memberPasswordErrorFromApi,
+  nextRoleRequestState,
+  parseSiteMemberBindingsResponse,
+  parseSiteRoleBindingResponse,
+  resolveActiveSiteAfterRefresh,
+  resolveSiteCapabilities,
+  resolveSitePermissions,
+  type RoleRequestState,
+} from "./memberForm";
+
+// ---------------------------------------------------------------------------
+// Component harness for the L154 clause blocks below. The unit suite runs in
+// node without jsdom, so (as in useGenerationModelSelector.w1s10f01.test.ts)
+// `react` hooks are routed to a minimal harness while a component function is
+// being called directly: state is kept per mount, effects run after render in
+// declaration order and re-run when a dependency changes, cleanups run before
+// a re-run and on unmount. Outside the harness every hook is React's own, so
+// renderToStaticMarkup (React SSR) renders the returned element tree as usual.
+// ---------------------------------------------------------------------------
+
+const hk = vi.hoisted(() => {
+  type Frame = {
+    cells: unknown[];
+    cursor: number;
+    queue: Array<() => void>;
+    effects: Array<{ cleanup: unknown }>;
+    unsubs: Array<() => void>;
+    dirty: boolean;
+    dead: boolean;
+  };
+  const st = { active: null as Frame | null, ids: 0 };
+  const changed = (prev: readonly unknown[] | undefined, next: readonly unknown[] | undefined) =>
+    !prev || !next || prev.length !== next.length || next.some((dep, i) => !Object.is(dep, prev[i]));
+  const current = (): Frame => {
+    if (!st.active) throw new Error("hook called outside the harness");
+    return st.active;
+  };
+  const cell = <T>(frame: Frame, init: () => T): T => {
+    const index = frame.cursor++;
+    if (index === frame.cells.length) frame.cells.push(init());
+    return frame.cells[index] as T;
+  };
+  return {
+    st,
+    newFrame: (): Frame => ({ cells: [], cursor: 0, queue: [], effects: [], unsubs: [], dirty: false, dead: false }),
+    useState(initial: unknown) {
+      const frame = current();
+      const slot = cell(frame, () => {
+        const s = {
+          value: typeof initial === "function" ? (initial as () => unknown)() : initial,
+          set: (next: unknown) => {
+            if (frame.dead) return;
+            const value = typeof next === "function" ? (next as (prev: unknown) => unknown)(s.value) : next;
+            if (Object.is(value, s.value)) return;
+            s.value = value;
+            frame.dirty = true;
+          },
+        };
+        return s;
+      });
+      return [slot.value, slot.set];
+    },
+    useEffect(effect: () => unknown, deps?: readonly unknown[]) {
+      const frame = current();
+      let fresh = false;
+      const slot = cell(frame, () => {
+        fresh = true;
+        const s = { deps: undefined as readonly unknown[] | undefined, cleanup: undefined as unknown };
+        frame.effects.push(s);
+        return s;
+      });
+      if (!fresh && !changed(slot.deps, deps)) return;
+      slot.deps = deps;
+      frame.queue.push(() => {
+        if (typeof slot.cleanup === "function") (slot.cleanup as () => void)();
+        slot.cleanup = effect();
+      });
+    },
+    useRef(initial: unknown) {
+      return cell(current(), () => ({ current: initial }));
+    },
+    useMemo(factory: () => unknown, deps?: readonly unknown[]) {
+      let fresh = false;
+      const slot = cell(current(), () => {
+        fresh = true;
+        return { deps, value: factory() };
+      });
+      if (!fresh && changed(slot.deps, deps)) {
+        slot.deps = deps;
+        slot.value = factory();
+      }
+      return slot.value;
+    },
+    useId() {
+      return cell(current(), () => ({ id: `:h${++st.ids}:` })).id;
+    },
+    useSyncExternalStore(subscribe: (listener: () => void) => () => void, getSnapshot: () => unknown) {
+      const frame = current();
+      cell(frame, () => {
+        frame.unsubs.push(
+          subscribe(() => {
+            if (!frame.dead) frame.dirty = true;
+          }),
+        );
+        return {};
+      });
+      return getSnapshot();
+    },
+  };
+});
+
+vi.mock("react", async (importOriginal) => {
+  const real = await importOriginal<typeof import("react")>();
+  const table = real as unknown as Record<string, (...args: unknown[]) => unknown>;
+  const own = hk as unknown as Record<string, (...args: unknown[]) => unknown>;
+  const route =
+    (name: string) =>
+    (...args: unknown[]) =>
+      hk.st.active ? own[name](...args) : table[name](...args);
+  return {
+    ...real,
+    useState: route("useState"),
+    useEffect: route("useEffect"),
+    useRef: route("useRef"),
+    useMemo: route("useMemo"),
+    useId: route("useId"),
+    // SSR needs a server snapshot; the client snapshot is the same value here.
+    useSyncExternalStore: (...args: unknown[]) =>
+      hk.st.active
+        ? own.useSyncExternalStore(...args)
+        : table.useSyncExternalStore(args[0], args[1], args[2] ?? args[1]),
+  };
+});
+
+vi.mock("react-dom", async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>();
+  return { ...actual, createPortal: (node: unknown) => node };
+});
+
+// No raw fetch: every server call the components make is a vi.fn.
+vi.mock("./cloudClient", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./cloudClient")>();
+  const names = [
+    "fetchHealth",
+    "fetchWorkspace",
+    "fetchAiBudget",
+    "getAiModels",
+    "listSuggestions",
+    "generateSuggestion",
+    "actOnSuggestion",
+    "listAuditLogs",
+    "fetchShopifyState",
+    "fetchSchedulerConfigApi",
+    "fetchAuthMe",
+    "fetchSiteDetail",
+    "delistSiteOnServer",
+    "relistSiteOnServer",
+    "listSiteMembersOnServer",
+    "putSiteMemberRoleOnServer",
+    "deleteSiteMemberRoleOnServer",
+    "createSiteReleaseOnServer",
+    "restoreSiteReleaseOnServer",
+    "fetchSiteManifestOnServer",
+  ];
+  return { ...actual, ...Object.fromEntries(names.map((name) => [name, vi.fn()])) };
+});
+
+const ALL_16 = [
+  "workspace:read",
+  "workspace:write",
+  "catalog:write",
+  "catalog:delete",
+  "catalog:approve",
+  "site:write",
+  "site:list_manage",
+  "site:create",
+  "release:publish",
+  "release:rollback",
+  "ai:generate",
+  "ai:accept",
+  "automation:run",
+  "channel:sync",
+  "tenant:manage",
+  "audit:read",
+];
+
+function session(role: Role, siteRoles?: CloudSession["siteRoles"]): CloudSession {
+  const manager = role === "owner" || role === "admin";
+  return {
+    token: "t",
+    user: { id: "u1", email: "u1@example.test", displayName: "U1" } as CloudSession["user"],
+    tenant: { id: "tenant-1", name: "T" } as CloudSession["tenant"],
+    role,
+    permissions: manager ? ALL_16 : ["workspace:read"],
+    siteRoles,
+  };
+}
+
+const grant = (siteId: string, role: Role) => ({
+  siteId,
+  role,
+  permissions:
+    role === "owner" || role === "admin"
+      ? ALL_16
+      : [...SITE_ROLE_PERMISSIONS[role as keyof typeof SITE_ROLE_PERMISSIONS]],
+});
+
+const apiError = (statusCode: number, code: string, message = "secret site-hidden-9") =>
+  new CloudApiError({ statusCode, code, message });
+
+describe("U-02 memberForm behavior is unchanged", () => {
+  it("still builds upserts and maps MEMBER_PASSWORD_REQUIRED", () => {
+    expect(buildMemberUpsertInput({ email: " a@b.c ", role: "editor", password: "" })).toEqual({
+      ok: true,
+      input: { email: "a@b.c", role: "editor" },
+    });
+    expect(
+      buildMemberUpsertInput({ email: "a@b.c", role: "editor", password: "short" }).ok,
+    ).toBe(false);
+    expect(memberPasswordErrorFromApi(apiError(422, "MEMBER_PASSWORD_REQUIRED"))).toBe(
+      MEMBER_PASSWORD_REQUIRED_PROMPT,
+    );
+  });
+});
+
+describe("site role constants (§1.6)", () => {
+  it("has 5 assignable roles with labels and 6 scoped permissions", () => {
+    expect(ASSIGNABLE_SITE_ROLES).toEqual(["viewer", "reviewer", "merchandiser", "editor", "operator"]);
+    expect(SITE_ROLE_LABELS.merchandiser).toBe("商品运营");
+    expect(SITE_ROLE_LABELS.operator).toBe("站点运营");
+    expect(SITE_PERMISSIONS).toHaveLength(6);
+    expect(Object.keys(SITE_PERMISSION_LABELS)).toEqual([...SITE_PERMISSIONS]);
+    for (const perms of Object.values(SITE_ROLE_PERMISSIONS)) {
+      for (const p of perms) expect(SITE_PERMISSIONS).toContain(p);
+      expect(perms).not.toContain("tenant:manage");
+      expect(perms).not.toContain("release:rollback");
+    }
+  });
+});
+
+describe("resolveSitePermissions / capabilities across all 7 roles", () => {
+  it("owner/admin keep all 16 permissions and tenant:manage on every site", () => {
+    for (const role of ["owner", "admin"] as const) {
+      const s = session(role, [grant("site-default", role), grant("site-b", role)]);
+      for (const siteId of ["site-default", "site-b", "site-unbound"]) {
+        expect(resolveSitePermissions(s, siteId)).toEqual(ALL_16);
+        const caps = resolveSiteCapabilities(s, siteId);
+        expect(caps.canManageTenant).toBe(true);
+        expect(caps.canRestoreRelease).toBe(true);
+        expect(caps.canAcceptOrRevokeSiteAi).toBe(true);
+      }
+    }
+  });
+
+  it("projects the tenant role onto site-default only and hides other sites (OQ-5 = B)", () => {
+    for (const role of ASSIGNABLE_SITE_ROLES) {
+      const s = session(role, [grant("site-default", role)]);
+      expect(resolveSitePermissions(s, "site-default")).toEqual([...SITE_ROLE_PERMISSIONS[role]]);
+      expect(resolveSitePermissions(s, "site-b")).toEqual([]);
+      expect(resolveSiteCapabilities(s, "site-b").canReadSite).toBe(false);
+      // Older server without siteRoles: same projection.
+      const legacy = session(role);
+      expect(resolveSitePermissions(legacy, "site-default")).toEqual([...SITE_ROLE_PERMISSIONS[role]]);
+      expect(resolveSitePermissions(legacy, "site-b")).toEqual([]);
+    }
+  });
+
+  it("an explicit binding replaces the projection instead of unioning", () => {
+    const s = session("operator", [grant("site-default", "viewer")]);
+    expect(resolveSitePermissions(s, "site-default")).toEqual(["workspace:read"]);
+    expect(resolveSiteCapabilities(s, "site-default").canPublishRelease).toBe(false);
+  });
+
+  it("read-only site A vs editable site B for the same user", () => {
+    const s = session("viewer", [grant("site-a", "viewer"), grant("site-b", "editor")]);
+    const a = resolveSiteCapabilities(s, "site-a");
+    const b = resolveSiteCapabilities(s, "site-b");
+    expect([a.canReadSite, a.canEditSite, a.canGenerateSiteAi]).toEqual([true, false, false]);
+    expect([b.canReadSite, b.canEditSite, b.canGenerateSiteAi, b.canAcceptOrRevokeSiteAi]).toEqual([
+      true,
+      true,
+      true,
+      true,
+    ]);
+  });
+
+  it("operator elevation on site B grants no tenant management, rollback or AI accept (OQ-6 = B)", () => {
+    const s = session("viewer", [grant("site-default", "viewer"), grant("site-b", "operator")]);
+    const b = resolveSiteCapabilities(s, "site-b");
+    expect(b.canEditSite && b.canManageListing && b.canPublishRelease && b.canGenerateSiteAi).toBe(true);
+    expect(b.canManageTenant).toBe(false);
+    expect(b.canRestoreRelease).toBe(false);
+    expect(b.canAcceptOrRevokeSiteAi).toBe(false);
+    for (const p of ["tenant:manage", "release:rollback", "site:create", "catalog:write", "workspace:write", "channel:sync", "automation:run"]) {
+      expect(b.permissions).not.toContain(p);
+    }
+  });
+
+  it("matches the listing/AI/release gate matrix for every assignable role (Q1 = A)", () => {
+    const expected: Record<string, [boolean, boolean, boolean, boolean, boolean]> = {
+      // edit, listing, publish, generate, accept/revoke
+      viewer: [false, false, false, false, false],
+      reviewer: [false, false, false, false, false],
+      merchandiser: [false, false, false, false, false],
+      editor: [true, false, false, true, true],
+      operator: [true, true, true, true, false],
+    };
+    for (const role of ASSIGNABLE_SITE_ROLES) {
+      const c = resolveSiteCapabilities(session(role, [grant("site-x", role)]), "site-x");
+      expect([c.canEditSite, c.canManageListing, c.canPublishRelease, c.canGenerateSiteAi, c.canAcceptOrRevokeSiteAi]).toEqual(expected[role]);
+      expect(c.canRestoreRelease).toBe(false);
+      expect(c.canManageTenant).toBe(false);
+      expect(c.canReadSite).toBe(true);
+    }
+  });
+
+  it("freezes edit and generation on an archived site", () => {
+    const s = session("editor", [grant("site-default", "editor")]);
+    const detail = { site: { id: "site-default", name: "D", slug: "d", lifecycleStatus: "archived" } };
+    const c = resolveSiteCapabilities(s, "site-default", detail);
+    expect(c.canReadSite).toBe(true);
+    expect(c.canEditSite).toBe(false);
+    expect(c.canGenerateSiteAi).toBe(false);
+  });
+
+  it("closes listing, publish, restore and AI accept on an archived site (server rejects them)", () => {
+    const archived = { site: { id: "site-b", name: "B", slug: "b", lifecycleStatus: "archived" } };
+    const live = { site: { id: "site-b", name: "B", slug: "b", lifecycleStatus: "active" } };
+    for (const role of ["owner", "admin"] as const) {
+      const s = session(role, [grant("site-b", role)]);
+      const open = resolveSiteCapabilities(s, "site-b", live);
+      expect([open.canManageListing, open.canPublishRelease, open.canRestoreRelease, open.canAcceptOrRevokeSiteAi]).toEqual([true, true, true, true]);
+      const c = resolveSiteCapabilities(s, "site-b", archived);
+      expect([c.canEditSite, c.canManageListing, c.canPublishRelease, c.canRestoreRelease, c.canGenerateSiteAi, c.canAcceptOrRevokeSiteAi]).toEqual([false, false, false, false, false, false]);
+      // Lifecycle restore stays with tenant:manage; reading stays open.
+      expect([c.canReadSite, c.canManageTenant]).toEqual([true, true]);
+    }
+    const op = resolveSiteCapabilities(session("viewer", [grant("site-b", "operator")]), "site-b", archived);
+    expect([op.canReadSite, op.canManageListing, op.canPublishRelease]).toEqual([true, false, false]);
+    const ed = resolveSiteCapabilities(session("viewer", [grant("site-b", "editor")]), "site-b", archived);
+    expect(ed.canAcceptOrRevokeSiteAi).toBe(false);
+  });
+});
+
+describe("revoked visibility and active-site fallback", () => {
+  it("keeps a still-visible selection", () => {
+    expect(resolveActiveSiteAfterRefresh("site-b", [grant("site-default", "viewer"), grant("site-b", "editor")])).toEqual({ revoked: false, activeSiteId: "site-b" });
+  });
+  it("falls back to site-default when the selection was revoked", () => {
+    const r = resolveActiveSiteAfterRefresh("site-hidden-9", [grant("site-b", "viewer"), grant("site-default", "viewer")]);
+    expect(r).toEqual({ revoked: true, activeSiteId: "site-default" });
+  });
+  it("falls back to the first visible site, then null, on 404", () => {
+    expect(resolveActiveSiteAfterRefresh("site-b", [grant("site-b", "viewer"), grant("site-c", "viewer")], { notFound: true })).toEqual({ revoked: true, activeSiteId: "site-c" });
+    expect(resolveActiveSiteAfterRefresh("site-b", [])).toEqual({ revoked: true, activeSiteId: null });
+  });
+  it("never falls back to a 404'd site-default still listed in stale siteRoles", () => {
+    expect(resolveActiveSiteAfterRefresh("site-default", [grant("site-default", "viewer"), grant("site-b", "viewer")], { notFound: true })).toEqual({ revoked: true, activeSiteId: "site-b" });
+    expect(resolveActiveSiteAfterRefresh("site-default", [grant("site-default", "viewer")], { notFound: true })).toEqual({ revoked: true, activeSiteId: null });
+  });
+  it("never returns a hidden site ID", () => {
+    const r = resolveActiveSiteAfterRefresh("site-hidden-9", []);
+    expect(JSON.stringify(r)).not.toContain("site-hidden-9");
+  });
+});
+
+describe("binding list and role responses (S5b @ 3925280d)", () => {
+  it("parses { members: [{ userId, role }], revision }", () => {
+    expect(parseSiteMemberBindingsResponse({ members: [{ userId: "u2", role: "editor" }], revision: 3 })).toEqual({
+      ok: true,
+      members: [{ userId: "u2", role: "editor" }],
+      revision: 3,
+    });
+    expect(parseSiteMemberBindingsResponse({ members: [], revision: 1 })).toEqual({ ok: true, members: [], revision: 1 });
+  });
+  it("rejects malformed lists", () => {
+    for (const raw of [null, {}, { members: [], revision: 0 }, { members: [{ userId: "", role: "editor" }], revision: 1 }, { members: [{ userId: "u", role: "boss" }], revision: 1 }]) {
+      expect(parseSiteMemberBindingsResponse(raw)).toEqual({ ok: false });
+    }
+  });
+  it("parses single-binding responses, including null after DELETE", () => {
+    expect(parseSiteRoleBindingResponse({ binding: { userId: "u2", role: "operator" }, revision: 4 })).toEqual({ ok: true, binding: { userId: "u2", role: "operator" }, revision: 4 });
+    expect(parseSiteRoleBindingResponse({ binding: null, revision: 5 })).toEqual({ ok: true, binding: null, revision: 5 });
+    expect(parseSiteRoleBindingResponse({ binding: null })).toEqual({ ok: false });
+  });
+});
+
+describe("role CRUD builders by userId", () => {
+  const base = { tenantId: "tenant-1", siteId: "site b", userId: "u/2", expectedRevision: 7 };
+  it("builds PUT with role, expectedRevision and a matching If-Match", () => {
+    const r = buildSiteRoleGrantInput({ ...base, role: "editor" });
+    expect(r).toEqual({
+      ok: true,
+      request: {
+        method: "PUT",
+        path: "/tenants/tenant-1/sites/site%20b/members/u%2F2/role",
+        headers: { "If-Match": '"7"' },
+        body: { role: "editor", expectedRevision: 7 },
+      },
+      userId: "u/2",
+      role: "editor",
+      expectedRevision: 7,
+    });
+  });
+  it("builds DELETE with the revision only in If-Match", () => {
+    const r = buildSiteRoleDeleteInput(base);
+    expect(r).toEqual({
+      ok: true,
+      request: { method: "DELETE", path: "/tenants/tenant-1/sites/site%20b/members/u%2F2/role", headers: { "If-Match": '"7"' } },
+      userId: "u/2",
+      expectedRevision: 7,
+    });
+  });
+  it("trims a padded userId in both the path and the cloudClient arguments", () => {
+    const put = buildSiteRoleGrantInput({ ...base, userId: " u2 ", role: "viewer" });
+    expect(put.ok && [put.request.path, put.userId]).toEqual(["/tenants/tenant-1/sites/site%20b/members/u2/role", "u2"]);
+    const del = buildSiteRoleDeleteInput({ ...base, userId: "\tu2  " });
+    expect(del.ok && [del.request.path, del.userId]).toEqual(["/tenants/tenant-1/sites/site%20b/members/u2/role", "u2"]);
+  });
+  it("anti-lockout: rejects assigning owner/admin and restricting an owner/admin member", () => {
+    for (const role of ["owner", "admin"] as const) {
+      expect(buildSiteRoleGrantInput({ ...base, role })).toEqual({ ok: false, field: "role", error: SITE_ROLE_ANTI_LOCKOUT_COPY });
+      expect(buildSiteRoleGrantInput({ ...base, role: "viewer", targetTenantRole: role })).toEqual({ ok: false, field: "userId", error: SITE_ROLE_ANTI_LOCKOUT_COPY });
+      expect(buildSiteRoleDeleteInput({ ...base, targetTenantRole: role })).toEqual({ ok: false, field: "userId", error: SITE_ROLE_ANTI_LOCKOUT_COPY });
+    }
+  });
+  it("rejects a blank userId, an unknown role and a non-positive-integer revision", () => {
+    const invalid = renderSiteErrorCopy("VALIDATION_FAILED");
+    expect(buildSiteRoleGrantInput({ ...base, userId: "  ", role: "viewer" })).toEqual({ ok: false, field: "userId", error: invalid });
+    expect(buildSiteRoleGrantInput({ ...base, role: "boss" })).toEqual({ ok: false, field: "role", error: invalid });
+    for (const expectedRevision of [0, -1, 1.5, Number.NaN]) {
+      expect(buildSiteRoleDeleteInput({ ...base, expectedRevision })).toEqual({ ok: false, field: "expectedRevision", error: invalid });
+    }
+  });
+});
+
+describe("formatCloudRoleError: 403/404/409/422/network copy, refresh and retry", () => {
+  it("grant 403 uses the manager-only copy; site 403 uses site copy", () => {
+    expect(formatCloudRoleError(apiError(403, "PERMISSION_DENIED"), "grant").message).toBe(SITE_MANAGER_PERMISSION_DENIED_COPY);
+    expect(formatCloudRoleError(apiError(403, "PERMISSION_DENIED"), "site").message).toBe(renderSiteErrorCopy("PERMISSION_DENIED"));
+  });
+  it("404 SITE_NOT_FOUND marks the site revoked and offers refresh, not retry", () => {
+    const v = formatCloudRoleError(apiError(404, "SITE_NOT_FOUND"), "site");
+    expect(v).toEqual({ message: renderSiteErrorCopy("SITE_NOT_FOUND"), canRefresh: true, canRetry: false, keepPendingForm: true, siteRevoked: true });
+  });
+  it("409 VERSION_CONFLICT and REVOKE_CONFLICT keep the form and require refresh first", () => {
+    for (const code of ["VERSION_CONFLICT", "REVOKE_CONFLICT"] as const) {
+      const v = formatCloudRoleError(apiError(409, code), "grant");
+      expect(v.message).toBe(renderSiteErrorCopy(code));
+      expect([v.canRefresh, v.canRetry, v.keepPendingForm]).toEqual([true, false, true]);
+    }
+  });
+  it("422 VALIDATION_FAILED neither refreshes nor retries", () => {
+    const v = formatCloudRoleError(apiError(422, "VALIDATION_FAILED"), "grant");
+    expect([v.message, v.canRefresh, v.canRetry]).toEqual([renderSiteErrorCopy("VALIDATION_FAILED"), false, false]);
+  });
+  it("network failure offers refresh and explicit retry; unknown errors use fallback copy", () => {
+    const net = formatCloudRoleError(apiError(0, "NETWORK_UNREACHABLE"), "site");
+    expect([net.message, net.canRefresh, net.canRetry]).toEqual([SITE_NETWORK_ERROR_COPY, true, true]);
+    const other = formatCloudRoleError(apiError(500, "INTERNAL"), "site");
+    expect([other.message, other.canRetry]).toEqual([SITE_FALLBACK_ERROR_COPY, true]);
+  });
+  it("409 SITE_ALREADY_LISTED / IDEMPOTENCY_KEY_CONFLICT are known conflicts: refresh, no retry", () => {
+    for (const code of ["SITE_ALREADY_LISTED", "IDEMPOTENCY_KEY_CONFLICT"]) {
+      const v = formatCloudRoleError(apiError(409, code), "site");
+      expect([v.canRefresh, v.canRetry, v.keepPendingForm, v.siteRevoked]).toEqual([true, false, true, false]);
+      expect(formatCloudRoleError(code, "site").canRetry).toBe(false);
+    }
+  });
+  it("known 422 site rejections neither refresh nor retry", () => {
+    for (const code of ["SITE_NOT_ELIGIBLE_FOR_LISTING", "SITE_LIMIT_EXCEEDED", "SLUG_DUPLICATE"]) {
+      const v = formatCloudRoleError(apiError(422, code), "site");
+      expect([v.canRefresh, v.canRetry, v.keepPendingForm]).toEqual([false, false, true]);
+    }
+  });
+  it("never echoes the raw message or a hidden site ID", () => {
+    for (const code of ["PERMISSION_DENIED", "SITE_NOT_FOUND", "VERSION_CONFLICT", "INTERNAL"]) {
+      expect(formatCloudRoleError(apiError(404, code), "grant").message).not.toContain("site-hidden-9");
+    }
+  });
+});
+
+describe("explicit retry state keeps the pending input", () => {
+  it("submit -> fail keeps input; retry only when allowed; success clears", () => {
+    let s: RoleRequestState<string> = { status: "idle" };
+    s = nextRoleRequestState(s, { type: "submit", input: "u2:editor" });
+    s = nextRoleRequestState(s, { type: "fail", error: formatCloudRoleError(apiError(0, "NETWORK_UNREACHABLE"), "grant") });
+    expect(s).toMatchObject({ status: "failed", input: "u2:editor" });
+    s = nextRoleRequestState(s, { type: "retry" });
+    expect(s).toEqual({ status: "pending", input: "u2:editor" });
+    s = nextRoleRequestState(s, { type: "fail", error: formatCloudRoleError(apiError(409, "VERSION_CONFLICT"), "grant") });
+    expect(nextRoleRequestState(s, { type: "retry" })).toBe(s);
+    s = nextRoleRequestState(nextRoleRequestState(s, { type: "submit", input: "u2:editor" }), { type: "succeed" });
+    expect(s).toEqual({ status: "done" });
+  });
+});
+
+// ===========================================================================
+// Spec L154 clauses 1-7 at component level (hook harness + React SSR, no DOM).
+// ===========================================================================
+
+const NOW = "2026-12-12T00:00:00.000Z";
+const m = (fn: unknown) => fn as Mock;
+/** Round 2 item 1: the live server revision GET /sites/:siteId reports. */
+const SERVER_REVISION = 7;
+
+type El = ReactElement<Record<string, unknown>>;
+type Handle<P> = {
+  readonly tree: ReactNode;
+  readonly props: P;
+  html: () => string;
+  flush: () => void;
+  settle: () => Promise<void>;
+  /** Re-renders with the (mutated) props object, as a parent re-render would. */
+  rerender: () => void;
+  unmount: () => void;
+};
+
+const mounts: Array<{ unmount: () => void }> = [];
+
+const decode = (s: string) =>
+  s
+    .replace(/&quot;/g, '"')
+    .replace(/&#x27;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&");
+const plain = (html: string) => decode(html.replace(/<[^>]+>/g, ""));
+const markup = (node: ReactNode) =>
+  renderToStaticMarkup(createElement(Fragment, null, node)).replace(/<!-- -->/g, "");
+const ssr = <P extends object>(component: (props: P) => ReactNode, props: P) =>
+  markup(createElement(component as unknown as FunctionComponent<P>, props));
+
+/** Mounts a component in the hook harness; `tree` is its latest returned element tree. */
+function mount<P>(component: (props: P) => ReactNode, props: P): Handle<P> {
+  const frame = hk.newFrame();
+  let tree: ReactNode = null;
+  const render = () => {
+    frame.cursor = 0;
+    frame.dirty = false;
+    hk.st.active = frame;
+    try {
+      tree = component(props);
+    } finally {
+      hk.st.active = null;
+    }
+    for (const run of frame.queue.splice(0)) run();
+  };
+  const flush = () => {
+    for (let i = 0; frame.dirty; i++) {
+      if (i > 50) throw new Error("render loop");
+      render();
+    }
+  };
+  render();
+  flush();
+  const handle: Handle<P> = {
+    get tree() {
+      return tree;
+    },
+    props,
+    html: () => markup(tree),
+    flush,
+    async settle() {
+      for (let i = 0; i < 12; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        flush();
+      }
+    },
+    rerender() {
+      render();
+      flush();
+    },
+    unmount() {
+      if (frame.dead) return;
+      frame.dead = true;
+      for (const effect of frame.effects) {
+        if (typeof effect.cleanup === "function") (effect.cleanup as () => void)();
+      }
+      for (const unsubscribe of frame.unsubs) unsubscribe();
+    },
+  };
+  mounts.push(handle);
+  return handle;
+}
+
+function walk(node: unknown, out: El[] = []): El[] {
+  if (Array.isArray(node)) {
+    for (const child of node) walk(child, out);
+  } else if (isValidElement(node)) {
+    const el = node as El;
+    out.push(el);
+    for (const [key, value] of Object.entries(el.props)) {
+      if (key === "children" || isValidElement(value) || Array.isArray(value)) walk(value, out);
+    }
+  }
+  return out;
+}
+const nodes = (root: unknown) =>
+  walk(root !== null && typeof root === "object" && "tree" in root ? (root as { tree: unknown }).tree : root);
+const textOf = (node: unknown) => plain(markup(node as ReactNode)).trim();
+function find(root: unknown, pred: (el: El) => boolean, what: string): El {
+  const el = nodes(root).find(pred);
+  if (!el) throw new Error(`element not found: ${what}`);
+  return el;
+}
+const byLabel = (root: unknown, label: string) =>
+  find(root, (el) => el.props["aria-label"] === label, `[aria-label="${label}"]`);
+const byTestId = (root: unknown, id: string) =>
+  find(root, (el) => el.props["data-testid"] === id, `[data-testid="${id}"]`);
+/** BusyLabel renders the idle and the busy text, so a busy-capable button matches by prefix. */
+const buttonIn = (root: unknown, text: string) =>
+  find(
+    root,
+    (el) => {
+      if (el.type !== "button") return false;
+      const t = textOf(el.props.children);
+      return t === text || t.startsWith(text);
+    },
+    `button "${text}"`,
+  );
+const formWith = (root: unknown, label: string) =>
+  find(
+    root,
+    (el) => el.type === "form" && walk(el.props.children).some((c) => c.props["aria-label"] === label),
+    `form containing "${label}"`,
+  );
+const fire = (el: El, name: string, event: unknown) => (el.props[name] as (e: unknown) => unknown)(event);
+const change = (el: El, value: string) => fire(el, "onChange", { target: { value } });
+const click = (el: El) => fire(el, "onClick", { preventDefault: () => undefined });
+function submit(el: El) {
+  const preventDefault = vi.fn();
+  fire(el, "onSubmit", { preventDefault });
+  return preventDefault;
+}
+
+/** The element whose opening tag holds `marker`, through its balanced closing tag. */
+function block(html: string, marker: string): string {
+  const at = html.indexOf(marker);
+  if (at < 0) return "";
+  const start = html.lastIndexOf("<", at);
+  const tag = /^<([a-z0-9]+)/.exec(html.slice(start))?.[1] ?? "div";
+  const re = new RegExp(`<${tag}[\\s>/]|</${tag}>`, "g");
+  re.lastIndex = start;
+  let depth = 0;
+  for (let hit = re.exec(html); hit; hit = re.exec(html)) {
+    depth += hit[0].startsWith("</") ? -1 : 1;
+    if (depth === 0) return html.slice(start, hit.index + hit[0].length);
+  }
+  return html.slice(start);
+}
+const openTag = (html: string, marker: string) => {
+  const at = html.indexOf(marker);
+  return at < 0 ? "" : html.slice(html.lastIndexOf("<", at), html.indexOf(">", at) + 1);
+};
+type Btn = { attrs: string; text: string; disabled: boolean };
+const buttons = (html: string): Btn[] =>
+  [...html.matchAll(/<button([^>]*)>([\s\S]*?)<\/button>/g)].map(([, attrs, inner]) => ({
+    attrs,
+    text: plain(inner).trim(),
+    disabled: /\sdisabled=""/.test(attrs),
+  }));
+const findButton = (html: string, text: string) =>
+  buttons(html).find((b) => b.text === text || b.text.startsWith(text));
+const hasButton = (html: string, text: string) => findButton(html, text) !== undefined;
+const firstP = (html: string) => plain(/<p[^>]*>([\s\S]*?)<\/p>/.exec(html)?.[1] ?? "").trim();
+const siteIds = (html: string) => [...html.matchAll(/data-site-id="([^"]+)"/g)].map(([, id]) => id).sort();
+
+// ---- fixtures -------------------------------------------------------------
+
+type CommandResult = { ok: boolean; state?: StudioState; code?: string };
+const okState = (result: CommandResult): StudioState => {
+  if (!result.ok || !result.state) throw new Error(String(result.code));
+  return result.state;
+};
+const revisionOf = (state: StudioState, siteId: string) => findSiteMetadata(state, siteId)?.siteRevision ?? 0;
+
+/** Default site + site-a, site-b, a hidden site and an archived site; one default-site release. */
+function fixture(): StudioState {
+  const seed = createSeed();
+  const products = seed.products.map((p, i) => (i < 3 ? { ...p, status: "ready" as const } : p));
+  const first = products[0].id;
+  let state: StudioState = { ...seed, products, site: { ...seed.site, productIds: [first], generated: true } };
+  const sites = [
+    ["site-a", "a-store", "A 店"],
+    ["site-b", "b-store", "B 店"],
+    ["site-hidden-9", "hidden-store", "隐藏九号店"],
+    ["site-arch", "arch-store", "归档店"],
+  ] as const;
+  for (const [id, slug, name] of sites) {
+    const draft = { ...structuredClone(state.site), productIds: [first], generated: true };
+    state = okState(createLocalSite(state, { id, slug, name, draft }, NOW));
+  }
+  state = okState(archiveLocalSite(state, "site-arch", NOW));
+  const release: Release = {
+    id: "rel-1",
+    version: 1,
+    createdAt: NOW,
+    site: structuredClone(state.site),
+    products: state.products.filter((p) => p.status === "ready"),
+  };
+  return { ...state, releases: [release] };
+}
+const heldOnB = (state: StudioState) =>
+  okState(delistLocalSite(state, "site-b", revisionOf(state, "site-b"), NOW));
+
+const cloud = (role: Role, siteRoles?: CloudSession["siteRoles"]): CloudSession => ({
+  ...session(role, siteRoles),
+  revision: 1,
+});
+const MIXED = () => cloud("viewer", [grant("site-default", "viewer"), grant("site-a", "viewer"), grant("site-b", "editor")]);
+const OPERATOR_B = () => cloud("viewer", [grant("site-default", "viewer"), grant("site-b", "operator")]);
+const EDITOR_B = () => cloud("viewer", [grant("site-default", "viewer"), grant("site-b", "editor")]);
+const MERCHANDISER = () => cloud("merchandiser", [grant("site-default", "merchandiser")]);
+
+function suggestion(id: string, siteId: string, reviewStatus: SuggestionRecord["reviewStatus"]): SuggestionRecord {
+  return {
+    id,
+    tenantId: "tenant-1",
+    target: { kind: "site", field: "headline", siteId },
+    content: "新标题",
+    generatedBy: "mock-model",
+    source: "llm_suggestion",
+    promptVersion: "v1",
+    reviewStatus,
+    cost: { inputTokens: 1, outputTokens: 1, estimatedUsdMicros: 1 },
+    createdBy: "u1",
+    createdAt: NOW,
+    ...(reviewStatus === "accepted" ? { previousValue: "旧标题", decidedBy: "u1", decidedAt: NOW } : {}),
+  } as SuggestionRecord;
+}
+
+const MEMBERS = {
+  members: [
+    { userId: "u2", role: "editor" },
+    { userId: "u-owner", role: "owner" },
+    { userId: "u-admin", role: "admin" },
+  ],
+  revision: 3,
+};
+
+const CLIENT_FNS = [
+  fetchHealth,
+  fetchWorkspace,
+  fetchAiBudget,
+  getAiModels,
+  listSuggestions,
+  generateSuggestion,
+  actOnSuggestion,
+  listAuditLogs,
+  fetchShopifyState,
+  fetchSchedulerConfigApi,
+  fetchAuthMe,
+  fetchSiteDetail,
+  delistSiteOnServer,
+  relistSiteOnServer,
+  listSiteMembersOnServer,
+  putSiteMemberRoleOnServer,
+  deleteSiteMemberRoleOnServer,
+  createSiteReleaseOnServer,
+  restoreSiteReleaseOnServer,
+];
+
+beforeEach(() => {
+  for (const fn of CLIENT_FNS) m(fn).mockReset();
+  resetSessionModelController();
+  m(fetchHealth).mockRejectedValue(new Error("offline"));
+  // Older server: the generation form falls back to the legacy provider select.
+  m(getAiModels).mockRejectedValue(apiError(409, "LLM_ROUTE_UNSUPPORTED"));
+  m(fetchWorkspace).mockImplementation(async (s: CloudSession) => ({
+    state: createSeed(),
+    tenant: { id: "tenant-1", name: "T", slug: "t" },
+    role: s.role,
+    permissions: s.permissions,
+    revision: 1,
+  }));
+  m(fetchAiBudget).mockResolvedValue(null);
+  m(listSuggestions).mockResolvedValue({ suggestions: [] });
+  m(listAuditLogs).mockResolvedValue({ logs: [] });
+  m(fetchShopifyState).mockResolvedValue({ connection: null, mappings: [], webhookJobs: [] });
+  m(fetchSchedulerConfigApi).mockResolvedValue({
+    config: { enabled: false, intervalMinutes: 60, lowStockThreshold: 10, timezone: "Asia/Shanghai", notifyWebhookUrl: "" },
+  });
+  m(fetchAuthMe).mockRejectedValue(new Error("auth/me unavailable"));
+  m(generateSuggestion).mockResolvedValue({ suggestion: suggestion("sug-new", "site-b", "pending") });
+  m(actOnSuggestion).mockResolvedValue({});
+  m(listSiteMembersOnServer).mockResolvedValue(MEMBERS);
+  m(putSiteMemberRoleOnServer).mockResolvedValue({});
+  m(deleteSiteMemberRoleOnServer).mockResolvedValue({});
+  m(createSiteReleaseOnServer).mockResolvedValue({});
+  m(delistSiteOnServer).mockResolvedValue({});
+  m(relistSiteOnServer).mockResolvedValue({});
+  m(fetchSiteDetail).mockImplementation(async () => ({ siteRevision: SERVER_REVISION, draft: {} }));
+});
+
+afterEach(() => {
+  for (const handle of mounts.splice(0)) handle.unmount();
+  vi.unstubAllGlobals();
+});
+
+// ---- per-component mounts ------------------------------------------------------
+
+type PanelProps = Parameters<typeof SiteRoleGrantsPanel>[0];
+async function mountPanel(overrides: Partial<PanelProps> = {}) {
+  // The panel's slow-load timer is the only window access; node has no window.
+  vi.stubGlobal("window", {
+    setTimeout: globalThis.setTimeout.bind(globalThis),
+    clearTimeout: globalThis.clearTimeout.bind(globalThis),
+  });
+  const props: PanelProps = {
+    session: session("owner"),
+    sites: [
+      { id: "site-default", name: "默认站点" },
+      { id: "site-b", name: "B 店" },
+    ],
+    initialSiteId: "site-b",
+    knownMembers: { "u-known-admin": { email: "admin@example.test", role: "admin" } },
+    onToast: vi.fn(),
+    onRefreshAccess: vi.fn(async () => undefined),
+    onSiteRevoked: vi.fn(),
+    ...overrides,
+  };
+  const h = mount(SiteRoleGrantsPanel, props);
+  await h.settle();
+  return h;
+}
+const userInput = (root: unknown) =>
+  find(root, (el) => el.type === "input" && String(el.props.id ?? "").endsWith("-user"), "成员用户 ID input");
+const grantForm = (root: unknown) =>
+  find(root, (el) => el.type === "form" && el.props["aria-label"] === "授予站点角色", "授予站点角色 form");
+async function grantVia(h: Handle<PanelProps>, userId: string, role: string) {
+  change(userInput(h), userId);
+  h.flush();
+  change(byLabel(h, "授予的站点角色"), role);
+  h.flush();
+  const preventDefault = submit(grantForm(h));
+  await h.settle();
+  return preventDefault;
+}
+
+type WorkbenchProps = Parameters<typeof CloudWorkbench>[0];
+async function mountWorkbench(s: CloudSession, overrides: Partial<WorkbenchProps> = {}) {
+  const props: WorkbenchProps = {
+    localState: fixture(),
+    session: s,
+    onSessionChange: vi.fn(),
+    serverSnapshot: "",
+    onServerSnapshot: vi.fn(),
+    onApplyServerState: vi.fn(),
+    onToast: vi.fn(),
+    onRefreshCloudAccess: vi.fn(async () => undefined),
+    onSiteRevoked: vi.fn(),
+    ...overrides,
+  };
+  const h = mount(CloudWorkbench, props);
+  await h.settle();
+  return h;
+}
+function aimAt(h: Handle<WorkbenchProps>, siteId: string) {
+  change(byLabel(h, "建议目标类型"), "site");
+  h.flush();
+  change(byLabel(h, "目标站点"), siteId);
+  h.flush();
+}
+const generateButton = (root: unknown) =>
+  find(
+    root,
+    (el) => el.type === "button" && el.props.type === "submit" && textOf(el.props.children).startsWith("生成文案建议"),
+    "生成文案建议",
+  );
+async function generate(h: Handle<WorkbenchProps>) {
+  const preventDefault = submit(formWith(h, "建议目标类型"));
+  await h.settle();
+  return preventDefault;
+}
+const optionValues = (el: El) => walk(el.props.children).filter((o) => o.type === "option").map((o) => o.props.value);
+
+type BuilderProps = Parameters<typeof Builder>[0];
+const builderProps = (
+  state: StudioState,
+  siteId: string,
+  cloudSession: CloudSession | null,
+  overrides: Partial<BuilderProps> = {},
+): BuilderProps => ({
+  state,
+  siteId,
+  cloudSession,
+  onSave: () => true,
+  onRelease: vi.fn(),
+  onRestoreRelease: vi.fn(),
+  onRevertBackup: vi.fn(),
+  onRefreshCloudAccess: vi.fn(async () => undefined),
+  onCloudSiteRevoked: vi.fn(),
+  ...overrides,
+});
+
+type WorkspaceProps = Parameters<typeof SiteWorkspace>[0];
+const workspaceProps = (
+  state: StudioState,
+  activeSiteId: string,
+  cloudSession: CloudSession | null,
+  overrides: Partial<WorkspaceProps> = {},
+): WorkspaceProps => ({
+  state,
+  activeSiteId,
+  cloudSession,
+  focus: null,
+  onCommit: vi.fn(() => true),
+  onToast: vi.fn(),
+  onAddProducts: vi.fn(),
+  onActiveSiteChange: vi.fn(),
+  pendingOrder: null,
+  onPendingOrderChange: vi.fn(),
+  builderPending: null,
+  onDiscardBuilder: vi.fn(),
+  buildDefaultSite: (s: StudioState) => s,
+  onReplaceBuilderPending: vi.fn(),
+  onRefreshCloudAccess: vi.fn(async () => undefined),
+  onCloudSiteRevoked: vi.fn(),
+  ...overrides,
+});
+const directoryPanel = (root: unknown) => find(root, (el) => el.type === SiteDirectoryPanel, "SiteDirectoryPanel");
+/** The directory hides archived rows until 显示已归档站点 is ticked; tick it and render the directory. */
+function directoryShowingArchived(props: WorkspaceProps): string {
+  const ws = mount(SiteWorkspace, props);
+  const dir = mount(SiteDirectoryPanel, directoryPanel(ws).props as Parameters<typeof SiteDirectoryPanel>[0]);
+  const toggle = find(dir, (el) => el.type === "label" && textOf(el.props.children) === "显示已归档站点", "显示已归档站点");
+  const box = find(toggle.props.children, (el) => el.type === "input", "archive checkbox");
+  fire(box, "onChange", { target: { checked: true } });
+  dir.flush();
+  return dir.html();
+}
+const textareaAfter = (html: string, label: string) =>
+  new RegExp(`${label}[^<]*<textarea[^>]*>`).exec(html)?.[0] ?? "";
+
+// ---- clause 1 -----------------------------------------------------------------
+
+describe("L154 clause 1: SiteRoleGrantsPanel / CloudWorkbench keyboard, a11y and CRUD", () => {
+  it("loads the binding list through listSiteMembersOnServer for the selected site", async () => {
+    const h = await mountPanel();
+    expect(m(listSiteMembersOnServer)).toHaveBeenCalledTimes(1);
+    expect(m(listSiteMembersOnServer)).toHaveBeenCalledWith(h.props.session, "site-b");
+    const html = h.html();
+    expect(html).toContain('aria-label="站点成员角色列表"');
+    expect(html).toContain('data-testid="site-role-row-u2"');
+  });
+
+  it("uses only native controls with accessible labels and no negative tabIndex", async () => {
+    const h = await mountPanel();
+    const html = h.html();
+    expect(html).not.toMatch(/tabindex="-/);
+    expect(html).not.toContain('role="button"');
+    const all = buttons(html);
+    expect(all.length).toBeGreaterThan(0);
+    for (const b of all) expect(b.attrs).toMatch(/\stype="(button|submit)"/);
+    for (const tag of html.match(/<select[^>]*>/g) ?? []) expect(tag).toMatch(/aria-label="[^"]+"/);
+    for (const label of ["选择站点", "搜索成员", "按角色筛选", "调整 u2 的站点角色", "授予的站点角色"]) {
+      expect(html).toContain(`aria-label="${label}"`);
+    }
+    // The member id input is named by its wrapping <label> (no aria-label in source).
+    const unlabelled = (html.match(/<input[^>]*>/g) ?? []).filter((tag) => !tag.includes("aria-label="));
+    expect(unlabelled).toHaveLength(1);
+    expect(html).toMatch(/<label><span>成员用户 ID<\/span><input[^>]*type="text"/);
+  });
+
+  it("Enter in the grant form (onSubmit) calls putSiteMemberRoleOnServer with role and expectedRevision", async () => {
+    const h = await mountPanel();
+    const preventDefault = await grantVia(h, "u3", "editor");
+    expect(preventDefault).toHaveBeenCalled();
+    expect(m(putSiteMemberRoleOnServer)).toHaveBeenCalledTimes(1);
+    expect(m(putSiteMemberRoleOnServer)).toHaveBeenCalledWith(h.props.session, "site-b", "u3", "editor", 3);
+    expect(m(h.props.onToast)).toHaveBeenCalledWith(`已为成员 u3 授予站点角色「${SITE_ROLE_LABELS.editor}」`);
+    expect(m(listSiteMembersOnServer)).toHaveBeenCalledTimes(2);
+    expect(m(h.props.onRefreshAccess)).toHaveBeenCalledTimes(1);
+    expect(userInput(h).props.value).toBe("");
+  });
+
+  it("a field error sets aria-invalid and aria-describedby to a role=alert message", async () => {
+    const h = await mountPanel();
+    expect(userInput(h).props["aria-invalid"]).toBeUndefined();
+    submit(grantForm(h));
+    await h.settle();
+    const input = userInput(h);
+    const error = find(h, (el) => el.type === "p" && el.props.className === "field-error", "field error");
+    expect(input.props["aria-invalid"]).toBe(true);
+    expect(input.props["aria-describedby"]).toBe(error.props.id);
+    expect(error.props.role).toBe("alert");
+    expect(textOf(error.props.children)).toBe(renderSiteErrorCopy("VALIDATION_FAILED"));
+    expect(m(putSiteMemberRoleOnServer)).not.toHaveBeenCalled();
+  });
+
+  it("update calls put with the row's new role; remove calls deleteSiteMemberRoleOnServer with the revision", async () => {
+    const h = await mountPanel();
+    const row = () => byTestId(h, "site-role-row-u2");
+    expect(buttonIn(row(), "更新站点角色").props.disabled).toBe(true);
+    change(byLabel(row(), "调整 u2 的站点角色"), "operator");
+    h.flush();
+    expect(buttonIn(row(), "更新站点角色").props.disabled).toBe(false);
+    click(buttonIn(row(), "更新站点角色"));
+    await h.settle();
+    expect(m(putSiteMemberRoleOnServer)).toHaveBeenCalledWith(h.props.session, "site-b", "u2", "operator", 3);
+    click(buttonIn(row(), "移除站点角色"));
+    await h.settle();
+    expect(m(deleteSiteMemberRoleOnServer)).toHaveBeenCalledTimes(1);
+    expect(m(deleteSiteMemberRoleOnServer)).toHaveBeenCalledWith(h.props.session, "site-b", "u2", 3);
+    expect(m(h.props.onToast)).toHaveBeenCalledWith("已移除成员 u2 的站点角色");
+  });
+
+  it("an empty binding list shows site-role-empty", async () => {
+    m(listSiteMembersOnServer).mockResolvedValue({ members: [], revision: 1 });
+    const html = (await mountPanel()).html();
+    expect(html).toContain('data-testid="site-role-empty"');
+    expect(plain(block(html, 'data-testid="site-role-empty"'))).toContain("暂无单站权限配置");
+    expect(html).not.toContain('aria-label="站点成员角色列表"');
+  });
+
+  it("a filter without matches shows site-role-no-match with 清空筛选条件, which restores the list", async () => {
+    const h = await mountPanel();
+    change(byLabel(h, "搜索成员"), "nobody-here");
+    h.flush();
+    let html = h.html();
+    expect(html).toContain('data-testid="site-role-no-match"');
+    expect(plain(block(html, 'data-testid="site-role-no-match"'))).toContain("未找到匹配成员");
+    click(buttonIn(byTestId(h, "site-role-no-match"), "清空筛选条件"));
+    h.flush();
+    expect(h.html()).toContain('aria-label="站点成员角色列表"');
+    change(byLabel(h, "按角色筛选"), "reviewer");
+    h.flush();
+    html = h.html();
+    expect(html).toContain('data-testid="site-role-no-match"');
+    expect(hasButton(block(html, 'data-testid="site-role-no-match"'), "清空筛选条件")).toBe(true);
+  });
+
+  it("CloudWorkbench mounts the panel for a manager; AI form controls are labelled, no negative tabIndex", async () => {
+    const h = await mountWorkbench(cloud("owner"));
+    const html = h.html();
+    expect(html).not.toMatch(/tabindex="-/);
+    expect(html).toContain('data-testid="site-role-panel"');
+    const panel = find(h, (el) => el.type === SiteRoleGrantsPanel, "SiteRoleGrantsPanel");
+    expect(panel.props.session).toBe(h.props.session);
+    const ai = block(html, 'data-testid="ai-suggestion-workbench"');
+    for (const tag of ai.match(/<select[^>]*>/g) ?? []) expect(tag).toMatch(/aria-label="[^"]+"/);
+    for (const b of buttons(ai)) expect(b.attrs).toMatch(/\stype="(button|submit)"/);
+    expect(ai).toContain('aria-label="品牌语气要求"');
+  });
+});
+
+// ---- clause 2 -----------------------------------------------------------------
+
+describe("L154 clause 2: owner/admin protections", () => {
+  it("offers exactly ASSIGNABLE_SITE_ROLES in every role picker", async () => {
+    const h = await mountPanel();
+    expect(optionValues(byLabel(h, "授予的站点角色"))).toEqual([...ASSIGNABLE_SITE_ROLES]);
+    expect(optionValues(byLabel(h, "调整 u2 的站点角色"))).toEqual([...ASSIGNABLE_SITE_ROLES]);
+    expect(optionValues(byLabel(h, "按角色筛选"))).toEqual(["all", ...ASSIGNABLE_SITE_ROLES]);
+  });
+
+  it("owner/admin rows show a protected chip and have no edit or remove controls", async () => {
+    const html = (await mountPanel()).html();
+    for (const [userId, chip] of [
+      ["u-owner", "租户所有者"],
+      ["u-admin", "租户管理员"],
+    ] as const) {
+      const row = block(html, `data-testid="site-role-row-${userId}"`);
+      expect(row).toContain(`<span class="status-chip">${chip}</span>`);
+      expect(row).not.toContain("<select");
+      expect(row).not.toContain("<button");
+    }
+    const editable = block(html, 'data-testid="site-role-row-u2"');
+    expect(hasButton(editable, "更新站点角色") && hasButton(editable, "移除站点角色")).toBe(true);
+  });
+
+  it.each([
+    ["yourself", "u1"],
+    ["an owner binding", "u-owner"],
+    ["a known tenant admin", "u-known-admin"],
+  ])("rejects targeting %s with SITE_ROLE_ANTI_LOCKOUT_COPY and sends nothing", async (_label, userId) => {
+    const h = await mountPanel();
+    await grantVia(h, userId, "viewer");
+    const error = find(h, (el) => el.type === "p" && el.props.className === "field-error", "field error");
+    expect(textOf(error.props.children)).toBe(SITE_ROLE_ANTI_LOCKOUT_COPY);
+    expect(error.props.role).toBe("alert");
+    expect(m(putSiteMemberRoleOnServer)).not.toHaveBeenCalled();
+  });
+
+  it("non-managers see site-role-denied with no list, no form and no request", async () => {
+    const h = await mountPanel({ session: session("viewer", [grant("site-default", "viewer")]) });
+    const html = h.html();
+    expect(html).toContain('data-testid="site-role-denied"');
+    expect(html).toContain("单站成员权限管理不可用");
+    expect(html).not.toContain("<form");
+    expect(html).not.toContain("<select");
+    expect(html).not.toContain("站点成员角色列表");
+    expect(m(listSiteMembersOnServer)).not.toHaveBeenCalled();
+  });
+
+  it("CloudWorkbench for a non-manager: site-role-denied and no tenant member upsert card", async () => {
+    const html = (await mountWorkbench(OPERATOR_B())).html();
+    expect(html).toContain('data-testid="site-role-denied"');
+    expect(html).not.toContain('aria-label="授予站点角色"');
+    expect(html).not.toContain('aria-label="成员角色权限管理"');
+    expect(html).not.toContain("添加或调整租户成员角色");
+    expect(m(listSiteMembersOnServer)).not.toHaveBeenCalled();
+  });
+});
+
+// ---- clause 3 -----------------------------------------------------------------
+
+describe("L154 clause 3: viewer on site-a, editor on site-b (same user)", () => {
+  it("site-a: 只读 chip, no 编辑站点信息, read-only assortment and Builder", () => {
+    const state = fixture();
+    const s = MIXED();
+    const ws = ssr(SiteWorkspace, workspaceProps(state, "site-a", s));
+    const rowA = block(ws, 'data-site-id="site-a"');
+    expect(plain(rowA)).toContain("只读");
+    expect(hasButton(rowA, "编辑站点信息")).toBe(false);
+    expect(ws).toContain('data-testid="site-assortment-read-only"');
+    const b = ssr(Builder, builderProps(state, "site-a", s));
+    expect(b).toContain('data-testid="builder-read-only"');
+    expect(findButton(b, "生成并保存草稿")?.disabled).toBe(true);
+    expect(textareaAfter(b, "品牌故事长文")).toContain('disabled=""');
+    const picks = block(b, 'aria-label="站点商品选择"').match(/<input[^>]*>/g) ?? [];
+    expect(picks.length).toBeGreaterThan(0);
+    for (const tag of picks) expect(tag).toContain('disabled=""');
+  });
+
+  it("site-b: no 只读 chip, 编辑站点信息 offered, writable assortment and Builder", () => {
+    const state = fixture();
+    const s = MIXED();
+    const ws = ssr(SiteWorkspace, workspaceProps(state, "site-b", s));
+    const rowB = block(ws, 'data-site-id="site-b"');
+    expect(plain(rowB)).not.toContain("只读");
+    expect(findButton(rowB, "编辑站点信息")?.disabled).toBe(false);
+    expect(ws).toContain('data-testid="site-assortment"');
+    expect(ws).not.toContain('data-testid="site-assortment-read-only"');
+    const b = ssr(Builder, builderProps(state, "site-b", s));
+    expect(b).not.toContain('data-testid="builder-read-only"');
+    expect(findButton(b, "生成并保存草稿")?.disabled).toBe(false);
+    expect(textareaAfter(b, "品牌故事长文")).not.toBe("");
+    expect(textareaAfter(b, "品牌故事长文")).not.toContain('disabled=""');
+    for (const tag of block(b, 'aria-label="站点商品选择"').match(/<input[^>]*>/g) ?? []) {
+      expect(tag).not.toContain('disabled=""');
+    }
+  });
+});
+
+// ---- clause 4 -----------------------------------------------------------------
+
+describe("L154 clause 4: viewer on site-default, operator on site-b", () => {
+  it("site-b offers 手动暂停收录 / 确认重新收录, never 新建站点 / 归档站点 / 恢复站点; listing source is denied", () => {
+    const state = fixture();
+    const s = OPERATOR_B();
+    const live = ssr(SiteWorkspace, workspaceProps(state, "site-b", s));
+    expect(findButton(block(live, 'data-site-id="site-b"'), "手动暂停收录")?.disabled).toBe(false);
+    const held = ssr(SiteWorkspace, workspaceProps(heldOnB(state), "site-b", s));
+    expect(findButton(block(held, 'data-site-id="site-b"'), "确认重新收录")?.disabled).toBe(false);
+    // Even with a visible archived site, lifecycle stays with tenant managers.
+    const withArchived = cloud("viewer", [grant("site-default", "viewer"), grant("site-b", "operator"), grant("site-arch", "operator")]);
+    const arch = directoryShowingArchived(workspaceProps(state, "site-b", withArchived));
+    expect(siteIds(arch)).toContain("site-arch");
+    for (const label of ["新建站点", "归档站点", "恢复站点"]) expect(hasButton(arch, label)).toBe(false);
+    for (const html of [live, held]) {
+      for (const label of ["新建站点", "归档站点", "恢复站点"]) expect(hasButton(html, label)).toBe(false);
+      expect(html).toContain('data-testid="listing-source-denied"');
+      expect(html).not.toContain('data-testid="listing-source-input"');
+    }
+  });
+
+  it("the listing actions call delistSiteOnServer / relistSiteOnServer with the site revision", async () => {
+    const s = OPERATOR_B();
+    const state = fixture();
+    const h = mount(SiteWorkspace, workspaceProps(state, "site-b", s));
+    expect(directoryPanel(h).props.permissions).toEqual({ canCreate: false, canManageLifecycle: false, canManageListing: true });
+    (directoryPanel(h).props.onDelist as (id: string) => void)("site-b");
+    await h.settle();
+    expect(m(delistSiteOnServer)).toHaveBeenCalledWith(s, "site-b", SERVER_REVISION);
+    const heldState = heldOnB(state);
+    const h2 = mount(SiteWorkspace, workspaceProps(heldState, "site-b", s));
+    (directoryPanel(h2).props.onRelist as (id: string, body: { confirm: true }) => void)("site-b", { confirm: true });
+    await h2.settle();
+    expect(m(relistSiteOnServer)).toHaveBeenCalledWith(s, "site-b", SERVER_REVISION, { confirm: true });
+  });
+
+  it("Builder: 发布站点版本 (builder-cloud-publish) enabled on site-b; restore absent there and disabled on site-default", () => {
+    const state = fixture();
+    const s = OPERATOR_B();
+    const b = ssr(Builder, builderProps(state, "site-b", s));
+    expect(b).toContain('data-testid="builder-cloud-publish"');
+    expect(openTag(b, 'data-testid="builder-cloud-publish"')).not.toContain('disabled=""');
+    expect(findButton(b, "发布站点版本")?.disabled).toBe(false);
+    expect(b).not.toContain('data-testid="release-history-panel"');
+    expect(buttons(b).some((x) => x.text.startsWith("恢复版本"))).toBe(false);
+    const d = ssr(Builder, builderProps(state, "site-default", s));
+    expect(findButton(d, "恢复版本 #1")?.disabled).toBe(true);
+  });
+
+  it("CloudWorkbench: site AI generate enabled on site-b; AI accept/reject/revoke absent; site-role-denied shown", async () => {
+    m(listSuggestions).mockResolvedValue({
+      suggestions: [suggestion("sug-p", "site-b", "pending"), suggestion("sug-a", "site-b", "accepted")],
+    });
+    const h = await mountWorkbench(OPERATOR_B());
+    aimAt(h, "site-b");
+    expect(generateButton(h).props.disabled).toBe(false);
+    const html = h.html();
+    expect(html).not.toContain('data-testid="site-ai-denied"');
+    expect(html).toContain('data-testid="site-role-denied"');
+    for (const id of ["sug-p", "sug-a"]) {
+      const item = block(html, `data-testid="suggestion-item-${id}"`);
+      expect(item).not.toBe("");
+      for (const label of ["采纳写入", "驳回", "撤销采纳（恢复原文）"]) expect(hasButton(item, label)).toBe(false);
+    }
+    aimAt(h, "site-default");
+    expect(generateButton(h).props.disabled).toBe(true);
+    expect(h.html()).toContain('data-testid="site-ai-denied"');
+  });
+});
+
+// ---- clause 5 -----------------------------------------------------------------
+
+describe("L154 clause 5: role matrix", () => {
+  it("merchandiser on site-default: every site action is denied", async () => {
+    const state = fixture();
+    const s = MERCHANDISER();
+    const ws = ssr(SiteWorkspace, workspaceProps(state, "site-default", s));
+    expect(ws).toContain('data-testid="site-directory-read-only"');
+    expect(ws).toContain('data-testid="site-assortment-read-only"');
+    expect(ws).toContain('data-testid="listing-source-denied"');
+    expect(plain(block(ws, 'data-site-id="site-default"'))).toContain("只读");
+    for (const label of ["编辑站点信息", "手动暂停收录", "确认重新收录", "新建站点", "归档站点", "恢复站点"]) {
+      expect(hasButton(ws, label)).toBe(false);
+    }
+    const b = ssr(Builder, builderProps(state, "site-default", s));
+    expect(b).toContain('data-testid="builder-read-only"');
+    for (const label of ["生成并保存草稿", "发布前检查", "恢复版本 #1"]) expect(findButton(b, label)?.disabled).toBe(true);
+    m(listSuggestions).mockResolvedValue({ suggestions: [suggestion("sug-d", "site-default", "pending")] });
+    const h = await mountWorkbench(s);
+    aimAt(h, "site-default");
+    expect(generateButton(h).props.disabled).toBe(true);
+    const html = h.html();
+    expect(html).toContain('data-testid="site-ai-denied"');
+    const item = block(html, 'data-testid="suggestion-item-sug-d"');
+    for (const label of ["采纳写入", "驳回"]) expect(hasButton(item, label)).toBe(false);
+  });
+
+  it("editor on site-b: AI generate and accept/reject/revoke enabled; listing, publish and restore unavailable", async () => {
+    const state = fixture();
+    const s = EDITOR_B();
+    m(listSuggestions).mockResolvedValue({
+      suggestions: [suggestion("sug-p", "site-b", "pending"), suggestion("sug-a", "site-b", "accepted")],
+    });
+    const h = await mountWorkbench(s);
+    aimAt(h, "site-b");
+    expect(generateButton(h).props.disabled).toBe(false);
+    const html = h.html();
+    const pending = block(html, 'data-testid="suggestion-item-sug-p"');
+    expect(findButton(pending, "采纳写入")?.disabled).toBe(false);
+    expect(findButton(pending, "驳回")?.disabled).toBe(false);
+    expect(findButton(block(html, 'data-testid="suggestion-item-sug-a"'), "撤销采纳（恢复原文）")?.disabled).toBe(false);
+    click(buttonIn(byTestId(h, "suggestion-item-sug-p"), "驳回"));
+    await h.settle();
+    expect(m(actOnSuggestion)).toHaveBeenCalledWith(s, "sug-p", "reject", { force: false });
+    expect(m(h.props.onToast)).toHaveBeenCalledWith("已驳回该条文案建议");
+
+    for (const ws of [ssr(SiteWorkspace, workspaceProps(state, "site-b", s)), ssr(SiteWorkspace, workspaceProps(heldOnB(state), "site-b", s))]) {
+      expect(hasButton(ws, "手动暂停收录")).toBe(false);
+      expect(hasButton(ws, "确认重新收录")).toBe(false);
+    }
+    const b = ssr(Builder, builderProps(state, "site-b", s));
+    expect(openTag(b, 'data-testid="builder-cloud-publish"')).toContain('disabled=""');
+    expect(buttons(b).some((x) => x.text.startsWith("恢复版本"))).toBe(false);
+    expect(findButton(ssr(Builder, builderProps(state, "site-default", s)), "恢复版本 #1")?.disabled).toBe(true);
+  });
+
+  it.each(["owner", "admin"] as const)("%s: every site action is enabled", async (role) => {
+    const state = fixture();
+    const s = cloud(role);
+    const ws = ssr(SiteWorkspace, workspaceProps(state, "site-b", s));
+    expect(ws).toContain('data-testid="listing-source-input"');
+    expect(ws).not.toContain('data-testid="listing-source-denied"');
+    expect(findButton(ws, "新建站点")?.disabled).toBe(false);
+    const rowB = block(ws, 'data-site-id="site-b"');
+    for (const label of ["编辑站点信息", "手动暂停收录", "归档站点"]) expect(findButton(rowB, label)?.disabled).toBe(false);
+    const arch = directoryShowingArchived(workspaceProps(state, "site-b", s));
+    expect(findButton(block(arch, 'data-site-id="site-arch"'), "恢复站点")?.disabled).toBe(false);
+    const held = ssr(SiteWorkspace, workspaceProps(heldOnB(state), "site-b", s));
+    expect(findButton(block(held, 'data-site-id="site-b"'), "确认重新收录")?.disabled).toBe(false);
+    const d = ssr(Builder, builderProps(state, "site-default", s));
+    expect(d).not.toContain('data-testid="builder-read-only"');
+    for (const label of ["生成并保存草稿", "发布前检查", "恢复版本 #1"]) expect(findButton(d, label)?.disabled).toBe(false);
+    expect(openTag(ssr(Builder, builderProps(state, "site-b", s)), 'data-testid="builder-cloud-publish"')).not.toContain('disabled=""');
+    m(listSuggestions).mockResolvedValue({
+      suggestions: [suggestion("sug-p", "site-b", "pending"), suggestion("sug-a", "site-b", "accepted")],
+    });
+    const h = await mountWorkbench(s);
+    aimAt(h, "site-b");
+    expect(generateButton(h).props.disabled).toBe(false);
+    const html = h.html();
+    expect(findButton(block(html, 'data-testid="suggestion-item-sug-p"'), "采纳写入")?.disabled).toBe(false);
+    expect(findButton(block(html, 'data-testid="suggestion-item-sug-a"'), "撤销采纳（恢复原文）")?.disabled).toBe(false);
+    expect(html).toContain('aria-label="成员角色权限管理"');
+    expect(html).toContain('data-testid="site-role-panel"');
+  });
+});
+
+// ---- clause 6 -----------------------------------------------------------------
+
+describe("L154 clause 6: revoked or hidden sites never render", () => {
+  it("SiteWorkspace omits hidden sites with no fallback, and is denied when access is revoked", () => {
+    const state = fixture();
+    const s = EDITOR_B();
+    const html = ssr(SiteWorkspace, workspaceProps(state, "site-hidden-9", s));
+    expect(siteIds(html)).toEqual(["site-b", "site-default"]);
+    expect(html).not.toContain("site-hidden-9");
+    expect(html).not.toContain("隐藏九号店");
+    expect(html).not.toContain('data-testid="site-assortment"');
+    const denied = ssr(SiteWorkspace, workspaceProps(state, "site-b", s, { cloudAccessDenied: true }));
+    expect(denied).toContain('data-testid="site-directory-denied"');
+    expect(siteIds(denied)).toEqual([]);
+    expect(denied).not.toContain("site-hidden-9");
+    expect(denied).not.toContain('data-testid="site-assortment"');
+    const h = mount(SiteWorkspace, workspaceProps(state, "site-b", s, { cloudAccessDenied: true }));
+    expect(directoryPanel(h).props.status).toBe("denied");
+  });
+
+  it("SiteOverviewSummary counts and links only visible sites", () => {
+    const state = fixture();
+    const html = ssr(SiteOverviewSummary, { state, onOpenSite: vi.fn(), cloudSession: EDITOR_B() });
+    expect(html).toContain('data-testid="site-overview"');
+    expect(html).not.toContain("site-hidden-9");
+    expect(html).not.toContain("隐藏九号店");
+    for (const [, id] of html.matchAll(/data-site-overview-opener="readiness:([^"]+)"/g)) {
+      expect(["site-default", "site-b"]).toContain(id);
+    }
+    const denied = ssr(SiteOverviewSummary, { state, onOpenSite: vi.fn(), cloudSession: EDITOR_B(), cloudAccessDenied: true });
+    expect(denied).not.toContain("data-site-overview-opener");
+    expect(denied).not.toContain("site-hidden-9");
+    expect(/<dd>(\d+)<\/dd>/.exec(denied)?.[1]).toBe("0");
+  });
+
+  it("Builder on a hidden site shows builder-cloud-denied only (no site id, no fallback)", () => {
+    const state = fixture();
+    for (const [siteId, extra] of [
+      ["site-hidden-9", {}],
+      ["site-b", { cloudAccessDenied: true }],
+    ] as const) {
+      const html = ssr(Builder, builderProps(state, siteId, EDITOR_B(), extra));
+      expect(html).toContain('data-testid="builder-cloud-denied"');
+      expect(plain(html)).toContain("无法访问所选站点");
+      for (const absent of ["site-hidden-9", "隐藏九号店", "builder-default-only-note", "release-history-panel", "builder-cloud-publish"]) {
+        expect(html).not.toContain(absent);
+      }
+      expect(hasButton(html, "生成并保存草稿")).toBe(false);
+    }
+  });
+
+  it("CloudWorkbench offers only visible sites to the AI form and the role panel", async () => {
+    const h = await mountWorkbench(EDITOR_B());
+    aimAt(h, "site-b");
+    expect(optionValues(byLabel(h, "目标站点"))).toEqual(["site-default", "site-b"]);
+    const panel = find(h, (el) => el.type === SiteRoleGrantsPanel, "SiteRoleGrantsPanel");
+    expect((panel.props.sites as Array<{ id: string }>).map((x) => x.id)).toEqual(["site-default", "site-b"]);
+    const html = h.html();
+    expect(html).not.toContain("site-hidden-9");
+    expect(html).not.toContain("隐藏九号店");
+  });
+
+  it("404 SITE_NOT_FOUND calls onSiteRevoked / onCloudSiteRevoked with the site", async () => {
+    const notFound = () => apiError(404, "SITE_NOT_FOUND");
+    const state = fixture();
+    // Builder publish
+    m(createSiteReleaseOnServer).mockRejectedValue(notFound());
+    const b = mount(Builder, builderProps(state, "site-b", OPERATOR_B()));
+    click(byTestId(b, "builder-cloud-publish"));
+    await b.settle();
+    expect(m(b.props.onCloudSiteRevoked)).toHaveBeenCalledWith("site-b");
+    // SiteWorkspace listing
+    m(delistSiteOnServer).mockRejectedValue(notFound());
+    const w = mount(SiteWorkspace, workspaceProps(state, "site-b", OPERATOR_B()));
+    (directoryPanel(w).props.onDelist as (id: string) => void)("site-b");
+    await w.settle();
+    expect(m(w.props.onCloudSiteRevoked)).toHaveBeenCalledWith("site-b");
+    expect(directoryPanel(w).props.actionError).toBe(renderSiteErrorCopy("SITE_NOT_FOUND"));
+    // Site AI generate
+    m(generateSuggestion).mockRejectedValue(notFound());
+    const h = await mountWorkbench(EDITOR_B());
+    aimAt(h, "site-b");
+    await generate(h);
+    expect(m(h.props.onSiteRevoked)).toHaveBeenCalledWith("site-b");
+    // Role panel load
+    m(listSiteMembersOnServer).mockRejectedValue(notFound());
+    const p = await mountPanel();
+    expect(m(p.props.onSiteRevoked)).toHaveBeenCalledWith("site-b");
+    expect(firstP(block(p.html(), 'data-testid="site-role-error"'))).toBe(renderSiteErrorCopy("SITE_NOT_FOUND"));
+  });
+});
+
+// ---- clause 7 -----------------------------------------------------------------
+
+const COPY_CASES = [
+  {
+    name: "403 PERMISSION_DENIED",
+    error: () => apiError(403, "PERMISSION_DENIED"),
+    grant: SITE_MANAGER_PERMISSION_DENIED_COPY,
+    site: renderSiteErrorCopy("PERMISSION_DENIED"),
+  },
+  {
+    name: "404 SITE_NOT_FOUND",
+    error: () => apiError(404, "SITE_NOT_FOUND"),
+    grant: renderSiteErrorCopy("SITE_NOT_FOUND"),
+    site: renderSiteErrorCopy("SITE_NOT_FOUND"),
+  },
+  {
+    name: "409 VERSION_CONFLICT",
+    error: () => apiError(409, "VERSION_CONFLICT"),
+    grant: renderSiteErrorCopy("VERSION_CONFLICT"),
+    site: renderSiteErrorCopy("VERSION_CONFLICT"),
+  },
+  {
+    name: "409 REVOKE_CONFLICT",
+    error: () => apiError(409, "REVOKE_CONFLICT"),
+    grant: renderSiteErrorCopy("REVOKE_CONFLICT"),
+    site: renderSiteErrorCopy("REVOKE_CONFLICT"),
+  },
+  {
+    name: "422 VALIDATION_FAILED",
+    error: () => apiError(422, "VALIDATION_FAILED"),
+    grant: renderSiteErrorCopy("VALIDATION_FAILED"),
+    site: renderSiteErrorCopy("VALIDATION_FAILED"),
+  },
+  {
+    name: "network failure",
+    error: () => apiError(0, "NETWORK_UNREACHABLE"),
+    grant: SITE_NETWORK_ERROR_COPY,
+    site: SITE_NETWORK_ERROR_COPY,
+  },
+];
+const LEAKS = /secret|site-hidden-9|site-b/;
+
+describe("L154 clause 7: error copy and explicit recovery", () => {
+  it.each(COPY_CASES)("site-role-error shows the exact $name copy (manager-only for 403)", async ({ error, grant: copy }) => {
+    m(putSiteMemberRoleOnServer).mockRejectedValue(error());
+    const h = await mountPanel();
+    await grantVia(h, "u3", "editor");
+    const banner = block(h.html(), 'data-testid="site-role-error"');
+    expect(banner).toContain('role="alert"');
+    expect(firstP(banner)).toBe(copy);
+    expect(plain(banner)).not.toMatch(LEAKS);
+    const view = formatCloudRoleError(error(), "grant");
+    expect(hasButton(banner, "重新加载")).toBe(view.canRefresh);
+    expect(hasButton(banner, "重试")).toBe(view.canRetry);
+  });
+
+  it.each(COPY_CASES)("site-ai-error shows the exact $name copy (site copy for 403)", async ({ error, site: copy }) => {
+    m(generateSuggestion).mockRejectedValue(error());
+    const h = await mountWorkbench(EDITOR_B());
+    aimAt(h, "site-b");
+    await generate(h);
+    const banner = block(h.html(), 'data-testid="site-ai-error"');
+    expect(banner).toContain('role="alert"');
+    expect(firstP(banner)).toBe(copy);
+    expect(plain(banner)).not.toMatch(LEAKS);
+    const view = formatCloudRoleError(error(), "site");
+    expect(hasButton(banner, "重试")).toBe(view.canRetry);
+    expect(hasButton(banner, "刷新站点权限与建议")).toBe(view.canRefresh);
+  });
+
+  it.each(COPY_CASES)("builder-cloud-error shows the exact $name copy", async ({ error, site: copy }) => {
+    m(createSiteReleaseOnServer).mockRejectedValue(error());
+    const h = mount(Builder, builderProps(fixture(), "site-b", OPERATOR_B()));
+    click(byTestId(h, "builder-cloud-publish"));
+    await h.settle();
+    const banner = block(h.html(), 'data-testid="builder-cloud-error"');
+    expect(banner).toContain('role="alert"');
+    expect(plain(banner).trim()).toContain(copy);
+    expect(plain(banner)).not.toMatch(LEAKS);
+    const view = formatCloudRoleError(error(), "site");
+    expect(banner.includes('data-testid="builder-cloud-refresh"')).toBe(view.canRefresh);
+    expect(banner.includes('data-testid="builder-cloud-retry"')).toBe(view.canRetry);
+  });
+
+  it("role panel: 重试 replays only the failed PUT and keeps the typed input; nothing retries on its own", async () => {
+    m(putSiteMemberRoleOnServer).mockRejectedValue(apiError(0, "NETWORK_UNREACHABLE"));
+    const h = await mountPanel();
+    await grantVia(h, "u3", "editor");
+    await h.settle();
+    expect(m(putSiteMemberRoleOnServer)).toHaveBeenCalledTimes(1);
+    expect(userInput(h).props.value).toBe("u3");
+    click(buttonIn(byTestId(h, "site-role-error"), "重试"));
+    await h.settle();
+    expect(m(putSiteMemberRoleOnServer)).toHaveBeenCalledTimes(2);
+    expect(m(putSiteMemberRoleOnServer).mock.calls[1]).toEqual(m(putSiteMemberRoleOnServer).mock.calls[0]);
+    expect(m(listSiteMembersOnServer)).toHaveBeenCalledTimes(1);
+    expect(m(h.props.onRefreshAccess)).not.toHaveBeenCalled();
+    expect(userInput(h).props.value).toBe("u3");
+  });
+
+  it("role panel: 重新加载 after a 409 re-reads the list and access without re-sending the PUT", async () => {
+    m(putSiteMemberRoleOnServer).mockRejectedValue(apiError(409, "VERSION_CONFLICT"));
+    const h = await mountPanel();
+    await grantVia(h, "u3", "editor");
+    expect(hasButton(block(h.html(), 'data-testid="site-role-error"'), "重试")).toBe(false);
+    click(buttonIn(byTestId(h, "site-role-error"), "重新加载"));
+    await h.settle();
+    expect(m(listSiteMembersOnServer)).toHaveBeenCalledTimes(2);
+    expect(m(h.props.onRefreshAccess)).toHaveBeenCalledTimes(1);
+    expect(m(putSiteMemberRoleOnServer)).toHaveBeenCalledTimes(1);
+    expect(userInput(h).props.value).toBe("u3");
+    expect(h.html()).not.toContain('data-testid="site-role-error"');
+  });
+
+  it("site AI: 重试 replays the same generate request with the kept input; nothing else is re-sent", async () => {
+    m(generateSuggestion).mockRejectedValue(apiError(0, "NETWORK_UNREACHABLE"));
+    const h = await mountWorkbench(EDITOR_B());
+    aimAt(h, "site-b");
+    change(byLabel(h, "品牌语气要求"), "温和语气");
+    h.flush();
+    await generate(h);
+    const reads = m(fetchWorkspace).mock.calls.length;
+    await h.settle();
+    expect(m(generateSuggestion)).toHaveBeenCalledTimes(1);
+    expect(m(generateSuggestion)).toHaveBeenCalledWith(
+      h.props.session,
+      expect.objectContaining({ target: { kind: "site", field: "headline", siteId: "site-b" }, tone: "温和语气", language: "zh-CN" }),
+    );
+    click(buttonIn(byTestId(h, "site-ai-error"), "重试"));
+    await h.settle();
+    expect(m(generateSuggestion)).toHaveBeenCalledTimes(2);
+    expect(m(generateSuggestion).mock.calls[1]).toEqual(m(generateSuggestion).mock.calls[0]);
+    expect(m(fetchWorkspace).mock.calls.length).toBe(reads);
+    expect(byLabel(h, "品牌语气要求").props.value).toBe("温和语气");
+    expect(byLabel(h, "目标站点").props.value).toBe("site-b");
+  });
+
+  it("site AI: 刷新站点权限与建议 after a 409 reloads suggestions and access without re-generating", async () => {
+    m(generateSuggestion).mockRejectedValue(apiError(409, "VERSION_CONFLICT"));
+    const h = await mountWorkbench(EDITOR_B());
+    aimAt(h, "site-b");
+    await generate(h);
+    const reads = m(fetchWorkspace).mock.calls.length;
+    click(buttonIn(byTestId(h, "site-ai-error"), "刷新站点权限与建议"));
+    await h.settle();
+    expect(m(fetchWorkspace).mock.calls.length).toBe(reads + 1);
+    expect(m(h.props.onRefreshCloudAccess)).toHaveBeenCalledTimes(1);
+    expect(m(generateSuggestion)).toHaveBeenCalledTimes(1);
+  });
+
+  it("site AI: 409 REVOKE_CONFLICT on revoke shows revoke-conflict-banner with the canonical copy and explicit refresh", async () => {
+    m(listSuggestions).mockResolvedValue({ suggestions: [suggestion("sug-a", "site-b", "accepted")] });
+    m(actOnSuggestion).mockRejectedValue(apiError(409, "REVOKE_CONFLICT"));
+    const s = EDITOR_B();
+    const h = await mountWorkbench(s);
+    click(buttonIn(byTestId(h, "suggestion-item-sug-a"), "撤销采纳（恢复原文）"));
+    await h.settle();
+    expect(m(actOnSuggestion)).toHaveBeenCalledWith(s, "sug-a", "revoke", { force: false });
+    const html = h.html();
+    const banner = block(html, 'data-testid="revoke-conflict-banner"');
+    expect(firstP(banner)).toBe(renderSiteErrorCopy("REVOKE_CONFLICT"));
+    expect(plain(banner)).not.toMatch(LEAKS);
+    expect(html).not.toContain('data-testid="site-ai-error"');
+    await h.settle();
+    expect(m(actOnSuggestion)).toHaveBeenCalledTimes(1);
+    const reads = m(fetchWorkspace).mock.calls.length;
+    click(buttonIn(byTestId(h, "revoke-conflict-banner"), "刷新站点权限与建议"));
+    await h.settle();
+    expect(m(fetchWorkspace).mock.calls.length).toBe(reads + 1);
+    expect(m(h.props.onRefreshCloudAccess)).toHaveBeenCalledTimes(1);
+    expect(m(actOnSuggestion)).toHaveBeenCalledTimes(1);
+  });
+
+  it("site AI: a failed reject offers 重试, which replays the same action", async () => {
+    m(listSuggestions).mockResolvedValue({ suggestions: [suggestion("sug-p", "site-b", "pending")] });
+    m(actOnSuggestion).mockRejectedValue(apiError(0, "NETWORK_UNREACHABLE"));
+    const s = EDITOR_B();
+    const h = await mountWorkbench(s);
+    click(buttonIn(byTestId(h, "suggestion-item-sug-p"), "驳回"));
+    await h.settle();
+    expect(firstP(block(h.html(), 'data-testid="site-ai-error"'))).toBe(SITE_NETWORK_ERROR_COPY);
+    click(buttonIn(byTestId(h, "site-ai-error"), "重试"));
+    await h.settle();
+    expect(m(actOnSuggestion)).toHaveBeenCalledTimes(2);
+    expect(m(actOnSuggestion)).toHaveBeenNthCalledWith(2, s, "sug-p", "reject", { force: false });
+  });
+
+  it("Builder: builder-cloud-retry replays only the release and keeps the pending draft", async () => {
+    const state = fixture();
+    const draft = state.sites?.find((x) => x.id === "site-b")?.draft;
+    if (!draft) throw new Error("site-b draft missing");
+    const pending = { ...structuredClone(draft), headline: "待保存的新标题" };
+    m(createSiteReleaseOnServer).mockRejectedValue(apiError(0, "NETWORK_UNREACHABLE"));
+    const h = mount(Builder, builderProps(state, "site-b", OPERATOR_B(), { initialPending: pending }));
+    expect(h.html()).toContain("待保存的新标题");
+    click(byTestId(h, "builder-cloud-publish"));
+    await h.settle();
+    await h.settle();
+    expect(m(createSiteReleaseOnServer)).toHaveBeenCalledTimes(1);
+    expect(h.html()).toContain("待保存的新标题");
+    click(byTestId(h, "builder-cloud-retry"));
+    await h.settle();
+    expect(m(createSiteReleaseOnServer)).toHaveBeenCalledTimes(2);
+    expect(m(createSiteReleaseOnServer).mock.calls[1]).toEqual(m(createSiteReleaseOnServer).mock.calls[0]);
+    expect(m(h.props.onRelease)).not.toHaveBeenCalled();
+    expect(m(h.props.onRefreshCloudAccess)).not.toHaveBeenCalled();
+    expect(h.html()).toContain("待保存的新标题");
+  });
+
+  it("Builder: builder-cloud-refresh after a 409 re-reads access without re-publishing", async () => {
+    m(createSiteReleaseOnServer).mockRejectedValue(apiError(409, "VERSION_CONFLICT"));
+    const h = mount(Builder, builderProps(fixture(), "site-b", OPERATOR_B()));
+    click(byTestId(h, "builder-cloud-publish"));
+    await h.settle();
+    expect(h.html()).not.toContain('data-testid="builder-cloud-retry"');
+    click(byTestId(h, "builder-cloud-refresh"));
+    await h.settle();
+    expect(m(h.props.onRefreshCloudAccess)).toHaveBeenCalledTimes(1);
+    expect(m(createSiteReleaseOnServer)).toHaveBeenCalledTimes(1);
+    expect(h.html()).not.toContain('data-testid="builder-cloud-error"');
+  });
+
+  it("cloud non-default site: builder-cloud-publish calls createSiteReleaseOnServer(session, siteId, revision), not onRelease", async () => {
+    const state = fixture();
+    const s = OPERATOR_B();
+    const h = mount(Builder, builderProps(state, "site-b", s));
+    click(byTestId(h, "builder-cloud-publish"));
+    await h.settle();
+    expect(findSiteMetadata(state, "site-b")).toBeDefined();
+    expect(m(createSiteReleaseOnServer)).toHaveBeenCalledTimes(1);
+    expect(m(createSiteReleaseOnServer)).toHaveBeenCalledWith(s, "site-b", SERVER_REVISION);
+    expect(m(h.props.onRelease)).not.toHaveBeenCalled();
+    expect(h.html()).not.toContain('data-testid="builder-cloud-error"');
+  });
+
+  it("local non-default site: no builder-cloud-publish, builder-default-only-note shown", () => {
+    const html = ssr(Builder, builderProps(fixture(), "site-b", null));
+    expect(html).not.toContain('data-testid="builder-cloud-publish"');
+    expect(html).toContain('data-testid="builder-default-only-note"');
+    expect(m(createSiteReleaseOnServer)).not.toHaveBeenCalled();
+  });
+});
+
+// ---- M2-S8 Round 2 remediation (Role 2 r1, C3625844) -------------------------------
+
+const withoutMetadata = (state: StudioState, siteId: string): StudioState => ({
+  ...state,
+  siteMetadata: state.siteMetadata?.filter((meta) => meta.siteId !== siteId),
+});
+const atRevisionZero = (state: StudioState, siteId: string): StudioState => ({
+  ...state,
+  siteMetadata: state.siteMetadata?.map((meta) => (meta.siteId === siteId ? { ...meta, siteRevision: 0 } : meta)),
+});
+const LOCAL_REVISION_STATES = [
+  ["siteMetadata undefined (seed state)", withoutMetadata],
+  ["siteRevision 0", atRevisionZero],
+] as const;
+
+/** The 4 site mutations run the real cloudClient (requireRevision included) over a stubbed transport. */
+async function realSiteMutations() {
+  const real = await vi.importActual<typeof import("./cloudClient")>("./cloudClient");
+  const transport = vi.fn<(input: unknown, init?: RequestInit) => Promise<Response>>(
+    async () => new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } }),
+  );
+  vi.stubGlobal("fetch", transport);
+  m(createSiteReleaseOnServer).mockImplementation(real.createSiteReleaseOnServer);
+  m(restoreSiteReleaseOnServer).mockImplementation(real.restoreSiteReleaseOnServer);
+  m(delistSiteOnServer).mockImplementation(real.delistSiteOnServer);
+  m(relistSiteOnServer).mockImplementation(real.relistSiteOnServer);
+  return transport;
+}
+async function expectServerRevision(fn: unknown, revisionArg: number, transport: Mock) {
+  expect(m(fn)).toHaveBeenCalledTimes(1);
+  expect(m(fn).mock.calls[0][revisionArg]).toBe(SERVER_REVISION);
+  await expect(m(fn).mock.results[0].value).resolves.toEqual({});
+  const init = transport.mock.calls[transport.mock.calls.length - 1]?.[1] as RequestInit;
+  expect(JSON.parse(String(init.body)).expectedRevision).toBe(SERVER_REVISION);
+}
+
+describe("M2-S8 R2 item 1: cloud site mutations send the live server revision (>= 1)", () => {
+  for (const [label, variant] of LOCAL_REVISION_STATES) {
+    it(`R2-1 ${label}: createSiteReleaseOnServer gets the server revision and passes requireRevision`, async () => {
+      const transport = await realSiteMutations();
+      const state = variant(fixture(), "site-b");
+      expect(revisionOf(state, "site-b")).toBe(0);
+      const s = cloud("owner");
+      const h = mount(Builder, builderProps(state, "site-b", s));
+      click(byTestId(h, "builder-cloud-publish"));
+      await h.settle();
+      expect(m(fetchSiteDetail)).toHaveBeenCalledWith(s, "site-b");
+      await expectServerRevision(createSiteReleaseOnServer, 2, transport);
+      expect(h.html()).not.toContain('data-testid="builder-cloud-error"');
+    });
+
+    it(`R2-1 ${label}: restoreSiteReleaseOnServer gets the server revision and passes requireRevision`, async () => {
+      const transport = await realSiteMutations();
+      const state = variant(fixture(), "site-default");
+      expect(revisionOf(state, "site-default")).toBe(0);
+      const s = cloud("owner");
+      const h = mount(
+        Builder,
+        builderProps(state, "site-default", s, { onRestoreRelease: vi.fn(() => ({ ok: true as const, version: 2, trimmedTotal: 0, nearQuota: false })) }),
+      );
+      click(buttonIn(h, "恢复版本 #1"));
+      h.flush();
+      const confirm = find(h, (el) => typeof el.props.onConfirm === "function" && "target" in el.props, "restore confirm");
+      (confirm.props.onConfirm as () => void)();
+      await h.settle();
+      expect(m(fetchSiteDetail)).toHaveBeenCalledWith(s, "site-default");
+      await expectServerRevision(restoreSiteReleaseOnServer, 3, transport);
+      expect(m(h.props.onRestoreRelease)).toHaveBeenCalledWith("rel-1");
+    });
+
+    it(`R2-1 ${label}: delistSiteOnServer gets the server revision and passes requireRevision`, async () => {
+      const transport = await realSiteMutations();
+      const state = variant(fixture(), "site-b");
+      expect(revisionOf(state, "site-b")).toBe(0);
+      const s = cloud("owner");
+      const h = mount(SiteWorkspace, workspaceProps(state, "site-b", s));
+      (directoryPanel(h).props.onDelist as (id: string) => void)("site-b");
+      await h.settle();
+      expect(m(fetchSiteDetail)).toHaveBeenCalledWith(s, "site-b");
+      await expectServerRevision(delistSiteOnServer, 2, transport);
+    });
+
+    it(`R2-1 ${label}: relistSiteOnServer gets the server revision and passes requireRevision`, async () => {
+      const transport = await realSiteMutations();
+      const state = variant(heldOnB(fixture()), "site-b");
+      expect(revisionOf(state, "site-b")).toBe(0);
+      const s = cloud("owner");
+      const h = mount(SiteWorkspace, workspaceProps(state, "site-b", s));
+      (directoryPanel(h).props.onRelist as (id: string, body: { confirm: true }) => void)("site-b", { confirm: true });
+      await h.settle();
+      expect(m(fetchSiteDetail)).toHaveBeenCalledWith(s, "site-b");
+      await expectServerRevision(relistSiteOnServer, 2, transport);
+    });
+  }
+
+  it("R2-1 a failed server revision lookup maps like the mutation and keeps manual retry", async () => {
+    m(fetchSiteDetail).mockRejectedValueOnce(apiError(0, "NETWORK_UNREACHABLE"));
+    const h = mount(SiteWorkspace, workspaceProps(fixture(), "site-b", OPERATOR_B()));
+    (directoryPanel(h).props.onDelist as (id: string) => void)("site-b");
+    await h.settle();
+    expect(m(delistSiteOnServer)).not.toHaveBeenCalled();
+    expect(directoryPanel(h).props.actionError).toBe(SITE_NETWORK_ERROR_COPY);
+    click(byTestId(h, "site-workspace-cloud-retry").props.children as El);
+    await h.settle();
+    expect(m(delistSiteOnServer)).toHaveBeenCalledTimes(1);
+    expect(m(delistSiteOnServer)).toHaveBeenCalledWith(expect.anything(), "site-b", SERVER_REVISION);
+  });
+});
+
+describe("M2-S8 R2 item 2: SiteWorkspace renders an explicit cloud retry control", () => {
+  it("R2-2 NETWORK_UNREACHABLE on delist shows site-workspace-cloud-retry; one click replays the call once and clears it", async () => {
+    m(delistSiteOnServer).mockRejectedValueOnce(apiError(0, "NETWORK_UNREACHABLE")).mockResolvedValueOnce({});
+    const s = OPERATOR_B();
+    const h = mount(SiteWorkspace, workspaceProps(fixture(), "site-b", s));
+    (directoryPanel(h).props.onDelist as (id: string) => void)("site-b");
+    await h.settle();
+    await h.settle();
+    expect(h.html()).toContain('data-testid="site-workspace-cloud-retry"');
+    const control = byTestId(h, "site-workspace-cloud-retry");
+    const button = find(control, (el) => el.type === "button", "retry button");
+    expect(textOf(button.props.children)).toBe("重试");
+    expect(m(delistSiteOnServer)).toHaveBeenCalledTimes(1);
+    click(button);
+    await h.settle();
+    expect(m(delistSiteOnServer)).toHaveBeenCalledTimes(2);
+    expect(m(delistSiteOnServer).mock.calls[1]).toEqual(m(delistSiteOnServer).mock.calls[0]);
+    expect(h.html()).not.toContain('data-testid="site-workspace-cloud-retry"');
+    expect(directoryPanel(h).props.actionError).toBeNull();
+    expect(m(h.props.onCommit)).toHaveBeenCalledTimes(1);
+  });
+
+  it("R2-2 a 409 conflict is not retryable: no site-workspace-cloud-retry", async () => {
+    m(relistSiteOnServer).mockRejectedValueOnce(apiError(409, "VERSION_CONFLICT"));
+    const state = heldOnB(fixture());
+    const h = mount(SiteWorkspace, workspaceProps(state, "site-b", OPERATOR_B()));
+    (directoryPanel(h).props.onRelist as (id: string, body: { confirm: true }) => void)("site-b", { confirm: true });
+    await h.settle();
+    expect(directoryPanel(h).props.actionError).toBeTruthy();
+    expect(h.html()).not.toContain('data-testid="site-workspace-cloud-retry"');
+  });
+});
+
+const grantSubmit = (root: unknown) =>
+  find(grantForm(root), (el) => el.type === "button" && el.props.type === "submit", "grant submit");
+const enabledRowActions = (root: unknown) =>
+  nodes(root).filter(
+    (el) =>
+      el.type === "button" &&
+      ["更新站点角色", "移除站点角色"].includes(textOf(el.props.children)) &&
+      !el.props.disabled,
+  );
+const SITES_AB = [
+  { id: "site-a", name: "A 店" },
+  { id: "site-b", name: "B 店" },
+];
+const B_MEMBERS = { members: [{ userId: "u7", role: "viewer" }], revision: 5 };
+
+describe("M2-S8 R2 item 3: SiteRoleGrantsPanel resets per site and guards loading", () => {
+  it("R2-3a switching A (r3) -> B with B's list in flight clears A's rows and disables submit and row actions", async () => {
+    const h = await mountPanel({ sites: SITES_AB, initialSiteId: "site-a" });
+    expect(h.html()).toContain('data-testid="site-role-row-u2"');
+    expect(grantSubmit(h).props.disabled).toBe(false);
+    let resolveB: (value: unknown) => void = () => undefined;
+    m(listSiteMembersOnServer).mockImplementationOnce(() => new Promise((resolve) => (resolveB = resolve)));
+    change(byLabel(h, "选择站点"), "site-b");
+    await h.settle();
+    expect(m(listSiteMembersOnServer)).toHaveBeenLastCalledWith(expect.anything(), "site-b");
+    expect(h.html()).not.toContain('data-testid="site-role-row-u2"');
+    expect(grantSubmit(h).props.disabled).toBe(true);
+    expect(enabledRowActions(h)).toEqual([]);
+    change(userInput(h), "u9");
+    h.flush();
+    submit(grantForm(h));
+    await h.settle();
+    expect(m(putSiteMemberRoleOnServer)).not.toHaveBeenCalled();
+    resolveB(B_MEMBERS);
+    await h.settle();
+    expect(h.html()).toContain('data-testid="site-role-row-u7"');
+    expect(h.html()).not.toContain('data-testid="site-role-row-u2"');
+    expect(grantSubmit(h).props.disabled).toBe(false);
+  });
+
+  it("R2-3b a failed load on B never brings back A's rows; submit stays disabled until a successful reload", async () => {
+    const h = await mountPanel({ sites: SITES_AB, initialSiteId: "site-a" });
+    expect(h.html()).toContain('data-testid="site-role-row-u2"');
+    m(listSiteMembersOnServer).mockRejectedValueOnce(apiError(0, "NETWORK_UNREACHABLE"));
+    change(byLabel(h, "选择站点"), "site-b");
+    await h.settle();
+    expect(h.html()).toContain('data-testid="site-role-error"');
+    expect(h.html()).not.toContain('data-testid="site-role-row-u2"');
+    expect(grantSubmit(h).props.disabled).toBe(true);
+    expect(enabledRowActions(h)).toEqual([]);
+    m(listSiteMembersOnServer).mockResolvedValueOnce(B_MEMBERS);
+    click(buttonIn(h, "刷新权限列表"));
+    await h.settle();
+    expect(m(listSiteMembersOnServer)).toHaveBeenLastCalledWith(expect.anything(), "site-b");
+    expect(h.html()).toContain('data-testid="site-role-row-u7"');
+    expect(grantSubmit(h).props.disabled).toBe(false);
+  });
+
+  it("R2-3c a late response for site A after switching to B is ignored", async () => {
+    let resolveA: (value: unknown) => void = () => undefined;
+    m(listSiteMembersOnServer).mockImplementationOnce(() => new Promise((resolve) => (resolveA = resolve)));
+    const h = await mountPanel({ sites: SITES_AB, initialSiteId: "site-a" });
+    m(listSiteMembersOnServer).mockResolvedValueOnce(B_MEMBERS);
+    change(byLabel(h, "选择站点"), "site-b");
+    await h.settle();
+    resolveA(MEMBERS);
+    await h.settle();
+    expect(h.html()).toContain('data-testid="site-role-row-u7"');
+    expect(h.html()).not.toContain('data-testid="site-role-row-u2"');
+  });
+});
+
+// ---- M2-S8 Round 3 (Role 1 r2 remediation items 1-4) -----------------------------
+
+describe("M2-S8 R3 item 1: listing controls follow each row's own capability", () => {
+  it("R3-1 only site-b offers 手动暂停收录 / 确认重新收录 under either active site; unauthorized callbacks make zero requests", async () => {
+    const s = OPERATOR_B();
+    const live = fixture();
+    const heldB = heldOnB(live);
+    const heldBoth = okState(delistLocalSite(heldB, "site-default", revisionOf(heldB, "site-default"), NOW));
+    for (const active of ["site-b", "site-default"]) {
+      const liveHtml = ssr(SiteWorkspace, workspaceProps(live, active, s));
+      expect(hasButton(block(liveHtml, 'data-site-id="site-b"'), "手动暂停收录")).toBe(true);
+      expect(hasButton(block(liveHtml, 'data-site-id="site-default"'), "手动暂停收录")).toBe(false);
+      const heldHtml = ssr(SiteWorkspace, workspaceProps(heldBoth, active, s));
+      expect(hasButton(block(heldHtml, 'data-site-id="site-b"'), "确认重新收录")).toBe(true);
+      expect(hasButton(block(heldHtml, 'data-site-id="site-default"'), "确认重新收录")).toBe(false);
+      expect(hasButton(block(heldHtml, 'data-site-id="site-default"'), "手动暂停收录")).toBe(false);
+      const h = mount(SiteWorkspace, workspaceProps(heldBoth, active, s));
+      const calls = () => [delistSiteOnServer, relistSiteOnServer, fetchSiteDetail].map((fn) => m(fn).mock.calls.length);
+      const before = calls();
+      (directoryPanel(h).props.onDelist as (id: string) => void)("site-default");
+      (directoryPanel(h).props.onRelist as (id: string, body: { confirm: true }) => void)("site-default", { confirm: true });
+      await h.settle();
+      expect(calls()).toEqual(before);
+      expect(m(h.props.onCommit)).not.toHaveBeenCalled();
+    }
+  });
+});
+
+describe("M2-S8 R3 item 2: SiteRoleGrantsPanel invalidates on every same-site reload", () => {
+  it("R3-2 rejected and malformed same-site refreshes leave no writable r3 rows or requests; recovery writes at r5", async () => {
+    const h = await mountPanel({ sites: SITES_AB, initialSiteId: "site-a" });
+    expect(h.html()).toContain('data-testid="site-role-row-u2"');
+    expect(grantSubmit(h).props.disabled).toBe(false);
+    for (const failure of [
+      () => m(listSiteMembersOnServer).mockRejectedValueOnce(apiError(0, "NETWORK_UNREACHABLE")),
+      () => m(listSiteMembersOnServer).mockResolvedValueOnce({ members: "malformed", revision: "r?" }),
+    ]) {
+      failure();
+      click(buttonIn(h, "刷新权限列表"));
+      await h.settle();
+      expect(m(listSiteMembersOnServer)).toHaveBeenLastCalledWith(expect.anything(), "site-a");
+      expect(h.html()).toContain('data-testid="site-role-error"');
+      expect(h.html()).not.toContain('data-testid="site-role-row-u2"');
+      expect(grantSubmit(h).props.disabled).toBe(true);
+      expect(enabledRowActions(h)).toEqual([]);
+      change(userInput(h), "u9");
+      h.flush();
+      submit(grantForm(h));
+      await h.settle();
+      expect(m(putSiteMemberRoleOnServer)).not.toHaveBeenCalled();
+      expect(m(deleteSiteMemberRoleOnServer)).not.toHaveBeenCalled();
+    }
+    m(listSiteMembersOnServer).mockResolvedValueOnce({ members: [{ userId: "u2", role: "editor" }], revision: 5 });
+    click(buttonIn(h, "刷新权限列表"));
+    await h.settle();
+    expect(h.html()).toContain('data-testid="site-role-row-u2"');
+    expect(grantSubmit(h).props.disabled).toBe(false);
+    change(userInput(h), "u9");
+    h.flush();
+    submit(grantForm(h));
+    await h.settle();
+    expect(m(putSiteMemberRoleOnServer)).toHaveBeenCalledTimes(1);
+    expect(m(putSiteMemberRoleOnServer).mock.calls[0][1]).toBe("site-a");
+    expect(m(putSiteMemberRoleOnServer).mock.calls[0][4]).toBe(5);
+  });
+});
+
+describe("M2-S8 R3 item 3: a new cloud sibling resolves against its own draft", () => {
+  const DEFAULT_MARK = "默认站点标记标题";
+  const B_MARK = "B 店自有草稿标题";
+  const onlyDefault = (): StudioState => {
+    const seed = createSeed();
+    const products = seed.products.map((p, i) => (i < 3 ? { ...p, status: "ready" as const } : p));
+    return { ...seed, products, site: { ...seed.site, headline: DEFAULT_MARK, productIds: [products[0].id], generated: true } };
+  };
+  const withB = (state: StudioState) =>
+    okState(
+      createLocalSite(
+        state,
+        { id: "site-b", slug: "b-store", name: "B 店", draft: { ...structuredClone(state.site), headline: B_MARK } },
+        NOW,
+      ),
+    );
+  const ONLY_B = () => cloud("viewer", [grant("site-b", "editor")]);
+
+  it("R3-3 Builder shows no default text or actions while site-b is unresolved, then only B's draft", () => {
+    const state = onlyDefault();
+    const pending = ssr(Builder, builderProps(state, "site-b", ONLY_B()));
+    expect(pending).toContain('data-testid="builder-cloud-unresolved"');
+    expect(decode(pending)).not.toContain(DEFAULT_MARK);
+    for (const absent of ["builder-default-only-note", "release-history-panel", "builder-cloud-publish"]) {
+      expect(pending).not.toContain(absent);
+    }
+    expect(hasButton(pending, "生成并保存草稿")).toBe(false);
+    const loaded = ssr(Builder, builderProps(withB(state), "site-b", ONLY_B()));
+    expect(loaded).not.toContain('data-testid="builder-cloud-unresolved"');
+    expect(decode(loaded)).toContain(B_MARK);
+    expect(decode(loaded)).not.toContain(DEFAULT_MARK);
+    expect(findButton(loaded, "生成并保存草稿")?.disabled).toBe(false);
+  });
+
+  it("R3-3 a mounted Builder starts from B's own draft once it arrives (no default carry-over)", () => {
+    const props = builderProps(onlyDefault(), "site-b", ONLY_B());
+    const h = mount(Builder, props);
+    expect(decode(h.html())).not.toContain(DEFAULT_MARK);
+    props.state = withB(props.state);
+    h.rerender();
+    expect(decode(h.html())).toContain(B_MARK);
+    expect(decode(h.html())).not.toContain(DEFAULT_MARK);
+  });
+
+  it("R3-3 the transition render that brings B's draft never paints the default site, before effects flush", () => {
+    const props = builderProps(onlyDefault(), "site-b", ONLY_B());
+    const trees: ReactNode[] = [];
+    // Records every returned tree, including the one rendered before its queued effects run.
+    const Spy = (p: typeof props) => {
+      const tree = Builder(p);
+      trees.push(tree);
+      return tree;
+    };
+    const h = mount(Spy, props);
+    expect(decode(h.html())).not.toContain(DEFAULT_MARK);
+    const first = trees.length;
+    props.state = withB(props.state);
+    h.rerender();
+    const transition = decode(markup(trees[first]));
+    expect(transition).not.toContain('data-testid="builder-cloud-unresolved"');
+    expect(transition).toContain(B_MARK);
+    expect(transition).not.toContain(DEFAULT_MARK);
+    for (const tree of trees.slice(first)) expect(decode(markup(tree))).not.toContain(DEFAULT_MARK);
+  });
+});
+
+describe("M2-S8 R3 item 4: cloud manifest download is GET /sites/manifest only", () => {
+  function stubDownload() {
+    const blobs: Blob[] = [];
+    const created = vi.spyOn(URL, "createObjectURL").mockImplementation((blob) => {
+      blobs.push(blob as Blob);
+      return "blob:m2-s8-r3";
+    });
+    const revoked = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => undefined);
+    vi.stubGlobal("document", {
+      createElement: () => ({ click: () => undefined, remove: () => undefined }),
+      body: { appendChild: () => undefined },
+    });
+    return { blobs, restore: () => (created.mockRestore(), revoked.mockRestore()) };
+  }
+  const BYTES = '{"schemaVersion":1,"sites":[{"siteId":"site-b"}]}\n';
+  const served = { bytes: BYTES, manifest: { schemaVersion: 1, sites: [{ siteId: "site-b" }] } };
+  // Round 4 item 2: found by its visible label, which predates the data-testid.
+  const EXPORT_LABEL = "导出站点清单（sites-index.json）";
+  const exportButton = (root: unknown) =>
+    nodes(root).find((el) => el.type === "button" && textOf(el).includes(EXPORT_LABEL));
+
+  it("R3-4 downloads only current server bytes; denied offers nothing; late bytes after a switch or revocation are dropped", async () => {
+    const dl = stubDownload();
+    try {
+      const state = fixture(); // site-hidden-9 is listed locally but hidden from this member
+      const s = EDITOR_B();
+      m(fetchSiteManifestOnServer).mockResolvedValueOnce(served);
+      const h = mount(SiteWorkspace, workspaceProps(state, "site-b", s));
+      click(exportButton(h) as El);
+      await h.settle();
+      expect(m(fetchSiteManifestOnServer)).toHaveBeenCalledWith(s, { download: true });
+      expect(dl.blobs).toHaveLength(1);
+      const text = await dl.blobs[0].text();
+      expect(text).toBe(BYTES);
+      expect(text).not.toContain("site-hidden-9");
+      expect(text).not.toContain("hidden-store");
+
+      const denied = mount(SiteWorkspace, workspaceProps(state, "site-b", s, { cloudAccessDenied: true }));
+      expect(exportButton(denied)).toBeUndefined();
+      expect(denied.html()).not.toContain("site-hidden-9");
+
+      for (const mutate of [
+        (p: WorkspaceProps) => (p.activeSiteId = "site-default"),
+        (p: WorkspaceProps) => (p.cloudSession = cloud("viewer", [grant("site-default", "viewer")])),
+      ]) {
+        let resolveLate: (value: unknown) => void = () => undefined;
+        m(fetchSiteManifestOnServer).mockImplementationOnce(() => new Promise((resolve) => (resolveLate = resolve)));
+        const props = workspaceProps(state, "site-b", s);
+        const late = mount(SiteWorkspace, props);
+        click(exportButton(late) as El);
+        await late.settle();
+        mutate(props);
+        late.rerender();
+        resolveLate({ bytes: "LATE-SITE-B\n", manifest: { sites: [{ siteId: "site-b" }] } });
+        await late.settle();
+        expect(dl.blobs).toHaveLength(1);
+      }
+      expect(m(fetchSiteManifestOnServer)).toHaveBeenCalledTimes(3);
+    } finally {
+      dl.restore();
+    }
+  });
+
+  it("R3-4 revoking a server-only grant while the manifest is in flight drops the late bytes", async () => {
+    const dl = stubDownload();
+    try {
+      // site-server-only is granted on the server but has no local directory row.
+      const s = cloud("viewer", [
+        grant("site-default", "viewer"),
+        grant("site-b", "editor"),
+        grant("site-server-only", "editor"),
+      ]);
+      let resolveLate: (value: unknown) => void = () => undefined;
+      m(fetchSiteManifestOnServer).mockImplementationOnce(() => new Promise((resolve) => (resolveLate = resolve)));
+      const props = workspaceProps(fixture(), "site-b", s);
+      const h = mount(SiteWorkspace, props);
+      click(exportButton(h) as El);
+      await h.settle();
+      expect(m(fetchSiteManifestOnServer)).toHaveBeenCalledWith(s, { download: true });
+      props.cloudSession = { ...s, siteRoles: (s.siteRoles ?? []).filter((g) => g.siteId !== "site-server-only") };
+      h.rerender();
+      resolveLate(served);
+      await h.settle();
+      expect(dl.blobs).toHaveLength(0);
+    } finally {
+      dl.restore();
+    }
+  });
+
+  it("R3-4 a rejected cloud manifest request shows the error, downloads nothing and has no local fallback", async () => {
+    const dl = stubDownload();
+    try {
+      for (const err of [apiError(403, "PERMISSION_DENIED"), new TypeError("Failed to fetch")]) {
+        m(fetchSiteManifestOnServer).mockRejectedValueOnce(err);
+        const h = mount(SiteWorkspace, workspaceProps(fixture(), "site-b", EDITOR_B()));
+        click(exportButton(h) as El);
+        await h.settle();
+        expect(decode(h.html())).toContain(formatCloudRoleError(err, "site").message);
+      }
+      expect(dl.blobs).toHaveLength(0);
+    } finally {
+      dl.restore();
+    }
+  });
+
+  it("R3-4 local mode still downloads the serialized local manifest", async () => {
+    const dl = stubDownload();
+    try {
+      const calls = m(fetchSiteManifestOnServer).mock.calls.length;
+      const h = mount(SiteWorkspace, workspaceProps(fixture(), "site-b", null));
+      click(exportButton(h) as El);
+      await h.settle();
+      expect(m(fetchSiteManifestOnServer).mock.calls.length).toBe(calls);
+      expect(dl.blobs).toHaveLength(1);
+      const local = JSON.parse(await dl.blobs[0].text()) as { sites?: unknown };
+      expect(Array.isArray(local.sites)).toBe(true);
+    } finally {
+      dl.restore();
+    }
+  });
+});

@@ -104,3 +104,67 @@ describe("operational gates with the signed catalog", () => {
     expect(() => bridge.pair(bridge.bootstrapCode)).toThrow("ACCESS_DENIED");
   });
 });
+
+import { decodeQuota, fixtureAdapter, privatePorts } from "../../local-worker/cliAdapters";
+import type { Invoke } from "../../local-worker/cliContract";
+
+describe("offline native port", () => {
+  const entry = { cli: "codex" as const, models: ["fixture"], defaultEfforts: [],
+    perModelEfforts: { fixture: ["small"] }, nativeInvokeSupported: true, nativeQuotaSupported: true };
+  const invoke: Invoke = { op: "invoke", cli: "codex", requestId: "unit",
+    prompt: { target: { kind: "product", productId: "private-product", field: "seoTitle" }, maxChars: 70 } };
+  it("omits unset overrides and keeps both missing and mismatched reported model identities", async () => {
+    expect(Object.keys(privatePorts)).toEqual(cliCatalog.map(item => item.cli));
+    for (const explicit of [false, true]) for (const effectiveModel of [undefined, "fixture", "another"]) {
+      const adapter = fixtureAdapter(() => ({ executable: "fixture-only", args: ["structured"],
+        modelFlag: "--model", effortFlag: "--effort" }), {
+        start(binary, argv, options, emit) {
+          expect(binary).toBe("fixture-only");
+          expect(argv).toEqual(explicit ? ["structured", "--model", "fixture", "--effort", "small"] : ["structured"]);
+          expect(options).toEqual({ shell: false, windowsHide: true, env: {},
+            stdin: JSON.stringify({ target: { kind: "product", field: "seoTitle" }, maxChars: 70 }) });
+          emit("stdout", Buffer.from(JSON.stringify({ suggestion: { content: "editable" }, effectiveModel })));
+          return { terminateTree: vi.fn(), finished: Promise.resolve("ok") };
+        },
+      });
+      const result = await adapter(explicit ? { ...invoke, model: "fixture", reasoningEffort: "small" } : invoke,
+        entry, limits, new AbortController().signal);
+      expect(result).toMatchObject({ ok: true, suggestion: { content: "editable" },
+        modelResolution: explicit ? "explicit_static" : "cli_default", requestedModel: explicit ? "fixture" : null });
+      if (effectiveModel === undefined) expect(result).not.toHaveProperty("effectiveModel");
+      else expect(result).toHaveProperty("effectiveModel", effectiveModel);
+    }
+  });
+  it("terminates the owned child immediately on cancellation and combined output overflow", async () => {
+    for (const reason of ["cancel", "cap"]) {
+      const controller = new AbortController();
+      let finish!: (status: "ok") => void;
+      const finished = new Promise<"ok">(resolve => { finish = resolve; });
+      const terminateTree = vi.fn(() => finish("ok"));
+      let write!: (stream: "stdout" | "stderr", chunk: Uint8Array) => void;
+      const adapter = fixtureAdapter(() => ({ executable: "fixture-only", args: [] }), {
+        start(_binary, _args, _options, emit) { write = emit; return { finished, terminateTree }; },
+      });
+      const call = adapter(invoke, entry, limits, controller.signal);
+      if (reason === "cancel") controller.abort();
+      else {
+        write("stdout", Buffer.alloc(limits.maxOutputBytes));
+        write("stderr", Buffer.alloc(1));
+      }
+      expect(terminateTree).toHaveBeenCalledTimes(1);
+      await expect(call).resolves.toMatchObject({ ok: false,
+        error: { code: reason === "cancel" ? "CLI_CANCELLED" : "CLI_OUTPUT_TOO_LARGE" } });
+    }
+  });
+  it("preserves healthy siblings and drops stale counts on an exhausted or malformed window", () => {
+    const refreshedAt = "2026-12-01T01:02:03.000Z";
+    const stamp = Date.parse(refreshedAt);
+    const healthy = { status: "ok", window: "day", usage: { value: 0, unit: "%" }, remaining: { value: 100, unit: "%" } };
+    const empty = { ...healthy, window: "week", remaining: { value: 0, unit: "%" } };
+    const malformed = { ...healthy, window: "month", remaining: { value: Infinity, unit: "%" } };
+    expect(decodeQuota({ refreshedAt, windows: [healthy, empty, malformed] }, stamp, stamp))
+      .toMatchObject({ windows: [healthy, { window: "week", status: "exhausted" },
+        { window: "month", status: "unreadable", unreadableReason: "parse_error" }] });
+    expect(decodeQuota({ refreshedAt, windows: [healthy] }, stamp + 1, stamp + 2)).toMatchObject({ outputSource: "none" });
+  });
+});

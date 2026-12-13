@@ -332,6 +332,12 @@ it.each(["official", "legacy"] as const)("preserves discovery and %s HTTP genera
   };
   const test = () => call(`/ai/custom-configs/${config.configRef}/1/test`, { model: "alpha", confirmed: true });
   const compatible = async (count: number) => {
+    if (mode === "official") {
+      const catalog = await fetch(`${root}/ai/models`, { headers: { Authorization: `Bearer ${token}` } });
+      expect(catalog.status).toBe(200);
+      expect(await catalog.json()).toMatchObject({ provider: "openai", region: "global", eligibleModels: [model] });
+      expect(transport).toHaveBeenCalledTimes(count - 1);
+    }
     const found = await call("/ai/custom-configs", { configName: `Discovery ${count}`, baseUrl: "https://discovery.example", apiKey: "fixture" });
     expect(found).toMatchObject({ status: 201, body: { configRef: expect.any(String), revision: 1 } });
     const details = await fetch(`${root}/ai/custom-configs/${found.body.configRef}/1`, { headers: { Authorization: `Bearer ${token}` } });

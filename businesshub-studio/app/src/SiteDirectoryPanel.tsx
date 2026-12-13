@@ -1022,8 +1022,61 @@ export function siteDisplayName(state: StudioState, siteId: string, slug: string
   return siteId === DEFAULT_SITE_ID ? DEFAULT_SITE_DISPLAY_NAME : slug;
 }
 
-/** Directory rows from the reconciled local state (site-default first). */
-export function buildSiteDirectoryRows(state: StudioState, now: string): SiteDirectoryRow[] {
+/** M2-S8b Slice 1c fix B: server-only row facts, kept for one cloud session identity. */
+export type CloudSiteView = {
+  blockers: readonly string[];
+  lifecycle: SiteLifecycleStatus | null;
+  releaseCount: number | null;
+};
+const cloudSiteViews = new Map<string, Map<string, CloudSiteView>>();
+export function rememberCloudSiteView(key: string, siteId: string, view: CloudSiteView): void {
+  // Another session identity in this tab (account switch) drops every earlier view.
+  for (const other of [...cloudSiteViews.keys()]) if (other !== key) cloudSiteViews.delete(other);
+  const views = cloudSiteViews.get(key) ?? new Map<string, CloudSiteView>();
+  views.set(siteId, view);
+  cloudSiteViews.set(key, views);
+}
+export function cloudSiteView(key: string, siteId: string): CloudSiteView | undefined {
+  return cloudSiteViews.get(key)?.get(siteId);
+}
+/** Sign-out or session change: no cached blockers or lifecycle survive. */
+export function clearCloudSiteViews(): void {
+  cloudSiteViews.clear();
+}
+function isListingBlocker(value: string): value is ListingBlocker {
+  return Object.prototype.hasOwnProperty.call(LISTING_REASON_SENTENCES, value);
+}
+
+/**
+ * Directory rows (site-default first). Local mode reconciles local state; cloud mode
+ * (options.cloud = the session view key) shows the server-hydrated lifecycle, listing
+ * and blockers as-is.
+ */
+export function buildSiteDirectoryRows(
+  state: StudioState,
+  now: string,
+  options: { cloud?: string | null } = {},
+): SiteDirectoryRow[] {
+  const cloudKey = options.cloud;
+  if (cloudKey) {
+    return listSites(state).flatMap((site) => {
+      const meta = findSiteMetadata(state, site.id);
+      if (!meta) return [];
+      const view = cloudSiteView(cloudKey, site.id);
+      return [
+        {
+          id: site.id,
+          name: siteDisplayName(state, site.id, site.slug),
+          slug: site.slug,
+          isDefault: site.id === DEFAULT_SITE_ID,
+          lifecycle: view?.lifecycle ?? meta.lifecycleStatus,
+          listing: meta.listing,
+          blockers: (view?.blockers ?? []).filter(isListingBlocker),
+          readOnly: site.archived,
+        },
+      ];
+    });
+  }
   const reconciled = reconcileLocalSites(state, now);
   return listSites(reconciled).flatMap((site) => {
     const meta = findSiteMetadata(reconciled, site.id);

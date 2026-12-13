@@ -14,6 +14,7 @@ import {
   SiteStatusChip,
   SiteDirtySwitchDialog,
   buildAssortmentItems,
+  rememberCloudSiteView,
   buildSiteDirectoryRows,
   buildSitesIndexManifest,
   createListingSourceImport,
@@ -2794,6 +2795,71 @@ function withServerSiteRevision<T>(
 
 type ServerSiteAnswer = cloudSites.SiteWriteResponse;
 
+/** M2-S8b Slice 1c fix B: the in-memory server view of a site is scoped to one session identity. */
+export function cloudSiteViewKey(session: CloudSession): string {
+  return [session.tenant?.id ?? "", session.user?.id ?? "", session.token].join("|");
+}
+
+/**
+ * M2-S8b Slice 1c fix A: the server sends flat listingState / listingReason; a nested
+ * listing object is read only when the flat fields are absent.
+ */
+export function serverListingFields(
+  record: Record<string, unknown>,
+  prior: m2Model.SiteLocalMetadata["listing"] | undefined,
+  now: string,
+): unknown {
+  if (record.listingState === undefined && record.listing !== undefined) return record.listing;
+  const state = record.listingState;
+  if (state !== "listed" && state !== "unlisted" && state !== "delisted") return undefined;
+  const reason = typeof record.listingReason === "string" ? record.listingReason : null;
+  return {
+    state,
+    source: state === "delisted" ? (reason === "MANUAL_HOLD" ? "manual" : "auto") : null,
+    automatic: state === "listed",
+    reason,
+    listedAt: state === "listed" ? (prior?.listedAt ?? now) : null,
+  };
+}
+
+/** M2-S8b Slice 1c fix D: PATCH the name, plus the slug only when it is non-empty and changed. */
+export function editPatchBody(
+  state: StudioState,
+  siteId: string,
+  name: string,
+  slug: string,
+): { name: string; slug?: string } {
+  const current = m2Model.listSites(state).find((site) => site.id === siteId)?.slug;
+  return slug && slug !== current ? { name, slug } : { name };
+}
+
+/** M2-S8b Slice 1c: cloud Builder save / saveOrder PATCH the draft at the live server revision. */
+export function patchCloudSiteDraft(
+  session: CloudSession,
+  siteId: string,
+  draft: SiteDraft,
+): Promise<ServerSiteAnswer> {
+  return withServerSiteRevision(session, siteId, (expectedRevision) =>
+    cloudSites.patchSiteOnServer(session, siteId, {
+      draft: cloudSites.toServerSiteDraft(draft),
+      expectedRevision,
+    }),
+  );
+}
+
+/** M2-S8b Slice 1c fix C: keeps site-default and the siblings the server listed. */
+export function pruneCloudSiblings(state: StudioState, ids: readonly string[]): StudioState {
+  const keep = (id: string) => id === m2Model.DEFAULT_SITE_ID || ids.includes(id);
+  const sites = (state.sites ?? []).filter((entry) => keep(entry.id));
+  const siteMetadata = (state.siteMetadata ?? []).filter((meta) => keep(meta.siteId));
+  if (
+    sites.length === (state.sites ?? []).length &&
+    siteMetadata.length === (state.siteMetadata ?? []).length
+  )
+    return state;
+  return { ...state, sites, siteMetadata };
+}
+
 /**
  * M2-S8b F1: folds one server site answer (GET detail or a write response) into the
  * local projection: draft, name/slug, lifecycle, live revision, listing and flags.
@@ -2803,6 +2869,7 @@ export function applyServerSite(
   state: StudioState,
   answer: ServerSiteAnswer,
   now: string,
+  viewKey: string | null = null,
 ): StudioState {
   const record = answer.site;
   const id = typeof record?.id === "string" ? record.id : "";
@@ -2832,7 +2899,19 @@ export function applyServerSite(
   }
   next = m2Store.reconcileLocalSites(next, now);
   const selected = new Set(draft.productIds);
-  const listing = m2Model.listingFieldsSchema.safeParse(record.listing);
+  const priorListing = m2Model.findSiteMetadata(state, id)?.listing;
+  const listing = m2Model.listingFieldsSchema.safeParse(
+    serverListingFields(record, priorListing, now),
+  );
+  if (viewKey) {
+    rememberCloudSiteView(viewKey, id, {
+      blockers: Array.isArray(answer.blockers)
+        ? answer.blockers.filter((b): b is string => typeof b === "string")
+        : [],
+      lifecycle: lifecycle.success ? lifecycle.data : null,
+      releaseCount: Array.isArray(answer.releases) ? answer.releases.length : null,
+    });
+  }
   const revision = answer.siteRevision;
   // Reconciling one server site never bumps another site's stored server revision.
   const keepRevision = (meta: m2Model.SiteLocalMetadata) => {
@@ -2865,28 +2944,43 @@ export function applyServerSite(
   };
 }
 
-/** M2-S8b F1: every visible page of GET /sites, then GET /sites/:id per listed site. */
+/**
+ * M2-S8b F1: every visible page of GET /sites (limit 50), then GET /sites/:id per listed
+ * site. Slice 1c fix C: after a complete listing, non-default siblings the server did not
+ * return (stale, revoked or hidden) are dropped. state may be a getter, so the answers fold
+ * into the latest local state once every request has settled.
+ */
 export async function hydrateCloudSites(
   session: CloudSession,
-  state: StudioState,
+  state: StudioState | (() => StudioState),
   now: string,
   options: cloudSites.SiteRequestOptions = {},
 ): Promise<StudioState> {
   const ids: string[] = [];
   let cursor: string | undefined;
+  let complete = false;
   for (let page = 0; page < 50; page += 1) {
-    const answer = await cloudSites.listSitesOnServer(session, cursor ? { cursor } : {}, options);
+    const answer = await cloudSites.listSitesOnServer(
+      session,
+      cursor ? { limit: 50, cursor } : { limit: 50 },
+      options,
+    );
     for (const site of answer.sites ?? []) {
       if (typeof site.id === "string" && site.id && !ids.includes(site.id)) ids.push(site.id);
     }
     cursor =
       typeof answer.nextCursor === "string" && answer.nextCursor ? answer.nextCursor : undefined;
-    if (!cursor) break;
+    if (!cursor) {
+      complete = true;
+      break;
+    }
   }
-  let next = state;
-  for (const id of ids) {
-    next = applyServerSite(next, await cloudSites.fetchSiteDetail(session, id, options), now);
-  }
+  const answers: ServerSiteAnswer[] = [];
+  for (const id of ids) answers.push(await cloudSites.fetchSiteDetail(session, id, options));
+  let next = typeof state === "function" ? state() : state;
+  if (complete) next = pruneCloudSiblings(next, ids);
+  const viewKey = cloudSiteViewKey(session);
+  for (const answer of answers) next = applyServerSite(next, answer, now, viewKey);
   return next;
 }
 
@@ -2917,6 +3011,7 @@ export function Builder({
   cloudAccessDenied = false,
   onRefreshCloudAccess,
   onCloudSiteRevoked,
+  onCloudSave,
 }: {
   state: StudioState;
   mediaVersion?: number;
@@ -2941,6 +3036,8 @@ export function Builder({
   cloudAccessDenied?: boolean;
   onRefreshCloudAccess?: () => Promise<void>;
   onCloudSiteRevoked?: (siteId: string) => void;
+  /** M2-S8b Slice 1c: cloud Save (server PATCH first); resolves false when the answer was dropped. */
+  onCloudSave?: (draft: SiteDraft) => Promise<boolean>;
 }) {
   const readyProducts = state.products.filter((p) => p.status === "ready");
   const pendingProducts = state.products.filter(
@@ -2979,6 +3076,24 @@ export function Builder({
       )
         .then(() => {
           if (defaultOnly) onRelease();
+        })
+        .catch((err: unknown) => cloudFail(err, attempt))
+        .finally(() => setCloudBusy(false));
+    };
+    attempt();
+  };
+  // M2-S8b Slice 1c: in cloud mode Save PATCHes the server first; a failure (403/404/409/422
+  // included) keeps every unsaved edit and offers the manual retry.
+  const cloudSaving = Boolean(cloudSession && onCloudSave);
+  const cloudSave = (savedSite: SiteDraft, after: () => void) => {
+    const save = onCloudSave;
+    if (!save) return;
+    const attempt = () => {
+      setCloudBusy(true);
+      setCloudError(null);
+      save(savedSite)
+        .then((committed) => {
+          if (committed) after();
         })
         .catch((err: unknown) => cloudFail(err, attempt))
         .finally(() => setCloudBusy(false));
@@ -3251,6 +3366,15 @@ export function Builder({
   const saveAndExport = () => {
     if (!canEdit) return;
     const savedSite = { ...pendingSite, generated: true };
+    if (cloudSaving) {
+      cloudSave(savedSite, () => {
+        setUnsavedSaveError(null);
+        setDraft(savedSite);
+        setUnsavedPrompt(false);
+        void openExportSummary({ ...state, site: savedSite });
+      });
+      return;
+    }
     // U-11：保存失败时保留提示框并显示错误，不继续导出。
     if (!onSave(savedSite)) {
       setUnsavedSaveError(
@@ -3338,6 +3462,10 @@ export function Builder({
   const submit = () => {
     if (!selection.length || !canEdit) return;
     const savedSite = { ...draft, generated: true, productIds: selection };
+    if (cloudSaving) {
+      cloudSave(savedSite, () => setDraft(savedSite));
+      return;
+    }
     // U-11：保存失败（错误已由 App 提示）时不更新草稿，保持未保存状态。
     if (!onSave(savedSite)) return;
     setDraft(savedSite);
@@ -4274,6 +4402,13 @@ export function Builder({
               ...pendingSite,
               generated: true,
             };
+            if (cloudSaving) {
+              cloudSave(savedSite, () => {
+                setDraft(savedSite);
+                initiateRestore(target, { ...state, site: savedSite });
+              });
+              return;
+            }
             // U-11：保存失败（错误已由 App 提示）时不继续恢复流程。
             if (!onSave(savedSite)) return;
             setDraft(savedSite);
@@ -5706,7 +5841,11 @@ export function SiteWorkspace({
   const formId = useId();
   const nameId = useId();
   const slugId = useId();
-  const rows = useMemo(() => buildSiteDirectoryRows(state, new Date().toISOString()), [state]);
+  const viewKey = cloudSession ? cloudSiteViewKey(cloudSession) : null;
+  const rows = useMemo(
+    () => buildSiteDirectoryRows(state, new Date().toISOString(), { cloud: viewKey }),
+    [state, viewKey],
+  );
   const activeSite = m2Model.findSite(state, activeSiteId);
   const items = useMemo(
     () => buildAssortmentItems(state, activeSiteId, pendingOrder ?? undefined),
@@ -5783,7 +5922,7 @@ export function SiteWorkspace({
       call(session)
         .then((answer) => {
           if (epoch !== scopeEpoch.current) return;
-          if (!onCommit(applyServerSite(stateRef.current, answer, now()))) return;
+          if (!onCommit(applyServerSite(stateRef.current, answer, now(), cloudSiteViewKey(session)))) return;
           setActionError(null);
           handlers.onApplied?.();
         })
@@ -5884,8 +6023,48 @@ export function SiteWorkspace({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [focusNonce]);
 
+  // M2-S8b Slice 1c: a cloud save PATCHes the staged draft (order plus Builder edits) at the
+  // live server revision; pending edits clear only after the server answer is folded in.
+  const stageSiteDraft = (siteId: string): { draft: SiteDraft | null; errorCode?: string } => {
+    const box: { state: StudioState | null } = { state: null };
+    const result = saveSiteEdits(
+      state,
+      siteId,
+      { builder: builderPending, order: pendingOrder },
+      (next) => {
+        box.state = next;
+        return true;
+      },
+      now(),
+      buildDefaultSite,
+    );
+    if (!result.ok) return { draft: null, errorCode: result.errorCode ?? undefined };
+    return { draft: box.state ? siteBuilderSource(box.state, siteId) : null };
+  };
+  const cloudSaveOrder = (onSaved: () => void): void => {
+    if (!activeSite) return;
+    const siteId = activeSite.id;
+    const staged = stageSiteDraft(siteId);
+    const draft = staged.draft;
+    if (!draft) {
+      if (staged.errorCode) setActionError(siteCommandErrorCopy(staged.errorCode));
+      return;
+    }
+    cloudSiteWrite(siteId, (session) => patchCloudSiteDraft(session, siteId, draft), {
+      onApplied: () => {
+        setPendingOrder(null);
+        onDiscardBuilder();
+        onSaved();
+      },
+    });
+  };
+
   const saveOrder = (): boolean => {
     if (!dirty || !activeSite) return true;
+    if (cloudSession) {
+      cloudSaveOrder(() => undefined);
+      return false;
+    }
     // R1#3/R1#4: onCommit is App's commitPersistFirst; Builder edits and the
     // pending order go out in one commit. On refusal studio and both pending
     // edits stay untouched for a retry, and the switch does not happen.
@@ -5910,6 +6089,28 @@ export function SiteWorkspace({
   // R1#4 r3: Save / Discard / Cancel of the dirty-switch prompt (directory or Overview).
   const resolvePrompt = (choice: SiteSwitchChoice) => {
     if (!switchPrompt) return;
+    if (cloudSession && choice === "save" && dirty) {
+      const prompt = switchPrompt;
+      cloudSaveOrder(() => {
+        const done = resolveSiteSwitch("discard", {
+          state: stateRef.current,
+          activeSiteId,
+          session: { builder: null, order: null },
+          prompt,
+          onCommit,
+          now: now(),
+          buildDefault: buildDefaultSite,
+        });
+        if (!done.ok) return;
+        setSwitchPrompt(null);
+        if (done.activeSiteId !== activeSiteId) {
+          switchTo(done.activeSiteId);
+          setActionError(null);
+        }
+        if (done.returnToOverview) onReturnToOverview?.(done.returnToOverview);
+      });
+      return;
+    }
     const result = resolveSiteSwitch(choice, {
       state,
       activeSiteId,
@@ -5966,7 +6167,7 @@ export function SiteWorkspace({
         siteId,
         (session) =>
           withServerSiteRevision(session, siteId, (expectedRevision) =>
-            cloudSites.patchSiteOnServer(session, siteId, { name, slug, expectedRevision }),
+            cloudSites.patchSiteOnServer(session, siteId, { ...editPatchBody(stateRef.current, siteId, name, slug), expectedRevision }),
           ),
         done,
       );

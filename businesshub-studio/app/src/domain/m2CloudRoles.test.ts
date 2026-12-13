@@ -44,12 +44,16 @@ import { CloudWorkbench, SiteRoleGrantsPanel } from "../cloudFeatures";
 import {
   applyServerSite,
   Builder,
+  cloudSiteViewKey,
   createCloudSite,
+  editPatchBody,
   hydrateCloudSites,
+  patchCloudSiteDraft,
+  serverListingFields,
   SiteOverviewSummary,
   SiteWorkspace,
 } from "../features";
-import { SiteDirectoryPanel } from "../SiteDirectoryPanel";
+import { SiteDirectoryPanel, buildSiteDirectoryRows, clearCloudSiteViews } from "../SiteDirectoryPanel";
 import { createSeed } from "./seed";
 import { archiveLocalSite, createLocalSite, delistLocalSite } from "./store";
 import { findSiteMetadata, type Release, type StudioState } from "./model";
@@ -2205,9 +2209,9 @@ describe("M2-S8b F1: cloud site hydration and server writes", () => {
     const fetchImpl = vi.fn(async (input: unknown) => {
       const url = String(input);
       calls.push(url);
-      if (url.includes("/sites?cursor=c2"))
+      if (url.includes("/sites?limit=50&cursor=c2"))
         return json({ sites: [{ id: "site-srv", name: "Srv", slug: "site-srv-slug" }], nextCursor: null });
-      if (url.endsWith("/sites"))
+      if (url.endsWith("/sites?limit=50"))
         return json({ sites: [{ id: "site-default", name: "Main", slug: "main" }], nextCursor: "c2" });
       if (url.endsWith("/sites/site-srv")) return json(detail("site-srv", siblingDraft, 7));
       if (url.endsWith("/sites/site-default")) return json(detail("site-default", seed.site, 3));
@@ -2288,7 +2292,7 @@ describe("M2-S8b F1: cloud site hydration and server writes", () => {
       expect(l).toBeGreaterThan(s);
     };
     order("createCloudSite(session", "m2Store.createLocalSite(");
-    order("cloudSites.patchSiteOnServer(session, siteId, { name, slug, expectedRevision })", "renameLocalSite(state");
+    order("cloudSites.patchSiteOnServer(session, siteId, { ...editPatchBody(", "renameLocalSite(state");
     order("cloudSites.archiveSiteOnServer(session, id, revision)", "m2Store.archiveLocalSite(");
     order("cloudSites.restoreSiteOnServer(session, id, revision)", "m2Store.restoreLocalSite(");
     order("productFlags: [", "m2Store.setSiteProductFlag(");
@@ -2296,5 +2300,194 @@ describe("M2-S8b F1: cloud site hydration and server writes", () => {
     expect(body).toMatch(/const session = cloudSession;\s+if \(!session\) return false;/);
     // Stale answers after a scope change are dropped.
     expect(body).toMatch(/if \(epoch !== scopeEpoch\.current\) return;/);
+  });
+});
+
+describe("M2-S8b Slice 1c: fixes A-D, cloud hydration and cloud saves", () => {
+  const at = "2026-12-12T00:00:00.000Z";
+  const sessionFor = (user: string, token: string) =>
+    ({
+      token,
+      tenant: { id: "t-1c", name: "Tenant" },
+      user: { id: user, displayName: user, email: user + "@example.test" },
+      role: "owner",
+      permissions: ["tenant:manage"],
+      revision: 1,
+    }) as unknown as CloudSession;
+  const json = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+  const detail = (id: string, draft: unknown, siteRevision: number, site: object = {}, extra: object = {}) => ({
+    site: { id, name: "N-" + id, slug: id + "-slug", lifecycleStatus: "active", ...site },
+    draft,
+    siteRevision,
+    productFlags: [],
+    blockers: [],
+    canRelist: false,
+    effectiveProductIds: [],
+    capabilities: {},
+    releases: [],
+    ...extra,
+  });
+  const blankDraft = (seed: StudioState) => ({ ...structuredClone(seed.site), productIds: [] });
+  afterEach(() => {
+    clearCloudSiteViews();
+    vi.unstubAllGlobals();
+  });
+
+  it("fix A: flat listingState/listingReason become listingFieldsSchema fields", () => {
+    const seed = createSeed();
+    const fold = (site: object) =>
+      findSiteMetadata(applyServerSite(seed, detail("site-a", blankDraft(seed), 2, site) as never, at), "site-a");
+    expect(fold({ listingState: "delisted", listingReason: "MANUAL_HOLD" })?.listing).toEqual({
+      state: "delisted",
+      source: "manual",
+      automatic: false,
+      reason: "MANUAL_HOLD",
+      listedAt: null,
+    });
+    expect(fold({ listingState: "delisted", listingReason: "NO_READY_PRODUCT" })?.listing.source).toBe("auto");
+    expect(fold({ listingState: "listed", listingReason: null })?.listing).toMatchObject({
+      state: "listed",
+      source: null,
+      automatic: true,
+      listedAt: at,
+    });
+    const nested = { state: "unlisted" };
+    expect(serverListingFields({ id: "x", name: "", slug: "", listing: nested }, undefined, at)).toBe(nested);
+  });
+
+  it("fix B: cloud rows skip local reconcile and never leak another session's cached view", () => {
+    const seed = createSeed();
+    const alice = sessionFor("alice", "tok-a");
+    const bob = sessionFor("bob", "tok-b");
+    const state = applyServerSite(
+      seed,
+      detail("site-b", blankDraft(seed), 2, { listingState: "delisted", listingReason: "NO_READY_PRODUCT" }, {
+        blockers: ["NO_READY_PRODUCT"],
+      }) as never,
+      at,
+      cloudSiteViewKey(alice),
+    );
+    const row = (cloud?: string) =>
+      buildSiteDirectoryRows(state, at, cloud ? { cloud } : {}).find((r) => r.id === "site-b");
+    expect(row(cloudSiteViewKey(alice))?.lifecycle).toBe("active");
+    expect(row(cloudSiteViewKey(alice))?.blockers).toEqual(["NO_READY_PRODUCT"]);
+    expect(row(cloudSiteViewKey(bob))?.blockers).toEqual([]);
+    // Local mode still reconciles (no saved release locally, so the lifecycle is draft).
+    expect(row()?.lifecycle).toBe("draft");
+    clearCloudSiteViews();
+    expect(row(cloudSiteViewKey(alice))?.blockers).toEqual([]);
+  });
+
+  it("fix C: GET /sites uses limit=50 and prunes siblings the server did not list", async () => {
+    const seed = createSeed();
+    const stale = applyServerSite(seed, detail("site-stale", blankDraft(seed), 1) as never, at);
+    expect(stale.sites?.some((e) => e.id === "site-stale")).toBe(true);
+    const urls: string[] = [];
+    const fetchImpl = vi.fn(async (input: unknown) => {
+      urls.push(String(input));
+      return json({
+        sites: [
+          { id: "site-default", name: "Main", slug: "main" },
+          { id: "site-keep", name: "K", slug: "site-keep-slug" },
+        ],
+        nextCursor: null,
+      });
+    });
+    const client = await import("./cloudClient");
+    vi.mocked(client.fetchSiteDetail).mockImplementation(async (...args: unknown[]) =>
+      (args[1] === "site-keep" ? detail("site-keep", blankDraft(seed), 5) : detail("site-default", seed.site, 3)) as never,
+    );
+    let reads = 0;
+    const next = await hydrateCloudSites(
+      sessionFor("u", "tok-c"),
+      () => {
+        reads += 1;
+        return stale;
+      },
+      at,
+      { fetchImpl: fetchImpl as unknown as typeof fetch },
+    );
+    expect(urls[0]).toMatch(/\/sites\?limit=50$/);
+    expect(reads).toBe(1);
+    const ids = (next.sites ?? []).map((e) => e.id);
+    expect(ids).toContain("site-keep");
+    expect(ids).not.toContain("site-stale");
+    expect(findSiteMetadata(next, "site-stale")).toBeUndefined();
+    expect(findSiteMetadata(next, "site-keep")?.siteRevision).toBe(5);
+  });
+
+  it("fix D: editPatchBody omits an empty or unchanged slug", () => {
+    const seed = createSeed();
+    const state = applyServerSite(seed, detail("site-d", blankDraft(seed), 1) as never, at);
+    expect(editPatchBody(state, "site-d", "New", "")).toEqual({ name: "New" });
+    expect(editPatchBody(state, "site-d", "New", "site-d-slug")).toEqual({ name: "New" });
+    expect(editPatchBody(state, "site-d", "New", "fresh-slug")).toEqual({ name: "New", slug: "fresh-slug" });
+  });
+
+  it("patchCloudSiteDraft PATCHes the draft at the live server revision; 409/403/404/422 reject", async () => {
+    const seed = createSeed();
+    const client = await import("./cloudClient");
+    vi.mocked(client.fetchSiteDetail).mockImplementation(async () => detail("site-p", seed.site, 9) as never);
+    const seen: Array<{ method?: string; body: unknown }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_input: unknown, init?: RequestInit) => {
+        seen.push({ method: init?.method, body: JSON.parse(String(init?.body ?? "null")) });
+        return json(detail("site-p", seed.site, 10));
+      }),
+    );
+    const answer = await patchCloudSiteDraft(sessionFor("u", "tok-p"), "site-p", blankDraft(seed));
+    expect(seen[0].method).toBe("PATCH");
+    expect(seen[0].body).toMatchObject({ expectedRevision: 9, draft: { productIds: [] } });
+    expect(answer.siteRevision).toBe(10);
+    for (const [status, code] of [
+      [409, "SITE_REVISION_CONFLICT"],
+      [403, "SITE_PERMISSION_DENIED"],
+      [404, "SITE_NOT_FOUND"],
+      [422, "VALIDATION_ERROR"],
+    ] as const) {
+      vi.stubGlobal("fetch", vi.fn(async () => json({ code, message: code }, status)));
+      await expect(patchCloudSiteDraft(sessionFor("u", "tok-p"), "site-p", seed.site)).rejects.toBeTruthy();
+    }
+  });
+
+  it("Builder on a server-only sibling leaves 正在载入所选站点 once hydration folds its draft", () => {
+    const seed = createSeed();
+    const props = {
+      siteId: "site-h",
+      onSave: vi.fn(() => true),
+      onRelease: vi.fn(),
+      cloudSession: session("owner", [grant("site-h", "owner")]),
+    };
+    expect(renderToStaticMarkup(createElement(Builder, { ...props, state: seed }))).toContain("正在载入所选站点");
+    const hydrated = applyServerSite(seed, detail("site-h", blankDraft(seed), 2) as never, at);
+    expect(renderToStaticMarkup(createElement(Builder, { ...props, state: hydrated }))).not.toContain(
+      "正在载入所选站点",
+    );
+    expect(props.onSave).not.toHaveBeenCalled();
+  });
+
+  it("App, Builder and SiteWorkspace route cloud hydration and saves to the server; local mode unchanged", async () => {
+    const fs = (await import(/* @vite-ignore */ ["node", "fs"].join(":"))) as {
+      readFileSync(path: URL, encoding: "utf8"): string;
+    };
+    const features = fs.readFileSync(new URL("../features.tsx", import.meta.url), "utf8");
+    const app = fs.readFileSync(new URL("../App.tsx", import.meta.url), "utf8");
+    // App: hydrate on session / unresolved selection / refreshCloudAccess; stale answers dropped.
+    expect(app).toMatch(/hydrateCloudSites\(started, \(\) => studioRef\.current/);
+    expect(app).toMatch(/seq !== hydrateSeq\.current \|\| !current \|\| !isSameCloudSession\(started, current\)/);
+    expect(app).toMatch(/handleCloudSessionChange\(merged\);\s+void hydrateSitesRef\.current\(\);/);
+    expect(app).toMatch(/\[cloudSession, siteActiveId, activeSiteUnresolved\]/);
+    expect(app).toMatch(/clearCloudSession\(\);\s+clearCloudSiteViews\(\);/);
+    // Builder save goes to the server only in cloud mode; local mode keeps onSave.
+    expect(app).toMatch(/onCloudSave=\{cloudSession \? saveCloudSiteDraft : undefined\}/);
+    expect(features.match(/if \(cloudSaving\) \{\s+cloudSave\(savedSite/g)?.length).toBe(3);
+    expect(features).toMatch(/const cloudSaving = Boolean\(cloudSession && onCloudSave\);/);
+    // SiteWorkspace saveOrder and the dirty-switch Save PATCH first; pending clears in onApplied.
+    const ws = features.slice(features.indexOf("export function SiteWorkspace("));
+    expect(ws).toMatch(/if \(cloudSession\) \{\s+cloudSaveOrder\(/);
+    expect(ws).toMatch(/cloudSession && choice === "save" && dirty/);
+    expect(ws).toMatch(/patchCloudSiteDraft\(session, siteId, draft\), \{\s+onApplied: \(\) => \{\s+setPendingOrder\(null\);/);
   });
 });

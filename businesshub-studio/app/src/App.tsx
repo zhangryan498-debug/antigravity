@@ -9,6 +9,10 @@ import {
   InteractiveStorefrontCanvas,
   SiteOverviewSummary,
   SiteWorkspace,
+  applyServerSite,
+  cloudSiteViewKey,
+  hydrateCloudSites,
+  patchCloudSiteDraft,
 } from "./features";
 import { CloudWorkbench, mergeAuthMeIntoSession } from "./cloudFeatures";
 import { ApiSettingsSection } from "./DefaultModelSettings";
@@ -99,7 +103,9 @@ import {
   guardDefaultSiteAction,
   persistThenApply,
   saveSiteEdits,
+  siteBuilderSource,
   siteCommandErrorCopy,
+  clearCloudSiteViews,
 } from "./SiteDirectoryPanel";
 import {
   defaultImageStorage,
@@ -194,9 +200,12 @@ function App() {
     if (next) saveCloudSession(next);
     else {
       clearCloudSession();
+      clearCloudSiteViews();
       setCloudSiteAccessDenied(false);
     }
   };
+  // M2-S8b Slice 1c: set below once the studio state exists; refreshCloudAccess re-hydrates.
+  const hydrateSitesRef = useRef<() => Promise<void>>(async () => undefined);
   // M2-S8: re-read GET /auth/me so role, permissions and siteRoles match the
   // server. An answer for a replaced or logged-out session is dropped.
   const refreshCloudAccess = async (): Promise<void> => {
@@ -210,6 +219,7 @@ function App() {
       if (!isSameCloudSession(started, current)) return;
       const merged = mergeAuthMeIntoSession(current, me);
       if (merged !== current) handleCloudSessionChange(merged);
+      void hydrateSitesRef.current();
     } catch (err) {
       if (!cloudRequestGuard.isCurrent(ticket)) return;
       if (err instanceof CloudApiError && err.statusCode === 401) {
@@ -1064,6 +1074,54 @@ const createTask = (input: TaskInput) => {
   /** R1#4: the legacy default-site save path, shared with the dirty-switch Save. */
   const buildDefaultSite = (state: StudioState, draft: SiteDraft): StudioState =>
     runEventDrivenWorkflows(generateSite(state, draft));
+  // M2-S8b Slice 1c: cloud sites hydrate from the server on login, on reload with a saved
+  // session, after refreshCloudAccess and when an unhydrated site is selected. An answer that
+  // lands after a session, tenant, user or sign-out change (or a newer hydration) is dropped.
+  const hydrateSeq = useRef(0);
+  const hydrateCloudSiteState = async (): Promise<void> => {
+    const started = cloudSessionRef.current;
+    if (!started) return;
+    hydrateSeq.current += 1;
+    const seq = hydrateSeq.current;
+    try {
+      const next = await hydrateCloudSites(started, () => studioRef.current, new Date().toISOString());
+      const current = cloudSessionRef.current;
+      if (seq !== hydrateSeq.current || !current || !isSameCloudSession(started, current)) return;
+      if (next !== studioRef.current) commitPersistFirst(next);
+    } catch (err) {
+      const current = cloudSessionRef.current;
+      if (seq !== hydrateSeq.current || !current || !isSameCloudSession(started, current)) return;
+      showToast(formatSiteError(err));
+    }
+  };
+  hydrateSitesRef.current = hydrateCloudSiteState;
+  const hydratedSitesKey = useRef<string | null>(null);
+  const activeSiteUnresolved = Boolean(cloudSession) && !siteBuilderSource(studio, siteActiveId);
+  useEffect(() => {
+    if (!cloudSession) {
+      hydratedSitesKey.current = null;
+      return;
+    }
+    const key = cloudSessionIdentity(cloudSession);
+    if (hydratedSitesKey.current === key && !activeSiteUnresolved) return;
+    hydratedSitesKey.current = key;
+    void hydrateSitesRef.current();
+  }, [cloudSession, siteActiveId, activeSiteUnresolved]);
+  /**
+   * M2-S8b Slice 1c: cloud Builder save. PATCH the server first (live revision), then fold the
+   * answer; an answer for a replaced or signed-out session is dropped (false). Errors reject
+   * so Builder keeps the edits and offers the manual retry.
+   */
+  const saveCloudSiteDraft = async (draft: SiteDraft): Promise<boolean> => {
+    const started = cloudSessionRef.current;
+    if (!started) return false;
+    const answer = await patchCloudSiteDraft(started, siteActiveId, draft);
+    const current = cloudSessionRef.current;
+    if (!current || !isSameCloudSession(started, current)) return false;
+    return commitPersistFirst(
+      applyServerSite(studioRef.current, answer, new Date().toISOString(), cloudSiteViewKey(started)),
+    );
+  };
   /** R1#4: Builder's own Save, bound to the active site (default keeps the legacy path). */
   const onSaveActiveSite = (draft: SiteDraft): boolean => {
     if (siteActiveId === DEFAULT_SITE_ID) return onGenerateSite(draft);
@@ -1780,6 +1838,7 @@ const createTask = (input: TaskInput) => {
               cloudAccessDenied={cloudSiteAccessDenied}
               onRefreshCloudAccess={refreshCloudAccess}
               onCloudSiteRevoked={handleCloudSiteRevoked}
+              onCloudSave={cloudSession ? saveCloudSiteDraft : undefined}
             />
             <SiteWorkspace
               state={studio}

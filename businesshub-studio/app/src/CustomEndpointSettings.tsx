@@ -1,10 +1,11 @@
-import { useEffect, useLayoutEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { customSettingsClient, type CustomPolicy, type CloudSession } from "./domain/cloudClient";
 import {
   CUSTOM_ENDPOINT_COPY as copy,
   connectionCopy as live,
   connectionError,
   isHeldCustomHost,
+  validateBaseUrl,
   validateModelId,
   type DataCategory,
   type TestDisplay,
@@ -222,9 +223,9 @@ export function CustomEndpointSettings({
   const restricted = canSeeRestrictedViews(permissions);
   const identity = JSON.stringify([tenant.id, user.id, canGenerate, restricted]);
   const current = useRef(session);
-  useLayoutEffect(() => { current.current = session; });
-  useLayoutEffect(() => {
-    if (!canGenerate) return;
+  useEffect(() => { current.current = session; });
+  useEffect(() => {
+    if (!canGenerate && !restricted) return;
     const controller = new AbortController();
     active.current = controller;
     const { signal } = controller;
@@ -238,7 +239,7 @@ export function CustomEndpointSettings({
     setAudit([]);
     async function load() {
       const next = await client.policy();
-      const [configs, rows] = await Promise.all([client.list(next.enabled), client.audit()]);
+      const [configs, rows] = await Promise.all([client.list(next.enabled), restricted ? client.audit() : []]);
       signal.throwIfAborted();
       setPolicy(next);
       setState(s => ({ ...s, configs, optedIn: next.enabled,
@@ -259,7 +260,7 @@ export function CustomEndpointSettings({
       if (!signal.aborted) { locked.current = false; setBusy(false); }
     });
     return () => controller.abort();
-  }, [identity, token, canGenerate, reload]);
+  }, [identity, token, canGenerate, restricted, reload]);
 
   if (access === "none") return null;
   const ownerName = ownerNameOf(session);
@@ -299,7 +300,8 @@ export function CustomEndpointSettings({
     void run(async client => {
       const { config, message, summary } = await client.save(result, old, edit.reconnect);
       return () => {
-        patch({ configs: upsertConfig(state.configs, config, config.id), editing: null, revokingId: null, revokedId: null });
+        setState(s => ({ ...s, configs: upsertConfig(s.configs, config, config.id),
+          editing: null, revokingId: null, revokedId: null }));
         setReceipt([message, summary].filter(Boolean));
       };
     });
@@ -341,7 +343,7 @@ export function CustomEndpointSettings({
     <section className="custom-endpoints" aria-labelledby={headingId}>
       <h3 id={headingId}>{copy.panel.heading}</h3>
 
-      {error && <div role="alert">{error} <button type="button" onClick={() => setReload(n => n + 1)}>Edit settings</button></div>}
+      {error && <div role="alert">{error} <button type="button" onClick={() => setReload(n => n + 1)}>{live.reload}</button></div>}
       {receipt.map(line => <p key={line} role="status">{line}</p>)}
       <fieldset disabled={busy || !ready} aria-busy={busy} aria-labelledby={headingId}
         style={{ minWidth: 0, border: 0, padding: 0, margin: 0, overflowWrap: "anywhere" }}>
@@ -383,7 +385,10 @@ export function CustomEndpointSettings({
                   key={config.id + "/" + config.revision}
                   session={session}
                   run={run}
-                  onConsent={consentCategories => patch({ configs: state.configs.map(c => c.id === config.id ? { ...c, consentCategories } : c) })}
+                  onConsent={consentCategories => setState(s => ({ ...s,
+                    configs: s.configs.map(c => c.id === config.id && c.revision === config.revision
+                      ? { ...c, consentCategories } : c),
+                  }))}
                   config={config}
                   ownerName={ownerName}
                   revoking={state.revokingId === config.id}
@@ -527,13 +532,16 @@ function ConnectionActions({ session, config, run, onConsent }: {
 }) {
   const listId = useId();
   const [category, setCategory] = useState<DataCategory | null>(null);
+  const [approved, setApproved] = useState(false);
   const [testing, setTesting] = useState(false);
   const [model, setModel] = useState(config.defaultModelId ?? "");
   const [result, setResult] = useState<TestDisplay | null>(null);
   const [readError, setReadError] = useState("");
   const pending = useRef<AbortController | null>(null);
-  const held = config.inactive || isHeldCustomHost(config.baseUrl);
-  const endpointOrigin = new URL(config.baseUrl).origin;
+  const destination = validateBaseUrl(typeof config.baseUrl === "string" ? config.baseUrl : "", config.protocol, true);
+  const held = !destination.ok || config.inactive || isHeldCustomHost(config.baseUrl);
+  const latest = useRef({ session, config });
+  useEffect(() => { latest.current = { session, config }; });
   const checked = validateModelId(model, config.protocol);
   const consent = config.consentCategories ?? [];
 
@@ -544,6 +552,7 @@ function ConnectionActions({ session, config, run, onConsent }: {
       pending.current?.abort();
       const request = new AbortController();
       pending.current = request;
+      const { session, config } = latest.current;
       void customSettingsClient(session, request.signal).last(config).then(last => {
         if (!request.signal.aborted) {
           setReadError("");
@@ -560,13 +569,16 @@ function ConnectionActions({ session, config, run, onConsent }: {
       window.removeEventListener("focus", restore);
       pending.current?.abort();
     };
-  }, [session, config, held]);
+  }, [session.tenant.id, session.user.id, session.token, config.id, config.revision, held]);
 
   useEffect(() => {
     if (!result) return;
     const timer = window.setTimeout(() => setResult(null), Math.max(0, result.expires - Date.now()));
     return () => window.clearTimeout(timer);
   }, [result]);
+
+  if (!destination.ok) return <p role="alert">{destination.error}</p>;
+  const endpointOrigin = new URL(destination.value).origin;
 
   function confirmTest() {
     if (!testing || held || !checked.ok) return;
@@ -582,7 +594,8 @@ function ConnectionActions({ session, config, run, onConsent }: {
         };
       } catch (e) {
         const code = (e as { code?: string })?.code;
-        if (code === "TEST_RATE_LIMITED" || code === "PERMISSION_DENIED" || code === "CONFIG_UNAVAILABLE") throw e;
+        if (code === "TEST_RATE_LIMITED" || code === "PERMISSION_DENIED" || code === "CONFIG_UNAVAILABLE" ||
+            code === "INVALID_AI_CONTEXT" || code === "VALIDATION_FAILED") throw e;
         const display = { warning: true, message: connectionError(e, true, checked.value), expires: Date.now() + 86400000 };
         return () => {
           pending.current?.abort();
@@ -626,7 +639,7 @@ function ConnectionActions({ session, config, run, onConsent }: {
         {(["products", "site"] as const).map(kind => (
           <label key={kind} style={{ display: "block" }}>
             <input type="checkbox" disabled={consent.includes(kind)} checked={consent.includes(kind) || category === kind}
-              onChange={e => setCategory(e.target.checked ? kind : null)} /> {live[kind]}
+              onChange={e => { setApproved(false); setCategory(e.target.checked ? kind : null); }} /> {live[kind]}
           </label>
         ))}
         <p>{live.excluded}</p>
@@ -635,12 +648,19 @@ function ConnectionActions({ session, config, run, onConsent }: {
           <fieldset>
             <legend>{live.consent}</legend>
             <p>{fillTemplate(live.summary, { endpointOrigin, protocol: config.protocol })}</p>
-            <p>{fillTemplate(live.approve, { endpointOrigin })}</p>
-            <button type="button" onClick={() => void run(async client => {
-              const categories = await client.consent(config, category);
-              return () => { onConsent(categories); setCategory(null); };
-            })}>{live.confirm}</button>
-            <button type="button" onClick={() => setCategory(null)}>{copy.actions.cancel}</button>
+            <label>
+              <input type="checkbox" checked={approved} onChange={e => setApproved(e.target.checked)} />{" "}
+              {fillTemplate(live.approve, { endpointOrigin })}
+            </label>
+            <button type="button" disabled={!approved} onClick={() => {
+              if (!approved) return;
+              setApproved(false);
+              void run(async client => {
+                const categories = await client.consent(config, category);
+                return () => { onConsent(categories); setCategory(null); };
+              });
+            }}>{live.confirm}</button>
+            <button type="button" onClick={() => { setApproved(false); setCategory(null); }}>{copy.actions.cancel}</button>
           </fieldset>
         )}
       </details>
@@ -927,7 +947,7 @@ function ConfigForm(props: {
 
       {props.existing && !isHeldCustomHost(draft.baseUrl) && (
         <label><input type="checkbox" checked={!!editing.reconnect}
-          onChange={e => props.onReconnect(e.target.checked)} /> reconnect</label>
+          onChange={e => props.onReconnect(e.target.checked)} /> {live.reconnect}</label>
       )}
       {!isHeldCustomHost(draft.baseUrl) && (!props.existing || editing.reconnect || draft.apiKey ||
         needsCredentialReentry(props.existing, draft) || draft.keyless !== (props.existing.credential === "keyless")) &&

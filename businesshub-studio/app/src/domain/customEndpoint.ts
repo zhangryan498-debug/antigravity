@@ -655,6 +655,9 @@ export function credentialStatusCopy(status: CredentialStatus): string {
 // ---------------------------------------------------------------------------
 // S11-C1 07190C66, sections 2–5, 7 and 9.
 export const connectionCopy = {
+  reload: "Reload the latest configuration",
+  reconnect: "reconnect",
+  unavailable: "unavailable",
   saved: "Saved. Models listed; generation not yet tested.",
   merged: "Available models were deduplicated and added to your preset list.",
   replaced: "Previous endpoint presets were cleared and replaced with the newly listed models.",
@@ -794,19 +797,27 @@ export function connectionError(error: unknown, testing = false, modelId = ""): 
     else if (status === 429 || status >= 500 || e.retryable) key += "Busy";
   }
   const catalog: Record<string, string> = testing ? c.checks : c.discovery;
-  return key && Object.prototype.hasOwnProperty.call(catalog, key) ? fillTemplate(catalog[key], { modelId })
+  return key && Object.prototype.hasOwnProperty.call(catalog, key) ? fillTemplate(catalog[key], { modelId: modelId.trim() || c.unavailable })
     : testing ? c.checks.OUTBOUND_NETWORK_ERROR : copy.errors.formInvalid;
 }
 
 export interface TestDisplay { message: string; warning: boolean; usage?: string; expires: number }
 
-export function testDisplay(raw: unknown, expected?: string): TestDisplay {
+export function testDisplay(raw: unknown, expected?: string, fallbackModel = ""): TestDisplay {
   const c = connectionCopy;
   const expires = Date.now() + 24 * 60 * 60 * 1000;
   const failure = (message: string) => ({ message, warning: true, expires });
   if (!raw || typeof raw !== "object") return failure(c.json_parse);
   const r = raw as Record<string, unknown>;
-  if (r.testPassed === false) return failure(connectionError(r, true, expected));
+  if (r.testPassed === false) {
+    // A stored test may have used an explicit model other than the default.
+    for (const candidate of [expected, r.requestedModel, fallbackModel]) {
+      if (typeof candidate !== "string") continue;
+      const model = validateModelId(candidate, "openai-compatible");
+      if (model.ok) return failure(connectionError(r, true, model.value));
+    }
+    return failure(connectionError(r, true));
+  }
   if (r.testPassed !== true) return failure(c.ok_field_mismatch);
   const { requestedModel, returnedModel } = r;
   if (typeof requestedModel !== "string" || !requestedModel.trim() || (expected && requestedModel !== expected)

@@ -168,13 +168,16 @@ export class CustomTestAction {
     const remember = (result: TestOutcome) => {
       bucket.last = { revision, expires: this.now() + 24 * hourMs, result };
     };
+    let token: string | undefined;
     try {
-      const resolved = await this.repo.customAi({ ...actor, action: { kind: "resolve", configRef, revision } }, keys);
+      const requested = request.data.model ?? settings.defaultModelId;
+      if (typeof requested !== "string" || !requested) throw new CustomInputError(422, "VALIDATION_FAILED");
+      const resolved = await this.repo.customAi({ ...actor, action: { kind: "resolve", configRef, revision, testModel: requested } }, keys);
+      if (typeof resolved.token !== "string") throw new AiSettingsError("VALIDATION_FAILED");
+      token = resolved.token;
       const config = validateCustomConfig({ configName: settings.name, protocol: resolved.protocol, baseUrl: resolved.baseUrl,
         apiKey: resolved.apiKey ?? undefined, defaultModelId: settings.defaultModelId ?? undefined,
         prices: settings.prices, presetModels: settings.presetModels }, policy);
-      const requested = request.data.model ?? config.defaultModelId;
-      if (!requested) throw new CustomInputError(422, "VALIDATION_FAILED");
       let returned: string | null = null;
       let inputTokens: number | null = null;
       let outputTokens: number | null = null;
@@ -188,8 +191,10 @@ export class CustomTestAction {
       } catch (err) {
         if (err instanceof OutboundRequestError || (sent && err instanceof CustomInputError)) {
           const deniedBeforeSend = !sent && err.code === "OUTBOUND_DESTINATION_DENIED";
-          await this.repo.customAi({ ...actor, action: { kind: "attempt", configRef, revision, requested, returned, status: "failed",
-            errorCode: err.code, inputTokens: deniedBeforeSend ? 0 : inputTokens, outputTokens: deniedBeforeSend ? 0 : outputTokens } });
+          await this.repo.customAi({ ...actor, action: { kind: "attempt", token, configRef, revision, requested, returned, status: "failed",
+            errorCode: err.code, failedCheck: err instanceof CustomInputError ? err.failedCheck : undefined,
+            inputTokens: deniedBeforeSend ? 0 : inputTokens, outputTokens: deniedBeforeSend ? 0 : outputTokens } });
+          token = undefined;
           remember({ testPassed: false, code: err.code, ...(err instanceof CustomInputError && err.failedCheck && { failedCheck: err.failedCheck }),
             ...(err.code === "PROVIDER_TIMEOUT" && { billing: "unknown" as const }) });
         }
@@ -198,8 +203,9 @@ export class CustomTestAction {
         }
         throw err;
       }
-      const receipt = await this.repo.customAi({ ...actor, action: { kind: "attempt", configRef, revision, requested,
+      const receipt = await this.repo.customAi({ ...actor, action: { kind: "attempt", token, configRef, revision, requested,
         returned: wire.returnedModel, inputTokens: wire.inputTokens ?? null, outputTokens: wire.outputTokens ?? null } });
+      token = undefined;
       const result = customTestResponseSchema.parse({ testPassed: true, requestedModel: requested, returnedModel: wire.returnedModel,
         identityStatus: requested === wire.returnedModel ? "verified" : "unverified_model_identity", usageStatus: wire.usageStatus,
         ...(wire.usageStatus === "returned" && { inputTokens: wire.inputTokens, outputTokens: wire.outputTokens }),
@@ -209,6 +215,7 @@ export class CustomTestAction {
     } finally {
       bucket.busy = false;
       if (!bucket.sent.length && !bucket.last) this.buckets.delete(key);
+      if (token) await this.repo.customAi({ ...actor, action: { kind: "releaseTest", token } });
     }
   }
 }

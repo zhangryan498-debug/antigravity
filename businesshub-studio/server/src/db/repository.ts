@@ -779,11 +779,14 @@ type CustomAction =
   | { kind: "create" | "edit"; name: string; protocol: string; baseUrl: string; apiKey?: string | null;
       defaultModelId?: string | null; supportsReasoningEffort?: boolean; reasoningEffort?: "low" | "medium" | "high" | null;
       presetModels?: string[]; configRef?: string; revision?: number }
-  | { kind: "revoke" | "settings" | "resolve" | "beginEdit" | "cancelEdit"; configRef: string; revision: number }
+  | { kind: "resolve"; configRef: string; revision: number; testModel?: string }
+  | { kind: "releaseTest"; token: string }
+  | { kind: "revoke" | "settings" | "beginEdit" | "cancelEdit"; configRef: string; revision: number }
   | { kind: "price"; configRef: string; revision: number; model: string; input: number | null; output: number | null }
   | { kind: "pin"; configRef: string; revision: number; model: string; effort: "low" | "medium" | "high" | null }
   | { kind: "consent"; configRef: string; revision: number; category: string }
   | { kind: "attempt"; configRef: string; revision: number; requested: string; returned?: string | null;
+      token?: string; failedCheck?: "json_parse" | "ok_field_mismatch" | null;
       status?: "succeeded" | "failed"; errorCode?: string | null;
       inputTokens: number | null; outputTokens: number | null; batch?: { ref: string; index: number } };
 
@@ -816,8 +819,14 @@ function* customOperation({ tenantId, userId, action }: CustomInput, keys?: Cred
     return { rows };
   }
   if (action.kind === "audit") {
-    const rows = yield [`SELECT audit_ref, config_ref, NULLIF(endpoint_origin,'') AS endpoint_origin, requested_id, returned_id, identity_status
-      FROM custom_ai_audit WHERE tenant_id=? AND expires_at>? ORDER BY audit_ref`, tenantId,now.toISOString()];
+    const rows = yield [`SELECT a.audit_ref, a.config_ref, NULLIF(a.endpoint_origin,'') AS endpoint_origin,
+      a.requested_id, a.returned_id, a.identity_status,
+      CASE WHEN t.error_code = 'TEST_RESPONSE_INVALID' AND t.reason IN ('json_parse','ok_field_mismatch')
+        THEN t.reason ELSE NULL END AS failed_check
+      FROM custom_ai_audit a LEFT JOIN custom_ai_attempt_refs r ON r.audit_ref=a.audit_ref
+      LEFT JOIN ai_attempts t ON t.id=r.attempt_id AND t.tenant_id=a.tenant_id
+      WHERE a.tenant_id=? AND a.expires_at>? ORDER BY a.audit_ref`, tenantId,now.toISOString()];
+    for (const row of rows) if (row.failed_check == null) delete row.failed_check;
     return { rows };
   }
   if (action.kind === "policy") {
@@ -840,6 +849,8 @@ function* customOperation({ tenantId, userId, action }: CustomInput, keys?: Cred
   }
   if (!policy?.enabled && action.kind !== "settings" && action.kind !== "revoke") throw new AiSettingsError("PERMISSION_DENIED");
   if (action.kind === "failedDiscovery") {
+    if (action.errorCode === "TEST_RESPONSE_INVALID" || ("failedCheck" in action && action.failedCheck != null))
+      throw new AiSettingsError("VALIDATION_FAILED");
     if (action.configRef) {
       const [owned] = yield ["SELECT revision FROM custom_ai_configs WHERE tenant_id=? AND user_id=? AND config_ref=?",tenantId,userId,action.configRef];
       if (!owned || Number(owned.revision) !== action.revision) throw new AiSettingsError("CONFIG_UNAVAILABLE");
@@ -853,6 +864,7 @@ function* customOperation({ tenantId, userId, action }: CustomInput, keys?: Cred
     yield ["INSERT INTO custom_ai_attempt_refs (attempt_id,audit_ref) VALUES (?,?)",attemptId,auditRef];
     return {};
   }
+  if (action.kind === "releaseTest") throw new AiSettingsError("VALIDATION_FAILED");
   const configRef = action.kind === "create" ? randomBytes(16).toString("hex") : action.configRef;
   if (!configRef) throw new AiSettingsError("CONFIG_UNAVAILABLE");
   const [config] = yield ["SELECT * FROM custom_ai_configs WHERE tenant_id=? AND user_id=? AND config_ref=?",tenantId,userId,configRef];
@@ -914,7 +926,14 @@ function* customOperation({ tenantId, userId, action }: CustomInput, keys?: Cred
       consentCategories:consents.map(c => c.category) };
   }
   if (action.kind === "resolve") {
-    return { ...context, apiKey: config.encrypted_credential === null ? null : openCustomCredential(context,String(config.encrypted_credential),keys) };
+    let snapshot: AttemptSnapshot | undefined;
+    if ("testModel" in action) {
+      if (typeof action.testModel !== "string" || !action.testModel || action.testModel.length > 256) throw new AiSettingsError("VALIDATION_FAILED");
+      const [price] = yield ["SELECT input_usd_per_million,output_usd_per_million FROM custom_ai_prices WHERE config_ref=? AND model_id=?",configRef,action.testModel];
+      snapshot = { tenantId,userId,configRef,revision,protocol:context.protocol,endpointOrigin:String(config.endpoint_origin),
+        requested:action.testModel,price,timezone:String(policy.timezone),ceilingMicros:policy.ceiling_usd_micros };
+    }
+    return { ...context, ...(snapshot && {snapshot}), apiKey: config.encrypted_credential === null ? null : openCustomCredential(context,String(config.encrypted_credential),keys) };
   }
   if (action.kind === "revoke") {
     yield ["INSERT INTO custom_ai_audit (audit_ref,tenant_id,config_ref,revision,endpoint_origin,retirement_cause,expires_at) VALUES (?,?,?,?,?,?,?)",
@@ -937,40 +956,87 @@ function* customOperation({ tenantId, userId, action }: CustomInput, keys?: Cred
       DO UPDATE SET input_usd_per_million=excluded.input_usd_per_million,output_usd_per_million=excluded.output_usd_per_million`,configRef,action.model,action.input,action.output];
   }
   if (action.kind === "attempt") {
-    if (action.requested.length > 256 || (action.returned?.length ?? 0) > 256 || (action.batch && !/^[a-f0-9]{32}$/.test(action.batch.ref))) throw new AiSettingsError("VALIDATION_FAILED");
-    const auditRef = randomBytes(16).toString("hex");
-    const attemptId = randomBytes(16).toString("hex");
-    const status = action.returned?.trim() && action.requested !== action.returned ? "unverified model identity" : null;
-    yield [`INSERT INTO custom_ai_audit (audit_ref,tenant_id,config_ref,revision,endpoint_origin,requested_id,returned_id,identity_status,expires_at)
-      VALUES (?,?,?,?,?,?,?,?,?)`,auditRef,tenantId,configRef,revision,String(config.endpoint_origin),action.requested,action.returned ?? null,status,expires];
-    const attemptStatus = action.returned?.trim() ? action.status ?? "succeeded" : "failed";
-    yield [`INSERT INTO ai_attempts (id, tenant_id, provider, model, status, error_code, created_at) VALUES (?,?,?,'custom',?,?,?)`,
-      attemptId,tenantId,`custom:${context.protocol}`,attemptStatus,action.errorCode ?? null,now.toISOString()];
-    yield ["INSERT INTO custom_ai_attempt_refs VALUES (?,?)",attemptId,auditRef];
-    if (action.batch) yield ["INSERT INTO custom_ai_batch_entries VALUES (?,?,?)",action.batch.ref,action.batch.index,auditRef];
-    const [price] = yield ["SELECT * FROM custom_ai_prices WHERE config_ref=? AND model_id=?",configRef,action.requested];
-    const validTokens = (n: number | null): n is number => n !== null && Number.isSafeInteger(n) && n >= 0;
-    if (price?.input_usd_per_million == null || price.output_usd_per_million == null || !validTokens(action.inputTokens) || !validTokens(action.outputTokens)) return { auditRef, spendMicros:null };
-    const units = BigInt(action.inputTokens) * customPriceUnits(Number(price.input_usd_per_million)) +
-      BigInt(action.outputTokens) * customPriceUnits(Number(price.output_usd_per_million));
-    const spendMicros = Number(`${units}e-324`);
-    if (spendMicros > Number.MAX_SAFE_INTEGER) throw new AiSettingsError("VALIDATION_FAILED");
-    const day = new Intl.DateTimeFormat("en-CA",{timeZone:String(policy.timezone),year:"numeric",month:"2-digit",day:"2-digit"}).format(now);
-    // Workspace writes serialize within the owning repository transaction.
-    const balances = yield ["SELECT user_id,spend_units FROM custom_ai_daily_spend WHERE tenant_id=? AND local_day=?",tenantId,day];
-    const previous = balances.find(row => row.user_id === userId);
-    const userUnits = BigInt(String(previous?.spend_units ?? "0")) + units;
-    yield [`INSERT INTO custom_ai_daily_spend VALUES (?,?,?,?) ON CONFLICT (tenant_id,local_day,user_id)
-      DO UPDATE SET spend_units=excluded.spend_units`,tenantId,userId,day,userUnits.toString()];
-    const total = balances.reduce((sum,row) => sum + BigInt(String(row.spend_units)),units);
-    for (const threshold of [80,100]) {
-      if (policy.ceiling_usd_micros != null && total * 100n >= customPriceUnits(Number(policy.ceiling_usd_micros)) * BigInt(threshold)) {
-        yield ["INSERT INTO custom_ai_threshold_alerts VALUES (?,?,?,?) ON CONFLICT DO NOTHING",tenantId,day,threshold,Number(`${total}e-324`)];
-      }
-    }
-    return { auditRef, spendMicros };
+    const [price] = yield ["SELECT input_usd_per_million,output_usd_per_million FROM custom_ai_prices WHERE config_ref=? AND model_id=?",configRef,action.requested];
+    return yield* recordAttempt({ tenantId,userId,configRef,revision,protocol:context.protocol,
+      endpointOrigin:String(config.endpoint_origin),requested:action.requested,price,timezone:String(policy.timezone),
+      ceilingMicros:policy.ceiling_usd_micros },action,false,now);
   }
   return {};
+}
+
+type AttemptSnapshot = {
+  tenantId: string; userId: string; configRef: string; revision: number; protocol: string;
+  endpointOrigin: string; requested: string; price?: Row; timezone: string; ceilingMicros: unknown;
+};
+
+function* recordAttempt(snapshot: AttemptSnapshot, action: Extract<CustomAction,{kind:"attempt"}>, test: boolean,
+  now: Date): Generator<Statement,Row,Row[]> {
+  const { tenantId,userId,configRef,revision,protocol,endpointOrigin,requested,price,timezone,ceilingMicros } = snapshot;
+  const expires = new Date(now.getTime() + 90 * 86400000).toISOString();
+  if (action.errorCode === "TEST_RESPONSE_INVALID"
+    ? !test || action.status !== "failed" || (action.failedCheck !== "json_parse" && action.failedCheck !== "ok_field_mismatch")
+    : action.failedCheck != null) throw new AiSettingsError("VALIDATION_FAILED");
+  if (requested.length > 256 || (action.returned?.length ?? 0) > 256 || (action.batch && !/^[a-f0-9]{32}$/.test(action.batch.ref))) throw new AiSettingsError("VALIDATION_FAILED");
+  const auditRef = randomBytes(16).toString("hex");
+  const attemptId = randomBytes(16).toString("hex");
+  const status = action.returned?.trim() && requested !== action.returned ? "unverified model identity" : null;
+  yield [`INSERT INTO custom_ai_audit (audit_ref,tenant_id,config_ref,revision,endpoint_origin,requested_id,returned_id,identity_status,expires_at)
+    VALUES (?,?,?,?,?,?,?,?,?)`,auditRef,tenantId,configRef,revision,endpointOrigin,requested,action.returned ?? null,status,expires];
+  const attemptStatus = action.returned?.trim() ? action.status ?? "succeeded" : "failed";
+  yield [`INSERT INTO ai_attempts (id, tenant_id, provider, model, status, error_code, reason, created_at) VALUES (?,?,?,'custom',?,?,?,?)`,
+    attemptId,tenantId,`custom:${protocol}`,attemptStatus,action.errorCode ?? null,action.failedCheck ?? null,now.toISOString()];
+  yield ["INSERT INTO custom_ai_attempt_refs VALUES (?,?)",attemptId,auditRef];
+  if (action.batch) yield ["INSERT INTO custom_ai_batch_entries VALUES (?,?,?)",action.batch.ref,action.batch.index,auditRef];
+
+  const validTokens = (n: number | null): n is number => n !== null && Number.isSafeInteger(n) && n >= 0;
+  if (action.errorCode === "PROVIDER_TIMEOUT" || price?.input_usd_per_million == null || price.output_usd_per_million == null || !validTokens(action.inputTokens) || !validTokens(action.outputTokens)) return { auditRef, spendMicros:null };
+  const units = BigInt(action.inputTokens) * customPriceUnits(Number(price.input_usd_per_million)) +
+    BigInt(action.outputTokens) * customPriceUnits(Number(price.output_usd_per_million));
+  const spendMicros = Number(`${units}e-324`);
+  if (spendMicros > Number.MAX_SAFE_INTEGER) throw new AiSettingsError("VALIDATION_FAILED");
+  const day = new Intl.DateTimeFormat("en-CA",{timeZone:timezone,year:"numeric",month:"2-digit",day:"2-digit"}).format(now);
+  // Workspace writes serialize within the owning repository transaction.
+  const balances = yield ["SELECT user_id,spend_units FROM custom_ai_daily_spend WHERE tenant_id=? AND local_day=?",tenantId,day];
+  const previous = balances.find(row => row.user_id === userId);
+  const userUnits = BigInt(String(previous?.spend_units ?? "0")) + units;
+  yield [`INSERT INTO custom_ai_daily_spend VALUES (?,?,?,?) ON CONFLICT (tenant_id,local_day,user_id)
+    DO UPDATE SET spend_units=excluded.spend_units`,tenantId,userId,day,userUnits.toString()];
+  const total = balances.reduce((sum,row) => sum + BigInt(String(row.spend_units)),units);
+  for (const threshold of [80,100]) {
+    if (ceilingMicros != null && total * 100n >= customPriceUnits(Number(ceilingMicros)) * BigInt(threshold)) {
+      yield ["INSERT INTO custom_ai_threshold_alerts VALUES (?,?,?,?) ON CONFLICT DO NOTHING",tenantId,day,threshold,Number(`${total}e-324`)];
+    }
+  }
+  return { auditRef, spendMicros };
+}
+
+class TestSettlements {
+  private readonly pending = new Map<string,AttemptSnapshot>();
+
+  async run(input: CustomInput, keys: CredentialKeys | undefined,
+    transact: (operation: Generator<Statement,Row,Row[]>) => Promise<Row>): Promise<Row> {
+    const { action } = input;
+    if (action.kind === "releaseTest" || (action.kind === "attempt" && "token" in action)) {
+      const token = action.token;
+      const snapshot = token && this.pending.get(token);
+      if (!snapshot && action.kind === "releaseTest") return {};
+      if (!snapshot || snapshot.tenantId !== input.tenantId || snapshot.userId !== input.userId)
+        throw new AiSettingsError("VALIDATION_FAILED");
+      if (action.kind === "attempt" && (action.configRef !== snapshot.configRef || action.revision !== snapshot.revision ||
+        action.requested !== snapshot.requested || action.batch)) throw new AiSettingsError("VALIDATION_FAILED");
+      this.pending.delete(token);
+      if (action.kind === "releaseTest") return {};
+      return transact(recordAttempt(snapshot, action, true, new Date()));
+    }
+    const result = await transact(customOperation(input, keys));
+    if (action.kind === "resolve" && "testModel" in action) {
+      const token = randomBytes(32).toString("hex");
+      this.pending.set(token, result.snapshot as AttemptSnapshot);
+      delete result.snapshot;
+      result.token = token;
+    }
+    return result;
+  }
 }
 
 export interface Repository {
@@ -1153,8 +1219,10 @@ export class SqliteRepository implements Repository {
     if (["list","detail","manifest"].includes(input.action.kind)) await this.runSiteOperation(input,registryOperation({...input,action:{kind:"initialize"}}));
     return this.runSiteOperation(input,registryOperation(input)); }
 
+  private readonly testSettlements = new TestSettlements();
+
   async customAi(input: CustomInput, keys?: CredentialKeys) {
-    return this.runSiteOperation(input, customOperation(input, keys));
+    return this.testSettlements.run(input, keys, op => this.runSiteOperation(input, op));
   }
 
   async siteGrant(input: GrantInput) { return this.runSiteOperation(input,grantOperation(input)); }
@@ -2267,8 +2335,10 @@ export class PostgresRepository implements Repository {
     if (["list","detail","manifest"].includes(input.action.kind)) await this.runSiteOperation(input,registryOperation({...input,action:{kind:"initialize"}}));
     return this.runSiteOperation(input,registryOperation(input),input.action.kind === "manifest",input.action.kind === "listingSource" ? input.actorId : undefined); }
 
+  private readonly testSettlements = new TestSettlements();
+
   async customAi(input: CustomInput, keys?: CredentialKeys) {
-    return this.runSiteOperation(input, customOperation(input, keys), false, input.userId);
+    return this.testSettlements.run(input, keys, op => this.runSiteOperation(input, op, false, input.userId));
   }
 
   async siteGrant(input: GrantInput) { return this.runSiteOperation(input,grantOperation(input)); }

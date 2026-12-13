@@ -1,4 +1,4 @@
-﻿import { randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import type { request } from "node:https";
 import { expect, it, vi } from "vitest";
 import { SqliteRepository } from "../src/db/repository.js";
@@ -45,4 +45,3 @@ it.each([
     await repo.close();
   }
 });
-

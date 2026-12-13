@@ -2839,8 +2839,11 @@ export function Builder({
     const attempt = () => {
       setCloudBusy(true);
       setCloudError(null);
+      // Slice 3a: a sibling-site cloud release leaves the local default-site history untouched.
       createSiteReleaseOnServer(session, siteId, siteRevision())
-        .then(() => onRelease())
+        .then(() => {
+          if (defaultOnly) onRelease();
+        })
         .catch((err: unknown) => cloudFail(err, attempt))
         .finally(() => setCloudBusy(false));
     };
@@ -3518,7 +3521,26 @@ export function Builder({
                 </button>
               </>
             ) : (
-              <span data-testid="builder-default-only-note">{SITE_DEFAULT_ONLY_NOTE}</span>
+              <>
+                <span data-testid="builder-default-only-note">{SITE_DEFAULT_ONLY_NOTE}</span>
+                {cloudSession && (
+                  <button
+                    type="button"
+                    className="button button-primary"
+                    data-testid="builder-cloud-publish"
+                    onClick={cloudRelease}
+                    disabled={
+                      !canPublish ||
+                      !source.generated ||
+                      !selectedProducts.length ||
+                      staleDraftProducts.length > 0 ||
+                      cloudBusy
+                    }
+                  >
+                    发布站点版本
+                  </button>
+                )}
+              </>
             )}
           </div>
         </div>

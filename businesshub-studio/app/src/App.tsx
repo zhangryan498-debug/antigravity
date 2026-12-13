@@ -221,7 +221,13 @@ function App() {
   type CloudSiteRoles = NonNullable<CloudSession["siteRoles"]>;
   // M2-S8: when the active site is no longer visible, drop its unsaved edits
   // and fall back to a visible site. Copy never names the hidden site.
-  const applyCloudSiteVisibility = (siteRoles: CloudSiteRoles, notFound: boolean) => {
+  // Slice 3a: on the first siteRoles load of a session (no explicit 404), moving to
+  // the first visible site is not a revocation, so no SITE_NOT_FOUND toast.
+  const applyCloudSiteVisibility = (
+    siteRoles: CloudSiteRoles,
+    notFound: boolean,
+    initialLoad = false,
+  ) => {
     const resolution = resolveActiveSiteAfterRefresh(siteActiveId, siteRoles, { notFound });
     if (!resolution.revoked) {
       setCloudSiteAccessDenied(false);
@@ -233,6 +239,7 @@ function App() {
     if (resolution.activeSiteId !== null) {
       setSiteActiveId(resolution.activeSiteId);
       setCloudSiteAccessDenied(false);
+      if (initialLoad && !notFound) return;
     } else {
       setCloudSiteAccessDenied(true);
     }
@@ -272,9 +279,15 @@ function App() {
   const cloudSiteRoles = cloudSession?.siteRoles;
   const appliedSiteRoles = useRef<CloudSiteRoles | undefined>(undefined);
   useEffect(() => {
-    if (cloudSiteRoles === undefined || appliedSiteRoles.current === cloudSiteRoles) return;
+    // Pre-hydration or signed out: the next loaded array is an initial load again.
+    if (cloudSiteRoles === undefined) {
+      appliedSiteRoles.current = undefined;
+      return;
+    }
+    if (appliedSiteRoles.current === cloudSiteRoles) return;
+    const initialLoad = appliedSiteRoles.current === undefined;
     appliedSiteRoles.current = cloudSiteRoles;
-    cloudAccessHandlers.current.apply(cloudSiteRoles, false);
+    cloudAccessHandlers.current.apply(cloudSiteRoles, false, initialLoad);
   }, [cloudSiteRoles]);
   // U-01 round 2: last server workspace seen for a session, as
   // syncComparableJson. Shared by the cloud page (unsynced badge) and the

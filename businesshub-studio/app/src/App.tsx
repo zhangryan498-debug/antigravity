@@ -11,6 +11,7 @@ import {
   SiteWorkspace,
   applyServerSite,
   cloudSiteViewKey,
+  cloudSiteCaps,
   hydrateCloudListingSource,
   preserveCloudSites,
   patchCloudSiteDraft,
@@ -184,7 +185,7 @@ function App() {
   // remounts) when the jump's unsaved-changes prompt is cancelled.
   const overviewOpenerRef = useRef<string | null>(null);
   useEffect(() => {
-    if (view !== "overview" || !overviewOpenerRef.current) return;
+    if ((view !== "overview" && view !== "tasks") || !overviewOpenerRef.current) return;
     focusSiteOverviewOpener(document, overviewOpenerRef.current);
     overviewOpenerRef.current = null;
   }, [view]);
@@ -1098,10 +1099,17 @@ const createTask = (input: TaskInput) => {
   };
   /** Role 1 r4 Item 2: one ticket gate for App and SiteWorkspace (passed as cloudHydrationGate). */
   const hydrationGateRef = useRef<CloudHydrationGate>(createCloudHydrationGate());
+  const [sourceLoad, setSourceLoad] = useState<{
+    key: string;
+    status: "loading" | "ready" | "failed";
+  } | null>(null);
   const hydrateCloudSiteState = async (explicit = false): Promise<void> => {
     const started = cloudSessionRef.current;
     if (!started) return;
+    const key = cloudSiteViewKey(started);
+    setSourceLoad({ key, status: "loading" });
     await runAppCloudHydration({
+      onSourceLoad: (status) => setSourceLoad({ key, status }),
       gate: hydrationGateRef.current,
       started,
       read: () => studioRef.current,
@@ -1124,6 +1132,7 @@ const createTask = (input: TaskInput) => {
       },
       // A background hydration failure never replaces the active toast.
       fail: (err) => {
+        setSourceLoad({ key, status: "failed" });
         if (explicit) showToast(formatSiteError(err));
       },
     });
@@ -1137,7 +1146,9 @@ const createTask = (input: TaskInput) => {
   const hydratedSitesKey = useRef<string | null>(null);
   const activeSiteUnresolved = Boolean(cloudSession) && !siteBuilderSource(studio, siteActiveId);
   const siteHydrationWanted =
-    view === "site" || siteActiveId !== DEFAULT_SITE_ID || activeSiteUnresolved;
+    view === "site" || siteActiveId !== DEFAULT_SITE_ID || activeSiteUnresolved || view === "tasks" || view === "automations";
+  const canReadSite = (id: string) => !cloudSession ||
+    (!cloudSiteAccessDenied && Boolean(cloudSiteCaps(cloudSession, studio, id)?.canReadSite));
   siteHydrationWantedRef.current = () =>
     siteHydrationWanted || (studioRef.current.sites?.length ?? 0) > 0;
   useEffect(() => {
@@ -1146,7 +1157,7 @@ const createTask = (input: TaskInput) => {
       return;
     }
     if (!siteHydrationWanted) return;
-    const key = cloudSessionIdentity(cloudSession);
+    const key = cloudSiteViewKey(cloudSession);
     if (hydratedSitesKey.current === key && !activeSiteUnresolved) return;
     hydratedSitesKey.current = key;
     void hydrateSitesRef.current();
@@ -1993,6 +2004,10 @@ const createTask = (input: TaskInput) => {
             <SiteWorkspace
               state={studio}
               cloudHydrationGate={hydrationGateRef.current}
+              sourceStatus={cloudSession
+                ? sourceLoad?.key === cloudSiteViewKey(cloudSession) ? sourceLoad.status : "loading"
+                : "ready"}
+              onReloadSource={() => hydrateCloudSiteState()}
               cloudSession={cloudSession}
               cloudAccessDenied={cloudSiteAccessDenied}
               onRefreshCloudAccess={refreshCloudSites}
@@ -2015,13 +2030,14 @@ const createTask = (input: TaskInput) => {
               }}
               onReturnToOverview={(opener) => {
                 overviewOpenerRef.current = opener;
-                setView("overview");
+                setView(opener.startsWith("task:") ? "tasks" : "overview");
               }}
             />
             </>
           )}
           {view === "automations" && (
             <Flows
+              canReadSite={canReadSite}
               state={studio}
               onRun={runAutomation}
               onToggle={(id) => commit(toggleWorkflow(studio, id))}
@@ -2036,11 +2052,13 @@ const createTask = (input: TaskInput) => {
           )}
           {view === "tasks" && (
             <Board
+              canReadSite={canReadSite}
               state={studio}
               onCreateTask={createTask}
               onTransition={transitionTaskById}
               onUpdateMeta={updateTaskMetaById}
-              onJumpToTarget={({ view: targetView, productSku }) => {
+              onJumpToTarget={({ view: targetView, productSku, siteId, opener }) => {
+                if (siteId) setSiteFocus({ id: siteId, nonce: Date.now(), opener });
                 if (targetView === "products" && productSku) {
                   openProductsWithPreset({ query: productSku, status: "all" });
                 } else {

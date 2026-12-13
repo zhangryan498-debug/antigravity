@@ -2751,7 +2751,7 @@ const BUILDER_SITE_UNRESOLVED_COPY = {
   body: "所选站点的草稿尚未同步到本机，载入完成前不能编辑或发布。",
 } as const;
 
-function cloudSiteCaps(
+export function cloudSiteCaps(
   session: CloudSession | null | undefined,
   state: StudioState,
   siteId: string,
@@ -2898,6 +2898,7 @@ export async function runAppCloudHydration({
   now,
   currentSession,
   extend,
+  onSourceLoad,
   accept,
   fail,
 }: {
@@ -2906,6 +2907,7 @@ export async function runAppCloudHydration({
   read: () => StudioState;
   now: string;
   currentSession: () => CloudSession | null;
+  onSourceLoad?: (status: "ready" | "failed") => void;
   extend?: (sites: StudioState) => Promise<StudioState>;
   accept: (next: StudioState) => void;
   fail?: (error: unknown) => void;
@@ -2918,11 +2920,16 @@ export async function runAppCloudHydration({
   try {
     const hydrated = await hydrateCloudSites(started, read, now);
     const sites = hydrated.state;
-    const next = extend ? await extend(sites).catch(() => sites) : sites;
+    let failed = false;
+    const next = extend ? await extend(sites).catch(() => {
+      failed = true;
+      return sites;
+    }) : sites;
     const current = live();
     if (!current) return false;
     if (cloudSiteViewKey(current) === cloudSiteViewKey(started)) hydrated.publishViews();
     accept(next);
+    onSourceLoad?.(failed ? "failed" : "ready");
     return true;
   } catch (err) {
     if (live()) fail?.(err);
@@ -3135,6 +3142,9 @@ export function applyServerListingSource(
   fallback: CloudListingSource | null = null,
 ): StudioState {
   const record = answer as { listingSource?: unknown; source?: unknown } | null;
+  if (!fallback && (answer === null || record?.source === null || record?.listingSource === null)) {
+    return { ...state, listingSource: undefined };
+  }
   const source =
     readListingSource(record?.listingSource) ??
     readListingSource(record?.source) ??
@@ -3142,6 +3152,9 @@ export function applyServerListingSource(
     fallback;
   return source ? { ...state, listingSource: source } : state;
 }
+
+// Keep display metadata tied to its accepted snapshot, outside the closed backup schema.
+const sourceDetails = new WeakMap<CloudListingSource, { scope: string; by: string; at: string }>();
 
 /** M2-S8b Slice 1d: managers hydrate the listing source; non-managers make no request. */
 export async function hydrateCloudListingSource(
@@ -3152,7 +3165,20 @@ export async function hydrateCloudListingSource(
   const read = () => (typeof state === "function" ? state() : state);
   if (!isCloudTenantManager(session)) return read();
   const answer = await cloudSites.fetchListingSourceOnServer(session, options);
-  return applyServerListingSource(read(), answer);
+  const current = read();
+  const next = applyServerListingSource(current, answer);
+  if (next === current) throw new Error("数据源加载或提交失败");
+  if (next.listingSource) {
+    const { updatedBy, updatedAt } = answer as { updatedBy?: string; updatedAt?: string };
+    const by = updatedBy && updatedBy === session.user.id ? session.user.displayName : null;
+    sourceDetails.set(next.listingSource, {
+      scope: cloudSiteViewKey(session),
+      by: by || "租户管理员",
+      at: typeof updatedAt === "string" && Number.isFinite(Date.parse(updatedAt))
+        ? new Date(updatedAt).toISOString() : "—",
+    });
+  }
+  return next;
 }
 
 /**
@@ -5257,6 +5283,7 @@ function runEnabledCta(name: string): string {
 
 export function Flows({
   state,
+  canReadSite,
   onRun,
   onToggle,
   onUpdateConfig,
@@ -5268,6 +5295,7 @@ export function Flows({
   onImportBackup,
 }: {
   state: StudioState;
+  canReadSite?: (id: string) => boolean;
   onRun: (id: string) => void;
   onToggle: (id: string) => void;
   onUpdateConfig?: (
@@ -5302,12 +5330,16 @@ export function Flows({
     }
   };
   const firstEnabled = state.workflows.find((w) => w.enabled);
+  const siteCount = canReadSite
+    ? m2Model.listSites(state).filter((site) => !site.archived && canReadSite(site.id)).length
+    : m2Model.countNonArchivedSites(state);
   return (
     <>
       <div className="page-header">
         <div>
           <div className="eyebrow">运营流程 · 可控规则引擎</div>
           <h1>运营自动化</h1>
+          <p>覆盖 {siteCount} 个启用站点</p>
           <p>
             手动试运行即实际执行，将创建任务；同时支持自定义阈值、变更自动巡检、修复后自动核销与云端后台定时轮询。
           </p>
@@ -5640,10 +5672,16 @@ type TaskMetaPatch = {
   description?: string;
 };
 
-function resolveTaskJumpTarget(
+export function resolveTaskJumpTarget(
   task: Task,
   state: StudioState,
-): { label: string; view: View; productSku?: string } | null {
+  canReadSite?: (id: string) => boolean,
+): { label: string; view: View; productSku?: string; siteId?: string } | null {
+  const siteId = task.linkedSiteId || /^(?:readiness|listing):site:(.+)$/.exec(task.dedupeKey ?? "")?.[1];
+  if (siteId) {
+    if (!m2Model.findSite(state, siteId) || (canReadSite && !canReadSite(siteId))) return null;
+    return { label: "前往关联站点", view: "site", siteId };
+  }
   const pid =
     task.linkedProductId ??
     (task.dedupeKey?.startsWith("stock-") || task.dedupeKey?.startsWith("stock:")
@@ -5682,6 +5720,7 @@ export function Board({
   onCreateTask,
   onTransition,
   onUpdateMeta,
+  canReadSite,
   onJumpToTarget,
   taskFilter,
   onClearTaskFilter,
@@ -5690,7 +5729,8 @@ export function Board({
   onCreateTask: (input: TaskInput) => void;
   onTransition: (id: string, action: TaskTransition) => void;
   onUpdateMeta: (id: string, patch: TaskMetaPatch) => void;
-  onJumpToTarget?: (target: { view: View; productSku?: string }) => void;
+  canReadSite?: (id: string) => boolean;
+  onJumpToTarget?: (target: { view: View; productSku?: string; siteId?: string; opener?: string }) => void;
   taskFilter?: { runId: string; title: string; taskIds: string[] } | null;
   onClearTaskFilter?: () => void;
 }) {
@@ -5805,16 +5845,19 @@ export function Board({
                         {(() => {
                           const jump =
                             onJumpToTarget && t.state !== "done"
-                              ? resolveTaskJumpTarget(t, state)
+                              ? resolveTaskJumpTarget(t, state, canReadSite)
                               : null;
                           return jump ? (
                             <button
                               type="button"
                               className="kanban-action kanban-jump-btn"
+                              data-site-overview-opener={jump.siteId ? `task:${t.id}` : undefined}
                               onClick={() =>
                                 onJumpToTarget?.({
                                   view: jump.view,
                                   productSku: jump.productSku,
+                                  siteId: jump.siteId,
+                                  opener: `task:${t.id}`,
                                 })
                               }
                             >
@@ -6367,7 +6410,11 @@ export function SiteWorkspace({
   onRefreshCloudAccess,
   onCloudSiteRevoked,
   cloudHydrationGate,
+  sourceStatus = "ready",
+  onReloadSource,
 }: {
+  sourceStatus?: "loading" | "ready" | "failed";
+  onReloadSource?: () => Promise<void>;
   state: StudioState;
   /** Role 1 r4 Item 2: App's shared hydration gate; a standalone mount falls back to its own. */
   cloudHydrationGate?: CloudHydrationGate;
@@ -6406,7 +6453,10 @@ export function SiteWorkspace({
   const [actionError, setActionError] = useState<string | null>(null);
   const [form, setForm] = useState<SiteFormState | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
-  const [sourceInfo, setSourceInfo] = useState<{ name: string; at: string } | null>(null);
+  const [cloudRetry, setCloudRetry] = useState<(() => void) | null>(null);
+  const [sourcePending, setSourcePending] = useState(false);
+  const [sourceFailed, setSourceFailed] = useState(false);
+  const [vetoQuery, setVetoQuery] = useState("");
   const [sourceImport, setSourceImport] = useState(LISTING_SOURCE_IDLE);
   // R1#2 (A1 L35): a selected file is only staged; replacement waits for an
   // explicit confirmation validated against the then-current committed state.
@@ -6478,8 +6528,14 @@ export function SiteWorkspace({
               .join(";"),
       ].join("|")
     : "local";
-  // Bump synchronously in the render that sees a new scope, so bytes that resolve before
-  // passive effects flush are already stale; the effect below keeps the unmount bump.
+  useEffect(() => {
+    setSourcePending(false);
+    setSourceFailed(false);
+    setVetoQuery("");
+    listingImport.cancel();
+    setCloudRetry(null);
+  }, [manifestScope, listingImport]);
+  // Invalidate late responses synchronously, before passive effects run.
   const manifestScopeRef = useRef(manifestScope);
   if (manifestScopeRef.current !== manifestScope) {
     manifestScopeRef.current = manifestScope;
@@ -6537,7 +6593,6 @@ export function SiteWorkspace({
       shownRows.every((row) => row.readOnly) &&
       !shownRows.some((row) => capsOf(row.id)?.canManageListing),
   );
-  const [cloudRetry, setCloudRetry] = useState<(() => void) | null>(null);
   const refuse = (action: "grant" | "site") => {
     setActionError(formatCloudRoleError({ code: "PERMISSION_DENIED" }, action).message);
   };
@@ -6803,7 +6858,11 @@ export function SiteWorkspace({
     const file = input.files?.[0];
     input.value = "";
     if (!file) return;
-    void listingImport.select(file);
+    const epoch = scopeEpoch.current;
+    setSourcePending(true);
+    void listingImport.select(file).finally(() => {
+      if (epoch === scopeEpoch.current) setSourcePending(false);
+    });
   };
 
   const confirmSource = () => {
@@ -6828,6 +6887,8 @@ export function SiteWorkspace({
         const epoch = scopeEpoch.current;
         let ticket: number | null = null;
         setCloudRetry(null);
+        setSourcePending(true);
+        setSourceFailed(false);
         cloudSites
           .putListingSourceOnServer(session, source)
           .then((answer) => {
@@ -6836,7 +6897,7 @@ export function SiteWorkspace({
             if (!onCommit(folded)) return;
             stateRef.current = folded;
             setActionError(null);
-            setSourceInfo({ name: parsed.name, at: dateLabel(at) });
+
             const mine = hydrationGate.issue();
             ticket = mine;
             return hydrateCloudSites(session, () => stateRef.current, now()).then(({ state: next, publishViews }) => {
@@ -6844,13 +6905,19 @@ export function SiteWorkspace({
               if (epoch !== scopeEpoch.current || !hydrationGate.isLatest(mine)) return;
               publishViews();
               if (next !== stateRef.current && onCommit(next)) stateRef.current = next;
+              // PUT acknowledges a revision only. GET supplies the accepted actor and UTC time.
+              return onReloadSource?.();
             });
           })
           .catch((err: unknown) => {
             if (epoch !== scopeEpoch.current || (ticket !== null && !hydrationGate.isLatest(ticket))) return;
             const view = formatCloudRoleError(err, "site");
             setActionError(view.message);
+            setSourceFailed(view.canRetry);
             setCloudRetry(() => (view.canRetry ? attempt : null));
+          })
+          .finally(() => {
+            if (epoch === scopeEpoch.current) setSourcePending(false);
           });
       };
       attempt();
@@ -6860,7 +6927,7 @@ export function SiteWorkspace({
     const result = listingImport.confirm(state, onCommit, at);
     if (!result?.ok) return;
     setActionError(null);
-    setSourceInfo({ name: result.name, at: dateLabel(at) });
+    setVetoQuery("");
   };
 
   const downloadManifest = (bytes: string, count: number) => {
@@ -6941,6 +7008,24 @@ export function SiteWorkspace({
     setForm({ mode: "edit", siteId, name: siteEditFormName(state, siteId), slug: row.slug });
   };
 
+  const sourceBusy = sourcePending || sourceStatus === "loading";
+  const source = state.listingSource;
+  const savedDetails = source && cloudSession ? sourceDetails.get(source) : undefined;
+  const details = savedDetails?.scope === viewKey ? savedDetails : undefined;
+  const upload = (
+    <button
+      type="button"
+      className="button button-secondary"
+      disabled={sourceBusy}
+      onClick={() => sourceInputRef.current?.click()}
+    >
+      <BusyLabel busy={sourceBusy} idle={copy.replaceSource} active="校验并替换中…" />
+    </button>
+  );
+  const vetoIds = new Set(source?.sites.filter((item) => !item.allowListing).map((item) => item.siteId));
+  const vetoes = shownRows.filter((row) => vetoIds.has(row.id));
+  const matches = vetoes.filter((row) => row.name.toLowerCase().includes(vetoQuery.trim().toLowerCase()));
+  const sourceError = sourceFailed || sourceStatus === "failed";
   return (
     <section ref={sectionRef} className="m2-site-workspace" data-testid="site-workspace">
       <div className="m2-site-toolbar">
@@ -6956,13 +7041,7 @@ export function SiteWorkspace({
         )}
         {canManageTenant && (
           <>
-            <button
-              type="button"
-              className="button button-secondary"
-              onClick={() => sourceInputRef.current?.click()}
-            >
-              {copy.replaceSource}
-            </button>
+            {(source || sourceBusy || sourceError) && upload}
             <input
               ref={sourceInputRef}
               type="file"
@@ -6982,10 +7061,56 @@ export function SiteWorkspace({
         </div>
       )}
       <p className="m2-site-caption">{copy.manifestScope}</p>
-      {sourceInfo && (
-        <p className="m2-site-provenance" role="status">
-          {copy.sourceProvenance(sourceInfo.name, sourceInfo.at)}
-        </p>
+      {canManageTenant && (
+        <section aria-label="商户收录数据源" data-testid="listing-source-panel">
+          {sourceBusy ? <SkeletonRegion /> : sourceError ? (
+            <div role="alert">
+              <strong>数据源加载或提交失败</strong>
+              <p>暂时无法读取或替换商户收录数据源，上一版已生效快照与站点草稿均未受影响。</p>
+              <button type="button" className="button button-secondary" onClick={() => {
+                setSourceFailed(false);
+                setActionError(null);
+                setCloudRetry(null);
+                void onReloadSource?.();
+              }}>重新加载</button>
+            </div>
+          ) : !source ? (
+            <EmptyState
+              title={
+                <>
+                  <span className="empty-state-icon" aria-hidden="true"><Icon name="upload" size={20} /></span>
+                  尚未上传收录数据源
+                </>
+              }
+              description="上传商户 UTF-8 JSON 数据源后，系统将按配置生效禁收规则并每 15 分钟自动对账。"
+              action={upload}
+            />
+          ) : null}
+          {!sourceBusy && source && (!cloudSession || details || sourceStatus === "ready") && (
+            <p className="m2-site-provenance" role="status">
+              {copy.sourceProvenance(source.revision, details?.by ?? (cloudSession ? "租户管理员" : "本地用户"), details?.at ?? "—")}
+            </p>
+          )}
+          {!sourceBusy && !sourceError && vetoes.length > 0 && (
+            <>
+              <label className="m2-field">
+                搜索禁收站点
+                <input type="search" value={vetoQuery} onChange={(event) => setVetoQuery(event.target.value)} />
+              </label>
+              {matches.length ? (
+                <ul className="m2-site-provenance" aria-label="禁收记录">{matches.map((row) => <li key={row.id}>{row.name}</li>)}</ul>
+              ) : (
+                <EmptyState
+                  compact
+                  icon="layers"
+                  title="未找到匹配的禁收记录"
+                  description="当前搜索或筛选条件下没有匹配的站点禁收记录，请调整条件后查看。"
+                  action={<button type="button" className="button button-secondary" onClick={() => setVetoQuery("")}>清空筛选条件</button>}
+                />
+              )}
+            </>
+          )}
+        </section>
       )}
       <SiteDirectoryPanel
         rows={shownRows}
@@ -7135,7 +7260,7 @@ export function SiteWorkspace({
           onBackToDirectory={() => requestSwitch(m2Model.DEFAULT_SITE_ID)}
         />
       )}
-      {sourceImport.staged && (
+      {canManageTenant && sourceImport.staged && (
         <ListingSourceConfirmDialog
           staged={sourceImport.staged}
           onConfirm={confirmSource}

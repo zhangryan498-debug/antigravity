@@ -633,3 +633,39 @@ export function createDefaultStudioSeed(): StudioState {
     releases: [],
   };
 }
+
+export const customProtocolSchema = z.enum(["openai-compatible", "anthropic-messages", "gemini-generate-content"]);
+export type CustomProtocol = z.infer<typeof customProtocolSchema>;
+export const customEffortSchema = z.enum(["low", "medium", "high"]);
+
+const customRawText = z.string().refine(value => Array.from(value).every(char => char.charCodeAt(0) >= 32 && char.charCodeAt(0) !== 127));
+const customText = customRawText
+  .transform(value => value.replace(/^ +| +$/g, ""))
+  .refine(value => value.trim().length > 0);
+export const customModelSchema = customText.refine(value => [...value].length <= 200 &&
+  !/[?#%\\]/.test(value) && !value.includes("..") && !/[\uD800-\uDFFF]/u.test(value));
+const customPrice = z.number().finite().nonnegative().nullable();
+
+export const customConfigSchema = z.object({
+  configName: customRawText.refine(value => value.trim().length > 0),
+  protocol: customProtocolSchema.default("openai-compatible"),
+  baseUrl: customText.refine(value => Buffer.byteLength(value) <= 2048),
+  apiKey: customText.refine(value => Buffer.byteLength(value) <= 8192).optional(),
+  defaultModelId: customModelSchema.optional(),
+  presetModels: z.array(customModelSchema).default([]),
+  supportsReasoningEffort: z.boolean().default(false),
+  reasoningEffort: customEffortSchema.optional(),
+  prices: z.array(z.object({
+    model: customModelSchema,
+    inputUsdPerMillion: customPrice,
+    outputUsdPerMillion: customPrice,
+  }).strict()).default([]),
+}).strict();
+export type CustomConfig = z.infer<typeof customConfigSchema>;
+
+export const customGenerationSchema = z.object({
+  configRef: z.string().regex(/^[A-Za-z0-9_-]+$/),
+  revision: z.number().int().positive().safe(),
+  model: customModelSchema.optional(),
+  reasoningEffort: customEffortSchema.optional(),
+}).strict();

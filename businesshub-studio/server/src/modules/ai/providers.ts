@@ -122,40 +122,14 @@ function resolveUserAgent(cfg: ProviderEnvConfig): string {
 
 export class AiRequestBudgetError extends LlmSuggestionError {}
 
-// Implementation default, shared across providers and single/batch entrypoints.
+// Compatibility API for callers that still supply a request budget.
 export class AiRequestBudget {
-  private readonly buckets = new Map<string, { count: number; resetAt: number }>();
+  consume(_tenantId: string): void {}
 
-  consume(tenantId: string): void {
-    this.reserve(tenantId);
-  }
-
-  reserve(tenantId: string): () => void {
-    const now = Date.now();
-    let bucket = this.buckets.get(tenantId);
-    if (!bucket || bucket.resetAt <= now) {
-      for (const [key, value] of this.buckets) if (value.resetAt <= now) this.buckets.delete(key);
-      if (!tenantId || this.buckets.size >= 1024) {
-        throw new AiRequestBudgetError("PROVIDER_RATE_LIMITED", "Model request budget is unavailable", true, 429);
-      }
-      bucket = { count: 0, resetAt: now + 60_000 };
-      this.buckets.set(tenantId, bucket);
-    }
-    if (bucket.count >= 60) {
-      throw new AiRequestBudgetError("PROVIDER_RATE_LIMITED", "Model request limit reached; retry later", true, 429);
-    }
-    bucket.count++;
-    const reservedBucket = bucket;
-    let released = false;
-    return () => {
-      if (released) return;
-      released = true;
-      reservedBucket.count--;
-      if (reservedBucket.count === 0 && this.buckets.get(tenantId) === reservedBucket) this.buckets.delete(tenantId);
-    };
+  reserve(_tenantId: string): () => void {
+    return () => {};
   }
 }
-const defaultRequestBudget = new AiRequestBudget();
 
 async function fetchWithTimeout(
   fetchImpl: typeof fetch,
@@ -749,15 +723,9 @@ export async function runValidatedSuggestionGeneration(
   const maxChars = TARGET_FIELD_MAX_LENGTH[key] ?? 600;
   const adapter = selectProviderAdapter(requestedProvider, cfg);
   const attempt = { provider: adapter.id, model: configuredModel(adapter.id, cfg) };
-  // Reject mismatched pricing before reservation and preference acceptance.
+  // Reject mismatched pricing before preference acceptance.
   if (adapter.id !== "mock") selectedPrice(cfg, adapter.id, attempt.model);
-  const release = adapter.id !== "mock" ? (opts.requestBudget ?? defaultRequestBudget).reserve(opts.tenantId) : undefined;
-  try {
-    await opts.beforeGenerate?.();
-  } catch (err) {
-    release?.();
-    throw err;
-  }
+  await opts.beforeGenerate?.();
   try {
     const raw = await adapter.generate(
       {

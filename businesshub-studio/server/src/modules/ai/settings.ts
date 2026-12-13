@@ -103,17 +103,36 @@ async function withSettingsWrite<T>(configRef: string, write: () => Promise<T>):
   }
 }
 
+async function requireOwnedConfig(repo: Repository, tenantId: string, userId: string, configRef: string) {
+  const owned = await repo.customAi({tenantId, userId, action: {kind: "list"}});
+  if (!(owned.rows as Array<{config_ref: string}>).some(row => row.config_ref === configRef))
+    throw new AiSettingsError("PERMISSION_DENIED");
+}
+
+const consentBody = z.object({category: z.enum(["products", "site"])}).strict();
+
+export async function recordCustomConsent(repo: Repository, tenantId: string, userId: string,
+  configRef: string, revision: number, body: unknown) {
+  const actor = {tenantId, userId};
+  await requireOwnedConfig(repo, tenantId, userId, configRef);
+  if (!(await repo.customAi({...actor, action: {kind: "readPolicy"}})).enabled)
+    throw new AiSettingsError("PERMISSION_DENIED");
+  const parsed = consentBody.safeParse(body);
+  if (!parsed.success) throw new AiSettingsError("VALIDATION_FAILED");
+  return withSettingsWrite(configRef, async () => {
+    await repo.customAi({...actor, action: {kind: "consent", configRef, revision, category: parsed.data.category}});
+    const {consentCategories} = await repo.customAi({...actor, action: {kind: "settings", configRef, revision}});
+    return {consentCategories};
+  });
+}
+
 export async function privateSettings(repo: Repository, tenantId: string, userId: string,
   method: string, target: { configRef: string; revision: number } | undefined, body: unknown,
   client: OutboundClient, keys?: CredentialKeys) {
   const run = (action: Parameters<Repository["customAi"]>[0]["action"]) =>
     repo.customAi({ tenantId, userId, action }, keys);
   if (!target && method === "GET") return run({kind: "list"});
-  if (target) {
-    const owned = await run({kind: "list"});
-    if (!(owned.rows as Array<{config_ref: string}>).some(row => row.config_ref === target.configRef))
-      throw new AiSettingsError("PERMISSION_DENIED");
-  }
+  if (target) await requireOwnedConfig(repo, tenantId, userId, target.configRef);
   const old = target ? await run({kind: "settings", ...target}) : undefined;
   if (old && method === "GET") return {...old, inactive: heldCustomHost(String(old.baseUrl))};
   if (target && method === "DELETE") return run({kind: "revoke", ...target});

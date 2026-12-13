@@ -4,7 +4,7 @@ import { getHeapStatistics } from "node:v8";
 import { AiGenerationSelectionError, CustomTestAction, prepareAiGeneration } from "./modules/ai/acceptance.js";
 import { readAiModels, selectableAiModels, type TenantAiModelContext } from "./modules/ai/models.js";
 import { CustomInputError } from "./modules/ai/custom.js";
-import { AiSettingsError, privateSettings, maskedAiCredential, readTenantAiContext, sealAiCredential } from "./modules/ai/settings.js";
+import { AiSettingsError, privateSettings, recordCustomConsent, maskedAiCredential, readTenantAiContext, sealAiCredential } from "./modules/ai/settings.js";
 import { configuredAiRoute, type QualifiedModelList, type AiModelConfiguration, type AiRouteConfiguration } from "./modules/ai/configuration.js";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { z } from "zod";
@@ -1483,10 +1483,21 @@ export function createBusinessHubServer(options: ServerOptions) {
           }
           return;
         }
+        const consent = method === "POST" && /^\/ai\/custom-configs\/([a-f0-9]{32})\/([1-9]\d*)\/consent$/.exec(subPath);
+        if (consent) {
+          const {session} = await requireTenantAccess(req, tenantId, "ai:generate");
+          if (url.search) throw new HttpError(422, "INVALID_AI_CONTEXT", "Model context is server-owned");
+          const revision = Number(consent[2]);
+          if (!Number.isSafeInteger(revision)) throw new CustomInputError(422, "VALIDATION_FAILED");
+          const result = await recordCustomConsent(repo, tenantId, session.user.id, consent[1], revision, await readJsonBody(req));
+          sendJson(req, res, 200, result, traceId);
+          return;
+        }
         const customPolicy = subPath === "/ai/custom-policy";
         const customAudit = subPath === "/ai/custom-audit";
         if ((customPolicy && (method === "GET" || method === "PUT")) || (customAudit && method === "GET")) {
-          const {session} = await requireTenantAccess(req, tenantId, "tenant:manage");
+          const {session} = await requireTenantAccess(req, tenantId,
+            customPolicy && method === "GET" ? "ai:generate" : "tenant:manage");
           if (url.search) throw new HttpError(422, "INVALID_AI_CONTEXT", "Model context is server-owned");
           const actor = {tenantId, userId: session.user.id};
           if (method === "PUT") {

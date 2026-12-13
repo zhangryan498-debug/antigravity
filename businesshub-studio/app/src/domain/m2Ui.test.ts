@@ -1867,7 +1867,7 @@ describe("M2-S8b F2 · per-site export, snapshots, history, restore and backup",
     // M2-S8b Slice 2d: cloud calls build on studioRef.current and carry the server release.
     expect(app).toMatch(/const base = serverRelease \? studioRef\.current : studio;/);
     expect(app).toMatch(/createSiteRelease\(base, siteActiveId, serverRelease\)/);
-    expect(app).toMatch(/restoreSiteRelease\(base, siteActiveId, releaseId, serverRelease\)/);
+    expect(app).toMatch(/restoreSiteRelease\(base, siteActiveId, releaseId, serverRelease, targetVersion\)/);
     expect(app).toMatch(/revertSiteRestoreBackup\(studio, siteActiveId\)/);
   });
 });

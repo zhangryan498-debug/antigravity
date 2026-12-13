@@ -686,14 +686,24 @@ export function restoreSiteRelease(
   siteId: string,
   releaseId: string,
   serverRelease?: ServerReleaseRef,
+  /** Role 1 r2 Item 2: the selected server version of a metadata-only (cloud) history row. */
+  targetVersion?: number,
 ): SiteReleaseResult {
   const site = requireSite(state, siteId);
-  const target = state.releases.find((r) => r.id === releaseId);
-  if (!target || resolveSiteId(target.siteId) !== site.id)
-    throw new Error("找不到该站点的本地快照版本");
+  const found = state.releases.find((r) => r.id === releaseId);
+  const target = found && resolveSiteId(found.siteId) === site.id ? found : undefined;
+  // Role 1 r2 Item 2: a metadata-only target needs the server's restored draft; the current
+  // draft is never substituted, so without it the restore fails cleanly.
+  const metadataOnly =
+    !found && targetVersion !== undefined && serverRelease?.draft !== undefined;
+  if (!target && !metadataOnly) throw new Error("找不到该站点的本地快照版本");
   if (site.archived) throw new Error(SITE_ARCHIVED_ERROR);
-  const check = checkRestorePreconditions(state, releaseId);
-  if (!check.ok) throw new Error(check.reason);
+  let checkedReady: Product[] = [];
+  if (target) {
+    const check = checkRestorePreconditions(state, releaseId);
+    if (!check.ok) throw new Error(check.reason);
+    checkedReady = check.readyProducts;
+  }
   const next = clone(state);
   const now = new Date().toISOString();
   const version = serverRelease?.version ?? siteMaxVersion(next.releases, site.id) + 1;
@@ -706,14 +716,14 @@ export function restoreSiteRelease(
   const serverDraft = serverRelease?.draft;
   const restoredFlags = findSiteMetadata(state, site.id)
     ? pruneProductFlags(
-        serverDraft && serverRelease?.productFlags ? serverRelease.productFlags : target.productFlags,
-        serverDraft ? serverDraft.productIds : target.site.productIds,
+        serverDraft && serverRelease?.productFlags ? serverRelease.productFlags : target?.productFlags,
+        (serverDraft ?? target?.site)?.productIds ?? [],
         state.products.map((p) => p.id),
       )
     : undefined;
   const backup = {
     savedAt: now,
-    targetVersion: target.version,
+    targetVersion: target?.version ?? targetVersion ?? 0,
     site: clone(site.draft),
     siteId: site.id,
     ...(priorFlags !== undefined ? { productFlags: priorFlags } : {}),
@@ -722,7 +732,9 @@ export function restoreSiteRelease(
     const meta = next.siteMetadata?.find((m) => m.siteId === site.id);
     if (meta) meta.productFlags = clone(restoredFlags);
   }
-  const restored: SiteDraft = { ...clone(serverDraft ?? target.site), generated: true };
+  const sourceDraft = serverDraft ?? target?.site;
+  if (!sourceDraft) throw new Error("找不到该站点的本地快照版本");
+  const restored: SiteDraft = { ...clone(sourceDraft), generated: true };
   if (site.id === DEFAULT_SITE_ID) {
     next.restoreBackup = backup;
     next.site = restored;
@@ -736,7 +748,7 @@ export function restoreSiteRelease(
   }
   const restoredPool = serverDraft
     ? state.products.filter((p) => p.status === "ready" && restored.productIds.includes(p.id))
-    : check.readyProducts;
+    : checkedReady;
   // OQ-8=B: like createSiteRelease, a flagged snapshot holds only the effective ready assortment.
   const effective =
     restoredFlags !== undefined

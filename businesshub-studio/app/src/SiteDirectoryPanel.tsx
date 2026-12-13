@@ -1027,6 +1027,8 @@ export type CloudSiteView = {
   blockers: readonly string[];
   lifecycle: SiteLifecycleStatus | null;
   releaseCount: number | null;
+  /** Role 1 r2 Item 2: validated GET /sites/:id release metadata (never a snapshot), this session only. */
+  releases?: readonly { id: string; version: number; createdAt: string }[];
 };
 const cloudSiteViews = new Map<string, Map<string, CloudSiteView>>();
 export function rememberCloudSiteView(key: string, siteId: string, view: CloudSiteView): void {

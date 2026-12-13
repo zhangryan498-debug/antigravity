@@ -14,6 +14,7 @@ import {
   SiteStatusChip,
   SiteDirtySwitchDialog,
   buildAssortmentItems,
+  cloudSiteView,
   rememberCloudSiteView,
   buildSiteDirectoryRows,
   buildSitesIndexManifest,
@@ -2903,8 +2904,10 @@ export function applyServerSite(
   // (rejected by PUT /workspace) and re-derived every site; only this site's metadata row
   // is upserted below, and tasks, runs and products stay untouched.
   // M2-S8b Slice 2c: GET /sites/:id releases ([{ id, version, createdAt }]) sync this site only.
+  // Role 1 r2 Item 2: only genuine local snapshots stay in state.releases; the server's
+  // { id, version, createdAt } rows live in the session-scoped site view below.
   if (Array.isArray(answer.releases)) {
-    next.releases = syncServerSiteReleases(state, id, draft, answer.releases, now);
+    next.releases = syncServerSiteReleases(state, id, answer.releases, now);
   }
   const selected = new Set(draft.productIds);
   const priorMeta = m2Model.findSiteMetadata(state, id);
@@ -2919,6 +2922,9 @@ export function applyServerSite(
         : [],
       lifecycle: lifecycle.success ? lifecycle.data : null,
       releaseCount: Array.isArray(answer.releases) ? answer.releases.length : null,
+      releases: Array.isArray(answer.releases)
+        ? serverReleaseMetadata(answer.releases, now)
+        : (cloudSiteView(viewKey, id)?.releases ?? []),
     });
   }
   const revision = answer.siteRevision;
@@ -3135,17 +3141,71 @@ function readServerRelease(value: unknown): ServerReleaseRef | null {
   };
 }
 
+/** Role 1 r2 Item 2: one server release row kept in memory per session; never a snapshot. */
+export type ServerReleaseMetadata = { id: string; version: number; createdAt: string };
+
+/**
+ * Role 1 r2 Item 2: the validated server release list for one site (version DESC, one row
+ * per id and per version). It feeds the Builder history list only.
+ */
+export function serverReleaseMetadata(
+  list: readonly unknown[],
+  now: string,
+): ServerReleaseMetadata[] {
+  const rows: ServerReleaseMetadata[] = [];
+  const ids = new Set<string>();
+  const versions = new Set<number>();
+  const listed = list
+    .map(readServerRelease)
+    .filter((r): r is ServerReleaseRef => r !== null)
+    .sort((a, b) => b.version - a.version);
+  for (const entry of listed) {
+    if (ids.has(entry.id) || versions.has(entry.version)) continue;
+    ids.add(entry.id);
+    versions.add(entry.version);
+    rows.push({ id: entry.id, version: entry.version, createdAt: entry.createdAt ?? now });
+  }
+  return rows;
+}
+
+/** Role 1 r2 Item 2: one Builder history row; `snapshot` is null for a metadata-only server version. */
+export type ReleaseHistoryRow = ServerReleaseMetadata & { snapshot: Release | null };
+
+/**
+ * Role 1 r2 Item 2: genuine snapshots and session metadata merged by (siteId, id) for the
+ * history list only (one row per version, newest first; a genuine snapshot wins).
+ */
+export function mergeReleaseHistoryRows(
+  genuine: readonly Release[],
+  meta: readonly ServerReleaseMetadata[],
+): ReleaseHistoryRow[] {
+  const ids = new Set(genuine.map((r) => r.id));
+  const versions = new Set(genuine.map((r) => r.version));
+  const rows: ReleaseHistoryRow[] = genuine.map((r) => ({
+    id: r.id,
+    version: r.version,
+    createdAt: r.createdAt,
+    snapshot: r,
+  }));
+  for (const row of meta) {
+    if (ids.has(row.id) || versions.has(row.version)) continue;
+    ids.add(row.id);
+    versions.add(row.version);
+    rows.push({ id: row.id, version: row.version, createdAt: row.createdAt, snapshot: null });
+  }
+  return rows.sort((a, b) => b.version - a.version);
+}
+
 /**
  * M2-S8b Slice 2c: aligns one site's release history with the server list (version DESC).
- * A known id keeps its local snapshot; an unknown id (after reload, or from another client)
- * gets one from the current draft and its ready master products, so history and restore
- * carry the real server release id. Every other site's releases are returned as they were.
+ * A known id keeps its genuine local snapshot (version/createdAt aligned). Role 1 r2 Item 2:
+ * an unknown id is never fabricated from the current draft; it stays metadata-only in the
+ * session site view. Every other site's releases are returned as they were.
  * site-default history also travels in GET/PUT /workspace, so its local-only entries stay.
  */
 export function syncServerSiteReleases(
   state: StudioState,
   siteId: string,
-  draft: SiteDraft,
   list: readonly unknown[],
   now: string,
 ): StudioState["releases"] {
@@ -3156,9 +3216,6 @@ export function syncServerSiteReleases(
     .map(readServerRelease)
     .filter((r): r is ServerReleaseRef => r !== null)
     .sort((a, b) => b.version - a.version);
-  const products = state.products.filter(
-    (p) => p.status === "ready" && draft.productIds.includes(p.id),
-  );
   const seen = new Set<string>();
   const synced: Entry[] = [];
   for (const entry of listed) {
@@ -3166,17 +3223,9 @@ export function syncServerSiteReleases(
     seen.add(entry.id);
     const prior = known.get(entry.id);
     const createdAt = entry.createdAt ?? prior?.createdAt ?? now;
-    if (prior && prior.version === entry.version && prior.createdAt === createdAt) synced.push(prior);
-    else if (prior) synced.push({ ...prior, version: entry.version, createdAt });
-    else
-      synced.push({
-        id: entry.id,
-        version: entry.version,
-        createdAt,
-        site: structuredClone(draft),
-        products: structuredClone(products),
-        siteId,
-      });
+    if (!prior) continue;
+    if (prior.version === entry.version && prior.createdAt === createdAt) synced.push(prior);
+    else synced.push({ ...prior, version: entry.version, createdAt });
   }
   const keptLocal =
     siteId === m2Model.DEFAULT_SITE_ID
@@ -3312,6 +3361,8 @@ export function Builder({
   onRestoreRelease?: (
     releaseId: string,
     serverRelease?: ServerReleaseRef,
+    /** Role 1 r2 Item 2: the selected server version when no local snapshot exists. */
+    targetVersion?: number,
   ) =>
     | { ok: true; version: number; trimmedTotal: number; nearQuota: boolean }
     | { ok: false; error: string };
@@ -3348,6 +3399,12 @@ export function Builder({
   const siteActionsOpen =
     siteId === m2Model.DEFAULT_SITE_ID || !m2Model.isSiteArchived(state, siteId);
   const siteReleases = releasesForSite(state, siteId);
+  // Role 1 r2 Item 2: the history list merges genuine snapshots with this session's server
+  // release metadata; metadata-only rows have no preview, diff or local snapshot.
+  const cloudReleaseMeta = cloudSession
+    ? (cloudSiteView(cloudSiteViewKey(cloudSession), siteId)?.releases ?? [])
+    : [];
+  const historyRows = mergeReleaseHistoryRows(siteReleases, cloudReleaseMeta);
   const siteRestoreBackup = restoreBackupForSite(state, siteId);
   const siteExportSlug = m2Model.findSite(state, siteId)?.slug ?? siteId;
   // M2-S8 Slice 2c: per-site cloud gating. Local mode (cloudSession null) keeps every gate open.
@@ -3575,9 +3632,9 @@ export function Builder({
   const [diffBaseId, setDiffBaseId] = useState<string>("");
   const [diffTargetId, setDiffTargetId] = useState<string>("");
   const [restoreConfirmTarget, setRestoreConfirmTarget] =
-    useState<Release | null>(null);
+    useState<ReleaseHistoryRow | null>(null);
   const [restoreUnsavedTarget, setRestoreUnsavedTarget] =
-    useState<Release | null>(null);
+    useState<ReleaseHistoryRow | null>(null);
   const [restoreBlockError, setRestoreBlockError] = useState<{
     reason: string;
     blockingProducts: BlockingProductIssue[];
@@ -3605,32 +3662,30 @@ export function Builder({
       ? diffReleases(effectiveDiffBase, effectiveDiffTarget)
       : null;
 
-  const initiateRestore = (rel: Release, sourceState: StudioState = state) => {
-    setRestoreStorageError(null);
+  // Role 1 r2 Item 2: a metadata-only row (cloud only) has no local snapshot to pre-check;
+  // the server validates it at the live revision.
+  const restorePrecheck = (rel: ReleaseHistoryRow, sourceState: StudioState): boolean => {
+    if (!rel.snapshot) return true;
     const checkRes = checkRestorePreconditions(sourceState, rel.id);
-    if (!checkRes.ok) {
-      setRestoreBlockError({
-        reason: checkRes.reason,
-        blockingProducts: checkRes.blockingProducts,
-      });
-      setRestoreConfirmTarget(null);
-      return;
-    }
+    if (checkRes.ok) return true;
+    setRestoreBlockError({
+      reason: checkRes.reason,
+      blockingProducts: checkRes.blockingProducts,
+    });
+    setRestoreConfirmTarget(null);
+    return false;
+  };
+
+  const initiateRestore = (rel: ReleaseHistoryRow, sourceState: StudioState = state) => {
+    setRestoreStorageError(null);
+    if (!restorePrecheck(rel, sourceState)) return;
     setRestoreBlockError(null);
     setRestoreConfirmTarget(rel);
   };
 
-  const requestRestoreClick = (rel: Release) => {
+  const requestRestoreClick = (rel: ReleaseHistoryRow) => {
     setRestoreStorageError(null);
-    const checkRes = checkRestorePreconditions(state, rel.id);
-    if (!checkRes.ok) {
-      setRestoreBlockError({
-        reason: checkRes.reason,
-        blockingProducts: checkRes.blockingProducts,
-      });
-      setRestoreConfirmTarget(null);
-      return;
-    }
+    if (!restorePrecheck(rel, state)) return;
     if (hasUnsavedChanges) {
       setRestoreUnsavedTarget(rel);
       return;
@@ -3638,11 +3693,18 @@ export function Builder({
     initiateRestore(rel, state);
   };
 
-  const applyLocalRestore = (releaseId: string, serverRelease?: ServerReleaseRef): boolean => {
+  const applyLocalRestore = (
+    releaseId: string,
+    serverRelease?: ServerReleaseRef,
+    targetVersion?: number,
+  ): boolean => {
     if (!onRestoreRelease) return false;
     setRestoreBusy(true);
     try {
-      const res = onRestoreRelease(releaseId, serverRelease);
+      const res =
+        targetVersion !== undefined
+          ? onRestoreRelease(releaseId, serverRelease, targetVersion)
+          : onRestoreRelease(releaseId, serverRelease);
       if (!res.ok) {
         setRestoreStorageError({ releaseId, message: res.error });
         setRestoreConfirmTarget(null);
@@ -3664,6 +3726,9 @@ export function Builder({
       applyLocalRestore(releaseId);
       return;
     }
+    // Role 1 r2 Item 2: a metadata-only row restores by its exact server id and version.
+    const selected = historyRows.find((row) => row.id === releaseId);
+    const metaVersion = selected && !selected.snapshot ? selected.version : undefined;
     const isCurrent = captureCloudScope();
     const attempt = () => {
       setRestoreBusy(true);
@@ -3674,7 +3739,7 @@ export function Builder({
         isCurrent,
         restore: (release) => {
           setRestoreBusy(false);
-          return applyLocalRestore(releaseId, release);
+          return applyLocalRestore(releaseId, release, metaVersion);
         },
         applyDetail: (answer) => onApplyCloudSiteDetail?.(session, answer),
       })
@@ -4543,10 +4608,10 @@ export function Builder({
               最多保留 {RELEASES_STORAGE_LIMIT} 份本地快照（超出自动淘汰最旧版本，恢复保护副本不占配额）。商品目录较大时会自动精简快照占用空间。仅恢复浏览器内站点草稿，不涉及线上发布。
             </p>
           </div>
-          <span className="step-label">共 {siteReleases.length} 个版本</span>
+          <span className="step-label">共 {historyRows.length} 个版本</span>
         </div>
 
-        {siteReleases.length === 0 ? (
+        {historyRows.length === 0 ? (
           <EmptyState
             className="release-empty"
             icon="layers"
@@ -4575,7 +4640,38 @@ export function Builder({
         ) : (
           <div className="release-history-body">
             <ul className="release-list" aria-label="本地版本快照列表">
-              {siteReleases.map((rel) => {
+              {historyRows.map((row) => {
+                const rel = row.snapshot;
+                if (!rel) {
+                  return (
+                    <li
+                      key={row.id}
+                      className="release-row"
+                      data-testid={`release-row-${row.version}`}
+                    >
+                      <div className="release-row-info">
+                        <strong>版本 #{row.version}</strong>
+                        <time
+                          dateTime={row.createdAt}
+                          title={runAbsoluteTime(row.createdAt)}
+                          className="release-time"
+                        >
+                          {dateLabel(row.createdAt)}
+                        </time>
+                      </div>
+                      <div className="release-row-actions">
+                        <button
+                          type="button"
+                          className="button button-primary release-btn"
+                          disabled={restoreBusy || !canRestore}
+                          onClick={() => requestRestoreClick(row)}
+                        >
+                          恢复版本 #{row.version}
+                        </button>
+                      </div>
+                    </li>
+                  );
+                }
                 const isViewing = viewingRelease?.id === rel.id;
                 return (
                   <li
@@ -4626,7 +4722,7 @@ export function Builder({
                         type="button"
                         className="button button-primary release-btn"
                         disabled={restoreBusy || !canRestore}
-                        onClick={() => requestRestoreClick(rel)}
+                        onClick={() => requestRestoreClick(row)}
                       >
                         恢复版本 #{rel.version}
                       </button>
@@ -4815,7 +4911,7 @@ export function Builder({
 
       {restoreConfirmTarget && (
         <ReleaseRestoreConfirmDialog
-          target={restoreConfirmTarget}
+          target={restoreConfirmTarget.snapshot ?? { version: restoreConfirmTarget.version }}
           busy={restoreBusy}
           onCancel={() => setRestoreConfirmTarget(null)}
           onConfirm={() => executeRestore(restoreConfirmTarget.id)}
@@ -6050,7 +6146,8 @@ function ReleaseRestoreConfirmDialog({
   onCancel,
   onConfirm,
 }: {
-  target: Release;
+  /** Role 1 r2 Item 2: a metadata-only server version carries no local site/products. */
+  target: Pick<Release, "version"> & Partial<Pick<Release, "site" | "products">>;
   busy: boolean;
   onCancel: () => void;
   onConfirm: () => void;
@@ -6115,9 +6212,9 @@ function ReleaseRestoreConfirmDialog({
         <h2>确认恢复本地版本 #{target.version}</h2>
         <ul className="check-list">
           <li>目标版本：#{target.version}</li>
-          <li>品牌名：{target.site.brand}</li>
-          <li>视觉模板：{target.site.template}</li>
-          <li>关联商品数：{target.products.length} 件</li>
+          {target.site && <li>品牌名：{target.site.brand}</li>}
+          {target.site && <li>视觉模板：{target.site.template}</li>}
+          {target.products && <li>关联商品数：{target.products.length} 件</li>}
         </ul>
         <p className="confirm-impact">
           将覆盖当前站点草稿（含选择集），商品目录主数据不受影响；恢复前会自动保存当前草稿保护副本，且既有历史版本快照不会被修改或删除，恢复后会递增生成新版本快照（仅本地恢复，不涉及公网）。

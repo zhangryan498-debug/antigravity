@@ -1306,12 +1306,14 @@ const createTask = (input: TaskInput) => {
   const onRestoreActiveSiteRelease = (
     releaseId: string,
     serverRelease?: Parameters<typeof restoreSiteRelease>[3],
+    /** Role 1 r2 Item 2: the selected server version of a metadata-only cloud row. */
+    targetVersion?: number,
   ): ReturnType<typeof onRestoreReleaseById> => {
     if (siteActiveId === DEFAULT_SITE_ID && !serverRelease) return onRestoreReleaseById(releaseId);
     let res;
     try {
       const base = serverRelease ? studioRef.current : studio;
-      res = restoreSiteRelease(base, siteActiveId, releaseId, serverRelease);
+      res = restoreSiteRelease(base, siteActiveId, releaseId, serverRelease, targetVersion);
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : "恢复失败" };
     }

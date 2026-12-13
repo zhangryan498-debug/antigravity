@@ -50,13 +50,19 @@ import {
   createCloudSite,
   editPatchBody,
   hydrateCloudSites,
+  mergeReleaseHistoryRows,
   patchCloudSiteDraft,
   runCloudSiteRestore,
   serverListingFields,
   SiteOverviewSummary,
   SiteWorkspace,
 } from "../features";
-import { SiteDirectoryPanel, buildSiteDirectoryRows, clearCloudSiteViews } from "../SiteDirectoryPanel";
+import {
+  SiteDirectoryPanel,
+  buildSiteDirectoryRows,
+  clearCloudSiteViews,
+  cloudSiteView,
+} from "../SiteDirectoryPanel";
 import { createSeed } from "./seed";
 import { archiveLocalSite, createLocalSite, delistLocalSite } from "./store";
 import { findSiteMetadata, type Release, type StudioState } from "./model";
@@ -1816,8 +1822,9 @@ describe("L154 clause 7: error copy and explicit recovery", () => {
     const next = applyServerSite(local, answer as never, "2026-12-12T02:30:00.000Z", null);
     const own = (st: StudioState) => st.releases.filter((r) => (r.siteId || "site-default") === "site-b");
     const others = (st: StudioState) => st.releases.filter((r) => (r.siteId || "site-default") !== "site-b");
-    expect(own(next).map((r) => r.id)).toEqual(["rel-remote", "rel-known"]);
-    expect(own(next)[1]).toEqual(own(local).find((r) => r.id === "rel-known"));
+    // Role 1 r2 Item 2: rel-remote has no local snapshot here, so none is fabricated.
+    expect(own(next).map((r) => r.id)).toEqual(["rel-known"]);
+    expect(own(next)[0]).toEqual(own(local).find((r) => r.id === "rel-known"));
     expect(others(next)).toEqual(others(local));
     expect(next.tasks).toBe(local.tasks);
   });
@@ -3366,58 +3373,120 @@ describe("M2-S8b Slice 1e: SiteWorkspace F1 cloud flows (hook harness)", () => {
 
 // ===== Role 2 r1 (M2-S8b) remediation R1-R5 =====
 
-describe("Role 2 r1 R1: a cloud restore after reload / on Client B stores the server's restored draft", () => {
-  it("R1 site-b rel-2 takes the server draft H1, not the synthesized H2; export is site-b v2", async () => {
-    const { restoreSiteRelease } = await import("./releaseHistory");
-    const { buildStaticSite } = await import("./staticExport");
+// Role 1 r2 Item 2 replaces the fabricated-H2 expectation: server versions without a local
+// snapshot stay metadata-only (session site view), never cloned from the current draft.
+describe("Role 1 r2 Item 2: server release metadata is never fabricated into a local snapshot", () => {
+  const setup = () => {
+    clearCloudSiteViews();
+    const s = cloud("owner");
+    const viewKey = cloudSiteViewKey(s);
     const base: StudioState = { ...fixture(), releases: [] as Release[] };
-    const priorDefault = structuredClone(base.site);
-    const priorProducts = structuredClone(base.products);
     const siteB = (base.sites ?? []).find((e) => e.id === "site-b");
     if (!siteB) throw new Error("fixture has no site-b");
     const H1 = { ...structuredClone(siteB.draft), headline: "H1" };
     const H2 = { ...structuredClone(siteB.draft), headline: "H2" };
     const record = { id: "site-b", slug: "b-store", name: "B 店", lifecycleStatus: "draft" };
-    // Reload / Client B: GET /sites/:id synthesizes rel-1 from the current (H2) draft.
-    let state = applyServerSite(
+    const listed = [
+      { id: "rel-2", version: 2, createdAt: NOW },
+      { id: "rel-1", version: 1, createdAt: NOW },
+    ];
+    const state = applyServerSite(
       base,
-      { site: record, draft: H2, siteRevision: 3, releases: [{ id: "rel-1", version: 1, createdAt: NOW }] } as never,
+      { site: record, draft: H2, siteRevision: 3, releases: listed } as never,
       NOW,
+      viewKey,
     );
-    expect(state.releases.find((r) => r.id === "rel-1")?.site.headline).toBe("H2");
+    return { s, viewKey, base, H1, H2, record, listed, state };
+  };
+
+  it("Item 2 v1/v2 stay metadata-only; restoring v1 applies server H1 and records one genuine v3", async () => {
+    const { restoreSiteRelease } = await import("./releaseHistory");
+    const { buildStaticSite } = await import("./staticExport");
+    const { s, viewKey, base, H1, record, listed, state: hydrated } = setup();
+    let state = hydrated;
+    const priorDefault = structuredClone(base.site);
+    const priorProducts = structuredClone(base.products);
+    expect(state.releases).toHaveLength(0);
+    expect(cloudSiteView(viewKey, "site-b")?.releases).toEqual(listed);
+    const before = mergeReleaseHistoryRows([], cloudSiteView(viewKey, "site-b")?.releases ?? []);
+    expect(before.map((r) => [r.id, r.version, r.snapshot])).toEqual([
+      ["rel-2", 2, null],
+      ["rel-1", 1, null],
+    ]);
+    const draftBuild = buildStaticSite(state, "", undefined, "site-b");
+    expect(draftBuild.isDraft).toBe(true);
+    const serverFlags = (findSiteMetadata(base, "site-b")?.productFlags ?? []).map((f, i) =>
+      i === 0 ? { ...f, featured: !f.featured } : f,
+    );
+    const v3 = { id: "rel-3", version: 3, createdAt: NOW };
     m(fetchSiteDetail).mockResolvedValue({
       site: record,
       draft: H1,
       siteRevision: 4,
-      releases: [
-        { id: "rel-2", version: 2, createdAt: NOW },
-        { id: "rel-1", version: 1, createdAt: NOW },
-      ],
+      productFlags: serverFlags,
+      releases: [v3, ...listed],
     });
     m(restoreSiteReleaseOnServer).mockResolvedValue({
       siteRevision: 4,
-      release: { id: "rel-2", version: 2, createdAt: NOW },
+      release: v3,
       draft: H1,
+      productFlags: serverFlags,
     });
-    const outcome = await runCloudSiteRestore(cloud("owner"), "site-b", "rel-1", {
+    const outcome = await runCloudSiteRestore(s, "site-b", "rel-1", {
       isCurrent: () => true,
       restore: (release) => {
-        const res = restoreSiteRelease(state, "site-b", "rel-1", release);
+        const res = restoreSiteRelease(state, "site-b", "rel-1", release, 1);
         state = res.state;
         return res.outcome.ok;
       },
       applyDetail: (answer) => {
-        state = applyServerSite(state, answer, NOW);
+        state = applyServerSite(state, answer, NOW, viewKey);
       },
     });
     expect(outcome).toBe("applied");
+    expect(m(restoreSiteReleaseOnServer).mock.lastCall?.[2]).toBe("rel-1");
     expect((state.sites ?? []).find((e) => e.id === "site-b")?.draft.headline).toBe("H1");
-    expect(state.releases.find((r) => r.id === "rel-2")?.site.headline).toBe("H1");
+    expect(findSiteMetadata(state, "site-b")?.productFlags).toEqual(serverFlags);
+    const own = state.releases.filter((r) => r.siteId === "site-b");
+    expect(own.map((r) => [r.id, r.version, r.site.headline])).toEqual([["rel-3", 3, "H1"]]);
+    expect(state.releases).toHaveLength(1);
+    expect(state.restoreBackupsBySite?.["site-b"]?.targetVersion).toBe(1);
+    expect(state.restoreBackupsBySite?.["site-b"]?.site.headline).toBe("H2");
+    const after = mergeReleaseHistoryRows(own, cloudSiteView(viewKey, "site-b")?.releases ?? []);
+    expect(after.map((r) => [r.id, r.snapshot !== null])).toEqual([
+      ["rel-3", true],
+      ["rel-2", false],
+      ["rel-1", false],
+    ]);
     const built = buildStaticSite(state, "", undefined, "site-b");
     expect(built.isDraft).toBe(false);
-    expect(built.version).toBe(2);
+    expect(built.version).toBe(3);
     expect(state.site).toEqual(priorDefault);
     expect(state.products).toEqual(priorProducts);
+  });
+
+  it("Item 2 a rejected or draft-less metadata-only restore leaves state intact", async () => {
+    const { restoreSiteRelease } = await import("./releaseHistory");
+    const { s, state } = setup();
+    const snapshot = structuredClone(state);
+    m(fetchSiteDetail).mockResolvedValue({ siteRevision: 3 });
+    m(restoreSiteReleaseOnServer).mockRejectedValue(apiError(404, "RELEASE_NOT_FOUND"));
+    const restore = vi.fn(() => true);
+    await expect(
+      runCloudSiteRestore(s, "site-b", "rel-1", {
+        isCurrent: () => true,
+        restore,
+        applyDetail: () => undefined,
+      }),
+    ).rejects.toBeTruthy();
+    m(restoreSiteReleaseOnServer).mockReset();
+    expect(restore).not.toHaveBeenCalled();
+    expect(state).toEqual(snapshot);
+    // An answer without res.draft never substitutes the current draft: it fails cleanly.
+    expect(() =>
+      restoreSiteRelease(state, "site-b", "rel-1", { id: "rel-3", version: 3, createdAt: NOW }, 1),
+    ).toThrow();
+    expect(state).toEqual(snapshot);
   });
 });
 
@@ -3593,5 +3662,52 @@ describe("Role 2 r1 R5: the mounted cloud restore hands the server release + dra
       draft: restoredDraft,
     });
     expect(onApplyCloudSiteDetail).toHaveBeenCalledWith(s, expect.objectContaining({ draft: restoredDraft }));
+  });
+});
+
+describe("Role 1 r2 Item 2: the mounted Builder lists metadata-only versions and restores by exact id", () => {
+  it("Item 2 two server versions render two rows without preview/diff; 恢复版本 #1 restores rel-1 at version 1", async () => {
+    clearCloudSiteViews();
+    const s = cloud("owner");
+    const base: StudioState = { ...fixture(), releases: [] as Release[] };
+    const siteB = (base.sites ?? []).find((e) => e.id === "site-b");
+    if (!siteB) throw new Error("fixture has no site-b");
+    const H1 = { ...structuredClone(siteB.draft), headline: "H1" };
+    const record = { id: "site-b", slug: "b-store", name: "B 店", lifecycleStatus: "draft" };
+    const listed = [
+      { id: "rel-2", version: 2, createdAt: NOW },
+      { id: "rel-1", version: 1, createdAt: NOW },
+    ];
+    const state = applyServerSite(
+      base,
+      { site: record, draft: structuredClone(siteB.draft), siteRevision: SERVER_REVISION, releases: listed } as never,
+      NOW,
+      cloudSiteViewKey(s),
+    );
+    expect(state.releases.filter((r) => r.siteId === "site-b")).toHaveLength(0);
+    m(fetchSiteDetail).mockResolvedValue({ site: record, draft: H1, siteRevision: SERVER_REVISION, releases: listed });
+    m(restoreSiteReleaseOnServer).mockResolvedValue({
+      siteRevision: SERVER_REVISION + 1,
+      release: { id: "rel-3", version: 3, createdAt: NOW },
+      draft: H1,
+    });
+    const onRestoreRelease = vi.fn(() => ({ ok: true as const, version: 3, trimmedTotal: 0, nearQuota: false }));
+    const h = mount(Builder, builderProps(state, "site-b", s, { onRestoreRelease }));
+    const html = h.html();
+    expect(html).toContain('data-testid="release-row-2"');
+    expect(html).toContain('data-testid="release-row-1"');
+    expect(html).not.toContain("查看快照");
+    expect(html).not.toContain('data-testid="release-readonly-preview"');
+    click(buttonIn(h, "恢复版本 #1"));
+    h.flush();
+    const confirm = find(h, (el) => typeof el.props.onConfirm === "function" && "target" in el.props, "restore confirm");
+    const target = confirm.props.target as { version: number; site?: unknown; products?: unknown };
+    expect(target.version).toBe(1);
+    expect(target.site).toBeUndefined();
+    expect(target.products).toBeUndefined();
+    (confirm.props.onConfirm as () => void)();
+    await h.settle();
+    expect(m(restoreSiteReleaseOnServer).mock.lastCall?.[2]).toBe("rel-1");
+    expect(onRestoreRelease).toHaveBeenCalledWith("rel-1", { id: "rel-3", version: 3, createdAt: NOW, draft: H1 }, 1);
   });
 });

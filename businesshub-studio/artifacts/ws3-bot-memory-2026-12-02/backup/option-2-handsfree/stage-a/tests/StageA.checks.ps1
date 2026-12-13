@@ -158,21 +158,26 @@ function Read-StageAWindow {
     foreach ($key in 'manualOK','drillOK','fixturesOK','captureOK') {
         if (![object]::Equals($latches[$key],$false)) { throw 'Unsafe latch' }
     }
-    @{authorized=$true;cancelled=($step -eq 'probe' -and $variant -eq 'cancelled')
-      expired=($step -eq 'probe' -and $variant -eq 'expired')
-      witness= !($step -eq 'probe' -and $variant -eq 'lostWitness')}
+    @{authorized=$true;cancelled=($step -eq 'probe' -and ($variant -eq 'cancelled' -or ($variant -eq 'settle-cancelled' -and $actions.Contains('settle'))))
+      expired=($step -eq 'probe' -and ($variant -eq 'expired' -or ($variant -eq 'settle-expired' -and $actions.Contains('settle'))))
+      witness= !($step -eq 'probe' -and ($variant -eq 'lostWitness' -or ($variant -eq 'settle-lostWitness' -and $actions.Contains('settle'))))}
 }
-function Test-StageABroker { Trace-Action broker; 'ReadyForDrain' }
+function Read-StageABrokerContext { Trace-Action broker; $ticket }
+function Read-StageABrokerPlannedLog($Role) { "$Role.log" }
+function Request-StageABrokerLaunch($Role) { Trace-Action "broker-$Role" }
+function Read-StageABrokerHelper($Role) { $brokerHelpers[$Role] }
 function Read-StageADrainReadiness { $copy=$drainReady.Clone(); if ($actions.Contains('wait')) { $copy.activeTurns=0 }; $copy }
 function Read-StageADrainInventory { @{runId=$run;complete=$true;unknownWriters=0;processes=$processes} }
 function Wait-StageAExtendedDrain { Trace-Action wait; $waitReceipt }
 function Request-StageAGracefulRootClose($processId,$ticks) {
     if ($processId -ne 41 -or $ticks -ne 1234L) { throw 'Wrong close identity' }
+    if (!$disk.ContainsKey("acks\$run-A.pending.json")) { throw 'Close without pending' }
     Trace-Action close
     $closeReceipt
 }
-function Read-StageADrainExit { $exitReceipt }
+function Read-StageADrainExit { Trace-Action exit; $exitReceipt }
 function Read-StageAProbeReadiness {
+    if ($injectReadinessFailure) { throw 'Unrelated readiness failure' }
     @{operator='LAB\28030';host='LAB';runId=$run;activeStageATicket=$true;evidenceReady=$true
       timelineReady=$true;brokerVerified=$true;drainVerified=$actions.Contains('close');limitedSupervisor=$true}
 }
@@ -185,6 +190,7 @@ function Read-StageAHoldField($Name) {
     $hold[$Name]
 }
 function Read-StageAWatchInterval($phase) {
+    Trace-Action "watch-$phase"
     switch ($phase) {
         PostClose { $initial }
         PreProbe { $pre }
@@ -192,24 +198,37 @@ function Read-StageAWatchInterval($phase) {
     }
 }
 function Read-StageAWatchDigest { $scans.Dequeue() }
-function Wait-StageAWatchSettle($ms) { if ($ms -ne 10000) { throw 'Wrong settle interval' } }
+function Wait-StageAWatchSettle($ms) { if ($ms -ne 10000) { throw 'Wrong settle interval' }; Trace-Action settle }
 function Invoke-StageAFixedProbeChild($invocation,$reader) {
     Trace-Action child
     if ($reader.ReadLine() -cne "QUIESCENT $((Get-StageAProbeDigest).ToLowerInvariant())" -or
         $null -ne $reader.ReadLine()) { throw 'Invalid attestation' }
     $stdout=$fixture -join [char]10
+    if ($variant -match '^(missing|null)-receipt-(first|last)$') {
+        $lines=$fixture.Clone()
+        $indices=@(for ($i=0;$i -lt $lines.Count;$i++) { if ($lines[$i] -like 'taskDisabled=*') { $i } })
+        if ($indices.Count -ne 2) { throw 'Expected two receipt hold observations' }
+        $index=if ($Matches[2] -eq 'first') { $indices[0] } else { $indices[1] }
+        $replacement=if ($Matches[1] -eq 'null') { ' lastTaskResult=null' } else { '' }
+        $lines[$index]=$lines[$index].Replace(' lastTaskResult=0',$replacement)
+        $stdout=$lines -join [char]10
+    }
     switch ($variant) {
-        missing-receipt { $stdout=$stdout.Replace(' lastTaskResult=0','') }
-        null-receipt { $stdout=$stdout.Replace('lastTaskResult=0','lastTaskResult=null') }
         reported-gateBlobSha256 { $stdout=$stdout.Replace((Get-StageAPinDigests).gateBlobSha256,'0'*64) }
         reported-backupBlobSha256 { $stdout=$stdout.Replace((Get-StageAPinDigests).backupBlobSha256,'0'*64) }
         during { $final.writers=1 }
     }
     @{exited=$true;exitCode=0;stdout=$stdout;stderr=''}
 }
-function Save-StageAIncident($Step,$Failure) {
+function Save-StageAIncident($Step,$Failure,$HoldEvidence) {
+    if ($HoldEvidence.Count) {
+        $plan.A.files+=@('incident.json')
+        Write-TestPhase A $null
+        $null=Invoke-StageASeal $writer $watcher $run A $plan
+    }
+    if ($Failure -ceq 'REOPEN_FAILED') { $null=Confirm-StageAHandback -Offline }
     Trace-Action incident
-    $incidents.Add(@{step=$Step;failure=$Failure;containment='unsafe/unverified'})
+    $incidents.Add(@{step=$Step;failure=$Failure})
 }
 
 function Write-TestPhase($phase,$measurement) {
@@ -227,7 +246,9 @@ function Write-TestPhase($phase,$measurement) {
                 }
                 $plan[$phase].head=$prev
                 foreach ($leaf in $plan[$phase].files) {
-                    $value = if ($leaf -like '*timeline.jsonl') { ($lines -join [char]10)+[char]10 } elseif ($leaf -ceq 'result.json') {
+                    $value = if ($leaf -like '*timeline.jsonl') { ($lines -join [char]10)+[char]10 } elseif ($leaf -ceq 'incident.json') {
+                        ConvertTo-Json $HoldEvidence -Depth 6 -Compress
+                    } elseif ($leaf -ceq 'result.json') {
                         ConvertTo-Json @{returnStatus=$return.status;release='HOLD'} -Compress
                     } else { '{}' }
                     & $create "$run\$phase\$leaf" ([Text.Encoding]::UTF8.GetBytes($value))
@@ -253,31 +274,98 @@ function Claim-StageAWatcherReturn($run,$reason) { $claim }
 function Read-StageAWatcherSafety($run,$attempt) { $safetySamples[$attempt-1] }
 function Request-StageAReopen($run,$attempt) { Trace-Action "launch-$attempt" }
 function Read-StageAReopenHealth($run,$attempt,$deadlineUtc) { $healthSamples[$attempt-1] }
-function Confirm-StageAHandback {
-    Assert-HandbackEvidence $run $watcher $plan
-    $id=@{run=$run;stage='A';thread='private-test';decision='test';marker="$run\A-return\RESULT_COMPLETE.json"}
-    $he=@{
-        ReadRegistration={ $row=$id.Clone(); foreach ($k in 'enabled','scriptGated','restartPersistent','authorizedLaunch','originVerified') { $row[$k]=$true }; $row.owner='He'; $row }
-        CheckFreshness={$true};RefreshExclusions={$true};ReadPins={ Get-StageAPinDigests };ReadHold={$hold}
-        Reopened={$true};RestoreRoutineStates={param($r,$states) Trace-Action restore; $states}
-        RoutePrivate={param($route,$payload) Trace-Action route; $ledger.state='confirmed'; $ledger.outcome=$payload.outcome}
-        LookupPrivateDelivery={param($route) $row=$route.Clone(); $row.state=$ledger.state; $row.outcome=$ledger.outcome; $row}
-        RetireAndReadWake={Trace-Action retire; $row=$id.Clone(); $row.enabled=$false; $row.nextRunAt=$null; $row}
+# A15 operates on a private staged copy. Admit actual record keys before
+# committing their values to the persistent in-memory store.
+function Commit-TestRecord($owner,$key,$value) {
+    $allowed=switch ($owner) {
+        He { @("acks\$run-A.pending.json","acks\$run-A.ack.json") }
+        Runner { "acks\$run-A.handback-status.json" }
     }
-    $disk=@{}; $ledger=@{state='absent'}; $now=[datetimeoffset]'2026-12-13T00:00:00Z'
-    $identity=New-StageAHandback $run $id.thread $id.decision $now @{} $disk $he
-    $ack=$id.Clone(); $ack.owner='He'; $disk["acks\$run-A.ack.json"]=$ack
-    Invoke-StageAHandback $identity $disk $watcher $plan $he 'completion' $now
+    if ($key -cnotin $allowed) { $caseObservation.denied++; throw 'Unexpected owner or record' }
+    Observe-Effect write "$run\$owner\$key"
+    $disk[$key]=$value
+}
+function Register-StageAPending {
+    $staged=@{}
+    $identity=New-StageAHandback $run $id.thread $id.decision $now @{} $staged $he
+    foreach ($key in $staged.Keys) { Commit-TestRecord He $key $staged[$key] }
+    $registration.identity=$identity
+    Trace-Action pending
+}
+function Confirm-StageAHandback([switch]$Offline) {
+    $identity=$registration.identity
+    $pendingKey="acks\$run-A.pending.json"
+    if (!$disk.ContainsKey($pendingKey) -or $identity.run -cne $run) { throw 'Lost pending run' }
+    $staged=[Management.Automation.PSSerializer]::Deserialize([Management.Automation.PSSerializer]::Serialize($disk,10))
+    $event='deadline'
+    if (!$Offline) {
+        $ack=$identity.Clone(); $ack.owner='He'
+        $key="acks\$run-A.ack.json"
+        Commit-TestRecord He $key $ack
+        $staged.Add($key,$ack)
+        $event='completion'
+    }
+    $status=Invoke-StageAHandback $identity $staged $watcher $plan $he $event $now
+    foreach ($key in $staged.Keys) {
+        if ($key -ceq $pendingKey) { Commit-TestRecord He $key $staged[$key] }
+        elseif ($key -ceq "acks\$run-A.ack.json") {
+            if ($Offline -or !$disk.ContainsKey($key)) { throw 'Unexpected acknowledgement' }
+            Assert-HandbackFields $staged[$key] $disk[$key]
+            if ($staged[$key].Count -ne $disk[$key].Count) { throw 'Acknowledgement changed scope' }
+        } else { Commit-TestRecord Runner $key $staged[$key] }
+    }
+    $status
 }
 
-function Test-MatrixCase($variant,$failedStep,$children) {
+function Test-MatrixCase($variant,$failedStep,$children,[switch]$injectReadinessFailure) {
     $nonce='case'+[guid]::NewGuid().ToString('N')
     $run="20261213T000000Z-$nonce"
     $caseObservation=New-CaseObservation $run
     $actions=[Collections.Generic.List[string]]::new()
     $incidents=[Collections.Generic.List[object]]::new()
     try {
-             $drainReady = @{
+        $ticket = @{
+            activeStageATicket = $true
+            appProcessId = 41
+            operator = '28030'
+            interactiveDesktop = 'WinSta0\Default'
+            broker = 'Explorer Shell.Application'
+            sid = 'S-1-5-21-1-2-3-1001'
+            nonce = $nonce
+            Supervisor = 'D:\Protected Package\Supervisor.ps1'
+            Watcher = 'D:\Protected Package\Watcher.ps1'
+        }
+        $brokerHelpers = @{}
+        $processId = 41
+        foreach ($role in 'Supervisor','Watcher') {
+            $processId++
+            $brokerHelpers[$role] = @{
+                role = $role
+                broker = 'Explorer Shell.Application'
+                executable = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
+                arguments = ('-NoProfile -NonInteractive -File "D:\Protected Package\{0}.ps1"' -f $role)
+                sid = 'S-1-5-21-1-2-3-1001'
+                session = 1
+                integrity = 'S-1-16-8192'
+                desktop = 'WinSta0\Default'
+                handshakeNonce = $ticket.nonce
+                processId = $processId
+                logIdentity = "$role.log"
+                limited = $true
+                outsideAppTree = $true
+                outsideAppJob = $true
+                outsideAppConsole = $true
+                noInheritedPipes = $true
+                protectedPaths = $true
+                privateLocalIpc = $true
+                independentLog = $true
+                survivedParentExit = $true
+                alive = $true
+                freshHeartbeat = $true
+                recoveryWithoutSupervisor = ($role -eq 'Watcher')
+            }
+        }
+        $drainReady = @{
                 runId=$run; loggedRunId=$run; loggedEvidencePath="D:\WS3-Evidence\$run\A"
                 activeStageATicket=$true; offlinePacketAccepted=$true; persistentReturnVerified=$true
                 hePauseReceiptVerified=$true; priorRoutineStatesRecorded=$true; brokerProofsFresh=$true
@@ -336,6 +424,17 @@ $counts = 'appProcesses','providerProcesses','backupProcesses','writers','newWor
             finalReadback { $final.writers=1 }
         }
         . $newEvidenceStore
+    $id=@{run=$run;stage='A';thread='private-test';decision='test';marker="$run\A-return\RESULT_COMPLETE.json"}
+    $he=@{
+        ReadRegistration={ $row=$id.Clone(); foreach ($k in 'enabled','scriptGated','restartPersistent','authorizedLaunch','originVerified') { $row[$k]=$true }; $row.owner='He'; $row }
+        CheckFreshness={$true};RefreshExclusions={$true};ReadPins={ Get-StageAPinDigests };ReadHold={$hold}
+        ReadSuccessor={ $null }; Reopened={ !$Offline };RestoreRoutineStates={param($r,$states) Trace-Action restore; $states}
+        RoutePrivate={param($route,$payload) Trace-Action route; $ledger.state='confirmed'; $ledger.outcome=$payload.outcome}
+        LookupPrivateDelivery={param($route) $row=$route.Clone(); $row.state=$ledger.state; $row.outcome=$ledger.outcome; $row}
+        RetireAndReadWake={Trace-Action retire; $row=$id.Clone(); $row.enabled=$false; $row.nextRunAt=$null; $row}
+    }
+    $disk=@{}; $ledger=@{state='absent'}; $now=[datetimeoffset]'2026-12-13T00:00:00Z'
+    $registration=@{}
         $t=[datetime]::SpecifyKind([datetime]'2026-12-12T12:00:00',[DateTimeKind]::Utc)
         $launchPins=@{image='C:\Users\28030\AppData\Local\Programs\OpenMausBot\OpenMausBot.exe';operator='28030';session=1;integrity='S-1-16-8192';sid='S-1-5-21-1-2-3-4';rawSha256=('a'*64);publisher='publisher';arguments='args';originalPid=42;originalUtc=$t;fixedLocalNtfs=$true;nonRedirected=$true;trustedPublisher=$true;approvedArguments=$true;originalMainVerified=$true}
         $claim=@{exclusiveClaim=$true;reason='Success';runId=$run;preQuit=$launchPins}
@@ -355,6 +454,59 @@ $counts = 'appProcesses','providerProcesses','backupProcesses','writers','newWor
             ($result.failure -cne 'REOPEN_FAILED' -or !$actions.Contains('launch-2') -or
              !$files.ContainsKey("$run\A-return-anchor.json") -or $files.ContainsKey("$run\A-return\RESULT_COMPLETE.json"))) { throw "Recovery path: $($result.failure)" }
 
+        $cause=switch -Wildcard ($variant) {
+            'gap' { 'Invalid watch field: observerGaps' }
+            'unknown' { 'Invalid watch field: accessKnown' }
+            'drift-*' { 'Invalid watch field: safe' }
+            '*-Before' { 'Invalid watch field: safe' }
+            '*-After' { 'Invalid watch field: safe' }
+            'beforeAttestation' { 'Invalid watch field: writers' }
+            'during' { 'Invalid watch field: writers' }
+            'finalReadback' { 'Invalid watch field: writers' }
+            '*receipt-first' { 'Invalid aggregate record' }
+            '*receipt-last' { 'Inconsistent aggregate record' }
+            'reported-*' { 'Invalid aggregate record' }
+            'raw-*' { 'Raw mismatch: '+$variant.Substring(4) }
+            'settle-*' { 'Stage A window closed' }
+            { $_ -in 'cancelled','expired','lostWitness' } { 'Stage A window closed' }
+            { $_ -in 'tray','helpers','providers' } { "Drain mismatch: $variant" }
+            'reopenFailure' { 'REOPEN_FAILED' }
+        }
+        if ($failedStep -and $result.failure -cne @($cause)[0]) { throw "$variant unexpected cause: $($result.failure)" }
+        if ($variant -like 'settle-*' -and !$actions.Contains('settle')) { throw 'Missing settle event' }
+        if ($variant -like 'drift-*') {
+            $phase=$variant.Substring(6)
+            $null=Invoke-StageASeal $null $watcher $run A $plan -VerifyOnly
+            $record=ConvertFrom-Json ([Text.Encoding]::UTF8.GetString($files["$run\A\incident.json"].Bytes))
+            if ($record.$phase.phase -cne $phase -or $record.$phase.containment -cne 'unsafe/unverified' -or
+                ![object]::Equals($record.$phase.observations.enabled,$true) -or
+                $files.ContainsKey("$run\A-return\RESULT_COMPLETE.json")) { throw 'Invalid sealed drift evidence' }
+        }
+        $pendingKey="acks\$run-A.pending.json"
+        $statusKey="acks\$run-A.handback-status.json"
+        $ackKey="acks\$run-A.ack.json"
+        $expectedRecords=@()
+        if ($variant -like 'settle-*') {
+            $lastSettle=$actions.IndexOf('settle')
+            if ($actions[$lastSettle+1] -cne 'watch-PreProbe' -or $actions[$lastSettle+2] -cne 'window-probe') {
+                throw 'Missing post-settle window check'
+            }
+        }
+        if ($failedStep -cne 'entry') { $expectedRecords+="write $run\He\$pendingKey" }
+        if (!$failedStep) { $expectedRecords+="write $run\He\$ackKey" }
+        if (!$failedStep -or $variant -ceq 'reopenFailure') {
+            $expectedRecords+="write $run\He\$pendingKey","write $run\Runner\$statusKey"
+            $durable=$disk[$statusKey]
+            if ($durable.run -cne $run -or $disk[$pendingKey].run -cne $run -or
+                $durable.deliveryToRyan -cne $result.delivery -or
+                ![object]::Equals($durable.pendingDelivery,[bool]$failedStep)) { throw 'Durable status mismatch' }
+        }
+        $actual=@($caseObservation.targets | Where-Object { $_ -like "write $run\*\acks\*" })
+        if ((@($actual | Sort-Object) -join '|') -cne (@($expectedRecords | Sort-Object) -join '|')) { throw 'Unexpected record writes' }
+        if (!$failedStep) {
+            $order='pending','broker','broker-Supervisor','broker-Watcher','wait','close','exit','watch-PostClose','settle','watch-PreProbe','child','watch-FinalReadback'
+            if ((@($actions | Where-Object { $_ -cin $order }) -join ',') -cne ($order -join ',')) { throw 'Unexpected proof order' }
+        }
         if ($result.failedStep -cne $failedStep -or $result.release -cne 'HOLD') { throw "$variant failed at $($result.failedStep): $($result.failure)" }
         if (@($actions | Where-Object { $_ -ceq 'child' }).Count -ne $children) { throw "$variant probe count" }
         $launchCount=@($actions | Where-Object { $_ -like 'launch-*' }).Count
@@ -375,10 +527,18 @@ Test-ReturnEvidence $false
 
 
 foreach ($variant in 'tray','helpers','providers') { Test-MatrixCase $variant drain 0 }
-foreach ($variant in 'gap','unknown','beforeAttestation','drift-Before','missing-Before','null-Before','cancelled','expired','lostWitness') { Test-MatrixCase $variant probe 0 }
-foreach ($variant in 'during','finalReadback','drift-After','missing-After','null-After','missing-receipt','null-receipt','reported-gateBlobSha256','reported-backupBlobSha256') { Test-MatrixCase $variant probe 1 }
+foreach ($variant in 'gap','unknown','beforeAttestation','drift-Before','missing-Before','null-Before','cancelled','expired','lostWitness','settle-cancelled','settle-expired','settle-lostWitness') { Test-MatrixCase $variant probe 0 }
+foreach ($variant in 'during','finalReadback','drift-After','missing-After','null-After','missing-receipt-first','null-receipt-first','missing-receipt-last','null-receipt-last','reported-gateBlobSha256','reported-backupBlobSha256') { Test-MatrixCase $variant probe 1 }
 foreach ($variant in 'raw-gateBlobSha256','raw-backupBlobSha256') { Test-MatrixCase $variant entry 0 }
 
 Test-MatrixCase clean $null 1
 Test-MatrixCase expectedLiveApp $null 1
 Test-MatrixCase reopenFailure return 1
+
+foreach ($variant in 'gap','drift-Before') {
+    $rejection=$null
+    try { Test-MatrixCase $variant probe 0 -injectReadinessFailure }
+    catch { $rejection=$_.Exception.Message }
+    if ($rejection -cne "$variant unexpected cause: Unrelated readiness failure") { throw 'Readiness control escaped' }
+    "$variant unrelated readiness rejected"
+}

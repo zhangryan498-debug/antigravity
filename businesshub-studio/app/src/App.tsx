@@ -1114,7 +1114,7 @@ const createTask = (input: TaskInput) => {
       started,
       read: () => studioRef.current,
       now: new Date().toISOString(),
-      currentSession: () => cloudSessionRef.current,
+      currentSession: () => cloudSessionRef.current,\n      onSourceLoad: (status) => setSourceLoad({ key, status }),
       // M2-S8b Slice 1d: managers also hydrate the listing source; its failure keeps the sites.
       extend: (sites) => hydrateCloudListingSource(started, sites),
       accept: (next) => {

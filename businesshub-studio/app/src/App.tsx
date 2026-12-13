@@ -7,6 +7,8 @@ import {
   Flows,
   Board,
   InteractiveStorefrontCanvas,
+  SiteOverviewSummary,
+  SiteWorkspace,
 } from "./features";
 import { CloudWorkbench } from "./cloudFeatures";
 import { ApiSettingsSection } from "./DefaultModelSettings";
@@ -88,6 +90,14 @@ import {
 } from "./domain/backup";
 import { attemptSave } from "./domain/saveOutcome";
 import {
+  SITE_DEFAULT_ONLY_NOTE,
+  focusSiteOverviewOpener,
+  guardDefaultSiteAction,
+  persistThenApply,
+  saveSiteEdits,
+  siteCommandErrorCopy,
+} from "./SiteDirectoryPanel";
+import {
   defaultImageStorage,
   IMAGES_STAY_LOCAL_LABEL,
   IMAGES_STAY_LOCAL_SENTENCE,
@@ -106,6 +116,7 @@ import {
   type TaskTransition,
   type View,
   type WorkflowConfig,
+  DEFAULT_SITE_ID,
 } from "./domain/model";
 
 
@@ -144,6 +155,23 @@ const navItems: Array<{
 
 function App() {
   const [view, setView] = useState<View>("overview");
+  // M2-S7: linkedSiteId / 站点概览 jump target; the nonce re-fires a repeat jump.
+  const [siteFocus, setSiteFocus] = useState<{ id: string; nonce: number; opener?: string } | null>(null);
+  // M2-S7 R1#4: the active site and its unsaved edits (Builder draft +
+  // assortment order) live here, above the site view, so a directory switch
+  // and an Overview linkedSiteId jump share one dirty-switch guard.
+  const [siteActiveId, setSiteActiveId] = useState<string>(DEFAULT_SITE_ID);
+  const [sitePendingOrder, setSitePendingOrder] = useState<string[] | null>(null);
+  const [builderPending, setBuilderPending] = useState<SiteDraft | null>(null);
+  const [builderEpoch, setBuilderEpoch] = useState(0);
+  // R1#4 r3: the Overview control that started a jump; refocused (after it
+  // remounts) when the jump's unsaved-changes prompt is cancelled.
+  const overviewOpenerRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (view !== "overview" || !overviewOpenerRef.current) return;
+    focusSiteOverviewOpener(document, overviewOpenerRef.current);
+    overviewOpenerRef.current = null;
+  }, [view]);
   const [cloudSession, setCloudSession] = useState<CloudSession | null>(() => {
     const saved = loadSavedCloudSession();
     cloudRequestGuard.noteSession(saved);
@@ -350,18 +378,19 @@ function App() {
   /**
    * U-11 site save: persist first, then update studio (the "saved version").
    * On failure studio is untouched, so the Builder draft stays unsaved and
-   * export/restore keep prompting. Other callers still use commit().
+   * export/restore keep prompting. SiteWorkspace uses it too (M2-S7 R1#3);
+   * other callers still use commit().
    */
-  const commitPersistFirst = (rawNext: StudioState): boolean => {
-    const next = stampOnboardingMeta(rawNext);
-    const outcome = attemptSave(() => saveState(next));
-    if (!outcome.ok) {
-      showErrorToast(outcome.error);
-      return false;
-    }
-    setStudio(next);
-    return true;
-  };
+  const commitPersistFirst = (rawNext: StudioState): boolean =>
+    persistThenApply(
+      stampOnboardingMeta(rawNext),
+      (next) => {
+        const outcome = attemptSave(() => saveState(next));
+        if (!outcome.ok) showErrorToast(outcome.error);
+        return outcome.ok;
+      },
+      setStudio,
+    );
   // O4 任务写入：先持久化成功再更新界面（AC-O4-14：存储失败时任务数不变、不静默丢失）。
   const commitTasks = (next: StudioState, message: string) => {
     try {
@@ -931,6 +960,32 @@ const createTask = (input: TaskInput) => {
     showToast("站点草稿已生成，已创建审核任务");
     return true;
   };
+  /** R1#4: the legacy default-site save path, shared with the dirty-switch Save. */
+  const buildDefaultSite = (state: StudioState, draft: SiteDraft): StudioState =>
+    runEventDrivenWorkflows(generateSite(state, draft));
+  /** R1#4: Builder's own Save, bound to the active site (default keeps the legacy path). */
+  const onSaveActiveSite = (draft: SiteDraft): boolean => {
+    if (siteActiveId === DEFAULT_SITE_ID) return onGenerateSite(draft);
+    const result = saveSiteEdits(
+      studio,
+      siteActiveId,
+      { builder: draft, order: null },
+      commitPersistFirst,
+      new Date().toISOString(),
+      buildDefaultSite,
+    );
+    if (!result.ok) {
+      if (result.errorCode) showErrorToast(siteCommandErrorCopy(result.errorCode));
+      return false;
+    }
+    showToast("站点草稿已保存");
+    return true;
+  };
+  /** R1#4: Discard drops only the active site's Builder edits (Builder remounts). */
+  const discardBuilderEdits = () => {
+    setBuilderPending(null);
+    setBuilderEpoch((epoch) => epoch + 1);
+  };
   const handleUpdateWorkflowConfig = (
     id: "stock" | "content" | "readiness",
     patch: Partial<WorkflowConfig>,
@@ -1482,6 +1537,7 @@ const createTask = (input: TaskInput) => {
             </div>
           )}
           {view === "overview" && (
+            <>
             <Overview
               studio={studio}
               cloudSession={cloudSession}
@@ -1493,6 +1549,14 @@ const createTask = (input: TaskInput) => {
               onRestartOnboarding={onRestartOnboarding}
               onExpandSeen={onMarkOnboardingSeen}
             />
+            <SiteOverviewSummary
+              state={studio}
+              onOpenSite={(id, opener) => {
+                setSiteFocus({ id, nonce: Date.now(), opener });
+                setView("site");
+              }}
+            />
+            </>
           )}
           {view === "products" && (
             <Catalog
@@ -1588,15 +1652,50 @@ const createTask = (input: TaskInput) => {
             />
           )}
           {view === "site" && (
+            <>
+            {/* Builder first: its product checkboxes must precede the
+                site-directory/assortment controls in DOM and tab order
+                (site-selection.spec.ts:118 uses getByRole("checkbox").first()). */}
             <Builder
+              key={`${siteActiveId}:${builderEpoch}`}
               state={studio}
+              siteId={siteActiveId}
+              initialPending={builderPending}
+              onPendingChange={setBuilderPending}
               mediaVersion={mediaVersion}
-              onSave={onGenerateSite}
-              onRelease={onRelease}
-              onRestoreRelease={onRestoreReleaseById}
-              onRevertBackup={onRevertRestore}
+              onSave={onSaveActiveSite}
+              onRelease={guardDefaultSiteAction(siteActiveId, onRelease, undefined)}
+              onRestoreRelease={guardDefaultSiteAction(siteActiveId, onRestoreReleaseById, {
+                ok: false as const,
+                error: SITE_DEFAULT_ONLY_NOTE,
+              })}
+              onRevertBackup={guardDefaultSiteAction(siteActiveId, onRevertRestore, undefined)}
               onNavigateProducts={openProductsWithPreset}
             />
+            <SiteWorkspace
+              state={studio}
+              focus={siteFocus}
+              onCommit={commitPersistFirst}
+              onToast={showToast}
+              onAddProducts={() => openProductsWithPreset({ status: "ready" })}
+              activeSiteId={siteActiveId}
+              onActiveSiteChange={setSiteActiveId}
+              pendingOrder={sitePendingOrder}
+              onPendingOrderChange={setSitePendingOrder}
+              builderPending={builderPending}
+              onDiscardBuilder={discardBuilderEdits}
+              buildDefaultSite={buildDefaultSite}
+              onFocusHandled={() => setSiteFocus(null)}
+              onReplaceBuilderPending={(next) => {
+                setBuilderPending(next);
+                setBuilderEpoch((epoch) => epoch + 1);
+              }}
+              onReturnToOverview={(opener) => {
+                overviewOpenerRef.current = opener;
+                setView("overview");
+              }}
+            />
+            </>
           )}
           {view === "automations" && (
             <Flows

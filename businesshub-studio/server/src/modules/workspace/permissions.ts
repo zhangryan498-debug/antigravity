@@ -7,6 +7,7 @@ export class WorkspaceChangeError extends Error {
     readonly code: string,
     message: string,
     readonly deniedAreas?: Permission[],
+    readonly blockers?: string[],
   ) { super(message); }
 }
 
@@ -95,13 +96,14 @@ export function legacyRows(current: StudioState, visible: Set<string>, next?: St
   const refuse = () => { throw new WorkspaceChangeError(403, "PERMISSION_DENIED", "Scoped records are read-only"); };
   const tasks = new Map(current.tasks.map(t => [t.id, scopeOf(t, new Map())]));
   function rows<T extends LinkedRow>(stored: T[], supplied?: T[]): T[] {
-    const protectedRows = new Map(stored.filter(row => scopeOf(row, tasks).length).map(row => [row.id, row]));
+    const protectedRow = (row: T) => scopeOf(row, tasks).length > 0 || row.dedupeKey?.startsWith("listing:site:");
+    const protectedRows = new Map(stored.filter(protectedRow).map(row => [row.id, row]));
     const readable = (row: T) => scopeOf(row, tasks).every(id => visible.has(id));
     if (!supplied) return stored.filter(readable);
     const seen = new Set<string>();
     for (const row of supplied) {
       const original = protectedRows.get(row.id);
-      if (seen.has(row.id) || (original ? !readable(original) || !isDeepStrictEqual(original, row) : scopeOf(row, tasks).length > 0)) refuse();
+      if (seen.has(row.id) || (original ? !readable(original) || !isDeepStrictEqual(original, row) : protectedRow(row))) refuse();
       seen.add(row.id);
     }
     // Keep persisted sibling positions and order while replacing the editable rows in client order.

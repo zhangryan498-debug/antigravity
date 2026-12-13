@@ -11,6 +11,8 @@ import { outboundClient, OutboundRequestError, type OutboundClient } from "./mod
 import { legacyRows, permitsSiteReferences, WorkspaceChangeError } from "./modules/workspace/permissions.js";
 import { ShopifyCredentialError, validateCredentialKeys, type CredentialKeys } from "./modules/shopify/credentials.js";
 import {
+  createSiteSchema,
+  listingSourceSchema,
   backupEnvelopeSchema,
   batchGenerateInputSchema,
   generateSuggestionInputSchema,
@@ -164,11 +166,11 @@ async function readRawBody(req: IncomingMessage): Promise<Buffer> {
 
 async function readJsonBody(
   req: IncomingMessage,
+  requireValue = false,
 ): Promise<unknown> {
   const rawBuf = await readRawBody(req);
-  if (rawBuf.length === 0) return {};
   const raw = rawBuf.toString("utf-8").trim();
-  if (!raw) return {};
+  if (!raw && !requireValue) return {};
   try {
     return JSON.parse(raw);
   } catch {
@@ -1132,6 +1134,65 @@ export function createBusinessHubServer(options: ServerOptions) {
               [...original.state.tasks,...original.state.runs].some(row => hiddenIds.has(row.id))) return workspaceResponse({...current,state:projected});
           return workspaceResponse({...original,state:filtered});
         };
+        if (method === "GET" && subPath === "/sites/manifest") {
+          const {session} = await requireTenantAccess(req, tenantId, "workspace:read");
+          const manifest = await repo.siteRegistry({tenantId, actorId: session.user.id, traceId, action: {kind: "manifest"}});
+          res.setHeader("Content-Type", "application/json; charset=utf-8");
+          res.setHeader("Cache-Control", "private, no-store");
+          if (url.searchParams.get("download") === "1") res.setHeader("Content-Disposition", 'attachment; filename="sites-index.json"');
+          res.end(JSON.stringify(manifest) + "\n");
+          return;
+        }
+        if (subPath === "/sites/listing-source" && (method === "GET" || method === "PUT")) {
+          const {session} = await requireTenantAccess(req,tenantId,"tenant:manage");
+          const source = method === "PUT" ? listingSourceSchema.parse(await readJsonBody(req,true)) : undefined;
+          const result = await repo.siteRegistry({tenantId,actorId:session.user.id,traceId,action:{kind:"listingSource",source}});
+          res.setHeader("Cache-Control","private, no-store");
+          sendJson(req,res,200,{...result,traceId},traceId);
+          return;
+        }
+        const siteCommand = /^\/sites\/([^/]+)\/(archive|restore|delist|relist)$/.exec(subPath);
+        const detail = /^\/sites\/([^/]+)$/.exec(subPath);
+        if ((subPath === "/sites" && ["GET","POST"].includes(method)) ||
+            (detail && method === "GET" && decodeURIComponent(detail[1]) !== "manifest") || (siteCommand && method === "POST")) {
+          const {session} = await requireTenantAccess(req,tenantId,method === "POST" && !siteCommand ? "site:create" : "workspace:read");
+          let action: Parameters<Repository["siteRegistry"]>[0]["action"];
+          if (method === "POST" && !siteCommand) {
+            if (!idemKey) throw new HttpError(400,"MISSING_IDEMPOTENCY_KEY","Idempotency-Key required");
+            const body = createSiteSchema.parse(await readJsonBody(req));
+            action = {kind:"create",body,key:idemKey,digest:requestDigest(body),path};
+          } else if (siteCommand) {
+            const kind = siteCommand[2] as "archive" | "restore" | "delist" | "relist";
+            const revisionBody = z.object({expectedRevision:z.number().int().safe().positive().optional()});
+            const schema = kind === "relist" ? revisionBody.extend({confirm:z.literal(true)}) : revisionBody;
+            const {expectedRevision} = schema.strict().parse(await readJsonBody(req));
+            const header = req.headers["if-match"];
+            if (header !== undefined && (typeof header !== "string" || !/^"[0-9]+"$/.test(header))) throw new HttpError(400,"INVALID_REVISION","Invalid If-Match");
+            const revision = typeof header === "string" ? Number(header.slice(1,-1)) : expectedRevision;
+            if (revision === undefined) throw new HttpError(400,"MISSING_REVISION","Revision required");
+            if (!Number.isSafeInteger(revision) || revision < 1 || (expectedRevision !== undefined && revision !== expectedRevision)) throw new HttpError(400,"INVALID_REVISION","Invalid revision");
+            action = {kind,siteId:decodeURIComponent(siteCommand[1]),revision};
+          } else if (detail) {
+            action = {kind:"detail",siteId:decodeURIComponent(detail[1])};
+          } else {
+            const params = url.searchParams;
+            const limit = Number(params.get("limit") ?? 25);
+            if (!Number.isSafeInteger(limit) || limit < 1 || limit > 50) throw new HttpError(400,"INVALID_LIMIT","Limit must be between 1 and 50");
+            let after: [string,string] | undefined;
+            if (params.has("cursor")) {
+              try {
+                const cursor = params.get("cursor")!;
+                const decoded = Buffer.from(cursor,"base64url");
+                if (decoded.toString("base64url") !== cursor) throw Error();
+                after = z.tuple([z.string(),z.string()]).parse(JSON.parse(decoded.toString()));
+              } catch { throw new HttpError(400,"INVALID_CURSOR","Invalid cursor"); }
+            }
+            action = {kind:"list",limit,after,q:params.get("q") ?? undefined,listing:params.get("listingState") ?? undefined,lifecycle:params.get("lifecycleStatus") ?? undefined};
+          }
+          const result = await repo.siteRegistry({tenantId,actorId:session.user.id,traceId,action});
+          sendJson(req,res,action.kind === "create" ? 201 : 200,{...result,traceId},traceId);
+          return;
+        }
         const grant = /^\/sites\/([^/]+)\/members(?:\/([^/]+)\/role)?$/.exec(subPath);
         if (grant && (method === "GET" || (grant[2] && (method === "PUT" || method === "DELETE")))) {
           const {session} = await requireTenantAccess(req,tenantId,"tenant:manage");
@@ -2620,6 +2681,7 @@ export function createBusinessHubServer(options: ServerOptions) {
       }
       if (err instanceof WorkspaceChangeError) {
         sendJson(req, res, err.statusCode, { error: { code: err.code, message: err.message,
+          ...(err.blockers ? {blockers:err.blockers} : {}),
           ...(err.deniedAreas ? { details: { deniedAreas: err.deniedAreas } } : {}) } }, traceId);
         return;
       }

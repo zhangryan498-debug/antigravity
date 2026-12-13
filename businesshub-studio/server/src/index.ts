@@ -6,6 +6,8 @@ import { PostgresRepository, SqliteRepository, type Repository } from "./db/repo
 import { readShopifyConfig, validateCredentialKeys } from "./modules/shopify/credentials.js";
 import { readAiStartupConfig, readRateLimitConfig } from "./startup-config.js";
 
+import { createListingTick } from "./modules/workspace/listingScheduler.js";
+
 const PORT = Number(process.env.PORT || 4180);
 const HOST = process.env.HOST || "127.0.0.1";
 const serverDirectory = fileURLToPath(new URL("../", import.meta.url));
@@ -50,6 +52,8 @@ async function main() {
   const server = createBusinessHubServer({
     repo, appEnv: APP_ENV, ...shopifyConfig, ...aiConfig, ...readRateLimitConfig(process.env, APP_ENV),
   });
+  const listingTick = createListingTick(repo);
+  await listingTick();
   server.listen(PORT, HOST, () => {
     console.log(
       `[BusinessHub Server] Modular monolith listening on http://${HOST}:${PORT} (profile=${APP_ENV})`,
@@ -58,6 +62,7 @@ async function main() {
 
   // P1-B 后台定时巡检轮询器（每 60 秒检查已开启定时调度的租户是否到达 intervalMinutes）
   const schedulerTimer = setInterval(async () => {
+    void listingTick();
     try {
       const tenantIds = await repo.listEnabledScheduledTenants();
       const nowMs = Date.now();

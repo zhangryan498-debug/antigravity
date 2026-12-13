@@ -64,6 +64,22 @@ export const templateSchema = z.enum([
   "monochrome",
   "botanica",
 ]);
+export const listingSourceSchema = z.object({
+  schemaVersion: z.literal(1),
+  revision: z.number().int().safe().positive(),
+  sites: z.array(z.object({siteId: z.string().min(1), allowListing: z.boolean()}).strict())
+    .refine(entries => new Set(entries.map(e => e.siteId)).size === entries.length, "Duplicate site ID"),
+}).strict();
+export type ListingSource = z.infer<typeof listingSourceSchema>;
+
+export const createSiteSchema = z.object({
+  name: z.string().trim().min(1).max(80),
+  slug: z.string().min(2).max(64).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/).optional(),
+  template: templateSchema.optional(),
+  sourceSiteId: z.string().min(1).optional(),
+}).strict();
+export type CreateSite = z.infer<typeof createSiteSchema>;
+
 export type TemplateId = z.infer<typeof templateSchema>;
 
 export const faqItemSchema = z.object({

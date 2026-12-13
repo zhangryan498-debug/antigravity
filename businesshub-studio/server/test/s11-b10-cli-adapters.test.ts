@@ -62,3 +62,45 @@ describe("worker request validation", () => {
     expect(() => decodeSuggestion({ content: "a".repeat(71) }, 70)).toThrow("max_length");
   });
 });
+
+import { createBridge, type HostSession } from "../../local-worker/cliBridge";
+import { vi } from "vitest";
+
+function localBridge() {
+  const session: HostSession = { origin: "local", sessionEpoch: "one", userId: "u", tenantId: "t",
+    localAccountId: "local-account", permissions: ["ai:generate"], workspaceRole: "member",
+    activeMode: "cli", holder: true };
+  const dispatch = vi.fn(() => { throw new Error("unexpected executor call"); });
+  const bridge = createBridge({ localAccountId: session.localAccountId, origin: session.origin,
+    currentSession: () => session, permitsTarget: () => true }, {}, "ipv4", { catalog: cliCatalog, dispatch });
+  return { bridge, session, dispatch };
+}
+
+describe("operational gates with the signed catalog", () => {
+  it("blocks all nine invokes and returns count-free manual quota without any execution", async () => {
+    const { bridge, dispatch } = localBridge();
+    const { token } = bridge.pair(bridge.bootstrapCode);
+    for (const { cli } of cliCatalog) {
+      await expect(bridge.operate(token, { ...request, cli, requestId: cli, model: "unlisted" }))
+        .rejects.toMatchObject({ code: "CLI_NATIVE_OUTPUT_UNSUPPORTED", status: 422 });
+      const quota = await bridge.operate(token, { cli, requestId: cli + "-q", op: "readQuota", trigger: "manual" });
+      expect(quota).toMatchObject({ ok: true, reading: { outputSource: "none", unreadableReason: "native_quota_unsupported" } });
+    }
+    expect(dispatch).not.toHaveBeenCalled();
+    bridge.revoke(token);
+    expect(bridge.health().paired).toBe(false);
+  });
+  it("rejects stale host binding and consumed bootstrap", async () => {
+    const { bridge, session } = localBridge();
+    const { token } = bridge.pair(bridge.bootstrapCode);
+    expect(() => bridge.pair(bridge.bootstrapCode)).toThrow("ACCESS_DENIED");
+    session.sessionEpoch = "two";
+    await expect(bridge.operate(token, request)).rejects.toMatchObject({ status: 403 });
+    expect(() => bridge.verifyToken(token)).toThrow("ACCESS_DENIED");
+  });
+  it("locks the bootstrap after five failures", () => {
+    const { bridge } = localBridge();
+    for (let attempt = 0; attempt < 5; attempt++) expect(() => bridge.pair("incorrect")).toThrow();
+    expect(() => bridge.pair(bridge.bootstrapCode)).toThrow("ACCESS_DENIED");
+  });
+});

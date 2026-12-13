@@ -118,6 +118,7 @@ import {
 import {
   createSiteReleaseOnServer,
   delistSiteOnServer,
+  fetchSiteManifestOnServer,
   fetchSiteDetail,
   generateSuggestion,
   relistSiteOnServer,
@@ -2738,6 +2739,12 @@ function ImportPanel({
 }
 
 /** M2-S8 Slice 2c: per-site cloud capabilities (archived from local state); null in local mode. */
+/** M2-S8 Round 3 item 3: shown while a granted cloud sibling's own draft is not yet local. */
+const BUILDER_SITE_UNRESOLVED_COPY = {
+  title: "正在载入所选站点",
+  body: "所选站点的草稿尚未同步到本机，载入完成前不能编辑或发布。",
+} as const;
+
 function cloudSiteCaps(
   session: CloudSession | null | undefined,
   state: StudioState,
@@ -2829,7 +2836,10 @@ export function Builder({
     (p) => p.status !== "ready" && p.status !== "archived",
   );
   const staleDraftProducts = findStaleDraftProducts(state);
-  const source = siteBuilderSource(state, siteId) ?? state.site;
+  // M2-S8 Round 3 item 3: never substitute the default site for a missing cloud sibling.
+  const ownSource = siteBuilderSource(state, siteId);
+  const unresolved = Boolean(cloudSession) && !ownSource;
+  const source = ownSource ?? state.site;
   // R1#4 r3: export, snapshots, history, restore and backup target the default site only.
   const defaultOnly = siteHasDefaultOnlyActions(siteId);
   // M2-S8 Slice 2c: per-site cloud gating. Local mode (cloudSession null) keeps every gate open.
@@ -2872,6 +2882,24 @@ export function Builder({
   const [baselineJson, setBaselineJson] = useState(() =>
     JSON.stringify({ ...source, productIds: siteBuilderInitialSelection(state, siteId) }),
   );
+  // Round 3 item 3: once the sibling's own draft arrives, start from it, not the placeholder.
+  const resolvedRef = useRef(!unresolved);
+  useEffect(() => {
+    if (unresolved) {
+      resolvedRef.current = false;
+      return;
+    }
+    if (resolvedRef.current) return;
+    resolvedRef.current = true;
+    setDraft(initialPending ?? source);
+    setSelection(
+      initialPending ? [...initialPending.productIds] : siteBuilderInitialSelection(state, siteId),
+    );
+    setBaselineJson(
+      JSON.stringify({ ...source, productIds: siteBuilderInitialSelection(state, siteId) }),
+    );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [unresolved]);
   const [mobile, setMobile] = useState(false);
   const [check, setCheck] = useState(false);
   // WS1 P1-10：发布检查对话框打开时焦点移入，关闭时直接还给打开它的控件。
@@ -3179,6 +3207,24 @@ export function Builder({
     if (!onSave(savedSite)) return;
     setDraft(savedSite);
   };
+  if (unresolved && !cloudDenied) {
+    return (
+      <section className="card" role="status" data-testid="builder-cloud-unresolved">
+        <h2>{BUILDER_SITE_UNRESOLVED_COPY.title}</h2>
+        <p>{BUILDER_SITE_UNRESOLVED_COPY.body}</p>
+        {onRefreshCloudAccess && (
+          <button
+            type="button"
+            className="button button-secondary"
+            data-testid="builder-cloud-unresolved-refresh"
+            onClick={() => void onRefreshCloudAccess()}
+          >
+            {CLOUD_SITE_DENIED_COPY.refresh}
+          </button>
+        )}
+      </section>
+    );
+  }
   if (cloudDenied) {
     // Uniform non-disclosure: no site id, no draft editing, no release actions.
     return (
@@ -5547,6 +5593,25 @@ export function SiteWorkspace({
     : rows;
   const directoryDenied = Boolean(cloudSession) && (cloudAccessDenied || shownRows.length === 0);
   const activeVisible = !cloudSession || Boolean(activeCaps?.canReadSite);
+  // M2-S8 Round 3 item 4 (A1 L123): a manifest answer that arrives after a scope, account,
+  // tenant, site or visibility change is discarded.
+  const manifestSeq = useRef(0);
+  const manifestScope = cloudSession
+    ? [
+        cloudSession.token,
+        cloudSession.tenant.id,
+        (cloudSession.user as { id?: string }).id ?? "",
+        activeSiteId,
+        directoryDenied ? "denied" : "visible",
+        shownRows.map((row) => row.id).join(","),
+      ].join("|")
+    : "local";
+  useEffect(() => {
+    manifestSeq.current += 1;
+    return () => {
+      manifestSeq.current += 1;
+    };
+  }, [manifestScope]);
   // A mixed user (read-only A + editable/operator B) is never locked out of B.
   const panelReadOnly = Boolean(
     cloudSession &&
@@ -5723,11 +5788,8 @@ export function SiteWorkspace({
     setSourceInfo({ name: result.name, at: dateLabel(at) });
   };
 
-  const exportManifest = () => {
-    const manifest = buildSitesIndexManifest(state, now());
-    const url = URL.createObjectURL(
-      new Blob([serializeSitesIndex(manifest)], { type: "application/json" }),
-    );
+  const downloadManifest = (bytes: string, count: number) => {
+    const url = URL.createObjectURL(new Blob([bytes], { type: "application/json" }));
     const link = document.createElement("a");
     link.href = url;
     link.download = SITES_INDEX_FILENAME;
@@ -5735,11 +5797,29 @@ export function SiteWorkspace({
     link.click();
     link.remove();
     URL.revokeObjectURL(url);
-    onToast(
-      manifest.sites.length === 0
-        ? copy.exportManifestEmpty
-        : copy.exportManifestSuccess(manifest.sites.length),
-    );
+    onToast(count === 0 ? copy.exportManifestEmpty : copy.exportManifestSuccess(count));
+  };
+  const exportManifest = () => {
+    const session = cloudSession;
+    if (!session) {
+      const manifest = buildSitesIndexManifest(state, now());
+      downloadManifest(serializeSitesIndex(manifest), manifest.sites.length);
+      return;
+    }
+    if (directoryDenied) return;
+    const seq = ++manifestSeq.current;
+    fetchSiteManifestOnServer(session, { download: true })
+      .then(({ bytes, manifest }) => {
+        if (seq !== manifestSeq.current) return;
+        const sites = (manifest as { sites?: unknown } | null)?.sites;
+        downloadManifest(bytes, Array.isArray(sites) ? sites.length : 0);
+      })
+      .catch((err: unknown) => {
+        if (seq !== manifestSeq.current) return;
+        const view = formatCloudRoleError(err, "site");
+        setActionError(view.message);
+        if (cloudSiteRevoked(err, view)) onCloudSiteRevoked?.(activeSiteId);
+      });
   };
 
   const unassigned = activeSite
@@ -5789,9 +5869,16 @@ export function SiteWorkspace({
   return (
     <section ref={sectionRef} className="m2-site-workspace" data-testid="site-workspace">
       <div className="m2-site-toolbar">
-        <button type="button" className="button button-secondary" onClick={exportManifest}>
-          {copy.exportManifest}
-        </button>
+        {(!cloudSession || !directoryDenied) && (
+          <button
+            type="button"
+            className="button button-secondary"
+            data-testid="site-manifest-export"
+            onClick={exportManifest}
+          >
+            {copy.exportManifest}
+          </button>
+        )}
         {canManageTenant && (
           <>
             <button
@@ -5835,9 +5922,12 @@ export function SiteWorkspace({
             ? {
                 canCreate: canManageTenant,
                 canManageLifecycle: canManageTenant,
-                canManageListing: Boolean(activeCaps?.canManageListing),
+                canManageListing: shownRows.some((row) => capsOf(row.id)?.canManageListing),
               }
             : { canCreate: true, canManageLifecycle: true, canManageListing: true }
+        }
+        canManageListingFor={
+          cloudSession ? (id) => Boolean(capsOf(id)?.canManageListing) : undefined
         }
         actionError={actionError}
         onRefresh={() => {

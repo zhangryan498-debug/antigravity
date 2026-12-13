@@ -21,6 +21,7 @@ import {
   deleteSiteMemberRoleOnServer,
   delistSiteOnServer,
   fetchAiBudget,
+  fetchSiteManifestOnServer,
   fetchAuthMe,
   fetchHealth,
   fetchSchedulerConfigApi,
@@ -220,6 +221,7 @@ vi.mock("./cloudClient", async (importOriginal) => {
     "deleteSiteMemberRoleOnServer",
     "createSiteReleaseOnServer",
     "restoreSiteReleaseOnServer",
+    "fetchSiteManifestOnServer",
   ];
   return { ...actual, ...Object.fromEntries(names.map((name) => [name, vi.fn()])) };
 });
@@ -570,6 +572,8 @@ type Handle<P> = {
   html: () => string;
   flush: () => void;
   settle: () => Promise<void>;
+  /** Re-renders with the (mutated) props object, as a parent re-render would. */
+  rerender: () => void;
   unmount: () => void;
 };
 
@@ -623,6 +627,10 @@ function mount<P>(component: (props: P) => ReactNode, props: P): Handle<P> {
         await new Promise((resolve) => setTimeout(resolve, 0));
         flush();
       }
+    },
+    rerender() {
+      render();
+      flush();
     },
     unmount() {
       if (frame.dead) return;
@@ -1901,5 +1909,178 @@ describe("M2-S8 R2 item 3: SiteRoleGrantsPanel resets per site and guards loadin
     await h.settle();
     expect(h.html()).toContain('data-testid="site-role-row-u7"');
     expect(h.html()).not.toContain('data-testid="site-role-row-u2"');
+  });
+});
+
+// ---- M2-S8 Round 3 (Role 1 r2 remediation items 1-4) -----------------------------
+
+describe("M2-S8 R3 item 1: listing controls follow each row's own capability", () => {
+  it("R3-1 only site-b offers 手动暂停收录 / 确认重新收录 under either active site; unauthorized callbacks make zero requests", async () => {
+    const s = OPERATOR_B();
+    const live = fixture();
+    const heldB = heldOnB(live);
+    const heldBoth = okState(delistLocalSite(heldB, "site-default", revisionOf(heldB, "site-default"), NOW));
+    for (const active of ["site-b", "site-default"]) {
+      const liveHtml = ssr(SiteWorkspace, workspaceProps(live, active, s));
+      expect(hasButton(block(liveHtml, 'data-site-id="site-b"'), "手动暂停收录")).toBe(true);
+      expect(hasButton(block(liveHtml, 'data-site-id="site-default"'), "手动暂停收录")).toBe(false);
+      const heldHtml = ssr(SiteWorkspace, workspaceProps(heldBoth, active, s));
+      expect(hasButton(block(heldHtml, 'data-site-id="site-b"'), "确认重新收录")).toBe(true);
+      expect(hasButton(block(heldHtml, 'data-site-id="site-default"'), "确认重新收录")).toBe(false);
+      expect(hasButton(block(heldHtml, 'data-site-id="site-default"'), "手动暂停收录")).toBe(false);
+      const h = mount(SiteWorkspace, workspaceProps(heldBoth, active, s));
+      const calls = () => [delistSiteOnServer, relistSiteOnServer, fetchSiteDetail].map((fn) => m(fn).mock.calls.length);
+      const before = calls();
+      (directoryPanel(h).props.onDelist as (id: string) => void)("site-default");
+      (directoryPanel(h).props.onRelist as (id: string, body: { confirm: true }) => void)("site-default", { confirm: true });
+      await h.settle();
+      expect(calls()).toEqual(before);
+      expect(m(h.props.onCommit)).not.toHaveBeenCalled();
+    }
+  });
+});
+
+describe("M2-S8 R3 item 2: SiteRoleGrantsPanel invalidates on every same-site reload", () => {
+  it("R3-2 rejected and malformed same-site refreshes leave no writable r3 rows or requests; recovery writes at r5", async () => {
+    const h = await mountPanel({ sites: SITES_AB, initialSiteId: "site-a" });
+    expect(h.html()).toContain('data-testid="site-role-row-u2"');
+    expect(grantSubmit(h).props.disabled).toBe(false);
+    for (const failure of [
+      () => m(listSiteMembersOnServer).mockRejectedValueOnce(apiError(0, "NETWORK_UNREACHABLE")),
+      () => m(listSiteMembersOnServer).mockResolvedValueOnce({ members: "malformed", revision: "r?" }),
+    ]) {
+      failure();
+      click(buttonIn(h, "刷新权限列表"));
+      await h.settle();
+      expect(m(listSiteMembersOnServer)).toHaveBeenLastCalledWith(expect.anything(), "site-a");
+      expect(h.html()).toContain('data-testid="site-role-error"');
+      expect(h.html()).not.toContain('data-testid="site-role-row-u2"');
+      expect(grantSubmit(h).props.disabled).toBe(true);
+      expect(enabledRowActions(h)).toEqual([]);
+      change(userInput(h), "u9");
+      h.flush();
+      submit(grantForm(h));
+      await h.settle();
+      expect(m(putSiteMemberRoleOnServer)).not.toHaveBeenCalled();
+      expect(m(deleteSiteMemberRoleOnServer)).not.toHaveBeenCalled();
+    }
+    m(listSiteMembersOnServer).mockResolvedValueOnce({ members: [{ userId: "u2", role: "editor" }], revision: 5 });
+    click(buttonIn(h, "刷新权限列表"));
+    await h.settle();
+    expect(h.html()).toContain('data-testid="site-role-row-u2"');
+    expect(grantSubmit(h).props.disabled).toBe(false);
+    change(userInput(h), "u9");
+    h.flush();
+    submit(grantForm(h));
+    await h.settle();
+    expect(m(putSiteMemberRoleOnServer)).toHaveBeenCalledTimes(1);
+    expect(m(putSiteMemberRoleOnServer).mock.calls[0][1]).toBe("site-a");
+    expect(m(putSiteMemberRoleOnServer).mock.calls[0][4]).toBe(5);
+  });
+});
+
+describe("M2-S8 R3 item 3: a new cloud sibling resolves against its own draft", () => {
+  const DEFAULT_MARK = "默认站点标记标题";
+  const B_MARK = "B 店自有草稿标题";
+  const onlyDefault = (): StudioState => {
+    const seed = createSeed();
+    const products = seed.products.map((p, i) => (i < 3 ? { ...p, status: "ready" as const } : p));
+    return { ...seed, products, site: { ...seed.site, headline: DEFAULT_MARK, productIds: [products[0].id], generated: true } };
+  };
+  const withB = (state: StudioState) =>
+    okState(
+      createLocalSite(
+        state,
+        { id: "site-b", slug: "b-store", name: "B 店", draft: { ...structuredClone(state.site), headline: B_MARK } },
+        NOW,
+      ),
+    );
+  const ONLY_B = () => cloud("viewer", [grant("site-b", "editor")]);
+
+  it("R3-3 Builder shows no default text or actions while site-b is unresolved, then only B's draft", () => {
+    const state = onlyDefault();
+    const pending = ssr(Builder, builderProps(state, "site-b", ONLY_B()));
+    expect(pending).toContain('data-testid="builder-cloud-unresolved"');
+    expect(decode(pending)).not.toContain(DEFAULT_MARK);
+    for (const absent of ["builder-default-only-note", "release-history-panel", "builder-cloud-publish"]) {
+      expect(pending).not.toContain(absent);
+    }
+    expect(hasButton(pending, "生成并保存草稿")).toBe(false);
+    const loaded = ssr(Builder, builderProps(withB(state), "site-b", ONLY_B()));
+    expect(loaded).not.toContain('data-testid="builder-cloud-unresolved"');
+    expect(decode(loaded)).toContain(B_MARK);
+    expect(decode(loaded)).not.toContain(DEFAULT_MARK);
+    expect(findButton(loaded, "生成并保存草稿")?.disabled).toBe(false);
+  });
+
+  it("R3-3 a mounted Builder starts from B's own draft once it arrives (no default carry-over)", () => {
+    const props = builderProps(onlyDefault(), "site-b", ONLY_B());
+    const h = mount(Builder, props);
+    expect(decode(h.html())).not.toContain(DEFAULT_MARK);
+    props.state = withB(props.state);
+    h.rerender();
+    expect(decode(h.html())).toContain(B_MARK);
+    expect(decode(h.html())).not.toContain(DEFAULT_MARK);
+  });
+});
+
+describe("M2-S8 R3 item 4: cloud manifest download is GET /sites/manifest only", () => {
+  function stubDownload() {
+    const blobs: Blob[] = [];
+    const created = vi.spyOn(URL, "createObjectURL").mockImplementation((blob) => {
+      blobs.push(blob as Blob);
+      return "blob:m2-s8-r3";
+    });
+    const revoked = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => undefined);
+    vi.stubGlobal("document", {
+      createElement: () => ({ click: () => undefined, remove: () => undefined }),
+      body: { appendChild: () => undefined },
+    });
+    return { blobs, restore: () => (created.mockRestore(), revoked.mockRestore()) };
+  }
+  const BYTES = '{"schemaVersion":1,"sites":[{"siteId":"site-b"}]}\n';
+  const served = { bytes: BYTES, manifest: { schemaVersion: 1, sites: [{ siteId: "site-b" }] } };
+  const exportButton = (root: unknown) => nodes(root).find((el) => el.props["data-testid"] === "site-manifest-export");
+
+  it("R3-4 downloads only current server bytes; denied offers nothing; late bytes after a switch or revocation are dropped", async () => {
+    const dl = stubDownload();
+    try {
+      const state = fixture(); // site-hidden-9 is listed locally but hidden from this member
+      const s = EDITOR_B();
+      m(fetchSiteManifestOnServer).mockResolvedValueOnce(served);
+      const h = mount(SiteWorkspace, workspaceProps(state, "site-b", s));
+      click(exportButton(h) as El);
+      await h.settle();
+      expect(m(fetchSiteManifestOnServer)).toHaveBeenCalledWith(s, { download: true });
+      expect(dl.blobs).toHaveLength(1);
+      const text = await dl.blobs[0].text();
+      expect(text).toBe(BYTES);
+      expect(text).not.toContain("site-hidden-9");
+      expect(text).not.toContain("hidden-store");
+
+      const denied = mount(SiteWorkspace, workspaceProps(state, "site-b", s, { cloudAccessDenied: true }));
+      expect(exportButton(denied)).toBeUndefined();
+      expect(denied.html()).not.toContain("site-hidden-9");
+
+      for (const mutate of [
+        (p: WorkspaceProps) => (p.activeSiteId = "site-default"),
+        (p: WorkspaceProps) => (p.cloudSession = cloud("viewer", [grant("site-default", "viewer")])),
+      ]) {
+        let resolveLate: (value: unknown) => void = () => undefined;
+        m(fetchSiteManifestOnServer).mockImplementationOnce(() => new Promise((resolve) => (resolveLate = resolve)));
+        const props = workspaceProps(state, "site-b", s);
+        const late = mount(SiteWorkspace, props);
+        click(exportButton(late) as El);
+        await late.settle();
+        mutate(props);
+        late.rerender();
+        resolveLate({ bytes: "LATE-SITE-B\n", manifest: { sites: [{ siteId: "site-b" }] } });
+        await late.settle();
+        expect(dl.blobs).toHaveLength(1);
+      }
+      expect(m(fetchSiteManifestOnServer)).toHaveBeenCalledTimes(3);
+    } finally {
+      dl.restore();
+    }
   });
 });

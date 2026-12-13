@@ -586,6 +586,7 @@ export function SiteDirectoryPanel({
   onSwitch,
   onArchive,
   onRestore,
+  canManageListingFor,
   onDelist,
   onRelist,
   onBackToDirectory,
@@ -605,6 +606,8 @@ export function SiteDirectoryPanel({
   onSwitch: (siteId: string) => void;
   onArchive: (siteId: string) => void;
   onRestore: (siteId: string) => void;
+  /** Optional per-row listing gate; omitted keeps the panel-level permission alone. */
+  canManageListingFor?: (siteId: string) => boolean;
   onDelist: (siteId: string) => void;
   /** Q7=A: the caller submits the literal `confirm: true` with the revision. */
   onRelist: (siteId: string, body: { confirm: true }) => void;
@@ -709,6 +712,7 @@ export function SiteDirectoryPanel({
           const manualHold = listingBadgeKeys(row.listing).includes("listing:manualHold");
           const showBlockers = row.listing.state !== "listed" && row.blockers.length > 0;
           const isActive = row.id === activeSiteId;
+          const canList = permissions.canManageListing && (canManageListingFor?.(row.id) ?? true);
           return (
             <li
               key={row.id}
@@ -748,7 +752,7 @@ export function SiteDirectoryPanel({
                     {copy.edit}
                   </button>
                 )}
-                {permissions.canManageListing && !readOnly && !archived && !manualHold && (
+                {canList && !readOnly && !archived && !manualHold && (
                   <button
                     type="button"
                     className="button button-secondary"
@@ -757,7 +761,7 @@ export function SiteDirectoryPanel({
                     {copy.delist}
                   </button>
                 )}
-                {permissions.canManageListing && !readOnly && held && (
+                {canList && !readOnly && held && (
                   <button
                     type="button"
                     className="button button-secondary"

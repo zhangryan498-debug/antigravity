@@ -265,6 +265,12 @@ export function SiteRoleGrantsPanel({
     const seq = ++loadSeq.current;
     setLoading(true);
     setLoadError(null);
+    // M2-S8 Round 3 item 2: every reload (site switch, manual refresh, reload after a
+    // mutation) starts from no rows, no revision and no row selection; writes stay
+    // disabled until this load parses successfully.
+    setBindings(null);
+    setRevision(null);
+    setRowRoles((cur) => (Object.keys(cur).length === 0 ? cur : {}));
     try {
       const parsed = parseSiteMemberBindingsResponse(
         await listSiteMembersOnServer(session, targetSiteId),

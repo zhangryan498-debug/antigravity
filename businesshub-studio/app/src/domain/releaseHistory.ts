@@ -608,6 +608,7 @@ export function snapshotProductFlags(
 export function createSiteRelease(
   state: StudioState,
   siteId: string,
+  serverRelease?: ServerReleaseRef,
 ): SiteReleaseResult {
   const site = requireSite(state, siteId);
   if (site.archived) throw new Error(SITE_ARCHIVED_ERROR);
@@ -635,12 +636,13 @@ export function createSiteRelease(
     productIds = draft.productIds;
   }
   const next = clone(state);
-  const version = siteMaxVersion(next.releases, site.id) + 1;
+  const version = serverRelease?.version ?? siteMaxVersion(next.releases, site.id) + 1;
+  if (serverRelease) next.releases = dropSiteRelease(next.releases, site.id, serverRelease.id);
   const flags = snapshotProductFlags(state, site.id, draft.productIds);
   next.releases.unshift({
-    id: newSiteReleaseId(version),
+    id: serverRelease?.id ?? newSiteReleaseId(version),
     version,
-    createdAt: new Date().toISOString(),
+    createdAt: serverRelease?.createdAt ?? new Date().toISOString(),
     site: clone(draft),
     products: clone(
       state.products.filter((product) => productIds.includes(product.id)),
@@ -652,14 +654,31 @@ export function createSiteRelease(
 }
 
 /**
+ * M2-S8b Slice 2c: the server's own identity for a release it saved
+ * (POST /sites/:id/releases) or appended on restore (POST .../restore).
+ */
+export type ServerReleaseRef = { id: string; version: number; createdAt?: string };
+
+/** Slice 2c: one entry per release id within a site; other sites' entries are never touched. */
+function dropSiteRelease(
+  releases: StudioState["releases"],
+  siteId: string,
+  releaseId: string,
+): StudioState["releases"] {
+  return releases.filter((r) => !(r.id === releaseId && resolveSiteId(r.siteId) === siteId));
+}
+
+/**
  * Restore one site's snapshot: only that site's draft and restore backup change,
  * and a snapshot tagged with that site is appended. Master products and every
  * sibling site's draft, releases and restore backup stay as they were.
+ * Slice 2c: with `serverRelease` the appended snapshot carries the server's id/version.
  */
 export function restoreSiteRelease(
   state: StudioState,
   siteId: string,
   releaseId: string,
+  serverRelease?: ServerReleaseRef,
 ): SiteReleaseResult {
   const site = requireSite(state, siteId);
   const target = state.releases.find((r) => r.id === releaseId);
@@ -670,7 +689,8 @@ export function restoreSiteRelease(
   if (!check.ok) throw new Error(check.reason);
   const next = clone(state);
   const now = new Date().toISOString();
-  const version = siteMaxVersion(next.releases, site.id) + 1;
+  const version = serverRelease?.version ?? siteMaxVersion(next.releases, site.id) + 1;
+  if (serverRelease) next.releases = dropSiteRelease(next.releases, site.id, serverRelease.id);
   // OQ-8=B: the prior draft's flags go into the restore backup; the restored
   // selection takes the snapshot's flags (legacy snapshot = assigned/false).
   const priorFlags = snapshotProductFlags(state, site.id, site.draft.productIds);
@@ -710,9 +730,9 @@ export function restoreSiteRelease(
       ? new Set(effectiveProductIds(restored.productIds, restoredFlags))
       : undefined;
   next.releases.unshift({
-    id: newSiteReleaseId(version),
+    id: serverRelease?.id ?? newSiteReleaseId(version),
     version,
-    createdAt: now,
+    createdAt: serverRelease?.createdAt ?? now,
     site: clone(restored),
     products: clone(
       effective

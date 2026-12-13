@@ -1705,17 +1705,118 @@ describe("L154 clause 7: error copy and explicit recovery", () => {
     expect(h.html()).not.toContain('data-testid="builder-cloud-error"');
   });
 
-  it("cloud non-default site: builder-cloud-publish calls createSiteReleaseOnServer(session, siteId, revision), not onRelease", async () => {
+  // M2-S8b Slice 2d (F2): replaces the Slice 3a "sibling release leaves history untouched"
+  // expectation; a sibling cloud release now records the server release id per site.
+  it("cloud non-default site: builder-cloud-publish records the server release id and reconciles GET /sites/:id", async () => {
     const state = fixture();
     const s = OPERATOR_B();
-    const h = mount(Builder, builderProps(state, "site-b", s));
+    const ref = { id: "rel-srv-7", version: 7, createdAt: "2026-12-12T00:00:00.000Z" };
+    m(createSiteReleaseOnServer).mockResolvedValue({ release: ref });
+    const onApplyCloudSiteDetail = vi.fn();
+    const h = mount(Builder, builderProps(state, "site-b", s, { onApplyCloudSiteDetail }));
     click(byTestId(h, "builder-cloud-publish"));
+    await h.settle();
     await h.settle();
     expect(findSiteMetadata(state, "site-b")).toBeDefined();
     expect(m(createSiteReleaseOnServer)).toHaveBeenCalledTimes(1);
     expect(m(createSiteReleaseOnServer)).toHaveBeenCalledWith(s, "site-b", SERVER_REVISION);
-    expect(m(h.props.onRelease)).not.toHaveBeenCalled();
+    expect(m(h.props.onRelease)).toHaveBeenCalledTimes(1);
+    expect(m(h.props.onRelease)).toHaveBeenCalledWith(ref);
+    const detailCalls = m(fetchSiteDetail).mock.calls;
+    expect(detailCalls[detailCalls.length - 1]?.slice(0, 2)).toEqual([s, "site-b"]);
+    expect(onApplyCloudSiteDetail).toHaveBeenCalledTimes(1);
+    expect(onApplyCloudSiteDetail).toHaveBeenCalledWith(s, expect.objectContaining({ siteRevision: SERVER_REVISION }));
     expect(h.html()).not.toContain('data-testid="builder-cloud-error"');
+  });
+
+  it("Slice 2d: local mode makes zero server calls for release/restore", () => {
+    ssr(Builder, builderProps(fixture(), "site-b", null));
+    expect(m(createSiteReleaseOnServer)).not.toHaveBeenCalled();
+    expect(m(restoreSiteReleaseOnServer)).not.toHaveBeenCalled();
+    expect(m(fetchSiteDetail)).not.toHaveBeenCalled();
+  });
+
+  it("Slice 2d: runCloudSiteRelease drops a late answer after a session/site switch", async () => {
+    const { runCloudSiteRelease } = await import("../features");
+    let current = true;
+    m(createSiteReleaseOnServer).mockImplementation(async () => {
+      current = false;
+      return { release: { id: "rel-late", version: 4 } };
+    });
+    const record = vi.fn();
+    const applyDetail = vi.fn();
+    const out = await runCloudSiteRelease(OPERATOR_B(), "site-b", { isCurrent: () => current, record, applyDetail });
+    expect(out).toBe("dropped");
+    expect(record).not.toHaveBeenCalled();
+    expect(applyDetail).not.toHaveBeenCalled();
+    expect(m(fetchSiteDetail)).toHaveBeenCalledTimes(1);
+  });
+
+  it("Slice 2d: runCloudSiteRestore sends the exact server release id, applies the appended release, reconciles", async () => {
+    const { runCloudSiteRestore } = await import("../features");
+    const s = OPERATOR_B();
+    const appended = { id: "rel-srv-9", version: 9, createdAt: "2026-12-12T03:00:00.000Z" };
+    m(restoreSiteReleaseOnServer).mockResolvedValue({ release: appended });
+    const restore = vi.fn(() => true);
+    const applyDetail = vi.fn();
+    const out = await runCloudSiteRestore(s, "site-b", "rel-srv-3", { isCurrent: () => true, restore, applyDetail });
+    expect(out).toBe("applied");
+    expect(m(restoreSiteReleaseOnServer)).toHaveBeenCalledWith(s, "site-b", "rel-srv-3", SERVER_REVISION);
+    expect(restore).toHaveBeenCalledWith(appended);
+    expect(applyDetail).toHaveBeenCalledTimes(1);
+    let late = true;
+    m(restoreSiteReleaseOnServer).mockImplementation(async () => {
+      late = false;
+      return { release: appended };
+    });
+    const dropped = await runCloudSiteRestore(s, "site-b", "rel-srv-3", { isCurrent: () => late, restore, applyDetail });
+    expect(dropped).toBe("dropped");
+    expect(restore).toHaveBeenCalledTimes(1);
+    expect(applyDetail).toHaveBeenCalledTimes(1);
+  });
+
+  it("Slice 2d: createSiteRelease/restoreSiteRelease with serverRelease keep isolation and dedupe by id", async () => {
+    const rh = await import("./releaseHistory");
+    const state = fixture();
+    const own = (st: StudioState) => st.releases.filter((r) => (r.siteId || "site-default") === "site-b");
+    const others = (st: StudioState) => st.releases.filter((r) => (r.siteId || "site-default") !== "site-b");
+    const ref = { id: "rel-srv-5", version: 5, createdAt: "2026-12-12T01:00:00.000Z" };
+    const first = rh.createSiteRelease(state, "site-b", ref);
+    expect(first.outcome.ok).toBe(true);
+    const again = rh.createSiteRelease(first.state, "site-b", ref);
+    expect(own(again.state).filter((r) => r.id === ref.id)).toHaveLength(1);
+    expect(own(again.state)[0]).toMatchObject({ id: ref.id, version: 5, createdAt: ref.createdAt });
+    expect(others(again.state)).toEqual(others(state));
+    expect(again.state.products).toEqual(state.products);
+    expect(again.state.site).toEqual(state.site);
+    const restored = rh.restoreSiteRelease(again.state, "site-b", ref.id, { id: "rel-srv-6", version: 6 });
+    expect(restored.outcome.ok).toBe(true);
+    expect(own(restored.state)[0]).toMatchObject({ id: "rel-srv-6", version: 6 });
+    expect(own(restored.state).filter((r) => r.id === "rel-srv-6")).toHaveLength(1);
+    expect(others(restored.state)).toEqual(others(state));
+    expect(restored.state.products).toEqual(state.products);
+    expect(restored.state.site).toEqual(state.site);
+  });
+
+  it("Slice 2d: applyServerSite syncs answer.releases for the target site only and keeps known snapshots", async () => {
+    const rh = await import("./releaseHistory");
+    const known = { id: "rel-known", version: 2, createdAt: "2026-12-12T01:00:00.000Z" };
+    const local = rh.createSiteRelease(fixture(), "site-b", known).state;
+    const draft = local.sites?.find((x) => x.id === "site-b")?.draft;
+    if (!draft) throw new Error("site-b draft missing");
+    const answer = {
+      site: { id: "site-b", slug: "site-b", name: "B 店" },
+      draft,
+      siteRevision: 4,
+      releases: [known, { id: "rel-remote", version: 3, createdAt: "2026-12-12T02:00:00.000Z" }],
+    };
+    const next = applyServerSite(local, answer as never, "2026-12-12T02:30:00.000Z", null);
+    const own = (st: StudioState) => st.releases.filter((r) => (r.siteId || "site-default") === "site-b");
+    const others = (st: StudioState) => st.releases.filter((r) => (r.siteId || "site-default") !== "site-b");
+    expect(own(next).map((r) => r.id)).toEqual(["rel-remote", "rel-known"]);
+    expect(own(next)[1]).toEqual(own(local).find((r) => r.id === "rel-known"));
+    expect(others(next)).toEqual(others(local));
+    expect(next.tasks).toBe(local.tasks);
   });
 
   it("local non-default site: no builder-cloud-publish; F2 export and history shown, no default-only note", () => {
@@ -1795,7 +1896,9 @@ describe("M2-S8 R2 item 1: cloud site mutations send the live server revision (>
       await h.settle();
       expect(m(fetchSiteDetail)).toHaveBeenCalledWith(s, "site-default");
       await expectServerRevision(restoreSiteReleaseOnServer, 3, transport);
-      expect(m(h.props.onRestoreRelease)).toHaveBeenCalledWith("rel-1");
+      // Slice 2d: the second argument is the server release ref (absent in this mocked answer).
+      expect(m(h.props.onRestoreRelease)).toHaveBeenCalledTimes(1);
+      expect(m(h.props.onRestoreRelease).mock.calls[0]?.[0]).toBe("rel-1");
     });
 
     it(`R2-1 ${label}: delistSiteOnServer gets the server revision and passes requireRevision`, async () => {

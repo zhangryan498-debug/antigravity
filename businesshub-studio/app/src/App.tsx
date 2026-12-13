@@ -1273,27 +1273,35 @@ const createTask = (input: TaskInput) => {
   };
   // M2-S8b F2: snapshot, restore and backup revert act on the active site; site-default
   // keeps its legacy handlers (toast, trimming and quota warning unchanged).
-  const onReleaseActiveSite = () => {
-    if (siteActiveId === DEFAULT_SITE_ID) return onRelease();
+  // M2-S8b Slice 2d: with `serverRelease` (cloud, any site incl. site-default) the entry
+  // carries the server's id/version and is built on the latest studio (the call lands after
+  // an await); without it, local mode keeps the legacy default path unchanged.
+  const onReleaseActiveSite = (serverRelease?: Parameters<typeof createSiteRelease>[2]) => {
+    if (siteActiveId === DEFAULT_SITE_ID && !serverRelease) return onRelease();
     try {
-      const { state: next, outcome, newVersion } = createSiteRelease(studio, siteActiveId);
+      const base = serverRelease ? studioRef.current : studio;
+      const { state: next, outcome, newVersion } = createSiteRelease(base, siteActiveId, serverRelease);
       if (!outcome.ok) {
         showErrorToast(outcome.error);
         return;
       }
       if (!commit(next)) return;
-      showToast(`已创建本地版本 #${newVersion ?? 1}，未发布到公网`);
+      if (serverRelease) studioRef.current = next;
+      // Reuses the approved App.tsx:1217 copy so M2-S8b adds no new zh-CN toast strings.
+      showToast(`已创建本地版本 #${newVersion ?? serverRelease?.version ?? 1}，未发布到公网`);
     } catch (error) {
       showErrorToast(error instanceof Error ? error.message : "快照保存失败");
     }
   };
   const onRestoreActiveSiteRelease = (
     releaseId: string,
+    serverRelease?: Parameters<typeof restoreSiteRelease>[3],
   ): ReturnType<typeof onRestoreReleaseById> => {
-    if (siteActiveId === DEFAULT_SITE_ID) return onRestoreReleaseById(releaseId);
+    if (siteActiveId === DEFAULT_SITE_ID && !serverRelease) return onRestoreReleaseById(releaseId);
     let res;
     try {
-      res = restoreSiteRelease(studio, siteActiveId, releaseId);
+      const base = serverRelease ? studioRef.current : studio;
+      res = restoreSiteRelease(base, siteActiveId, releaseId, serverRelease);
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : "恢复失败" };
     }
@@ -1305,8 +1313,20 @@ const createTask = (input: TaskInput) => {
         error: "浏览器存储不可用：恢复写入已回滚，当前草稿与历史快照未被修改，请重试",
       };
     }
+    if (serverRelease) studioRef.current = res.state;
+    // Reuses the approved App.tsx:1260 copy so M2-S8b adds no new zh-CN toast strings.
     showToast(`已恢复并生成本地版本 #${res.newVersion}，历史快照完整保留`);
     return { ok: true, version: res.newVersion, trimmedTotal: 0, nearQuota: false };
+  };
+  /** Slice 2d: fold a refreshed GET /sites/:id; an answer for a replaced session is dropped. */
+  const applyCloudSiteDetail = (
+    started: CloudSession,
+    answer: Parameters<typeof applyServerSite>[1],
+  ) => {
+    const current = cloudSessionRef.current;
+    if (!current || !isSameCloudSession(started, current)) return;
+    const next = applyServerSite(studioRef.current, answer, new Date().toISOString(), cloudSiteViewKey(started));
+    if (next !== studioRef.current) commitPersistFirst(next);
   };
   const onRevertActiveSiteRestore = () => {
     if (siteActiveId === DEFAULT_SITE_ID) return onRevertRestore();
@@ -1909,6 +1929,7 @@ const createTask = (input: TaskInput) => {
               onSave={onSaveActiveSite}
               onRelease={onReleaseActiveSite}
               onRestoreRelease={onRestoreActiveSiteRelease}
+              onApplyCloudSiteDetail={applyCloudSiteDetail}
               onRevertBackup={onRevertActiveSiteRestore}
               onNavigateProducts={openProductsWithPreset}
               cloudSession={cloudSession}

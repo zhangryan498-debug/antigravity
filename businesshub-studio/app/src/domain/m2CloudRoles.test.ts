@@ -41,7 +41,14 @@ import {
   type SuggestionRecord,
 } from "./cloudClient";
 import { CloudWorkbench, SiteRoleGrantsPanel } from "../cloudFeatures";
-import { Builder, SiteOverviewSummary, SiteWorkspace } from "../features";
+import {
+  applyServerSite,
+  Builder,
+  createCloudSite,
+  hydrateCloudSites,
+  SiteOverviewSummary,
+  SiteWorkspace,
+} from "../features";
 import { SiteDirectoryPanel } from "../SiteDirectoryPanel";
 import { createSeed } from "./seed";
 import { archiveLocalSite, createLocalSite, delistLocalSite } from "./store";
@@ -2164,5 +2171,130 @@ describe("M2-S8 R3 item 4: cloud manifest download is GET /sites/manifest only",
     } finally {
       dl.restore();
     }
+  });
+});
+
+describe("M2-S8b F1: cloud site hydration and server writes", () => {
+  const session = {
+    token: "tok-s8b",
+    tenant: { id: "t-s8b", name: "Tenant" },
+    user: { id: "u-s8b", displayName: "U", email: "u@example.test" },
+    role: "owner",
+    permissions: ["tenant:manage"],
+    revision: 1,
+  } as never;
+  const json = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+  const detail = (id: string, draft: unknown, siteRevision: number, extra: object = {}) => ({
+    site: { id, name: `N-${id}`, slug: `${id}-slug`, lifecycleStatus: "active", ...extra },
+    draft,
+    siteRevision,
+    productFlags: [],
+    blockers: [],
+    canRelist: false,
+    effectiveProductIds: [],
+    capabilities: {},
+    releases: [],
+  });
+  const at = "2026-12-12T00:00:00.000Z";
+
+  it("pages GET /sites and hydrates a server-only sibling via GET /sites/:id", async () => {
+    const seed = createSeed();
+    const siblingDraft = { ...structuredClone(seed.site), productIds: [], headline: "Server sibling" };
+    const calls: string[] = [];
+    const fetchImpl = vi.fn(async (input: unknown) => {
+      const url = String(input);
+      calls.push(url);
+      if (url.includes("/sites?cursor=c2"))
+        return json({ sites: [{ id: "site-srv", name: "Srv", slug: "site-srv-slug" }], nextCursor: null });
+      if (url.endsWith("/sites"))
+        return json({ sites: [{ id: "site-default", name: "Main", slug: "main" }], nextCursor: "c2" });
+      if (url.endsWith("/sites/site-srv")) return json(detail("site-srv", siblingDraft, 7));
+      if (url.endsWith("/sites/site-default")) return json(detail("site-default", seed.site, 3));
+      return json({ code: "NOT_FOUND" }, 404);
+    });
+    const client = await import("./cloudClient");
+    vi.mocked(client.fetchSiteDetail).mockImplementation(async (...args: unknown[]) =>
+      (args[1] === "site-srv"
+        ? detail("site-srv", siblingDraft, 7)
+        : detail("site-default", seed.site, 3)) as never,
+    );
+    const next = await hydrateCloudSites(session, seed, at, {
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+    });
+    expect(calls.filter((u) => /\/sites(\?|$)/.test(u))).toHaveLength(2);
+    expect(vi.mocked(client.fetchSiteDetail)).toHaveBeenCalledWith(session, "site-srv", expect.anything());
+    expect(next.sites?.find((e) => e.id === "site-srv")?.draft.headline).toBe("Server sibling");
+    expect(findSiteMetadata(next, "site-srv")?.siteRevision).toBe(7);
+    expect(findSiteMetadata(next, "site-default")?.siteRevision).toBe(3);
+    expect(seed.sites ?? []).toHaveLength(0);
+  });
+
+  it("applyServerSite folds lifecycle, revision and selected-only flags; ignores site-less answers", () => {
+    const seed = createSeed();
+    const productId = seed.site.productIds[0];
+    const draft = { ...structuredClone(seed.site), productIds: productId ? [productId] : [] };
+    const answer = {
+      ...detail("site-x", draft, 4, { lifecycleStatus: "archived" }),
+      productFlags: [
+        ...(productId ? [{ productId, publicationState: "published", featured: true }] : []),
+        { productId: "not-selected", publicationState: "published", featured: false },
+      ],
+    } as never;
+    const next = applyServerSite(seed, answer, at);
+    expect(next.sites?.find((e) => e.id === "site-x")?.archived).toBe(true);
+    const meta = findSiteMetadata(next, "site-x");
+    expect(meta?.siteRevision).toBe(4);
+    expect(meta?.lifecycleStatus).toBe("archived");
+    expect(meta?.productFlags.map((f) => f.productId)).toEqual(productId ? [productId] : []);
+    expect(applyServerSite(seed, {} as never, at)).toBe(seed);
+  });
+
+  it("createCloudSite sends an Idempotency-Key and completes a draft-less answer with GET detail", async () => {
+    const seed = createSeed();
+    const seen: Array<{ url: string; method: string; key: string | null }> = [];
+    const fetchImpl = vi.fn(async (input: unknown, init?: RequestInit) => {
+      const url = String(input);
+      const headers = new Headers(init?.headers);
+      seen.push({ url, method: init?.method ?? "GET", key: headers.get("Idempotency-Key") });
+      if (init?.method === "POST") return json({ site: { id: "site-new", name: "New", slug: "new-site" } }, 201);
+      return json(detail("site-new", { ...structuredClone(seed.site), productIds: [] }, 1));
+    });
+    const client = await import("./cloudClient");
+    vi.mocked(client.fetchSiteDetail).mockImplementation(
+      async () => detail("site-new", { ...structuredClone(seed.site), productIds: [] }, 1) as never,
+    );
+    const answer = await createCloudSite(
+      session,
+      { name: "New", slug: "new-site" },
+      { fetchImpl: fetchImpl as unknown as typeof fetch },
+    );
+    expect(seen[0].method).toBe("POST");
+    expect(seen[0].key).toBeTruthy();
+    expect(vi.mocked(client.fetchSiteDetail)).toHaveBeenCalledWith(session, "site-new", expect.anything());
+    expect(findSiteMetadata(applyServerSite(seed, answer, at), "site-new")?.siteRevision).toBe(1);
+  });
+
+  it("SiteWorkspace routes cloud create/rename/archive/restore/flags to the server before local fallbacks", async () => {
+    const fs = (await import(/* @vite-ignore */ ["node", "fs"].join(":"))) as {
+      readFileSync(path: URL, encoding: "utf8"): string;
+    };
+    const source = fs.readFileSync(new URL("../features.tsx", import.meta.url), "utf8");
+    const body = source.slice(source.indexOf("export function SiteWorkspace("));
+    const order = (server: string, local: string) => {
+      const s = body.indexOf(server);
+      const l = body.indexOf(local);
+      expect(s).toBeGreaterThan(-1);
+      expect(l).toBeGreaterThan(s);
+    };
+    order("createCloudSite(session", "m2Store.createLocalSite(");
+    order("cloudSites.patchSiteOnServer(session, siteId, { name, slug, expectedRevision })", "renameLocalSite(state");
+    order("cloudSites.archiveSiteOnServer(session, id, revision)", "m2Store.archiveLocalSite(");
+    order("cloudSites.restoreSiteOnServer(session, id, revision)", "m2Store.restoreLocalSite(");
+    order("productFlags: [", "m2Store.setSiteProductFlag(");
+    // Local mode: cloudSiteWrite returns false without a session, so the local path runs unchanged.
+    expect(body).toMatch(/const session = cloudSession;\s+if \(!session\) return false;/);
+    // Stale answers after a scope change are dropped.
+    expect(body).toMatch(/if \(epoch !== scopeEpoch\.current\) return;/);
   });
 });

@@ -1,6 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState, type ChangeEvent, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import * as m2Model from "./domain/model";
 import * as m2Store from "./domain/store";
+import * as cloudSites from "./domain/cloudClient";
 import type { SiteErrorContext } from "./p14ErrorCopy";
 import { SiteAssortmentPanel } from "./SiteAssortmentPanel";
 import {
@@ -2789,6 +2790,116 @@ function withServerSiteRevision<T>(
   call: (revision: number) => Promise<T>,
 ): Promise<T> {
   return fetchSiteDetail(session, siteId).then((detail) => call(detail.siteRevision));
+}
+
+type ServerSiteAnswer = cloudSites.SiteWriteResponse;
+
+/**
+ * M2-S8b F1: folds one server site answer (GET detail or a write response) into the
+ * local projection: draft, name/slug, lifecycle, live revision, listing and flags.
+ * An answer without a site record or a draft leaves the state untouched.
+ */
+export function applyServerSite(
+  state: StudioState,
+  answer: ServerSiteAnswer,
+  now: string,
+): StudioState {
+  const record = answer.site;
+  const id = typeof record?.id === "string" ? record.id : "";
+  if (!record || !id) return state;
+  const draft = (answer.draft as SiteDraft | undefined) ?? m2Model.findSite(state, id)?.draft;
+  if (!draft) return state;
+  const lifecycle = m2Model.siteLifecycleSchema.safeParse(record.lifecycleStatus);
+  const archived = lifecycle.success ? lifecycle.data === "archived" : undefined;
+  const slug = typeof record.slug === "string" && record.slug ? record.slug : undefined;
+  const name = typeof record.name === "string" ? record.name.slice(0, 80) : undefined;
+  let next: StudioState = { ...state };
+  if (id === m2Model.DEFAULT_SITE_ID) {
+    next.site = structuredClone(draft);
+  } else {
+    const prior = (state.sites ?? []).find((entry) => entry.id === id);
+    const entry: m2Model.SiteEntry = {
+      ...prior,
+      id,
+      slug: slug ?? prior?.slug ?? id,
+      name: name ?? prior?.name,
+      archived: archived ?? prior?.archived,
+      draft: structuredClone(draft),
+    };
+    next.sites = prior
+      ? (state.sites ?? []).map((e) => (e.id === id ? entry : e))
+      : [...(state.sites ?? []), entry];
+  }
+  next = m2Store.reconcileLocalSites(next, now);
+  const selected = new Set(draft.productIds);
+  const listing = m2Model.listingFieldsSchema.safeParse(record.listing);
+  const revision = answer.siteRevision;
+  // Reconciling one server site never bumps another site's stored server revision.
+  const keepRevision = (meta: m2Model.SiteLocalMetadata) => {
+    const before = m2Model.findSiteMetadata(state, meta.siteId);
+    return before ? { ...meta, siteRevision: before.siteRevision } : meta;
+  };
+  return {
+    ...next,
+    siteMetadata: (next.siteMetadata ?? []).map((meta) =>
+      meta.siteId !== id
+        ? keepRevision(meta)
+        : {
+            ...meta,
+            name: name ?? meta.name,
+            slug: slug ?? meta.slug,
+            lifecycleStatus: lifecycle.success ? lifecycle.data : meta.lifecycleStatus,
+            siteRevision: cloudSites.isPositiveRevision(revision) ? revision : meta.siteRevision,
+            listing: listing.success ? listing.data : meta.listing,
+            productFlags: Array.isArray(answer.productFlags)
+              ? answer.productFlags
+                  .filter((flag) => selected.has(flag.productId))
+                  .map(({ productId, publicationState, featured }) => ({
+                    productId,
+                    publicationState,
+                    featured,
+                  }))
+              : meta.productFlags,
+          },
+    ),
+  };
+}
+
+/** M2-S8b F1: every visible page of GET /sites, then GET /sites/:id per listed site. */
+export async function hydrateCloudSites(
+  session: CloudSession,
+  state: StudioState,
+  now: string,
+  options: cloudSites.SiteRequestOptions = {},
+): Promise<StudioState> {
+  const ids: string[] = [];
+  let cursor: string | undefined;
+  for (let page = 0; page < 50; page += 1) {
+    const answer = await cloudSites.listSitesOnServer(session, cursor ? { cursor } : {}, options);
+    for (const site of answer.sites ?? []) {
+      if (typeof site.id === "string" && site.id && !ids.includes(site.id)) ids.push(site.id);
+    }
+    cursor =
+      typeof answer.nextCursor === "string" && answer.nextCursor ? answer.nextCursor : undefined;
+    if (!cursor) break;
+  }
+  let next = state;
+  for (const id of ids) {
+    next = applyServerSite(next, await cloudSites.fetchSiteDetail(session, id, options), now);
+  }
+  return next;
+}
+
+/** M2-S8b F1: keyed create; a response without a draft is completed by GET /sites/:id. */
+export async function createCloudSite(
+  session: CloudSession,
+  input: cloudSites.CreateSiteInput,
+  options: cloudSites.SiteRequestOptions = {},
+): Promise<ServerSiteAnswer> {
+  const { result } = await cloudSites.createSiteWithRetry(session, input, options);
+  const id = typeof result.site?.id === "string" ? result.site.id : "";
+  if (result.draft || !id) return result;
+  return cloudSites.fetchSiteDetail(session, id, options);
 }
 
 export function Builder({
@@ -5620,6 +5731,7 @@ export function SiteWorkspace({
   // M2-S8 Round 3 item 4 (A1 L123): a manifest answer that arrives after a scope, account,
   // tenant, site or visibility change is discarded.
   const manifestSeq = useRef(0);
+  const scopeEpoch = useRef(0);
   const manifestScope = cloudSession
     ? [
         cloudSession.token,
@@ -5645,13 +5757,48 @@ export function SiteWorkspace({
   if (manifestScopeRef.current !== manifestScope) {
     manifestScopeRef.current = manifestScope;
     manifestSeq.current += 1;
+    scopeEpoch.current += 1;
   }
   useEffect(
     () => () => {
       manifestSeq.current += 1;
+      scopeEpoch.current += 1;
     },
     [],
   );
+  // M2-S8b F1: cloud site writes go to the server first; the answer is folded into the
+  // latest committed state only when the scope did not change while it was in flight.
+  const stateRef = useRef(state);
+  stateRef.current = state;
+  const cloudSiteWrite = (
+    siteId: string,
+    call: (session: CloudSession) => Promise<ServerSiteAnswer>,
+    handlers: { onApplied?: () => void; onError?: (message: string) => void } = {},
+  ): boolean => {
+    const session = cloudSession;
+    if (!session) return false;
+    const attempt = () => {
+      const epoch = scopeEpoch.current;
+      setCloudRetry(null);
+      call(session)
+        .then((answer) => {
+          if (epoch !== scopeEpoch.current) return;
+          if (!onCommit(applyServerSite(stateRef.current, answer, now()))) return;
+          setActionError(null);
+          handlers.onApplied?.();
+        })
+        .catch((err: unknown) => {
+          if (epoch !== scopeEpoch.current) return;
+          const view = formatCloudRoleError(err, "site");
+          if (handlers.onError) handlers.onError(view.message);
+          else setActionError(view.message);
+          setCloudRetry(() => (view.canRetry ? attempt : null));
+          if (siteId && cloudSiteRevoked(err, view)) onCloudSiteRevoked?.(siteId);
+        });
+    };
+    attempt();
+    return true;
+  };
   // A mixed user (read-only A + editable/operator B) is never locked out of B.
   const panelReadOnly = Boolean(
     cloudSession &&
@@ -5787,6 +5934,44 @@ export function SiteWorkspace({
   const submitForm = (event: FormEvent) => {
     event.preventDefault();
     if (!form) return;
+    if (cloudSession) {
+      const name = form.name.trim();
+      const slug = form.slug.trim();
+      // Errors keep the form (and its input) open for a retry.
+      const done = {
+        onApplied: () => {
+          setForm(null);
+          setFormError(null);
+        },
+        onError: (message: string) => setFormError(message),
+      };
+      if (form.mode === "create") {
+        if (!canManageTenant) {
+          refuse("grant");
+          return;
+        }
+        cloudSiteWrite(
+          "",
+          (session) => createCloudSite(session, slug ? { name, slug } : { name }),
+          done,
+        );
+        return;
+      }
+      const siteId = form.siteId;
+      if (!capsOf(siteId)?.canEditSite) {
+        refuse("site");
+        return;
+      }
+      cloudSiteWrite(
+        siteId,
+        (session) =>
+          withServerSiteRevision(session, siteId, (expectedRevision) =>
+            cloudSites.patchSiteOnServer(session, siteId, { name, slug, expectedRevision }),
+          ),
+        done,
+      );
+      return;
+    }
     const result =
       form.mode === "create"
         ? m2Store.createLocalSite(
@@ -5991,6 +6176,14 @@ export function SiteWorkspace({
             refuse("grant");
             return;
           }
+          if (
+            cloudSiteWrite(id, (session) =>
+              withServerSiteRevision(session, id, (revision) =>
+                cloudSites.archiveSiteOnServer(session, id, revision),
+              ),
+            )
+          )
+            return;
           run(m2Store.archiveLocalSite(state, id, now()), { managerOnly: true });
         }}
         onRestore={(id) => {
@@ -5998,6 +6191,14 @@ export function SiteWorkspace({
             refuse("grant");
             return;
           }
+          if (
+            cloudSiteWrite(id, (session) =>
+              withServerSiteRevision(session, id, (revision) =>
+                cloudSites.restoreSiteOnServer(session, id, revision),
+              ),
+            )
+          )
+            return;
           run(m2Store.restoreLocalSite(state, id, now()), { managerOnly: true });
         }}
         onDelist={(id) => {
@@ -6054,6 +6255,22 @@ export function SiteWorkspace({
           onReorder={(ids) => setPendingOrder(ids)}
           onFlagChange={(productId, patch) => {
             const flags = m2Model.findSiteMetadata(state, activeSite.id)?.productFlags;
+            const siteId = activeSite.id;
+            const flag = { ...m2Model.productFlagFor(flags, productId), ...patch };
+            if (
+              cloudSiteWrite(siteId, (session) =>
+                withServerSiteRevision(session, siteId, (expectedRevision) =>
+                  cloudSites.patchSiteOnServer(session, siteId, {
+                    productFlags: [
+                      ...(flags ?? []).filter((f) => f.productId !== productId),
+                      flag,
+                    ],
+                    expectedRevision,
+                  }),
+                ),
+              )
+            )
+              return;
             run(
               m2Store.setSiteProductFlag(
                 state,

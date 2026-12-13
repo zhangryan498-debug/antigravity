@@ -89,6 +89,12 @@ export function createBridge(host: TrustedHost, settings: unknown = {}, hostFami
     return { token: pairing.token, pairingId: pairing.pairingId, bindingEpoch: session.sessionEpoch,
       expiresAt: new Date(expires).toISOString() };
   }
+  function authorized(session: HostSession, request: Request) {
+    if (request.op === "invoke")
+      return session.permissions.includes("ai:generate") && host.permitsTarget(session, request.prompt.target);
+    const privileged = (role?: string) => role === "owner" || role === "admin";
+    return session.holder || privileged(session.workspaceRole) || (Boolean(session.activeSiteId) && privileged(session.siteRole));
+  }
   async function operate(token: unknown, body: unknown, signal?: AbortSignal): Promise<Reply> {
     const bound = verifyToken(token);
     if (!validRequest(body, limits)) throw new BridgeFault("INVALID_REQUEST", 400);
@@ -98,11 +104,7 @@ export function createBridge(host: TrustedHost, settings: unknown = {}, hostFami
       throw new BridgeFault("ACCESS_DENIED", 403);
     }
     const { cli, op, requestId } = body;
-    if (op === "invoke") {
-      if (!session.permissions.includes("ai:generate") || !host.permitsTarget(session, body.prompt.target))
-        throw new BridgeFault("ACCESS_DENIED", 403);
-    } else if (!session.holder && ![session.workspaceRole, session.activeSiteId && session.siteRole]
-        .some(role => role === "owner" || role === "admin")) throw new BridgeFault("ACCESS_DENIED", 403);
+    if (!authorized(session, body)) throw new BridgeFault("ACCESS_DENIED", 403);
     if (seen.has(requestId)) throw new BridgeFault("INVALID_REQUEST", 400);
     seen.add(requestId);
     const entry = catalog.find(item => item.cli === cli);
@@ -131,11 +133,13 @@ export function createBridge(host: TrustedHost, settings: unknown = {}, hostFami
     signal?.addEventListener("abort", cancel, { once: true });
     pending.set(controller, { cli, op });
     try {
-      const reply = await offline.dispatch(body, entry, limits, controller.signal);
+      const expected = structuredClone(body);
+      const reply = await offline.dispatch(structuredClone(expected), entry, limits, controller.signal);
       const fresh = host.currentSession();
       if (!fresh || !sameSession(bound.session, fresh)) invalidate();
       if (controller.signal.aborted || active() !== bound) throw new BridgeFault("CLI_CANCELLED", 499);
-      if (!validReply(reply, body, limits))
+      if (!fresh || !authorized(fresh, expected)) throw new BridgeFault("ACCESS_DENIED", 403);
+      if (!validReply(reply, expected, limits))
         throw new BridgeFault("CLI_PROCESS_ERROR", 502);
       return reply;
     } finally {

@@ -174,7 +174,7 @@ import { decodeQuota, fixtureAdapter, privatePorts } from "../../local-worker/cl
 import type { Invoke } from "../../local-worker/cliContract";
 
 describe("offline native port", () => {
-  const entry = { cli: "codex" as const, models: ["fixture"], defaultEfforts: [],
+  const entry = { cli: "codex" as const, displayName: "Codex", models: ["fixture"], defaultEfforts: [],
     perModelEfforts: { fixture: ["small"] }, nativeInvokeSupported: true, nativeQuotaSupported: true };
   const invoke: Invoke = { op: "invoke", cli: "codex", requestId: "unit",
     prompt: { target: { kind: "product", productId: "private-product", field: "seoTitle" }, maxChars: 70 } };
@@ -317,5 +317,45 @@ describe("native adapter failures and diagnostics", () => {
       }
       for (const log of logs) expect(log).not.toHaveBeenCalled();
     } finally { for (const log of logs) log.mockRestore(); }
+  });
+});
+
+describe("bridge lifetime and concurrency", () => {
+  it("expires bootstrap and token on their configured boundaries", () => {
+    vi.useFakeTimers();
+    try {
+      const expired = localBridge().bridge;
+      vi.advanceTimersByTime(limits.pairingBootstrapTtlMs);
+      expect(() => expired.pair(expired.bootstrapCode)).toThrow("ACCESS_DENIED");
+      const active = localBridge().bridge;
+      const { token } = active.pair(active.bootstrapCode);
+      vi.advanceTimersByTime(limits.pairingTokenTtlMs);
+      expect(() => active.verifyToken(token)).toThrow("ACCESS_DENIED");
+      expect(active.health().paired).toBe(false);
+    } finally { vi.useRealTimers(); }
+  });
+  it("holds the active slot and rechecks generation permission before delivery", async () => {
+    const session: HostSession = { origin: "local", sessionEpoch: "one", userId: "u", tenantId: "t",
+      localAccountId: "a", holder: false, activeMode: "cli", workspaceRole: "member", permissions: ["ai:generate"] };
+    let finish!: () => void;
+    const wait = new Promise<void>(resolve => { finish = resolve; });
+    const dispatch = vi.fn(async (unit: import("../../local-worker/cliContract").Request) => {
+      await wait;
+      return { cli: unit.cli, requestId: unit.requestId, ok: true as const, op: "invoke" as const,
+        modelResolution: "cli_default" as const, requestedModel: null, outputSource: "native_structured" as const,
+        suggestion: { content: "draft" } };
+    });
+    const bridge = createBridge({ origin: session.origin, localAccountId: "a", currentSession: () => session,
+      permitsTarget: () => true }, { maxConcurrentInvokeGlobal: 1 }, "ipv4", {
+      catalog: cliCatalog.map(entry => ({ ...entry, nativeInvokeSupported: true })), dispatch });
+    const { token } = bridge.pair(bridge.bootstrapCode);
+    const pending = bridge.operate(token, request);
+    for (const cli of ["codex", "hermes"]) await expect(bridge.operate(token, { ...request, cli, requestId: cli }))
+      .rejects.toMatchObject({ code: "CLI_CONCURRENCY_LIMITED", status: 429 });
+    session.permissions = [];
+    finish();
+    await expect(pending).rejects.toMatchObject({ code: "ACCESS_DENIED", status: 403 });
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    bridge.revoke(token);
   });
 });

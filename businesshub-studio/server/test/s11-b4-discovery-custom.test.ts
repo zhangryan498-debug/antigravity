@@ -37,3 +37,23 @@ it.each(cases)("returns 422 when $protocol has no valid models, even with preset
   const f = wire({ [field]: [null, { [key]: prefix + "bad?" }] });
   await expect(listModelsForCustomSave(config(protocol), f.client, false)).rejects.toMatchObject({ statusCode: 422, code: "PROVIDER_MODEL_LIST_EMPTY" });
 });
+
+it.each(["dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com"])("keeps discovery offline for held host %s", async host => {
+  for (const endpointChanged of [false, true]) {
+    const f = wire({ data: [{ id: "new" }] });
+    const heldConfig = validateCustomConfig({ configName: "fixture", protocol: "openai-compatible",
+      baseUrl: `https://${host}/compatible-mode/v1`, apiKey: "dummy", presetModels: ["old"] });
+    await expect(listModelsForCustomSave(heldConfig, f.client, endpointChanged)).resolves.toBeNull();
+    expect(f.calls).toHaveLength(0);
+    expect(f.lookup).not.toHaveBeenCalled();
+  }
+});
+
+it("allows 61 consecutive discoveries in one rate window", async () => {
+  const f = outboundFixture({ chunks: [Buffer.from('{"data":[{"id":"one"}]}')] }, () => 0);
+  const candidate = config("openai-compatible");
+  for (let i = 0; i < 61; i++) {
+    await expect(listModelsForCustomSave(candidate, f.client, true)).resolves.toEqual(["one"]);
+  }
+  expect(f.calls).toHaveLength(61);
+});

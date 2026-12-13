@@ -1,5 +1,19 @@
 import { captureModelPrice, type ModelPrice } from "./providers.js";
 import type { AiModelSelection, Repository } from "../../db/repository.js";
+import type { CustomConfig } from "../../contracts.js";
+import type { OutboundClient } from "../outbound.js";
+import { discoverCustomModels } from "./custom.js";
+
+// The save handler passes validated settings. Null marks a held, inactive save.
+export async function listModelsForCustomSave(
+  config: CustomConfig,
+  client: OutboundClient,
+  endpointChanged: boolean,
+  policy?: Parameters<typeof discoverCustomModels>[2],
+): Promise<string[] | null> {
+  if (/^dashscope[^.]*\.aliyuncs\.com$/i.test(new URL(config.baseUrl).hostname)) return null;
+  return discoverCustomModels(endpointChanged ? { ...config, presetModels: [] } : config, client, policy);
+}
 
 // Server-owned, tenant-bound configuration. Only qualified models enter this list;
 // no provider discovery or user-supplied provider/region overrides are accepted.

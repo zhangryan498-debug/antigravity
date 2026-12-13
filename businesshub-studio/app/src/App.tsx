@@ -11,7 +11,9 @@ import {
   SiteWorkspace,
   applyServerSite,
   cloudSiteViewKey,
+  hydrateCloudListingSource,
   hydrateCloudSites,
+  preserveCloudSites,
   patchCloudSiteDraft,
 } from "./features";
 import { CloudWorkbench, mergeAuthMeIntoSession } from "./cloudFeatures";
@@ -1084,7 +1086,9 @@ const createTask = (input: TaskInput) => {
     hydrateSeq.current += 1;
     const seq = hydrateSeq.current;
     try {
-      const next = await hydrateCloudSites(started, () => studioRef.current, new Date().toISOString());
+      const sites = await hydrateCloudSites(started, () => studioRef.current, new Date().toISOString());
+      // M2-S8b Slice 1d: managers also hydrate the listing source; its failure keeps the sites.
+      const next = await hydrateCloudListingSource(started, sites).catch(() => sites);
       const current = cloudSessionRef.current;
       if (seq !== hydrateSeq.current || !current || !isSameCloudSession(started, current)) return;
       if (next !== studioRef.current) commitPersistFirst(next);
@@ -1916,7 +1920,13 @@ const createTask = (input: TaskInput) => {
                 storeServerSnapshot(cloudSessionRef.current, state)
               }
               onApplyServerState={(nextState, _rev, msg) => {
-                if (commit(nextState)) showToast(msg);
+                // M2-S8b Slice 1d: GET /workspace is default-only; keep the hydrated cloud sites.
+                const merged = cloudSessionRef.current
+                  ? preserveCloudSites(studioRef.current, nextState)
+                  : nextState;
+                if (!commit(merged)) return;
+                showToast(msg);
+                if (cloudSessionRef.current) void hydrateSitesRef.current();
               }}
               onToast={showToast}
               activeSiteId={siteActiveId}

@@ -2996,6 +2996,78 @@ export async function createCloudSite(
   return cloudSites.fetchSiteDetail(session, id, options);
 }
 
+type CloudListingSource = NonNullable<StudioState["listingSource"]>;
+
+/** M2-S8b Slice 1d: only tenant managers may read or replace the listing source. */
+export function isCloudTenantManager(session: CloudSession): boolean {
+  return session.permissions.includes("tenant:manage");
+}
+
+function readListingSource(value: unknown): CloudListingSource | null {
+  const raw = value as { schemaVersion?: unknown; revision?: unknown; sites?: unknown } | null;
+  if (!raw || typeof raw !== "object" || raw.schemaVersion !== 1) return null;
+  const revision = raw.revision;
+  if (typeof revision !== "number" || !Number.isInteger(revision) || revision < 1) return null;
+  if (!Array.isArray(raw.sites)) return null;
+  const sites: Array<{ siteId: string; allowListing: boolean }> = [];
+  for (const entry of raw.sites as Array<{ siteId?: unknown; allowListing?: unknown } | null>) {
+    if (!entry || typeof entry.siteId !== "string" || typeof entry.allowListing !== "boolean") return null;
+    sites.push({ siteId: entry.siteId, allowListing: entry.allowListing });
+  }
+  return { schemaVersion: 1, revision, sites } as CloudListingSource;
+}
+
+/**
+ * M2-S8b Slice 1d: folds a GET/PUT /sites/listing-source answer (wrapped or bare) into
+ * state; an unreadable answer keeps the fallback (the accepted PUT body) or the state.
+ */
+export function applyServerListingSource(
+  state: StudioState,
+  answer: unknown,
+  fallback: CloudListingSource | null = null,
+): StudioState {
+  const record = answer as { listingSource?: unknown; source?: unknown } | null;
+  const source =
+    readListingSource(record?.listingSource) ??
+    readListingSource(record?.source) ??
+    readListingSource(answer) ??
+    fallback;
+  return source ? { ...state, listingSource: source } : state;
+}
+
+/** M2-S8b Slice 1d: managers hydrate the listing source; non-managers make no request. */
+export async function hydrateCloudListingSource(
+  session: CloudSession,
+  state: StudioState | (() => StudioState),
+  options: cloudSites.SiteRequestOptions = {},
+): Promise<StudioState> {
+  const read = () => (typeof state === "function" ? state() : state);
+  if (!isCloudTenantManager(session)) return read();
+  const answer = await cloudSites.fetchListingSourceOnServer(session, options);
+  return applyServerListingSource(read(), answer);
+}
+
+/**
+ * M2-S8b Slice 1d: GET /workspace is default-site only, so applying it (pull, push, login,
+ * AI accept, Shopify, scheduler) keeps the hydrated cloud siblings, their metadata and the
+ * listing source; entries the snapshot does carry win.
+ */
+export function preserveCloudSites(prev: StudioState, next: StudioState): StudioState {
+  const siteIds = new Set((next.sites ?? []).map((entry) => entry.id));
+  const sites = [...(next.sites ?? []), ...(prev.sites ?? []).filter((e) => !siteIds.has(e.id))];
+  const metaIds = new Set((next.siteMetadata ?? []).map((meta) => meta.siteId));
+  const siteMetadata = [
+    ...(next.siteMetadata ?? []),
+    ...(prev.siteMetadata ?? []).filter((meta) => !metaIds.has(meta.siteId)),
+  ];
+  return {
+    ...next,
+    sites: sites.length ? sites : next.sites,
+    siteMetadata: siteMetadata.length ? siteMetadata : next.siteMetadata,
+    listingSource: next.listingSource ?? prev.listingSource,
+  };
+}
+
 export function Builder({
   state,
   siteId = m2Model.DEFAULT_SITE_ID,
@@ -5953,7 +6025,7 @@ export function SiteWorkspace({
   /** Server first, then the local projection; failures offer explicit refresh / retry only. */
   const cloudListing = (
     siteId: string,
-    call: (session: CloudSession) => Promise<unknown>,
+    call: (session: CloudSession) => Promise<ServerSiteAnswer>,
     local: () => boolean,
   ) => {
     const session = cloudSession;
@@ -5961,13 +6033,23 @@ export function SiteWorkspace({
       local();
       return;
     }
+    // M2-S8b Slice 1d: the server answer (or GET /sites/:id when it lacks site/draft) is the
+    // directory truth; nothing is recomputed locally, and a stale-scope answer is dropped.
     const attempt = () => {
+      const epoch = scopeEpoch.current;
       setCloudRetry(null);
       call(session)
-        .then(() => {
-          local();
+        .then((answer) =>
+          answer.site && answer.draft ? answer : fetchSiteDetail(session, siteId),
+        )
+        .then((answer) => {
+          if (epoch !== scopeEpoch.current) return;
+          if (!onCommit(applyServerSite(stateRef.current, answer, now(), cloudSiteViewKey(session))))
+            return;
+          setActionError(null);
         })
         .catch((err: unknown) => {
+          if (epoch !== scopeEpoch.current) return;
           const view = formatCloudRoleError(err, "site");
           setActionError(view.message);
           setCloudRetry(() => (view.canRetry ? attempt : null));
@@ -6207,6 +6289,45 @@ export function SiteWorkspace({
   const confirmSource = () => {
     if (!canManageTenant) return;
     const at = now();
+    const session = cloudSession;
+    if (session) {
+      // M2-S8b Slice 1d: the validated staged source is PUT first; local state changes only
+      // with the server answer, then sites re-hydrate so vetoes/recoveries show at once.
+      const staged: { next: StudioState | null } = { next: null };
+      const parsed = listingImport.confirm(
+        state,
+        (next) => {
+          staged.next = next;
+          return true;
+        },
+        at,
+      );
+      const source = staged.next?.listingSource;
+      if (!parsed?.ok || !source) return;
+      const attempt = () => {
+        const epoch = scopeEpoch.current;
+        setCloudRetry(null);
+        cloudSites
+          .putListingSourceOnServer(session, source)
+          .then((answer) => {
+            if (epoch !== scopeEpoch.current) return;
+            if (!onCommit(applyServerListingSource(stateRef.current, answer, source))) return;
+            setActionError(null);
+            setSourceInfo({ name: parsed.name, at: dateLabel(at) });
+            return hydrateCloudSites(session, () => stateRef.current, now()).then((next) => {
+              if (epoch === scopeEpoch.current && next !== stateRef.current) onCommit(next);
+            });
+          })
+          .catch((err: unknown) => {
+            if (epoch !== scopeEpoch.current) return;
+            const view = formatCloudRoleError(err, "site");
+            setActionError(view.message);
+            setCloudRetry(() => (view.canRetry ? attempt : null));
+          });
+      };
+      attempt();
+      return;
+    }
     // `state` is this render's committed studio, not the one at file selection.
     const result = listingImport.confirm(state, onCommit, at);
     if (!result?.ok) return;

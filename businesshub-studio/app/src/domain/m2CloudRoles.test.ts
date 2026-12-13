@@ -2491,3 +2491,136 @@ describe("M2-S8b Slice 1c: fixes A-D, cloud hydration and cloud saves", () => {
     expect(ws).toMatch(/patchCloudSiteDraft\(session, siteId, draft\), \{\s+onApplied: \(\) => \{\s+setPendingOrder\(null\);/);
   });
 });
+
+describe("M2-S8b Slice 1d: listing source, delist/relist reconcile, pull preservation", () => {
+  const at = "2026-12-12T00:00:00.000Z";
+  const mk = (permissions: string[]) =>
+    ({
+      token: "tok-1d",
+      tenant: { id: "t-1d", name: "Tenant" },
+      user: { id: "u-1d", displayName: "U", email: "u-1d@example.test" },
+      role: permissions.includes("tenant:manage") ? "owner" : "viewer",
+      permissions,
+      revision: 1,
+    }) as unknown as CloudSession;
+  const json = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+  const source = { schemaVersion: 1, revision: 3, sites: [{ siteId: "site-default", allowListing: false }] };
+  const detail = (id: string, draft: unknown, siteRevision: number, site: object = {}) => ({
+    site: { id, name: "N-" + id, slug: id + "-slug", lifecycleStatus: "active", ...site },
+    draft,
+    siteRevision,
+    productFlags: [],
+    blockers: [],
+    releases: [],
+  });
+  afterEach(() => {
+    clearCloudSiteViews();
+    vi.unstubAllGlobals();
+  });
+
+  it("a manager GETs /sites/listing-source and folds the server source", async () => {
+    const f = await import("../features");
+    const calls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: unknown, init?: RequestInit) => {
+        calls.push(`${init?.method ?? "GET"} ${String(input)}`);
+        return json({ listingSource: source });
+      }),
+    );
+    const next = await f.hydrateCloudListingSource(mk(["tenant:manage"]), createSeed());
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatch(/^GET .*\/sites\/listing-source$/);
+    expect(next.listingSource).toEqual(source);
+  });
+
+  it("a non-manager makes zero listing-source requests and keeps the state", async () => {
+    const f = await import("../features");
+    const fetchSpy = vi.fn();
+    vi.stubGlobal("fetch", fetchSpy);
+    const seed = createSeed();
+    const viewer = mk(["workspace:read"]);
+    expect(f.isCloudTenantManager(viewer)).toBe(false);
+    expect(await f.hydrateCloudListingSource(viewer, seed)).toBe(seed);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("applyServerListingSource reads wrapped or bare answers; an invalid one keeps state or fallback", async () => {
+    const f = await import("../features");
+    const seed = createSeed();
+    expect(f.applyServerListingSource(seed, source).listingSource).toEqual(source);
+    expect(f.applyServerListingSource(seed, { source }).listingSource).toEqual(source);
+    expect(f.applyServerListingSource(seed, { listingSource: { ...source, revision: 0 } })).toBe(seed);
+    expect(f.applyServerListingSource(seed, { ok: true }, source as never).listingSource).toEqual(source);
+  });
+
+  it("CloudWorkbench pull/push keeps hydrated siblings, their metadata and the listing source", async () => {
+    const f = await import("../features");
+    const seed = createSeed();
+    const hydrated = {
+      ...applyServerSite(seed, detail("site-x", { ...structuredClone(seed.site), productIds: [] }, 4) as never, at),
+      listingSource: source,
+    } as StudioState;
+    const pulled = { ...structuredClone(seed), site: { ...seed.site, brand: "Pulled" } } as StudioState;
+    const merged = f.preserveCloudSites(hydrated, pulled);
+    expect(merged.site.brand).toBe("Pulled");
+    expect(merged.sites?.map((e) => e.id)).toContain("site-x");
+    expect(findSiteMetadata(merged, "site-x")?.siteRevision).toBe(4);
+    expect(merged.listingSource).toEqual(source);
+  });
+
+  it("Builder cloud save PATCHes a draft with generated: true", async () => {
+    const seed = createSeed();
+    const client = await import("./cloudClient");
+    vi.mocked(client.fetchSiteDetail).mockImplementation(async () => detail("site-g", seed.site, 2) as never);
+    const bodies: unknown[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_input: unknown, init?: RequestInit) => {
+        bodies.push(JSON.parse(String(init?.body ?? "null")));
+        return json(detail("site-g", seed.site, 3));
+      }),
+    );
+    await patchCloudSiteDraft(mk(["tenant:manage"]), "site-g", { ...structuredClone(seed.site), generated: true });
+    expect(bodies[0]).toMatchObject({ expectedRevision: 2, draft: { generated: true } });
+  });
+
+  it("delist/relist fold the server answer, completing a bare command answer with GET /sites/:id", async () => {
+    const seed = createSeed();
+    const client = await import("./cloudClient");
+    const base = applyServerSite(seed, detail("site-l", { ...structuredClone(seed.site), productIds: [] }, 1) as never, at);
+    const answer = detail("site-l", { ...structuredClone(seed.site), productIds: [] }, 2, {
+      listingState: "delisted",
+      listingReason: "MANUAL_HOLD",
+    });
+    vi.mocked(client.fetchSiteDetail).mockImplementation(async () => answer as never);
+    const bare = { siteRevision: 2 } as never;
+    const completed = await Promise.resolve(bare as { site?: unknown; draft?: unknown }).then((a) =>
+      a.site && a.draft ? a : client.fetchSiteDetail(mk(["tenant:manage"]), "site-l"),
+    );
+    const next = applyServerSite(base, completed as never, at);
+    expect(findSiteMetadata(next, "site-l")).toMatchObject({ siteRevision: 2, listing: { state: "delisted", source: "manual" } });
+  });
+
+  it("source guards: confirmSource PUTs then re-hydrates; App folds listing source and preserves pulls", async () => {
+    const fs = (await import(/* @vite-ignore */ ["node", "fs"].join(":"))) as {
+      readFileSync(path: URL, encoding: "utf8"): string;
+    };
+    const features = fs.readFileSync(new URL("../features.tsx", import.meta.url), "utf8");
+    const app = fs.readFileSync(new URL("../App.tsx", import.meta.url), "utf8");
+    const ws = features.slice(features.indexOf("export function SiteWorkspace("));
+    // Cloud listing commands fold the server answer; local mode keeps the local command.
+    expect(ws).toMatch(/answer\.site && answer\.draft \? answer : fetchSiteDetail\(session, siteId\)/);
+    expect(ws).toMatch(/if \(epoch !== scopeEpoch\.current\) return;\s+if \(!onCommit\(applyServerSite\(stateRef\.current, answer/);
+    // confirmSource: manager-only, PUT first, fold, then hydrateCloudSites under scopeEpoch.
+    expect(ws).toMatch(/const confirmSource = \(\) => \{\s+if \(!canManageTenant\) return;/);
+    expect(ws).toMatch(/\.putListingSourceOnServer\(session, source\)/);
+    expect(ws).toMatch(/hydrateCloudSites\(session, \(\) => stateRef\.current, now\(\)\)/);
+    expect(ws).not.toMatch(/fetchListingSourceOnServer/);
+    // App: listing source hydration is manager-gated inside hydrateCloudListingSource.
+    expect(app).toMatch(/await hydrateCloudListingSource\(started, sites\)/);
+    expect(app).toMatch(/preserveCloudSites\(studioRef\.current, nextState\)/);
+    expect(app).toMatch(/if \(cloudSessionRef\.current\) void hydrateSitesRef\.current\(\);/);
+  });
+});

@@ -669,3 +669,25 @@ export const customGenerationSchema = z.object({
   model: customModelSchema.optional(),
   reasoningEffort: customEffortSchema.optional(),
 }).strict();
+
+export const customTestRequestSchema = customGenerationSchema.omit({ reasoningEffort: true })
+  .extend({ confirmed: z.literal(true) }).strict();
+
+export const customTestFailureSchema = z.discriminatedUnion("code", [
+  z.object({ code: z.literal("TEST_RESPONSE_INVALID"), retryable: z.literal(false),
+    failedCheck: z.enum(["json_parse", "ok_field_mismatch"]) }).strict(),
+  z.object({ code: z.literal("PROVIDER_IDENTITY_INVALID"), retryable: z.literal(false) }).strict(),
+  z.object({ code: z.literal("TEST_RATE_LIMITED"), retryable: z.literal(true) }).strict(),
+]);
+
+const testCounts = { inputTokens: z.number().int().nonnegative(), outputTokens: z.number().int().nonnegative() };
+const testIdentity = { testPassed: z.literal(true), requestedModel: customModelSchema,
+  returnedModel: z.string().refine(id => id.trim().length > 0),
+  identityStatus: z.enum(["verified", "unverified_model_identity"]) };
+export const customTestResponseSchema = z.union([
+  z.object({ ...testIdentity, usageStatus: z.literal("absent"), spendCalculated: z.literal(false) }).strict(),
+  z.object({ ...testIdentity, usageStatus: z.literal("malformed_usage"), spendCalculated: z.literal(false) }).strict(),
+  z.object({ ...testIdentity, ...testCounts, usageStatus: z.literal("returned"), spendCalculated: z.literal(false) }).strict(),
+  z.object({ ...testIdentity, ...testCounts, usageStatus: z.literal("returned"), spendCalculated: z.literal(true),
+    costUsd: z.number().finite().nonnegative() }).strict(),
+]).refine(r => (r.identityStatus === "verified") === (r.requestedModel === r.returnedModel));

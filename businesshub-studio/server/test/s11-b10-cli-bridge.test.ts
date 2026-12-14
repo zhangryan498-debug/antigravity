@@ -307,6 +307,19 @@ describe("worker ingress", () => {
     const w = worker({ BH_BRIDGE_MAX_REQUEST_BODY_BYTES: "4096" });
     const token = await w.pair();
     const auth = [...headers, ...w.contextHeader("/invoke"), "X-BusinessHub-Bridge-Token", token];
+    const malformed = "{";
+    for (const [opts, status] of [
+      [{ address: "::1" }, 403], [{ rawHeaders: ["Host", "localhost:4181", ...headers.slice(2)] }, 403],
+      [{ rawHeaders: headers.slice(0, 2) }, 403], [{ url: "/invoke?x" }, 400], [{ url: "/other" }, 404],
+      [{ method: "PUT" }, 405], [{ rawHeaders: [...headers, "X-BusinessHub-Bridge-Token", token] }, 400],
+    ] as const) {
+      const parse = vi.spyOn(JSON, "parse");
+      try {
+        const result = await w.run({ ...opts, rawHeaders: "rawHeaders" in opts ? [...opts.rawHeaders] : headers, chunks: [malformed] });
+        expect(result).toMatchObject({ status, read: false });
+        expect(parse.mock.calls.filter(([text]) => text === malformed)).toHaveLength(0);
+      } finally { parse.mockRestore(); }
+    }
     for (const [rawHeaders, payload, status, read, parses] of [
       [headers, "{", 401, false, 0], [auth, "{", 415, false, 0],
       [[...auth, ...json], "{".repeat(4097), 413, true, 0], [[...auth, ...json], "{", 400, true, 1],
@@ -343,7 +356,10 @@ describe("worker ingress", () => {
     expect(await w.run({ method: "GET", url: "/health" })).toMatchObject({ status: 200, read: false, body: { protocolVersion: "q13c-r5" } });
     const catalog = await w.run({ method: "GET", url: "/catalog" });
     expect(catalog.body.entries).toHaveLength(9);
+    const pairedHealth = async () => validHealthResponse((await w.run({ method: "GET", url: "/health" })).body);
+    expect(await pairedHealth()).toBe(true);
     const token = await w.pair();
+    expect(await pairedHealth()).toBe(true);
     for (const { cli } of cliCatalog) {
       expect(await w.post("/invoke", { ...invoke, cli, requestId: cli }, token)).toMatchObject({ status: 422, body: { error: { code: "CLI_NATIVE_OUTPUT_UNSUPPORTED" } } });
       expect(await w.post("/read-quota", { ...quota, cli, requestId: "q-" + cli }, token)).toMatchObject({ status: 200, body: { reading: { unreadableReason: "native_quota_unsupported" } } });
@@ -501,6 +517,17 @@ describe("worker ingress", () => {
     expect(io.response.statusCode).toBe(401);
   });
 
+  it.each(["owner", "admin", "holder"] as const)("allows site-less %s quota and denies site invoke", async role => {
+    const w = worker(role === "holder" ? { BH_LOCAL_WORKER_HOLDER_USER_ID: "user" } : {});
+    delete w.session.activeSiteId;
+    delete w.session.sitePermissions;
+    w.session.workspaceRole = role === "holder" ? "viewer" : role;
+    const token = await w.pair();
+    expect((await w.post("/invoke", invoke, token)).status).toBe(403);
+    expect((await w.post("/read-quota", quota, token)).status).toBe(200);
+    w.close();
+  });
+
   it("enforces fresh session and quota roles", async () => {
     for (const [role, holder, expected] of [["owner", false, 200], ["admin", false, 200], ["viewer", true, 200], ["viewer", false, 403]] as const) {
       const w = worker(holder ? { BH_LOCAL_WORKER_HOLDER_USER_ID: "user" } : {});
@@ -544,7 +571,7 @@ describe("worker startup and operation limits", () => {
   });
 
   it("maps every native failure status and rejects model and effort separately", async () => {
-    const catalog = cliCatalog.map(entry => ({ ...entry, nativeInvokeSupported: true }));
+    const catalog = cliCatalog.map(entry => ({ ...entry, models: ["fixture-model"], perModelEfforts: { "fixture-model": ["low"] }, nativeInvokeSupported: true }));
     for (const [code, status] of [["CLI_OUTPUT_SCHEMA_INVALID",502],["CLI_OUTPUT_TOO_LARGE",502],
       ["CLI_PROCESS_ERROR",502],["CLI_NOT_AUTHENTICATED",502],["CLI_NOT_INSTALLED",503],["CLI_TIMEOUT",504]] as const) {
       const dispatch = vi.fn<NonNullable<Parameters<typeof createBridge>[3]>["dispatch"]>(async unit => ({
@@ -556,10 +583,59 @@ describe("worker startup and operation limits", () => {
       for (const [key, error] of [["model","LLM_MODEL_NOT_ALLOWED"],["reasoningEffort","CLI_REASONING_EFFORT_NOT_ALLOWED"]])
         expect(await w.post("/invoke", { ...invoke, requestId: key, [key]: "unknown" }, token)).toMatchObject({
           status: 422, body: { error: { code: error } } });
+      expect(await w.post("/invoke", { ...invoke, requestId: "effort-on-model", model: "fixture-model", reasoningEffort: "unknown" }, token))
+        .toMatchObject({ status: 422, body: { error: { code: "CLI_REASONING_EFFORT_NOT_ALLOWED" } } });
+      expect(dispatch).not.toHaveBeenCalled();
       expect(await w.post("/invoke", invoke, token)).toMatchObject({ status, body: { error: { code } } });
       expect(dispatch).toHaveBeenCalledTimes(1);
       w.bridge.invalidate();
     }
+  });
+
+  it.each(["invoke", "readQuota"] as const)("enforces independent per-CLI and global %s limits", async op => {
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const dispatched: string[] = [];
+    const catalog = cliCatalog.map(entry => ({ ...entry, nativeInvokeSupported: true, nativeQuotaSupported: true }));
+    const w = worker({ BH_BRIDGE_MAX_CONCURRENT_INVOKE_GLOBAL: "2", BH_BRIDGE_MAX_CONCURRENT_QUOTA_GLOBAL: "2" },
+      { catalog, dispatch: async unit => {
+        dispatched.push(unit.requestId);
+        await held;
+        const { cli, requestId } = unit;
+        if (unit.op === "invoke") return { cli, requestId, op: "invoke", ok: true,
+          suggestion: { content: "draft" }, modelResolution: "cli_default", requestedModel: null, outputSource: "native_structured" };
+        return { cli, requestId, op: "readQuota", ok: true, reading: { status: "unreadable", outputSource: "none",
+          unreadableReason: "parse_error", submissionBlocked: false, refreshedAt: new Date().toISOString() } };
+      } });
+    const token = await w.pair();
+    const send = (operation: typeof op, cli: string, requestId: string) => operation === "invoke"
+      ? w.post("/invoke", { ...invoke, cli, requestId }, token)
+      : w.post("/read-quota", { ...quota, cli, requestId }, token);
+    async function limited(cli: string, requestId: string) {
+      const before = [...dispatched];
+      const result = await send(op, cli, requestId);
+      expect(result.status).toBe(429);
+      expect(result.body).toEqual({ ok: false, cli, op, requestId, error: { code: "CLI_CONCURRENCY_LIMITED" } });
+      expect(dispatched).toEqual(before);
+    }
+    const tick = () => new Promise<void>(resolve => setImmediate(resolve));
+    try {
+      const first = send(op, "codex", "first");
+      await tick();
+      expect(dispatched).toEqual(["first"]);
+      await limited("codex", "per-cli");
+      const second = send(op, "hermes", "second");
+      await tick();
+      expect(dispatched).toEqual(["first", "second"]);
+      await limited("opencode", "global");
+      const independent = send(op === "invoke" ? "readQuota" : "invoke", "codex", "other-op");
+      await tick();
+      expect(dispatched).toEqual(["first", "second", "other-op"]);
+      release();
+      for (const result of await Promise.all([first, second, independent])) expect(result.status).toBe(200);
+      for (const cli of ["codex", "opencode"]) expect((await send(op, cli, "fresh-" + cli)).status).toBe(200);
+      expect(dispatched).toEqual(["first", "second", "other-op", "fresh-codex", "fresh-opencode"]);
+    } finally { release(); w.close(); }
   });
 
   it.each(["abort", "disconnect", "revoke", "revoker disconnect", "stop deadline", "expire in flight"])("isolates two owned calls on %s and waits for stop", async mode => {
@@ -732,6 +808,9 @@ describe("standalone session context wire contract", () => {
     const token = await w.pair();
     for (const url of ["/invoke", "/read-quota", "/pair/revoke"]) {
       const [name, encoded] = w.contextHeader(url);
+      expect(await w.run({ url, rawHeaders: ["Host", headers[1], "Origin", "http://[::1]:4173",
+        ...json, name, encoded, "X-BusinessHub-Bridge-Token", token] })).toMatchObject({ status: 403, read: false });
+      expect(w.bridge.health().paired).toBe(true);
       const ctx = JSON.parse(Buffer.from(encoded, "base64url").toString());
       const without = (key: string) => Object.fromEntries(Object.entries(ctx).filter(([k]) => k !== key));
       const cases: Array<[string[], number]> = [
@@ -745,6 +824,7 @@ describe("standalone session context wire contract", () => {
       ];
       if (url === "/invoke") cases.push([[name, raw(JSON.stringify(without("targetOwned")))], 403],
         [[name, raw(JSON.stringify({ ...ctx, targetOwned: false }))], 403]);
+      cases.push([[name, raw(JSON.stringify({ ...ctx, unexpected: 1 }))], 400]);
       for (const [context, status] of cases) {
         expect(await w.run({ url, rawHeaders: [...headers, "X-BusinessHub-Bridge-Token", token, ...context] }))
           .toMatchObject({ status, read: false });
@@ -793,6 +873,9 @@ describe("standalone transport ingress", () => {
         expect(await w.run({ url: "/health", method: verb, rawHeaders: [...headers, ...method, name, ""] }))
           .toMatchObject({ status: 403, read: false });
     }
+    expect(await w.run({ url: "/health", method: "OPTIONS", rawHeaders: [...headers, ...method,
+      "Access-Control-Request-Headers", "Content-Type", "Access-Control-Request-Headers", "X-BusinessHub-Bridge-Token"] }))
+      .toMatchObject({ status: 403, read: false });
     for (const value of ["Content-Type,content-type", ",Content-Type", "Content-Type,"])
       expect(await w.run({ url: "/health", method: "OPTIONS", rawHeaders: [...headers, ...method, "Access-Control-Request-Headers", value] }))
         .toMatchObject({ status: 403, read: false });

@@ -113,7 +113,7 @@ export function useCliBridge(session: CloudSession, snapshot: WiringSnapshot, si
       active?.abort();
       void bridge.disconnect();
     };
-  }, [bridge, token, snapshot.mode]);
+  }, [bridge, token, snapshot.mode, siteId, session.user.id, session.tenant.id]);
   useLayoutEffect(() => {
     live.current = {
       session, sessionEpoch: live.current?.sessionEpoch ?? crypto.randomUUID(),

@@ -35,7 +35,7 @@ import {
 } from "../../../local-worker/cliCatalog";
 import type { CloudSession, SuggestionTarget } from "./cloudClient";
 import { resolveSiteId } from "./model";
-import { cliSelectionError } from "./modelSelectorCli";
+import { cliSelectionError } from "./modelSelector";
 import { quotaAllowed } from "./cliQuota";
 
 export type LiveSession = {
@@ -54,7 +54,7 @@ export type BridgeError = {
   ok: false;
   error: LocalFailure | InvokeFailure;
   status?: number;
-  delivery?: "unknown";
+  delivery?: "unsent" | "unknown";
 };
 type ResponseData = { status: number; body: unknown };
 type Call = {
@@ -96,6 +96,7 @@ const fail = (error: BridgeError["error"], status?: number): BridgeError => ({
 const unavailable = (delivery: "unsent" | "unknown" = "unsent") =>
   fail({ code: "BRIDGE_UNAVAILABLE", delivery });
 const denied = () => fail({ code: "ACCESS_DENIED" });
+const healthDenied = (): BridgeError => ({ ...fail({ code: "ACCESS_DENIED" }, 403), delivery: "unsent" });
 const invalid = () => fail({ code: "INVALID_REQUEST" });
 const oversized = () => fail({ code: "BRIDGE_BODY_TOO_LARGE" });
 const size = (body: string) => new TextEncoder().encode(body).length;
@@ -312,20 +313,22 @@ export function createBridge(
       signal,
     });
     if (turn !== generation || signal.aborted) return null;
+    if (status === 403) return "denied" as const;
     if (
       status !== 200 ||
       !validHealthResponse(body) ||
       body.protocolVersion !== BRIDGE_PROTOCOL_VERSION ||
       body.hostFamily !== (options.host === "::1" ? "ipv6" : "ipv4")
     ) {
-      void clear(false, status === 403 ? "denied" : "cleared");
+      void clear(false);
       return null;
     }
     return parseLimits(body.limits);
   }
   async function catalog() {
     const turn = generation;
-    if (!(await health())) return null;
+    const limits = await health();
+    if (!limits || limits === "denied") return null;
     const { status, body } = await send({
       path: "/catalog",
       headers: {},
@@ -354,6 +357,7 @@ export function createBridge(
       const limits = await health();
       sync();
       if (!limits || turn !== generation) return unavailable();
+      if (limits === "denied") return healthDenied();
       if (target && !owned(current(), target)) return denied();
       const payload = JSON.stringify({ bootstrapCode });
       if (size(payload) > limits.maxRequestBodyBytes) return oversized();
@@ -469,6 +473,7 @@ export function createBridge(
       sync();
       if (!limits || controller.signal.aborted || bound !== b)
         return unavailable();
+      if (limits === "denied") return healthDenied();
       if (JSON.stringify(limits) !== JSON.stringify(b.limits)) {
         void clear();
         return unavailable();

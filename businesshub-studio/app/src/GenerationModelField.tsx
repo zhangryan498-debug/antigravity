@@ -4,7 +4,7 @@
 // and otherwise the read-only provider plus the D4 selector.
 import { useId, useSyncExternalStore } from "react";
 import { quotaCopy } from "./domain/cliQuota";
-import type { CliSelection } from "./domain/modelSelectorCli";
+import type { CliSelection } from "./domain/modelSelector";
 import { ModelSelector } from "./ModelSelector";
 import { D4_SELECTOR_COPY } from "./useGenerationModelSelector";
 import {

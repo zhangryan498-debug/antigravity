@@ -1992,6 +1992,7 @@ const createTask = (input: TaskInput) => {
               key={`${siteActiveId}:${builderEpoch}`}
               state={studio}
               siteId={siteActiveId}
+              activeSiteId={siteActiveId}
               initialPending={builderPending}
               onPendingChange={setBuilderPending}
               mediaVersion={mediaVersion}

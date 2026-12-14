@@ -6,6 +6,7 @@
 // preference writes: the server commits the preference at acceptance.
 import { CloudApiError, type AiModelsResponse } from "./cloudClient";
 import {
+  type CliSelection,
   contextKey,
   deriveSelectorView,
   enterContext,
@@ -208,6 +209,7 @@ export function describeSubmitError(
 export type WiringMode = "probing" | "legacy" | "forbidden" | "failed" | "a1" | "cli";
 export type WiringSnapshot = {
   mode: WiringMode;
+  cliBatchLocked?: boolean;
   /** Cloud form view: shows the batch lock (D4-09C). */
   view: SelectorView;
   /** Inline editor view: never locked by a running batch. */
@@ -227,7 +229,8 @@ export const viewFor = (snapshot: WiringSnapshot, kind: FormKind): SelectorView 
 
 /** Whether the form's submit control may send (legacy and CLI keep their old path). */
 export function canSubmitFor(snapshot: WiringSnapshot, kind: FormKind): boolean {
-  if (snapshot.mode === "legacy" || snapshot.mode === "cli") return true;
+  if (snapshot.mode === "cli") return kind === "inline" || !snapshot.cliBatchLocked;
+  if (snapshot.mode === "legacy") return true;
   if (snapshot.mode !== "a1") return false;
   return viewFor(snapshot, kind).canSubmit;
 }
@@ -272,6 +275,7 @@ export class GenerationModelController {
    */
   private readonly acceptedAt = new Map<string, number>();
   private readonly listeners = new Set<() => void>();
+  private cliBatch: symbol | null = null;
   private snapshot: WiringSnapshot;
 
   constructor(private readonly options: { cli?: boolean } = {}) {
@@ -305,6 +309,7 @@ export class GenerationModelController {
     const context = this.currentContext();
     return {
       mode: this.mode,
+      ...(this.cliBatch && { cliBatchLocked: true }),
       view: deriveSelectorView(this.state),
       inlineView: deriveSelectorView(withoutLocks(this.state)),
       provider: this.mode === "a1" && context ? context.provider : null,
@@ -333,6 +338,7 @@ export class GenerationModelController {
 
   /** Identity switch or sign-out only: every record of the previous identity is dropped. */
   private resetTo(mode: WiringMode): void {
+    this.cliBatch = null;
     this.lastContext = null;
     this.contexts.clear();
     this.settledUnknown.clear();
@@ -551,11 +557,43 @@ export class GenerationModelController {
     this.runEffects(step.effects);
   };
 
-  readonly submit = async <T>(send: SubmitSend<T>, kind: FormKind = "single"): Promise<SubmitResult<T>> => {
+  readonly submit = async <T>(
+    send: SubmitSend<T>,
+    kind: FormKind = "single",
+    covered?: {
+      snapshot: WiringSnapshot;
+      selection: CliSelection;
+      run: (choice: ReturnType<CliSelection["getSnapshot"]>) => Promise<T>;
+    },
+  ): Promise<SubmitResult<T>> => {
     const idSeq = this.identitySeq;
     if (this.mode === "probing" && this.probing) await this.probing;
     // Signed out or switched while the probe ran: the caller's session is stale.
     if (idSeq !== this.identitySeq) return { status: "blocked" };
+    if (covered) {
+      const { snapshot, selection, run } = covered;
+      if (this.mode !== "cli" || snapshot !== this.snapshot || !canSubmitFor(snapshot, kind))
+        return { status: "blocked" };
+      const choice = selection.getSnapshot();
+      selection.reset();
+      const lock = kind === "batch" ? Symbol() : null;
+      if (lock) {
+        this.cliBatch = lock;
+        this.emit();
+      }
+      try {
+        const value = await run(choice);
+        if (idSeq !== this.identitySeq || this.mode !== "cli") return { status: "blocked" };
+        return { status: "ok", value };
+      } catch (error) {
+        return { status: "error", error, message: null };
+      } finally {
+        if (lock && this.cliBatch === lock) {
+          this.cliBatch = null;
+          this.emit();
+        }
+      }
+    }
     if (this.mode === "legacy" || this.mode === "cli") {
       const mode = this.mode;
       try {

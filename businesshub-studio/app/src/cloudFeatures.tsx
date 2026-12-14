@@ -670,7 +670,7 @@ export function CloudWorkbench({
   onSiteRevoked,
 }: {
   localState: StudioState;
-  onLocalDraft: (update: (state: StudioState) => StudioState) => boolean;
+  onLocalDraft?: (update: (state: StudioState) => StudioState) => boolean;
   session: CloudSession | null;
   onSessionChange: (next: CloudSession | null) => void;
   /** U-01 round 2: last server workspace (syncComparableJson), owned by App. */
@@ -2813,7 +2813,7 @@ export function CloudWorkbench({
               {models.snapshot.mode === "cli" && session ? (
                 <CliForm key={targetScope === "site" ? "site:" + selectedAiSiteId : "products"} session={session}
                   controller={models.controller} snapshot={models.snapshot}
-                  apply={(target, text) => onLocalDraft(state => applyCliDraft(state, target, text, selectedAiSiteId))}
+                  apply={(target, text) => onLocalDraft?.(state => applyCliDraft(state, target, text, selectedAiSiteId)) ?? false}
                   siteId={targetScope === "site" ? selectedAiSiteId : undefined}
                   items={cliItems} tone={tone} batch={targetScope === "product" ? missingCopyProducts.flatMap(p =>
                     (["description", "seoTitle"] as const).filter(field => !p[field].trim()).map(field => productItem(p, field))

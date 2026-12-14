@@ -2,9 +2,9 @@ import { useLayoutEffect } from "react";
 import { TARGET_FIELD_MAX_LENGTH, type CliId, type Generated, type Prompt, type Target } from "../../local-worker/cliContract";
 import type { CloudSession, SuggestionTarget } from "./domain/cloudClient";
 import { createBridge, type BridgeError } from "./domain/cliBridgeClient";
-import { createCliSelection } from "./domain/modelSelectorCli";
+import { createCliSelection } from "./domain/modelSelector";
 import { useCliBridge } from "./useGenerationModelSelector";
-import type { GenerationModelController, WiringSnapshot } from "./domain/modelSelectorWiring";
+import { canSubmitFor, type GenerationModelController, type WiringSnapshot } from "./domain/modelSelectorWiring";
 import { GenerationModelField, modelRejectionMessage } from "./GenerationModelField";
 import { useEffect, useId, useReducer, useRef, useState } from "react";
 import { cliCatalog } from "../../local-worker/cliCatalog";
@@ -120,7 +120,7 @@ function QuotaCards({ bridge }: { bridge: Bridge }) {
   );
 }
 
-export function CliQuotaDashboard({ bridge }: { bridge: Bridge }) {
+export function CliQuotaDashboard({ bridge, target }: { bridge: Bridge; target?: SuggestionTarget }) {
   const id = useId();
   const code = useRef<HTMLInputElement>(null);
   const disconnect = useRef<HTMLButtonElement>(null);
@@ -147,7 +147,7 @@ export function CliQuotaDashboard({ bridge }: { bridge: Bridge }) {
     setBusy(true);
     setNotice("");
     // The bridge consumes and clears the input synchronously before its first await.
-    const result = await bridge.pair(code.current);
+    const result = await bridge.pair(code.current, target);
     if (active.current !== bridge) return;
     setBusy(false);
     if (result.ok) return redraw();
@@ -309,7 +309,7 @@ export function CliPreview({ preview, apply, discard, confirm }: {
   );
 }
 
-export function CliForm({ session, controller, snapshot, siteId, items, batch, tone, editor, apply }: {
+export function CliForm({ session, controller, snapshot, siteId, items, batch, tone, editor, siteInline, ownsSite, apply }: {
   controller: GenerationModelController;
   snapshot: WiringSnapshot;
   session: CloudSession;
@@ -317,13 +317,16 @@ export function CliForm({ session, controller, snapshot, siteId, items, batch, t
   items: CliItem[];
   batch?: CliItem[];
   tone?: string;
+  siteInline?: boolean;
+  ownsSite?: (id: string) => boolean;
   editor?: () => Prompt["draft"];
   apply: ApplyDraft;
 }) {
   const id = useId();
   const batching = useRef(false);
   const { bridge, running, live } = useCliBridge(session, snapshot, siteId,
-    target => (batching.current ? batch ?? [] : items).some(item => matches(item, target)));
+    target => (target.kind !== "site" || (target.siteId === siteId && (!ownsSite || (siteId !== undefined && ownsSite(siteId))))) &&
+      (batching.current ? batch ?? [] : items).some(item => matches(item, target)));
   const [summary, setSummary] = useState("");
   const [selection] = useState(() => createCliSelection("codex"));
   const [busy, setBusy] = useState(false);
@@ -331,6 +334,7 @@ export function CliForm({ session, controller, snapshot, siteId, items, batch, t
   const [previews, setPreviews] = useState<Preview[]>([]);
   const [entry, setEntry] = useState(selection.getSnapshot().entry);
   const name = entry.displayName;
+  const formKind = editor || siteInline ? "inline" : "single";
   const permitted = session.permissions.includes("ai:generate") ||
     (!!siteId && session.siteRoles?.some(g => g.siteId === siteId && g.permissions.includes("ai:generate")));
 
@@ -358,39 +362,46 @@ export function CliForm({ session, controller, snapshot, siteId, items, batch, t
     setSummary("");
     setBusy(true);
     setMessage("");
-    const { model, reasoningEffort } = selection.getSnapshot();
+    const kind = isBatch ? "batch" : formKind;
     try {
-      for (const item of queue) {
-        if (isBatch) setSummary(`Generating locally with ${name} (${completed} of ${total} completed). Each item runs as an independent local request.`);
-        const { target } = item;
-        const key = `${target.kind}.${target.field}` as keyof typeof TARGET_FIELD_MAX_LENGTH;
-        const draft = editor ? editor() : item.draft;
-        const prompt: Prompt = {
-          target, maxChars: TARGET_FIELD_MAX_LENGTH[key], language: "zh-CN",
-          ...(draft && { draft }), ...(tone?.trim() && { tone: tone.trim() }),
-        };
-        // Keep a single batch choice while the visible controls are locked.
-        // B5 precedes model and effort checks, even on manipulated controls.
-        if (!entry.nativeInvokeSupported) selection.reset();
-        else {
-          selection.selectModel(model);
-          if (reasoningEffort !== undefined) selection.selectEffort(reasoningEffort);
-        }
-        const result = await selection.invoke(bridge, {
-          prompt, requestId: crypto.randomUUID().replaceAll("-", ""),
-        }, siteId, abort.signal);
-        if (!live.current || running.current !== abort) return;
-        if (!result.ok || abort.signal.aborted) {
-          const failure: BridgeError = abort.signal.aborted || result.ok
-            ? { ok: false, error: { code: "CLI_CANCELLED" } } : result;
-          setMessage(failureMessage(failure, name, prompt.maxChars, model));
-          if (isBatch) setSummary(batchHalt(failure.error, item.label, completed, total));
-          return;
-        }
-        setPreviews(old => [...old.filter(p => !matches(p.item, target)), { item, result, name }]);
-        completed++;
-      }
-      if (isBatch) setSummary(`Batch finished: ${completed} of ${total} local preview items are ready for review. Your one-shot model and reasoning-effort selection has been cleared.`);
+      const outcome = await controller.submit(
+        async () => { throw Error("Covered CLI cannot use the generic sender"); }, kind, {
+          selection, snapshot,
+          run: async ({ model, reasoningEffort }) => {
+              for (const item of queue) {
+                if (isBatch) setSummary(`Generating locally with ${name} (${completed} of ${total} completed). Each item runs as an independent local request.`);
+                const { target } = item;
+                const key = `${target.kind}.${target.field}` as keyof typeof TARGET_FIELD_MAX_LENGTH;
+                const draft = editor ? editor() : item.draft;
+                const prompt: Prompt = {
+                  target, maxChars: TARGET_FIELD_MAX_LENGTH[key], language: "zh-CN",
+                  ...(draft && { draft }), ...(tone?.trim() && { tone: tone.trim() }),
+                };
+                // Keep a single batch choice while the visible controls are locked.
+                // B5 precedes model and effort checks, even on manipulated controls.
+                if (!entry.nativeInvokeSupported) selection.reset();
+                else {
+                  selection.selectModel(model);
+                  if (reasoningEffort !== undefined) selection.selectEffort(reasoningEffort);
+                }
+                const result = await selection.invoke(bridge, {
+                  prompt, requestId: crypto.randomUUID().replaceAll("-", ""),
+                }, siteId, abort.signal);
+                if (!live.current || running.current !== abort) return;
+                if (!result.ok || abort.signal.aborted) {
+                  const failure: BridgeError = abort.signal.aborted || result.ok
+                    ? { ok: false, error: { code: "CLI_CANCELLED" } } : result;
+                  setMessage(failureMessage(failure, name, prompt.maxChars, model));
+                  if (isBatch) setSummary(batchHalt(failure.error, item.label, completed, total));
+                  return;
+                }
+                setPreviews(old => [...old.filter(p => !matches(p.item, target)), { item, result, name }]);
+                completed++;
+              }
+              if (isBatch) setSummary(`Batch finished: ${completed} of ${total} local preview items are ready for review. Your one-shot model and reasoning-effort selection has been cleared.`);
+          },
+        });
+      if (outcome.status !== "ok" && running.current === abort) setMessage(bridgeCopy.denied);
     } finally {
       if (running.current === abort) {
         selection.reset();
@@ -404,8 +415,8 @@ export function CliForm({ session, controller, snapshot, siteId, items, batch, t
   const visible = previews.filter(p => p.applied || [...items, ...(batch ?? [])].some(i => matches(i, p.item.target)));
   return (
     <div className="generation-model-field" style={{ gridColumn: "1 / -1", minWidth: 0 }}>
-      <CliQuotaDashboard bridge={bridge} />
-      <fieldset disabled={busy} style={{ minWidth: 0 }}>
+      <CliQuotaDashboard bridge={bridge} target={items[0]?.target.kind === "site" ? { ...items[0].target, siteId } : undefined} />
+      <fieldset disabled={busy || !canSubmitFor(snapshot, formKind)} style={{ minWidth: 0 }}>
         <legend>Local CLI</legend>
         <label>CLI
           <select aria-label="CLI" value={entry.cli} onChange={event => {
@@ -418,13 +429,13 @@ export function CliForm({ session, controller, snapshot, siteId, items, batch, t
           </select>
         </label>
         <GenerationModelField id={id} controller={controller} snapshot={snapshot}
-          kind={editor ? "inline" : "single"} cliSelection={selection} />
+          kind={formKind} cliSelection={selection} />
         <strong>Local CLI data disclosure</strong>
         <p>Sending to local {name}: only this item's target kind (product or site), target field, character limit, optional tone and language, and (for product targets) this single product's name and category. No item IDs, tenant, customer, cross-item, or secret data is sent.</p>
         {!permitted && <p role="alert">{bridgeCopy.generateDenied}</p>}
         {items.map(item => <button key={item.target.field} className="button button-primary" type="button"
           disabled={!permitted} onClick={() => void generate([item])}>
-          {editor ? item.target.field === "description" ? "生成详情描述建议" : "生成 SEO 标题建议" : "生成文案建议"}
+          {siteInline ? "生成建议 · " + item.target.field : editor ? item.target.field === "description" ? "生成详情描述建议" : "生成 SEO 标题建议" : "生成文案建议"}
         </button>)}
         {batch && <>
           <p>Sending to local {name} one item at a time: each request includes only that single item's target kind (product or site), target field, character limit, optional tone and language, and (for product targets) that single product's name and category. No item IDs, tenant, customer, cross-item, or secret data is sent.</p>

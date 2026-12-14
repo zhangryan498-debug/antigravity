@@ -342,6 +342,30 @@ async function pairedWithReading() {
   expect(cards.card("hermes").status).toBe("windows");
   return { ...f, cards };
 }
+it("denies health 403 without dispatch or losing the pairing or sibling readings", async () => {
+  const { bridge, cards, calls, send } = await pairedWithReading();
+  const reset = vi.fn();
+  bridge.onReset(reset);
+  const sibling = cards.card("hermes");
+  const paired = bridge.state();
+  send.mockResolvedValueOnce({ status: 403, body: {} });
+  expect(await bridge.invoke(invoke)).toEqual({
+    ...code("ACCESS_DENIED"), status: 403, delivery: "unsent",
+  });
+  expect(calls("/invoke")).toHaveLength(0);
+  send.mockResolvedValueOnce({ status: 403, body: {} });
+  await cards.refresh("codex");
+  expect(calls("/read-quota")).toHaveLength(1);
+  expect(renderToStaticMarkup(createElement(QuotaReading, { card: cards.card("codex") })))
+    .toBe(`<p role="alert">${bridgeCopy.denied}</p>`);
+  expect(cards.card("hermes")).toBe(sibling);
+  expect(bridge.state()).toEqual(paired);
+  expect(reset).not.toHaveBeenCalled();
+  expect(calls("/pair/revoke")).toHaveLength(0);
+  expect((await bridge.invoke({ ...invoke, requestId: "a".repeat(32) })).ok).toBe(true);
+  expect(calls("/pair")).toHaveLength(1);
+  cards.dispose();
+});
 it.each(["/catalog", "/read-quota", "/invoke"])(
   "preserves pairing and sibling cards on %s 403",
   async (path) => {

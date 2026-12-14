@@ -187,8 +187,15 @@ export async function runAcceptedCustomBatch(repo: Repository, actor: TestActor,
     parsed.error.issues.some(issue => issue.path[0] === "model") ? "LLM_MODEL_NOT_ALLOWED" : "VALIDATION_FAILED");
   if (!contexts.length) {
     const { config } = await prepareCustomSelection(repo, actor, parsed.data, "products", keys);
-    const local = await customGenerationPolicy(config, transport, policy);
-    validateCustomConfig(config, local.policy);
+    try {
+      const local = await customGenerationPolicy(config, transport, policy);
+      validateCustomConfig(config, local.policy);
+    } catch (err) {
+      if (err instanceof OutboundRequestError) {
+        throw new CustomInputError(err.statusCode, err.code, ["PROVIDER_TIMEOUT", "OUTBOUND_NETWORK_ERROR"].includes(err.code));
+      }
+      throw err;
+    }
   }
   const batchRef = randomBytes(16).toString("hex");
   const {configRef} = parsed.data;

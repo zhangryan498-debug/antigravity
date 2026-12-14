@@ -775,6 +775,7 @@ type CustomAction =
   | { kind: "audit" }
   | { kind: "failedDiscovery"; configRef?: string; revision?: number; protocol: string; origin: string; errorCode: string }
   | { kind: "alerts" }
+  | { kind: "alertsSummary" }
   | { kind: "list" }
   | { kind: "create" | "edit"; name: string; protocol: string; baseUrl: string; apiKey?: string | null;
       defaultModelId?: string | null; supportsReasoningEffort?: boolean; reasoningEffort?: "low" | "medium" | "high" | null;
@@ -851,7 +852,7 @@ function* customOperation({ tenantId, userId, action }: CustomInput, keys?: Cred
     WHERE tenant_id=? AND user_id=? AND memberships.status='active' AND tenants.status='active'`,tenantId,userId];
   const manager = actor && hasPermission(actor.role as Role, "tenant:manage");
   const canUse = actor && (hasPermission(actor.role as Role, "ai:generate") || (action.kind === "readPolicy" && manager));
-  if (!actor || ((action.kind === "policy" || action.kind === "audit" || action.kind === "alerts") ? !manager : !canUse)) {
+  if (!actor || ((action.kind === "policy" || action.kind === "audit" || action.kind === "alerts" || action.kind === "alertsSummary") ? !manager : !canUse)) {
     throw new AiSettingsError("PERMISSION_DENIED");
   }
   if (action.kind === "alerts") {
@@ -890,6 +891,27 @@ function* customOperation({ tenantId, userId, action }: CustomInput, keys?: Cred
     return {};
   }
   const [policy] = yield ["SELECT * FROM custom_ai_workspace WHERE tenant_id=?",tenantId];
+  if (action.kind === "alertsSummary") {
+    if (!policy) return { enabled: false, ceilingMicros: null, timezone: null, localDay: null, alerts: [] };
+    const timezone = String(policy.timezone);
+    const localDay = new Intl.DateTimeFormat("en-CA", {
+      timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit",
+    }).format(now);
+    const enabled = Number(policy.enabled) === 1;
+    const ceilingMicros = policy.ceiling_usd_micros == null ? null : Number(policy.ceiling_usd_micros);
+    const summary = { enabled, ceilingMicros, timezone, localDay };
+    if (!enabled || ceilingMicros === null) return { ...summary, alerts: [] };
+    const rows = yield [`SELECT threshold FROM custom_ai_threshold_alerts
+      WHERE tenant_id=? AND local_day=? AND threshold IN (80,100) ORDER BY threshold`, tenantId, localDay];
+    if (!rows.length) return { ...summary, alerts: [] };
+    const spend = yield ["SELECT spend_units FROM custom_ai_daily_spend WHERE tenant_id=? AND local_day=?", tenantId, localDay];
+    const totalUnits = spend.reduce((sum, row) => sum + BigInt(String(row.spend_units)), 0n);
+    const ceilingUnits = customPriceUnits(ceilingMicros);
+    const alerts = rows.map(row => Number(row.threshold))
+      .filter(threshold => totalUnits * 100n >= ceilingUnits * BigInt(threshold))
+      .map(threshold => ({ localDay, threshold, totalUsdMicros: Number(`${totalUnits}e-324`) }));
+    return { ...summary, alerts };
+  }
   if (action.kind === "readPolicy") {
     return { enabled: Boolean(policy?.enabled),
       ceilingMicros: manager && policy?.ceiling_usd_micros != null ? Number(policy.ceiling_usd_micros) : null,
@@ -1403,6 +1425,7 @@ export class SqliteRepository implements Repository {
   private readonly testSettlements = new CustomSettlements();
 
   async customAi(input: CustomInput, keys?: CredentialKeys) {
+    if (input.action.kind === "alertsSummary") return this.runSiteOperation(input, customOperation(input), true);
     const {action} = input;
     if (this.filePath && (action.kind === "edit" ||
       ((action.kind === "beginEdit" || action.kind === "cancelEdit") && action.editRef === undefined))) {
@@ -1458,12 +1481,12 @@ export class SqliteRepository implements Repository {
 
   async siteGrant(input: GrantInput) { return this.runSiteOperation(input,grantOperation(input)); }
 
-  private async runSiteOperation<T extends Row>(input: {tenantId:string}, operation: Generator<Statement,T,Row[]>) {
-    return this.applyTransaction(operation);
+  private async runSiteOperation<T extends Row>(input: {tenantId:string}, operation: Generator<Statement,T,Row[]>, snapshotRead = false) {
+    return this.applyTransaction(operation, snapshotRead);
   }
 
-  private applyTransaction<T extends Row>(operation: Generator<Statement,T,Row[]>) {
-    this.db.exec("BEGIN IMMEDIATE");
+  private applyTransaction<T extends Row>(operation: Generator<Statement,T,Row[]>, snapshotRead = false) {
+    this.db.exec(snapshotRead ? "BEGIN" : "BEGIN IMMEDIATE");
     try {
       const result = applySqliteOperation(this.db,operation);
       this.db.exec("COMMIT");
@@ -2597,6 +2620,7 @@ export class PostgresRepository implements Repository {
   private readonly testSettlements = new CustomSettlements();
 
   async customAi(input: CustomInput, keys?: CredentialKeys) {
+    if (input.action.kind === "alertsSummary") return this.runSiteOperation(input, customOperation(input), true);
     return this.testSettlements.run(input, keys, op => this.runSiteOperation(input, op, false, input.userId));
   }
 

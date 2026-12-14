@@ -670,6 +670,20 @@ export const customGenerationSchema = z.object({
   reasoningEffort: customEffortSchema.optional(),
 }).strict();
 
+export const customSpendAlertItemSchema = z.object({
+  localDay: z.iso.date(),
+  threshold: z.union([z.literal(80), z.literal(100)]),
+  totalUsdMicros: z.number().finite().nonnegative(),
+}).strict();
+
+export const customSpendAlertsResponseSchema = z.object({
+  enabled: z.boolean(),
+  ceilingMicros: z.number().int().safe().positive().nullable(),
+  timezone: z.string().min(1).nullable(),
+  localDay: z.iso.date().nullable(),
+  alerts: z.array(customSpendAlertItemSchema).max(2),
+}).strict();
+
 export const customTestRequestSchema = customGenerationSchema.omit({ reasoningEffort: true })
   .extend({ confirmed: z.literal(true) }).strict();
 

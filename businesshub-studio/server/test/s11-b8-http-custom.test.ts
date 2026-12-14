@@ -137,6 +137,7 @@ it.each(scenarios)("persists completed suggestions across %s", async (scenario, 
 
 it.each([
   ["localhost", 200, ""],
+  ["localhost lookup failure", 502, "OUTBOUND_NETWORK_ERROR"],
   ["mixed localhost", 422, "OUTBOUND_DESTINATION_DENIED"],
   ["invalid localhost path", 422, "VALIDATION_FAILED"],
   ["valid", 200, ""],
@@ -158,6 +159,7 @@ it.each([
   const local = scenario.includes("localhost");
   if (local) wire.lookup.mockResolvedValue([{ address: "127.0.0.1", family: 4 },
     { address: scenario === "mixed localhost" ? "192.0.2.1" : "::1", family: scenario === "mixed localhost" ? 4 : 6 }]);
+  if (scenario === "localhost lookup failure") wire.lookup.mockRejectedValue(new Error("DNS unavailable"));
   const server = createBusinessHubServer({ repo, aiCredentialKeys: f.keys, outboundClient: wire.client,
     ...(local && { customTestTransport: { allowCustomLoopback: true, lookup: wire.lookup } }) });
   try {
@@ -197,7 +199,11 @@ it.each([
       expect.arrayContaining(["settings"]));
     expect(actions.mock.calls.every(([request]) => ["settings", "resolve"].includes(request.action.kind))).toBe(true);
     expect(persist).not.toHaveBeenCalled();
-    if (scenario === "localhost" || scenario === "mixed localhost") expect(wire.lookup.mock.calls).toEqual([["localhost"]]);
+    if (scenario === "localhost lookup failure") {
+      expect(actions.mock.calls.map(([request]) => request.action.kind)).toEqual(["settings", "resolve"]);
+      expect(body.error.retryable).toBe(true);
+    }
+    if (local && scenario !== "invalid localhost path") expect(wire.lookup.mock.calls).toEqual([["localhost"]]);
     else expect(wire.lookup).not.toHaveBeenCalled();
     expect(wire.calls).toHaveLength(0);
   } finally {

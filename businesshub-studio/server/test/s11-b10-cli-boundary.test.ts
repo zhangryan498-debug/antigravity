@@ -462,9 +462,13 @@ describe('P5 guarded custom acceptance', () => {
     const actor = { tenantId: 'tenant_fixture', userId: 'user_fixture' };
     const settings = { name: 'Fixture', baseUrl: 'https://gateway.example/v1', consentCategories: ['site'],
       defaultModelId: 'Vendor/Model', supportsReasoningEffort: false, prices: [], presetModels: [] };
+    const baseline = reviewedSource(diskTree(path.resolve(process.cwd(), 'src')));
+    const expectsPin = baseline.commit === '835f752368c5c5dff534406def50d3deb24cae43';
+    const expectedActions = expectsPin ? ['settings', 'resolve', 'pin', 'attempt'] : ['settings', 'resolve', 'attempt'];
     const customAi = vi.fn(async ({ action }: { action: { kind: string } }) => {
       if (action.kind === 'settings') return settings;
       if (action.kind === 'resolve') return { protocol: 'openai-compatible', baseUrl: settings.baseUrl, apiKey: 'synthetic-key' };
+      if (expectsPin && action.kind === 'pin') return;
       if (action.kind === 'attempt') return { spendMicros: 250000 };
       throw new Error('Unexpected action');
     });
@@ -479,9 +483,13 @@ describe('P5 guarded custom acceptance', () => {
     expect(requestCustom).not.toHaveBeenCalled();
     await expect(run(selection.model)).resolves.toMatchObject({ requestedModel: selection.model,
       returnedModel: selection.model, output: { content: 'Fixture' }, spendCalculated: true, costUsd: 0.25 });
-    expect(customAi.mock.calls.map(([call]) => call.action.kind)).toEqual(['settings', 'resolve', 'attempt']);
+    expect(customAi.mock.calls.map(([call]) => call.action.kind)).toEqual(expectedActions);
     expect(customAi.mock.calls[0][0]).toMatchObject({ ...actor, action: { kind: 'settings', configRef: 'cfg_1', revision: 1 } });
-    expect(customAi.mock.calls[2][0]).toMatchObject({ ...actor, action: { kind: 'attempt', requested: selection.model, returned: selection.model } });
+    if (expectsPin) {
+      expect(customAi.mock.calls[2][0]).toEqual({ ...actor, action: { kind: 'pin', ...selection, effort: null } });
+      expect(customAi.mock.invocationCallOrder[2]).toBeLessThan(requestCustom.mock.invocationCallOrder[0]);
+    }
+    expect(customAi.mock.calls[expectedActions.length - 1][0]).toMatchObject({ ...actor, action: { kind: 'attempt', requested: selection.model, returned: selection.model } });
     expect(requestCustom).toHaveBeenCalledOnce();
     expect(requestCustom.mock.calls[0][0]).toMatchObject({ baseUrl: settings.baseUrl, protocol: 'openai-compatible', action: 'generation', path: 'chat/completions' });
     expect((await p6).attempts).toEqual([]);

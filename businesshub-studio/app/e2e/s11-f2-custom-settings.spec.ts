@@ -72,8 +72,10 @@ async function fixture(page: Page, ui: string) {
   const repo = new SqliteRepository(":memory:");
   const keys = {activeVersion: "1", keys: {"1": randomUUID()}};
   const {wire, transport} = provider();
+  let clockNow: number | null = null;
   const server = createBusinessHubServer({repo, aiCredentialKeys: keys, corsOrigin: ui,
-    outboundClient: new OutboundClient(transport), customTestTransport: transport});
+    outboundClient: new OutboundClient(transport), customTestTransport: transport,
+    customTestNow: () => clockNow ?? Date.now()});
   const password = randomUUID();
   const email = "owner@fixture.example";
   const {tenant, user} = await repo.registerUserWithTenant({email, password, displayName: "Owner", tenantName: "Offline"});
@@ -97,6 +99,19 @@ async function fixture(page: Page, ui: string) {
   });
   return {
     wire, repo, actor, ai, sent, keys, password,
+    async startClock(initialMs = Date.now()) {
+      clockNow = initialMs;
+      // Allow real time to pass between installing the clock and pausing it.
+      await page.clock.install({time: clockNow - 60_000});
+      await page.clock.pauseAt(clockNow);
+      return clockNow;
+    },
+    async advanceClock(ms: number) {
+      if (clockNow === null) throw new Error("Clock not started; call startClock() first.");
+      clockNow += ms;
+      await page.clock.fastForward(ms);
+      return clockNow;
+    },
     async login(account = email) {
       await page.goto("/");
       await page.getByRole("navigation", {name: "主导航"}).getByRole("button", {name: "云端与 AI"}).click();
@@ -348,12 +363,88 @@ test("keyless loopback has a separate notice and sends no credential", async ({p
   expect(api.wire.discoveries).toBe(0);
 });
 
-test("preset and price edits preserve original expiry, rename retires it", async ({page, api}) => {
-  await page.clock.install();
+async function addPrice(page: Page) {
+  await button(page, "Add unit price row").click();
+  await field(page, "Model ID").fill("alpha");
+  await field(page, "Input (USD / 1M tokens)").fill("1");
+  await field(page, "Output (USD / 1M tokens)").fill("2");
+}
+
+for (const [method, message] of [
+  ["GET", "Your configuration change was saved on the server, but the latest configuration could not be reloaded yet. Reload the latest configuration to view the active revision."],
+  ["PATCH", "Your configuration change was saved on the server, but one or more unit-price updates could not be finished. Reload the latest configuration to check status and re-apply any unsaved unit prices."],
+] as const) {
+  test(`rotation survives failed revision 2 ${method} and reloads without discovery`, async ({page, api}) => {
+    await create(page);
+    await edit(page).click();
+    const credential = field(page, "API credential");
+    await credential.fill(randomUUID());
+    await field(page, "Configuration name").fill("Rotated");
+    if (method === "PATCH") await addPrice(page);
+
+    const target = /\/ai\/custom-configs\/[a-f0-9]{32}\/2$/;
+    const committed = page.waitForResponse(r => r.request().method() === "PATCH" && r.url().endsWith("/1"));
+    // Hold only the follow-up so the write-only field can be checked before unmount.
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    await page.route(target, async route => {
+      await held;
+      await route.abort("failed");
+    }, {times: 1});
+    const followUp = page.waitForRequest(target);
+    try {
+      await save(page).click();
+      const response = await committed;
+      expect(response.ok()).toBe(true);
+      const {configRef, revision} = await response.json();
+      expect(revision).toBe(2);
+      const request = await followUp;
+      expect(request.url()).toBe(response.url().replace(/1$/, "2"));
+      expect(request.url()).toContain("/" + configRef + "/2");
+      expect(request.method()).toBe(method);
+      if (method === "PATCH") expect(request.postDataJSON().price.model).toBe("alpha");
+      await expect(credential).toHaveValue("");
+    } finally {
+      release();
+    }
+
+    const reload = "Reload the latest configuration";
+    const alert = panel(page).getByRole("alert");
+    await expect(alert).toHaveText(message + " " + reload);
+    await expect(panel(page)).not.toContainText(/Save blocked|kept unchanged|no candidate credential was stored|rolled back/i);
+    await expect(credential).toHaveCount(0);
+    await expect(edit(page)).toHaveCount(0);
+    expect(api.wire.discoveries).toBe(2);
+    const readback = page.waitForResponse(r => r.request().method() === "GET" && target.test(r.url()));
+    await button(page, reload).click();
+    expect(await (await readback).json()).toMatchObject({revision: 2, name: "Rotated"});
+    await expect(alert).toHaveCount(0);
+    await expect(panel(page).getByRole("heading", {name: "Rotated"})).toBeVisible();
+    await edit(page).click();
+    await expect(credential).toHaveValue("");
+    expect(api.wire.discoveries).toBe(2);
+    expect(api.wire.tests).toBe(0);
+  });
+}
+
+test("hour 23 remount and preset/price edits preserve hour 24 expiry, rename retires it", async ({page, api}) => {
+  const hour = 3_600_000;
+  const start = await api.startClock();
+  const posts = () => api.sent.filter(path => path.endsWith("/test")).length;
+  const expired = panel(page).getByText(/^No current test result/);
   await create(page);
   expect((await send(page, api)).status).toBe(200);
   await expect(passed(page)).toBeVisible();
-  await page.clock.fastForward("12:00:00");
+  await page.getByRole("button", {name: "收起 API 设置"}).click();
+  await expect(panel(page)).toHaveCount(0);
+  await api.advanceClock(23 * hour);
+  const restored = page.waitForResponse(r => r.request().method() === "GET" && r.url().endsWith("/1/test"));
+  await page.getByRole("button", {name: "展开 API 设置"}).click();
+  expect(await (await restored).json()).toMatchObject({
+    lastResult: {testPassed: true}, expiresAt: new Date(start + 24 * hour).toISOString(), expiresInMs: hour,
+  });
+  await expect(passed(page)).toBeVisible();
+  expect(posts()).toBe(1);
   await edit(page).click();
   await button(page, "Add preset model").click();
   await panel(page).locator('input[aria-label="Preset models"]').last().fill("manual");
@@ -361,16 +452,23 @@ test("preset and price edits preserve original expiry, rename retires it", async
   await expect(save(page)).toHaveCount(0);
   await expect(passed(page)).toBeVisible();
   await edit(page).click();
-  await button(page, "Add unit price row").click();
-  await field(page, "Model ID").fill("alpha");
-  await field(page, "Input (USD / 1M tokens)").fill("1");
-  await field(page, "Output (USD / 1M tokens)").fill("2");
+  await addPrice(page);
   await save(page).click();
   await expect(save(page)).toHaveCount(0);
   await expect(panel(page).getByText(/User-entered rate/).first()).toBeVisible();
-  await page.clock.fastForward("11:59:00");
+  await testButton(page).focus();
+  const reads: string[] = [];
+  page.on("request", r => {
+    if (r.method() === "GET" && r.url().endsWith("/test")) reads.push(r.url());
+  });
+  await api.advanceClock(hour - 1);
   await expect(passed(page)).toBeVisible();
-  await page.clock.fastForward("00:01:01");
+  await api.advanceClock(1);
+  await expect(expired).toBeVisible();
+  await expect(testButton(page)).toBeFocused();
+  expect(reads).toEqual([]);
+  expect(posts()).toBe(1);
+  expect(api.wire.tests).toBe(1);
   await expect(passed(page)).toHaveCount(0);
   expect((await send(page, api)).status).toBe(200);
   await expect(passed(page)).toBeVisible();
@@ -378,6 +476,8 @@ test("preset and price edits preserve original expiry, rename retires it", async
   await field(page, "Configuration name").fill("Renamed");
   await save(page).click();
   await expect(panel(page).getByRole("heading", {name: "Renamed"})).toBeVisible();
-  await expect(panel(page).getByText(/^No current test result/)).toBeVisible();
+  await expect(expired).toBeVisible();
+  await expect(passed(page)).toHaveCount(0);
+  expect(posts()).toBe(2);
   expect(api.wire.discoveries).toBe(1);
 });

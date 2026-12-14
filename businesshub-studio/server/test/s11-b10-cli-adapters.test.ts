@@ -11,6 +11,8 @@ const p6 = await vi.hoisted(async () => {
     object[name] = new Proxy(original, { apply: blocked(label), construct: blocked(label) });
     originals.push(() => { object[name] = original; });
   };
+  guard(require('node:sqlite'), 'DatabaseSync', 'sqlite.DatabaseSync');
+  guard(require('pg'), 'Pool', 'pg.Pool');
   const child = require('node:child_process');
   for (const name of ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execFileSync', 'fork']) guard(child, name, `child_process.${name}`);
   for (const moduleName of ['http', 'https']) {
@@ -159,7 +161,7 @@ describe("operational gates with the signed catalog", () => {
     const { bridge, dispatch, session } = localBridge();
     const { token } = bridge.pair("fixture", session, "local");
     for (const { cli } of cliCatalog) {
-      await expect(bridge.operate(token, session, "local", { ...request, cli, requestId: cli, model: "unlisted" }))
+      await expect(bridge.operate(token, { ...session, targetOwned: true }, "local", { ...request, cli, requestId: cli, model: "unlisted" }))
         .rejects.toMatchObject({ code: "CLI_NATIVE_OUTPUT_UNSUPPORTED", status: 422 });
       const quota = await bridge.operate(token, session, "local", { cli, requestId: cli + "-q", op: "readQuota", trigger: "manual" });
       expect(quota).toMatchObject({ ok: true, reading: { outputSource: "none", unreadableReason: "native_quota_unsupported" } });
@@ -428,12 +430,14 @@ describe("bridge lifetime and concurrency", () => {
     const bridge = createBridge({ localAccountId: session.localAccountId, bootstrapCode: "fixture" }, { maxConcurrentInvokeGlobal: 1 }, "ipv4", {
       catalog: cliCatalog.map(entry => ({ ...entry, nativeInvokeSupported: true })), dispatch });
     const { token } = bridge.pair("fixture", session, "local");
-    const pending = bridge.operate(token, session, "local", request);
-    for (const cli of ["codex", "hermes"]) await expect(bridge.operate(token, session, "local", { ...request, cli, requestId: cli }))
+    const pending = bridge.operate(token, { ...session, targetOwned: true }, "local", request);
+    for (const cli of ["codex", "hermes"]) await expect(bridge.operate(token, { ...session, targetOwned: true }, "local", { ...request, cli, requestId: cli }))
       .rejects.toMatchObject({ code: "CLI_CONCURRENCY_LIMITED", status: 429 });
-    bridge.revoke(token, session, "local");
+    const stopping = bridge.revoke(token, session, "local");
+    expect(bridge.health().paired).toBe(false);
     finish();
     await expect(pending).rejects.toMatchObject({ code: "CLI_CANCELLED", status: 499 });
+    await stopping;
     expect(dispatch).toHaveBeenCalledTimes(1);
   });
 });

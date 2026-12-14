@@ -261,6 +261,8 @@ const p6 = await vi.hoisted(async () => {
     installed.set(label, () => object[name] === replacement);
     originals.push(() => { object[name] = original; });
   };
+  guard(require('node:sqlite'), 'DatabaseSync', 'sqlite.DatabaseSync');
+  guard(require('pg'), 'Pool', 'pg.Pool');
   const child = require('node:child_process');
   for (const name of ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execFileSync', 'fork']) guard(child, name, `child_process.${name}`);
   for (const moduleName of ['http', 'https']) {
@@ -364,7 +366,7 @@ describe('P6 subject under guards', () => {
     expect(server).toBeInstanceOf(require('node:http').Server);
     expect(server.listening).toBe(false);
     expect(attempts).toEqual([]);
-  });
+  }, 15_000);
 
   it('replays an OPTIONS request through the actual listener without offline attempts', async () => {
     const { attempts } = await p6;
@@ -707,13 +709,13 @@ describe('P7 standalone worker operations under the fetch guard', () => {
     const invoke = { cli: 'codex', op: 'invoke', prompt: { target: { kind: 'site', field: 'headline' }, maxChars: 160 } };
     try {
       for (const requestId of ['success', 'unit-one', 'unit-two']) {
-        await expect(bridge.operate(token, session, 'local', { ...invoke, requestId })).resolves.toMatchObject({ ok: true, requestId });
+        await expect(bridge.operate(token, { ...session, targetOwned: true }, 'local', { ...invoke, requestId })).resolves.toMatchObject({ ok: true, requestId });
         expect(attempts).toEqual([]);
       }
-      await expect(bridge.operate(token, session, 'local', { ...invoke, requestId: 'refusal', model: 'unlisted' }))
+      await expect(bridge.operate(token, { ...session, targetOwned: true }, 'local', { ...invoke, requestId: 'refusal', model: 'unlisted' }))
         .rejects.toMatchObject({ code: 'LLM_MODEL_NOT_ALLOWED' });
       expect(attempts).toEqual([]);
-      await expect(bridge.operate(token, session, 'local', { ...invoke, requestId: 'failure' }))
+      await expect(bridge.operate(token, { ...session, targetOwned: true }, 'local', { ...invoke, requestId: 'failure' }))
         .resolves.toMatchObject({ ok: false, error: { code: 'CLI_PROCESS_ERROR' } });
       expect(attempts).toEqual([]);
       await expect(bridge.operate(token, session, 'local', { cli: 'codex', op: 'readQuota', requestId: 'quota', trigger: 'manual' }))

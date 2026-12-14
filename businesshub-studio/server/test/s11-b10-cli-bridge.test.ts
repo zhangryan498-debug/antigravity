@@ -17,6 +17,8 @@ const p6 = await vi.hoisted(async () => {
       expect(object[name]).toBe(original);
     });
   };
+  guard(require('node:sqlite'), 'DatabaseSync', 'sqlite.DatabaseSync');
+  guard(require('pg'), 'Pool', 'pg.Pool');
   const child = require('node:child_process');
   for (const name of ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execFileSync', 'fork']) guard(child, name, `child_process.${name}`);
   for (const moduleName of ['http', 'https']) {
@@ -301,6 +303,23 @@ describe("worker ingress", () => {
     expect(await w.run({ rawHeaders: authenticated })).toMatchObject({ status: 401, read: false });
   });
 
+  it("counts body parsing independently from reading on ingress failures", async () => {
+    const w = worker({ BH_BRIDGE_MAX_REQUEST_BODY_BYTES: "4096" });
+    const token = await w.pair();
+    const auth = [...headers, ...w.contextHeader("/invoke"), "X-BusinessHub-Bridge-Token", token];
+    for (const [rawHeaders, payload, status, read, parses] of [
+      [headers, "{", 401, false, 0], [auth, "{", 415, false, 0],
+      [[...auth, ...json], "{".repeat(4097), 413, true, 0], [[...auth, ...json], "{", 400, true, 1],
+    ] as const) {
+      const parse = vi.spyOn(JSON, "parse");
+      try {
+        expect(await w.run({ rawHeaders: [...rawHeaders], chunks: [payload] })).toMatchObject({ status, read });
+        expect(parse.mock.calls.filter(([text]) => text === payload)).toHaveLength(parses);
+      } finally { parse.mockRestore(); }
+    }
+    w.close();
+  });
+
   it("enforces single use, five failures, bootstrap and token deadlines", async () => {
     const clock = vi.spyOn(Date, "now");
     const now = Date.now();
@@ -347,6 +366,66 @@ describe("worker ingress", () => {
     expect((await w.post("/invoke", invoke, token)).status).toBe(403);
     w.close();
 
+  });
+
+  it("authorizes only the paired target scope and keeps quota independent", async () => {
+    const product = { ...invoke, prompt: { target: { kind: "product", productId: "p", field: "seoTitle" }, maxChars: 70 } };
+    for (const workspace of [false, true]) for (const site of [false, true]) for (const siteBound of [false, true]) {
+      const w = worker();
+      w.session.workspaceRole = "viewer";
+      w.session.permissions = workspace ? ["ai:generate"] : [];
+      if (siteBound) w.session.sitePermissions = site ? ["ai:generate"] : [];
+      else { delete w.session.activeSiteId; delete w.session.sitePermissions; }
+      const token = await w.pair();
+      expect((await w.post("/invoke", product, token)).status).toBe(workspace ? 422 : 403);
+      expect((await w.post("/invoke", { ...invoke, requestId: "site" }, token)).status)
+        .toBe(siteBound && (site || workspace) ? 422 : 403);
+      expect((await w.post("/read-quota", quota, token)).status).toBe(403);
+      w.close();
+    }
+    for (const siteRole of ["owner", "admin"] as const) {
+      const w = worker();
+      Object.assign(w.session, { workspaceRole: "viewer", siteRole, permissions: [], sitePermissions: [] });
+      const token = await w.pair();
+      expect((await w.post("/read-quota", quota, token)).status).toBe(200);
+      expect((await w.post("/invoke", invoke, token)).status).toBe(403);
+      w.close();
+    }
+  });
+
+  it("rejects each changed binding on all protected routes before replay admission or revoke", async () => {
+    const w = worker();
+    const token = await w.pair();
+    for (const [key, value] of Object.entries({
+      sessionEpoch: "two", userId: "other", tenantId: "foreign", activeSiteId: "other-site",
+      workspaceRole: "viewer", siteRole: "admin", permissions: [], sitePermissions: [],
+      activeMode: "cloud", localAccountId: Buffer.alloc(16, 9).toString("base64url"),
+    })) {
+      const original = Object.getOwnPropertyDescriptor(w.session, key);
+      Object.assign(w.session, { [key]: value });
+      for (const [path, body] of [["/invoke", invoke], ["/read-quota", quota], ["/pair/revoke", {}]] as const)
+        expect((await w.post(path, body, token)).status).toBe(403);
+      if (original) Object.defineProperty(w.session, key, original);
+      else Reflect.deleteProperty(w.session, key);
+    }
+    expect((await w.post("/invoke", invoke, token)).status).toBe(422);
+    expect((await w.post("/invoke", invoke, token)).status).toBe(400);
+    expect((await w.post("/read-quota", quota, token)).status).toBe(200);
+    expect((await w.post("/pair/revoke", {}, token)).status).toBe(200);
+  });
+
+  it.each(["/invoke", "/read-quota", "/pair/revoke"])("rechecks the token after reading %s", async url => {
+    const w = worker();
+    const token = await w.pair();
+    const io = exchange({ url, rawHeaders: [...headers, ...json, ...w.contextHeader(url), "X-BusinessHub-Bridge-Token", token] });
+    io.request._read = () => {};
+    const handling = w.handle(io.request, io.response);
+    expect((await w.post("/pair/revoke", {}, token)).status).toBe(200);
+    io.request.complete = true;
+    io.request.push('{"unexpected":true}');
+    io.request.push(null);
+    await handling;
+    expect(io.response.statusCode).toBe(401);
   });
 
   it("enforces fresh session and quota roles", async () => {
@@ -408,6 +487,59 @@ describe("worker startup and operation limits", () => {
       expect(dispatch).toHaveBeenCalledTimes(1);
       w.bridge.invalidate();
     }
+  });
+
+  it.each(["abort", "disconnect", "revoke"])("isolates two owned calls on %s and waits for stop", async mode => {
+    const children: Array<{ finish: () => void; terminateTree: ReturnType<typeof vi.fn> }> = [];
+    let bothStarted!: () => void;
+    const started = new Promise<void>(resolve => { bothStarted = resolve; });
+    const dispatch = fixtureAdapter(() => ({ executable: "synthetic", args: [] }), {
+      start: (_exe, _args, _opts, onData) => {
+        let finish!: () => void;
+        const finished = new Promise<"ok">(resolve => { finish = () => resolve("ok"); });
+        const terminateTree = vi.fn();
+        children.push({ finish, terminateTree });
+        onData("stdout", Buffer.from('{"suggestion":{"content":"synthetic"}}'));
+        if (children.length === 2) bothStarted();
+        return { finished, terminateTree };
+      },
+    });
+    const w = worker({ BH_BRIDGE_MAX_CONCURRENT_INVOKE_PER_CLI: "2" },
+      { catalog: cliCatalog.map(entry => ({ ...entry, nativeInvokeSupported: true })), dispatch });
+    const token = await w.pair();
+    const io = ["first", "second"].map(requestId => exchange({
+      rawHeaders: [...headers, ...json, ...w.contextHeader("/invoke"), "X-BusinessHub-Bridge-Token", token],
+      chunks: [JSON.stringify({ ...invoke, requestId })],
+    }));
+    const calls = io.map(x => w.handle(x.request, x.response));
+    await started;
+    expect((await w.post("/pair/revoke", { extra: true }, token)).status).toBe(400);
+    expect(children.map(c => c.terminateTree.mock.calls.length)).toEqual([0, 0]);
+    if (mode === "revoke") {
+      let acknowledged = false;
+      const stop = w.post("/pair/revoke", {}, token).then(reply => { acknowledged = true; return reply; });
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect((await w.post("/read-quota", quota, token)).status).toBe(401);
+      expect(children.map(c => c.terminateTree.mock.calls.length)).toEqual([1, 1]);
+      children[0].finish();
+      await calls[0];
+      expect(acknowledged).toBe(false);
+      children[1].finish();
+      expect(await stop).toMatchObject({ status: 200, body: { ok: true } });
+      await calls[1];
+      expect(io.map(x => x.response.statusCode)).toEqual([499, 499]);
+    } else {
+      if (mode === "abort") io[0].request.emit("aborted");
+      else io[0].disconnect();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(children.map(c => c.terminateTree.mock.calls.length)).toEqual([1, 0]);
+      for (const child of children) child.finish();
+      await Promise.all(calls);
+      if (mode === "abort") expect(io[0].response.statusCode).toBe(499);
+      expect(io[1].response.statusCode).toBe(200);
+      expect((await w.post("/read-quota", quota, token)).status).toBe(200);
+    }
+    w.close();
   });
 
   it.each(["revoke", "disconnect", "abort", "shutdown"])("terminates a pending child on %s and omits per-call logs", async mode => {

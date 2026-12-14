@@ -1,6 +1,6 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { createBridge, BridgeFault } from "./cliBridge";
-import { closed, decodeSessionContext, validAccountId, validContextId, type ContextRoute, failureHttpStatus, ingressFailure, parseLimits } from "./cliContract";
+import { closed, decodeSessionContext, validAccountId, validContextId, type ContextRoute, type Request, failureHttpStatus, ingressFailure, parseLimits } from "./cliContract";
 
 const methods = new Map([
   ["/health", "GET"], ["/catalog", "GET"], ["/pair", "POST"],
@@ -113,19 +113,21 @@ export function createHandler(config: ReturnType<typeof startupConfig>, bridge: 
       catch (err) { return reject(err instanceof Error && err.message === "ACCESS_DENIED" ? 403 : 400); }
       if (!/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(header(req, "content-type") ?? "")) reject(415);
       const body = await readJson(req, config.limits.maxRequestBodyBytes);
+      if (path !== "/pair") bridge.verifyToken(token);
       if (cancellation.signal.aborted) throw new BridgeFault("CLI_CANCELLED", 499);
       if (path === "/pair") {
-        if (!closed(body, ["bootstrapCode"]) || typeof body.bootstrapCode !== "string") reject(400);
+        if (!closed(body, ["bootstrapCode"]) || typeof body.bootstrapCode !== "string" || !body.bootstrapCode.length) reject(400);
         return send(200, bridge.pair(body.bootstrapCode, ctx, config.origin));
       }
       if (path === "/pair/revoke") {
         if (!closed(body, [])) reject(400);
-        bridge.revoke(token, ctx, config.origin);
+        await bridge.revoke(token, ctx, config.origin);
         return send(200, { ok: true });
       }
       if (body === null || typeof body !== "object" || !("op" in body)
           || body.op !== (path === "/invoke" ? "invoke" : "readQuota")) reject(400);
       const reply = await bridge.operate(token, ctx, config.origin, body, cancellation.signal);
+      bridge.verifyDelivery(token, ctx, config.origin, body as Request, cancellation.signal);
       return send(reply.ok ? 200 : failureHttpStatus[reply.error.code], reply);
     } catch (err) {
       if (pairAttempt) bridge.recordPairFailure();

@@ -30,7 +30,7 @@ export function createBridge(launcher: Launcher, settings: unknown = {}, hostFam
   let pairing: { token: string; pairingId: string; session: BoundSnapshot; expires: number } | undefined;
   let expiryTimer: ReturnType<typeof setTimeout> | undefined;
   const seen = new Set<string>();
-  const pending = new Map<AbortController, { cli: CliId; op: Request["op"] }>();
+  const pending = new Map<AbortController, { cli: CliId; op: Request["op"]; stopped: Promise<void> }>();
 
   function invalidate() {
     pairing = undefined;
@@ -69,12 +69,12 @@ export function createBridge(launcher: Launcher, settings: unknown = {}, hostFam
     return { ok: true, holder, localAccountId, token: pairing.token, pairingId: pairing.pairingId, bindingEpoch: session.sessionEpoch,
       expiresAt: new Date(expires).toISOString() };
   }
-  function authorized(session: BoundSnapshot, request: Request) {
+  function authorized(session: BoundSnapshot, ctx: WireContext, request: Request) {
     if (request.op === "invoke")
-      return request.prompt.target.kind === "site"
-        ? !!session.activeSiteId
-          && session.sitePermissions?.[0] === "ai:generate"
-        : session.permissions[0] === "ai:generate";
+      return ctx.targetOwned === true && (request.prompt.target.kind === "site"
+        ? Boolean(session.activeSiteId?.trim())
+          && (session.permissions[0] === "ai:generate" || session.sitePermissions?.[0] === "ai:generate")
+        : session.permissions[0] === "ai:generate");
     const privileged = (role?: string) => role === "owner" || role === "admin";
     return session.holder || privileged(session.workspaceRole) || (Boolean(session.activeSiteId) && privileged(session.siteRole));
   }
@@ -84,7 +84,7 @@ export function createBridge(launcher: Launcher, settings: unknown = {}, hostFam
     const session = bound.session;
     verifyBinding(session, ctx, origin);
     const { cli, op, requestId } = body;
-    if (!authorized(session, body)) throw new BridgeFault("ACCESS_DENIED", 403);
+    if (!authorized(session, ctx, body)) throw new BridgeFault("ACCESS_DENIED", 403);
     if (seen.has(requestId)) throw new BridgeFault("INVALID_REQUEST", 400);
     seen.add(requestId);
     const correlation = { cli, op, requestId };
@@ -111,16 +111,19 @@ export function createBridge(launcher: Launcher, settings: unknown = {}, hostFam
     const cancel = () => controller.abort();
     if (signal?.aborted) throw new BridgeFault("CLI_CANCELLED", 499, correlation);
     signal?.addEventListener("abort", cancel, { once: true });
-    pending.set(controller, { cli, op });
+    let markStopped!: () => void;
+    const stopped = new Promise<void>(resolve => { markStopped = resolve; });
+    pending.set(controller, { cli, op, stopped });
     try {
       const expected = structuredClone(body);
+      verifyDelivery(token, ctx, origin, expected, controller.signal);
       let reply: unknown;
       try {
         reply = await (offline?.dispatch ?? dispatchNative)(structuredClone(expected), entry, limits, controller.signal);
       } catch {
         reply = undefined;
       }
-      if (controller.signal.aborted || active() !== bound) throw new BridgeFault("CLI_CANCELLED", 499, correlation);
+      verifyDelivery(token, ctx, origin, expected, controller.signal);
       if (!validReply(reply, expected, limits)) {
         if (op === "readQuota") return { cli, op, requestId, ok: true, reading: { status: "unreadable",
           outputSource: "none", unreadableReason: "parse_error", submissionBlocked: false, refreshedAt: new Date().toISOString() } };
@@ -130,13 +133,36 @@ export function createBridge(launcher: Launcher, settings: unknown = {}, hostFam
     } finally {
       signal?.removeEventListener("abort", cancel);
       pending.delete(controller);
+      markStopped();
     }
   }
   function verifyBinding(session: BoundSnapshot, ctx: WireContext, origin: string) {
     if (origin !== session.origin || !sameSessionContext(session, ctx)) throw new BridgeFault("ACCESS_DENIED", 403);
   }
+  function verifyDelivery(token: unknown, ctx: WireContext, origin: string, request: Request, signal?: AbortSignal) {
+    const bound = active();
+    const { cli, op, requestId } = request;
+    if (signal?.aborted || !bound || !matches(bound.token, token))
+      throw new BridgeFault("CLI_CANCELLED", 499, { cli, op, requestId });
+    verifyBinding(bound.session, ctx, origin);
+    if (!authorized(bound.session, ctx, request)) throw new BridgeFault("ACCESS_DENIED", 403);
+  }
+  async function revoke(token: unknown, ctx: WireContext, origin: string) {
+    verifyBinding(verifyToken(token).session, ctx, origin);
+    const stops = Array.from(pending.values(), call => call.stopped);
+    invalidate();
+    if (!stops.length) return;
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([Promise.all(stops), new Promise<never>((_, reject) => {
+        deadline = setTimeout(() => reject(new BridgeFault("CLI_PROCESS_ERROR", 502)), 1000);
+      })]);
+    } finally {
+      clearTimeout(deadline);
+    }
+  }
   return { recordPairFailure, pair, verifyToken(token: unknown) { verifyToken(token); },
-    revoke(token: unknown, ctx: WireContext, origin: string) { verifyBinding(verifyToken(token).session, ctx, origin); invalidate(); }, invalidate, operate,
+    revoke, invalidate, operate, verifyDelivery,
     health: () => ({ ok: true, protocolVersion: BRIDGE_PROTOCOL_VERSION, transport: "loopback_http",
       hostFamily, paired: Boolean(active()), limits }), catalog: () => catalog };
 }

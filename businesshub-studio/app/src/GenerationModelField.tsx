@@ -52,14 +52,15 @@ export function GenerationModelField({ id, kind, snapshot, controller }: Generat
   );
 }
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { useCustomGeneration } from "./useGenerationModelSelector";
 import { D4_SETTINGS_UI_COPY } from "./domain/defaultModelSettings";
 import {
   generationCopy as copy, connectionCopy, CUSTOM_ENDPOINT_COPY, REASONING_EFFORTS,
   fillTemplate, pricingStatus, pricingCopy, type ReasoningEffort,
 } from "./domain/customEndpoint";
-import type { resultWarnings, spendNotice } from "./domain/modelSelectorCustom";
+import { canReadSpendAlerts, customSettingsClient, type CloudSession } from "./domain/cloudClient";
+import { type resultWarnings, spendNotice } from "./domain/modelSelectorCustom";
 
 function editSettings() {
   const heading = Array.from(document.querySelectorAll("h2")).find(h => h.textContent === D4_SETTINGS_UI_COPY.heading);
@@ -78,6 +79,10 @@ export function CustomGenerationField({ id, custom, busy, showSettings = true }:
   const selectedModel = choice.model || config?.defaultModelId || "";
   const price = pricingCopy(pricingStatus(config?.prices.find(row => row.model === selectedModel.trim())));
   return (
+    <>
+    {state.enabled && canReadSpendAlerts(state.session) && (
+      <SpendAlerts session={state.session} generation={state.generation} />
+    )}
     <fieldset className="generation-model-field" style={{ gridColumn: "1 / -1", minWidth: 0, overflowWrap: "anywhere" }}
       disabled={busy || loading} aria-busy={loading}>
       <legend>{copy.config}</legend>
@@ -135,6 +140,7 @@ export function CustomGenerationField({ id, custom, busy, showSettings = true }:
         {active && <button type="button" className="button button-secondary" onClick={() => select("")}>{copy.recovery[2]}</button>}
       </div>
     </fieldset>
+    </>
   );
 }
 
@@ -146,11 +152,54 @@ export function CustomResultWarnings({ warnings }: { warnings?: ReturnType<typeo
   )) ?? null;
 }
 
+// Shared by the workbench and Catalog for this page session only.
+const seenSpendAlerts = new Set<string>();
+type SpendMessage = NonNullable<ReturnType<typeof spendNotice>>;
+
+function SpendAlerts({ session, generation }: { session: CloudSession; generation?: number }) {
+  const [display, setDisplay] = useState<{ day: string; messages: SpendMessage[] }>();
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    void customSettingsClient(session, signal).alerts().then(summary => {
+      if (signal.aborted) return;
+      const { localDay, alerts } = summary;
+      if (!summary.enabled || !localDay || !alerts.length || !summary.timezone || !summary.ceilingMicros) {
+        setDisplay(undefined);
+        return;
+      }
+      const messages: SpendMessage[] = [];
+      for (const { threshold, totalUsdMicros } of alerts) {
+        for (const channel of ["in-app", "modal"] as const) {
+          const notice = spendNotice(session, summary, {
+            route: { tenantId: session.tenant.id, userId: session.user.id, localDay, threshold, channel },
+            display: { totalSpendUsd: totalUsdMicros / 1e6 },
+          }, seenSpendAlerts);
+          if (notice) messages.push(notice);
+        }
+      }
+      setDisplay(previous => ({
+        day: localDay,
+        messages: previous?.day === localDay ? [...previous.messages, ...messages] : messages,
+      }));
+    }).catch(() => { /* Advisory reads never change generation state. */ });
+    return () => controller.abort();
+  }, [session, generation]);
+  if (!display?.messages.length) return null;
+  return <div style={{ gridColumn: "1 / -1", minWidth: 0, overflowWrap: "anywhere" }}>
+    {display.messages.map(message => (
+      <CustomSpendNotice key={display.day + message.message} notice={message} />
+    ))}
+  </div>;
+}
+
 export function CustomSpendNotice({ notice }: { notice: NonNullable<ReturnType<typeof spendNotice>> }) {
   const [dismissed, dismiss] = useState(false);
   if (!notice.title) return <p role="status">{notice.message}</p>;
   if (dismissed) return null;
-  return <dialog open aria-label={notice.title}>
+  return <dialog open aria-label={notice.title} style={{ position: "static", width: "auto", maxWidth: "100%",
+    boxSizing: "border-box", background: "var(--surface-soft)", color: "inherit", border: "1px solid var(--line-strong)",
+    borderRadius: "var(--radius-lg)" }}>
     <strong>{notice.title}</strong>
     <p>{notice.message}</p>
     <button type="button" className="button button-secondary" onClick={() => dismiss(true)}>{notice.dismiss}</button>

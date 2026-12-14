@@ -1,3 +1,4 @@
+import { z } from "zod";
 import {
   connectionCopy, CUSTOM_ENDPOINT_COPY, isHeldCustomHost, projectMaskedCustomConfig, restoreTestDisplay, testDisplay, validateModelId,
   type ConfigTarget, type DataCategory, type DraftValidation, type MaskedConfig, type StoredCustomConfig, type TestStatus,
@@ -1629,6 +1630,30 @@ export async function patchSiteWithConflictRetention(
   }
 }
 
+export function canReadSpendAlerts(session: CloudSession) {
+  return (session.role === "owner" || session.role === "admin") && session.permissions.includes("tenant:manage");
+}
+
+const spendAlertsSchema = z.strictObject({
+  enabled: z.boolean(),
+  ceilingMicros: z.int().positive().nullable(),
+  timezone: z.string().refine(value => {
+    try {
+      new Intl.DateTimeFormat("en", { timeZone: value });
+      return true;
+    } catch {
+      return false;
+    }
+  }).nullable(),
+  localDay: z.iso.date().nullable(),
+  alerts: z.array(z.strictObject({
+    localDay: z.iso.date(),
+    threshold: z.union([z.literal(80), z.literal(100)]),
+    totalUsdMicros: z.number().nonnegative(),
+  })).max(2),
+}).refine(({ alerts, localDay }) => alerts.every((row, i) =>
+  row.localDay === localDay && (!i || alerts[i - 1].threshold < row.threshold)));
+
 export interface CustomPolicy { enabled: boolean; timezone: string | null; ceilingMicros: number | null }
 interface CustomAuditRecord {
   audit_ref: string; config_ref: string; endpoint_origin: string | null;
@@ -1647,6 +1672,7 @@ export function customSettingsClient(session: CloudSession, signal: AbortSignal,
   async function request<T>(path: string, method = "GET", body?: unknown) {
     signal.throwIfAborted();
     const allowed = path === "policy" ? manage || (method === "GET" && generate)
+      : path === "alerts" ? canReadSpendAlerts(session)
       : path === "audit" ? manage : generate;
     if (!allowed) throw new CloudApiError({ code: "PERMISSION_DENIED", statusCode: 403, message: connectionCopy.denied });
     return requestJson<T>(root + path, { token: session.token, method, body, signal, fetchImpl });
@@ -1719,6 +1745,7 @@ export function customSettingsClient(session: CloudSession, signal: AbortSignal,
   }
   return {
     list, save,
+    alerts: async () => spendAlertsSchema.parse(await request("alerts")),
     policy: () => request<CustomPolicy>("policy"),
     updatePolicy: (value: CustomPolicy) => request<CustomPolicy>("policy", "PUT", value),
     audit: async () => (await request<{ rows: CustomAuditRecord[] }>("audit")).rows,

@@ -1,6 +1,8 @@
 import { test as base, expect, type Page } from "@playwright/test";
 import { installS11F3aCustomRoutes, type S11F3aCustomOptions } from "./fixtures/s11-f3a-custom";
 
+import { generationCopy, fillTemplate } from "../src/domain/customEndpoint";
+
 const test = base.extend<{ guardExternal: void }>({
   guardExternal: [async ({ page, baseURL }, use) => {
     const external: string[] = [];
@@ -28,6 +30,16 @@ async function openCatalog(page: Page) {
 }
 
 async function setup(page: Page, options?: S11F3aCustomOptions) {
+  if (options?.role) {
+    await page.route(/\/api\/v1\/(auth\/me|tenants\/[^/]+\/workspace)$/, async route => {
+      if (route.request().method() !== "GET") return route.fallback();
+      const response = await route.fetch();
+      const data = await response.json();
+      const permissions = options.role === "editor"
+        ? data.permissions.filter((p: string) => p !== "tenant:manage") : data.permissions;
+      await route.fulfill({ response, json: { ...data, role: options.role, permissions } });
+    });
+  }
   const fixture = await installS11F3aCustomRoutes(page, options);
   const official = { modelId: "m-a", displayName: "Model A" };
   await page.route("**/api/v1/tenants/*/ai/models", route => route.fulfill({ json: {
@@ -141,6 +153,7 @@ test("disabled workspace hides controls on both surfaces", async ({ page }) => {
   await expect(page.locator(".inline-ai-bar fieldset")).toHaveCount(0);
   await expect(inline(page)).toBeEnabled();
   expect(posts).toEqual([]);
+  expect(fixture.reads.alerts).toBe(0);
 });
 
 test("CLI controller shows D4-10 on both surfaces without custom controls", async ({ page }) => {
@@ -226,3 +239,89 @@ for (const action of ["close", "switch"] as const) {
     await expect(page.locator(".inline-ai-preview, .inline-ai-bar [role=alert]")).toHaveCount(0);
   });
 }
+
+const spendStatus = (page: Page) => page.getByRole("status").filter({ hasText: "Daily spend alert" });
+const spendDialog = (page: Page) => page.getByRole("dialog", { name: /daily spend ceiling reached/ });
+
+async function verifyAlert(page: Page, threshold: 80 | 100, totalSpendUsd: string) {
+  const values = { totalSpendUsd, dailyCeilingUsd: "$10.00", workspaceTimezone: "UTC" };
+  const [title, body, dismiss] = threshold === 80 ? generationCopy.popup80 : generationCopy.popup100;
+  const notice = threshold === 80 ? generationCopy.notice80 : generationCopy.notice100;
+  await expect(spendStatus(page).filter({ hasText: threshold + "%" })).toHaveText(fillTemplate(notice, values));
+  const popup = page.getByRole("dialog", { name: title, exact: true });
+  await expect(popup).toBeVisible();
+  await expect(popup.locator("p")).toHaveText(fillTemplate(body, values));
+  await expect(popup).not.toContainText(/Fixture Merchant|Private fixture|models.example|custom-alpha|credential/i);
+  await popup.getByRole("button", { name: dismiss }).click();
+  await expect(popup).toHaveCount(0);
+}
+
+for (const role of ["owner", "admin"] as const) {
+  test(role + " receives both channels across Site and Catalog only once per day and threshold", async ({ page }) => {
+    const spend = { micros: 8123456, day: "2026-12-14" };
+    const { fixture, posts } = await setup(page, { spend, role: role === "owner" ? undefined : role });
+    await page.getByLabel("建议目标类型").selectOption("site");
+    await verifyAlert(page, 80, "$8.123456");
+    const before = fixture.reads.alerts;
+    const response = page.waitForResponse(r => r.url().endsWith("/ai/custom-alerts"));
+    await openCatalog(page);
+    await response;
+    await config(page).selectOption(fixture.configRef);
+    expect(fixture.reads.alerts).toBeGreaterThan(before);
+    await expect(spendStatus(page)).toHaveCount(0);
+    await expect(spendDialog(page)).toHaveCount(0);
+    spend.micros = 10500000;
+    await inline(page).click();
+    await verifyAlert(page, 100, "$10.50");
+    await expect(spendStatus(page)).toHaveCount(1);
+    spend.day = "2026-12-15";
+    spend.micros = 8000000;
+    await inline(page).click();
+    await verifyAlert(page, 80, "$8.00");
+    expect(posts).toHaveLength(2);
+    const stored = await page.evaluate(async () => JSON.stringify([localStorage, sessionStorage, await indexedDB.databases()]));
+    expect(stored).not.toMatch(/custom-alerts|Daily spend alert|daily spend ceiling reached|2026-12-1[45].{1,12}(in-app|modal)|8123456/);
+  });
+}
+
+test("editor makes no alert reads and sees no spend on either surface", async ({ page }) => {
+  const { fixture } = await setup(page, { role: "editor", spend: { micros: 12000000 } });
+  for (const surface of ["cloud", "inline"]) {
+    if (surface === "inline") await openCatalog(page);
+    const generate = surface === "cloud" ? cloud(page) : inline(page);
+    await config(page).selectOption(fixture.configRef);
+    await generate.click();
+    await expect(page.getByText(/Token counts were not returned by this endpoint/).first()).toBeVisible();
+    expect(fixture.reads.alerts).toBe(0);
+    await expect(spendDialog(page)).toHaveCount(0);
+    await expect(spendStatus(page)).toHaveCount(0);
+  }
+});
+
+test("failed alert reads leave generation and generation errors intact", async ({ page }) => {
+  const { fixture, posts, response } = await setup(page, { spend: { micros: 10000000, fail: true } });
+  await config(page).selectOption(fixture.configRef);
+  const before = fixture.reads.alerts;
+  await cloud(page).click();
+  await expect.poll(() => fixture.reads.alerts).toBeGreaterThan(before);
+  response.code = "PROVIDER_TIMEOUT";
+  await cloud(page).click();
+  await expect(page.getByRole("alert").filter({ hasText: "processed and billed it" })).toBeVisible();
+  await expect(page.getByText("Private fixture error")).toHaveCount(0);
+  await expect(spendDialog(page)).toHaveCount(0);
+  expect(posts).toHaveLength(2);
+});
+
+test("logout aborts the pending spend read and discards its response", async ({ page }) => {
+  let release!: () => void;
+  const hold = new Promise<void>(resolve => { release = resolve; });
+  const { fixture } = await setup(page, { spend: { micros: 10000000, hold } });
+  await expect.poll(() => fixture.reads.alerts).toBeGreaterThan(0);
+  const aborted = page.waitForEvent("requestfailed", r => r.url().endsWith("/ai/custom-alerts"));
+  await page.getByRole("button", { name: "断开云端会话" }).click();
+  await aborted;
+  release();
+  await expect(config(page)).toHaveCount(0);
+  await expect(spendDialog(page)).toHaveCount(0);
+  await expect(spendStatus(page)).toHaveCount(0);
+});

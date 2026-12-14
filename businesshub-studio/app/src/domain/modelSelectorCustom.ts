@@ -2,7 +2,7 @@ import {
   generationCopy as copy, fillTemplate, isHeldCustomHost, validateModelId, REASONING_EFFORTS,
   type ReasoningEffort, type StoredCustomConfig, type DataCategory,
 } from "./customEndpoint";
-import type { CloudSession, CustomPolicy, SuggestionTarget } from "./cloudClient";
+import { canReadSpendAlerts, type CloudSession, type CustomPolicy, type SuggestionTarget } from "./cloudClient";
 
 export type Choice = { model: string; reasoningEffort?: ReasoningEffort };
 export type CustomReceipt = {
@@ -81,7 +81,7 @@ export type SpendDelivery = {
 
 export function spendNotice(session: CloudSession, policy: CustomPolicy, { route, display }: SpendDelivery, seen: Set<string>) {
   const { tenantId, userId, localDay, threshold, channel } = route;
-  if (!["owner", "admin"].includes(session.role) || !session.permissions.includes("tenant:manage") ||
+  if (!policy.enabled || !canReadSpendAlerts(session) ||
       session.tenant.id !== tenantId || session.user.id !== userId || !policy.timezone || !policy.ceilingMicros ||
       ![80, 100].includes(threshold) || !Number.isFinite(display.totalSpendUsd) || display.totalSpendUsd < 0) return;
   const key = JSON.stringify([tenantId, userId, localDay, threshold, channel]);

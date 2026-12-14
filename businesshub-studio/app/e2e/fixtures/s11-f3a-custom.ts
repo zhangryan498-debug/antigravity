@@ -1,7 +1,5 @@
 // S11-F3a Slice 2: Reusable offline Playwright route fixture for Slice 1
-// custom-endpoint policy and config reads used by useCustomGeneration /
-// useGenerationModelSelector. Narrowly scoped to `/ai/custom-policy` and
-// `/ai/custom-configs*` so specs can independently mock auth, official
+// custom policy, alerts and config reads. Specs independently mock auth, official
 // `/ai/models`, generation POSTs, and external-request guards.
 
 import type { Page, Route } from "@playwright/test";
@@ -38,12 +36,15 @@ export interface CustomMaskedConfig {
 
 export interface S11F3aCustomOptions {
   enabled?: boolean;
+  role?: "admin" | "editor";
+  spend?: { micros: number; day?: string; fail?: boolean; hold?: Promise<void> };
   configRef?: string;
   revision?: number;
   config?: Partial<Omit<CustomMaskedConfig, "configRef" | "revision">>;
 }
 
 export interface S11F3aCustomReads {
+  alerts: number;
   policy: number;
   list: number;
   detail: number;
@@ -117,6 +118,7 @@ export async function installS11F3aCustomRoutes(
   };
 
   const reads: S11F3aCustomReads = {
+    alerts: 0,
     policy: 0,
     list: 0,
     detail: 0,
@@ -172,6 +174,23 @@ export async function installS11F3aCustomRoutes(
     return route.fulfill(jsonFulfill(200, config));
   };
 
+  const alertsPattern = "**/api/v1/tenants/*/ai/custom-alerts**";
+  const handleAlerts = async (route: Route) => {
+    reads.alerts++;
+    const request = route.request();
+    if (request.method() !== "GET" || !request.url().endsWith("/ai/custom-alerts")) {
+      throw Error("Expected a query-free GET for spend alerts");
+    }
+    const spend = options.spend;
+    await spend?.hold;
+    if (spend?.fail) return route.fulfill(errorFulfill(503, "UNAVAILABLE", "Private fixture error"));
+    const localDay = spend?.day ?? "2026-12-14";
+    const totalUsdMicros = spend?.micros ?? 0;
+    const alerts = [80, 100].filter(n => totalUsdMicros >= n * 100000)
+      .map(threshold => ({ threshold, localDay, totalUsdMicros }));
+    return route.fulfill(jsonFulfill(200, { enabled, timezone: "UTC", ceilingMicros: 10000000, localDay, alerts }));
+  };
+  await page.route(alertsPattern, handleAlerts);
   await page.route(POLICY_PATTERN, handlePolicy);
   await page.route(LIST_PATTERN, handleList);
   await page.route(DETAIL_PATTERN, handleDetail);
@@ -206,6 +225,7 @@ export async function installS11F3aCustomRoutes(
       revoked = true;
     },
     async dispose() {
+      await page.unroute(alertsPattern, handleAlerts);
       await page.unroute(DETAIL_PATTERN, handleDetail);
       await page.unroute(LIST_PATTERN, handleList);
       await page.unroute(POLICY_PATTERN, handlePolicy);

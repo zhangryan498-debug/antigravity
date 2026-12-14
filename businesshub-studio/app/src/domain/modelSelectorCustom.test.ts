@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { generateCustomSuggestion, type CloudSession } from "./cloudClient";
+import { customSettingsClient, generateCustomSuggestion, type CloudSession } from "./cloudClient";
 import { generationCopy as copy, projectMaskedCustomConfig, type MaskedConfig } from "./customEndpoint";
 import { customSelection, generationError, resultWarnings, spendNotice } from "./modelSelectorCustom";
 
@@ -94,6 +94,34 @@ describe("generation evidence", () => {
 
 describe("workspace threshold delivery", () => {
   const policy = { enabled: true, ceilingMicros: 10000000, timezone: "UTC" };
+  const localDay = "2026-12-14";
+  const item = { localDay, threshold: 80, totalUsdMicros: 8000000 };
+  const summary = { ...policy, localDay, alerts: [item] };
+
+  it("reads only the tenant summary without query parameters and denies insufficient roles or permissions", async () => {
+    const calls: string[] = [];
+    const signal = new AbortController().signal;
+    const read = (actor: CloudSession) => customSettingsClient(actor, signal, async (url, options) => {
+      calls.push(String(options?.method) + " " + url);
+      expect(options?.signal).toBe(signal);
+      return Response.json(summary);
+    }).alerts();
+    await expect(read({ ...session, role: "editor" })).rejects.toMatchObject({ statusCode: 403 });
+    await expect(read({ ...session, permissions: ["ai:generate"] })).rejects.toMatchObject({ statusCode: 403 });
+    await expect(read(session)).resolves.toEqual(summary);
+    expect(calls).toEqual(["GET /api/v1/tenants/team/ai/custom-alerts"]);
+  });
+
+  it.each([
+    { ...summary, timezone: "private details" },
+    { ...summary, alerts: [{ ...item, model: "private" }] },
+    { ...summary, alerts: [{ ...item, totalUsdMicros: -1 }] },
+    { ...summary, alerts: [{ ...item, localDay: "2026-12-13" }] },
+    { ...summary, alerts: [{ ...item, threshold: 100 }, item] },
+  ])("rejects inconsistent or private summary data %#", async payload => {
+    const client = customSettingsClient(session, new AbortController().signal, async () => Response.json(payload));
+    await expect(client.alerts()).rejects.toThrow();
+  });
   it.each(["owner", "admin"] as const)("deduplicates each channel, local day and threshold for %s", role => {
     const seen = new Set<string>();
     for (const threshold of [80, 100] as const) for (const channel of ["in-app", "modal"] as const) {

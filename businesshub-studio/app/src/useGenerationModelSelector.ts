@@ -97,7 +97,7 @@ export function useGenerationModelSelector(
   return { controller, snapshot };
 }
 
-import { customSettingsClient, generateCustomSuggestion } from "./domain/cloudClient";
+import { canReadSpendAlerts, customSettingsClient, generateCustomSuggestion } from "./domain/cloudClient";
 import { CUSTOM_ENDPOINT_COPY, connectionError, generationCopy, type DataCategory, type StoredCustomConfig } from "./domain/customEndpoint";
 import { customSelection, generationError, resultWarnings, type Choice } from "./domain/modelSelectorCustom";
 
@@ -112,12 +112,14 @@ type GenerationState = {
   retired?: Choice;
   loading: boolean;
   error?: string;
+  generation?: number;
   warnings?: ReturnType<typeof resultWarnings>;
 };
 
-async function refreshGeneration(previous: GenerationState, signal = previous.signal): Promise<GenerationState> {
+async function refreshGeneration(previous: GenerationState, signal = previous.signal, onPolicy?: (enabled: boolean) => void): Promise<GenerationState> {
   const client = customSettingsClient(previous.session, signal);
   const { enabled } = await client.policy();
+  onPolicy?.(enabled);
   const configs = enabled ? await client.list(enabled) : [];
   const old = previous.configs.find(row => row.id === previous.selected);
   const fresh = configs.find(row => row.id === previous.selected);
@@ -135,6 +137,7 @@ export function useCustomGeneration(session: CloudSession | null, category: Data
   const [stored, set] = useState<GenerationState>();
   const state = stored && stored.editorKey === editorKey && session && stored.session.token === session.token &&
     stored.session.tenant.id === session.tenant.id && stored.session.user.id === session.user.id &&
+    canReadSpendAlerts(stored.session) === canReadSpendAlerts(session) &&
     session.permissions.includes("ai:generate") ? stored : undefined;
   const config = state?.configs.find(row => row.id === state.selected);
   const selection = state && config && customSelection(config, category, state.choice, !!state.retired);
@@ -144,7 +147,9 @@ export function useCustomGeneration(session: CloudSession | null, category: Data
     if (signal.aborted) return;
     set({ ...previous, loading: true });
     try {
-      const next = await refreshGeneration(previous);
+      const next = await refreshGeneration(previous, signal, enabled => {
+        if (!signal.aborted) set({ ...previous, enabled, loading: true });
+      });
       if (!signal.aborted) set(next);
     } catch (error) {
       if (!signal.aborted) set({ ...previous, loading: false, error: connectionError(error) });
@@ -155,6 +160,7 @@ export function useCustomGeneration(session: CloudSession | null, category: Data
   const user = session?.user.id;
   const token = session?.token;
   const allowed = session?.permissions.includes("ai:generate");
+  const alertsAllowed = session && canReadSpendAlerts(session);
   useEffect(() => {
     if (!session || !allowed) {
       set(undefined);
@@ -165,7 +171,7 @@ export function useCustomGeneration(session: CloudSession | null, category: Data
     return () => controller.abort();
     // A resource refresh recreates session objects without changing custom access.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tenant, user, token, allowed, editorKey]);
+  }, [tenant, user, token, allowed, alertsAllowed, editorKey]);
 
   function select(selected: string) {
     if (!state) return;
@@ -198,7 +204,7 @@ export function useCustomGeneration(session: CloudSession | null, category: Data
       const pin = checked.body.model || checked.body.reasoningEffort
         ? { model: checked.model, reasoningEffort: checked.body.reasoningEffort ?? fresh.reasoningEffort } : undefined;
       set({ ...next, choice: { model: "" }, configs: configs.map(row => row.id === fresh.id ? { ...fresh, pin } : row),
-        warnings: resultWarnings(result.custom) });
+        generation: (next.generation ?? 0) + 1, warnings: resultWarnings(result.custom) });
       return result;
     } catch (error) {
       if (!signal.aborted && live()) set({ ...pending, error: generationError(error, config, selection.model, input.target) });

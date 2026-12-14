@@ -24,7 +24,7 @@ Verified local and remote repository topology for BusinessHub Studio (`businessh
 
 - **CI workflow (`.github/workflows/businesshub-check.yml`, name `BusinessHub SQLite check`):**
   - Triggers on `push` to `main` and on `pull_request` for paths `businesshub-studio/**` and `.github/workflows/businesshub-check.yml` (`permissions: contents: read`).
-  - Runs job `check` on `ubuntu-latest` (`Node 22`, `working-directory: businesshub-studio`): `npm --prefix app ci`, `npm --prefix server ci`, `npm --prefix app run check:rules` (rule-doc checks `C1`/`C2`/`C3`/`C4`/`C4b`/`C5`/`C6`/`C8`/`C9`), Playwright Chromium installation, and `npm --prefix app run check`.
+  - Runs job `check` on `ubuntu-latest` (`Node 22`, `working-directory: businesshub-studio`): `npm --prefix app ci`, `npm --prefix server ci`, `npm --prefix app run check:rules` (rule-doc checks `C2`/`C3`/`C4`/`C8`/`C5`/`C6`/`C9` plus `check-rule-docs.c9.test.mjs`; standalone `check-rule-docs.mjs` also provides `c1` and `c4b`), Playwright Chromium installation, and `npm --prefix app run check`.
 - **Protected-tree guard (`businesshub-studio/server/test/s11-b10-cli-boundary.test.ts`):**
   - Pins reviewed server baselines and rejects unreviewed modifications to protected trees and runtime dispatch inventories.
   - Current pinned hashes on `origin/main` (`04687a58`, latest `reviewedBaselines` row `d4b1bd93`):

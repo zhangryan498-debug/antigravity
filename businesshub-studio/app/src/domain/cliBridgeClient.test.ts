@@ -1,3 +1,7 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { QuotaReading } from "../CliQuotaDashboard";
+import { bridgeCopy, createQuota } from "./cliQuota";
 import { describe, expect, it, vi, afterEach } from "vitest";
 import {
   createBridge,
@@ -58,6 +62,7 @@ const quota: ReadQuota = {
 const supported = cliCatalog.map((e) => ({
   ...e,
   nativeInvokeSupported: true,
+  nativeQuotaSupported: e.cli === "hermes",
   models: ["Test"],
   defaultEfforts: ["low"],
   perModelEfforts: { Test: ["high"] },
@@ -294,6 +299,99 @@ it("locks all nine G1 entries and accepts only Q1 status", async () => {
     });
   }
   expect(calls("/invoke")).toHaveLength(0);
+});
+it.each([{ model: "foreign" }, { reasoningEffort: "high" }])(
+  "checks B5 before selection for %j",
+  async (selection) => {
+    const { bridge, form, calls } = fixture(undefined, true);
+    await bridge.pair(form);
+    expect(await bridge.invoke({ ...invoke, ...selection })).toEqual(
+      code("CLI_NATIVE_OUTPUT_UNSUPPORTED"),
+    );
+    expect(calls("/invoke")).toHaveLength(0);
+  },
+);
+async function pairedWithReading() {
+  const f = fixture();
+  await f.bridge.pair(f.form);
+  const cards = createQuota(f.bridge);
+  f.send.mockImplementation(async (c) =>
+    c.path === "/read-quota"
+      ? ok({
+          requestId: JSON.parse(c.body!).requestId,
+          op: "readQuota",
+          cli: "hermes",
+          ok: true,
+          reading: {
+            outputSource: "native_structured",
+            refreshedAt: new Date(now).toISOString(),
+            submissionBlocked: false,
+            windows: [
+              {
+                status: "ok",
+                window: "day",
+                usage: { value: 25, unit: "%" },
+                remaining: { value: 75, unit: "%" },
+              },
+            ],
+          },
+        })
+      : f.exchange(c),
+  );
+  await cards.refresh("hermes");
+  expect(cards.card("hermes").status).toBe("windows");
+  return { ...f, cards };
+}
+it.each(["/catalog", "/read-quota", "/invoke"])(
+  "preserves pairing and sibling cards on %s 403",
+  async (path) => {
+    const { bridge, cards, calls, send, exchange } = await pairedWithReading();
+    const paired = bridge.state();
+    expect(paired).not.toBeNull();
+    const reset = vi.fn();
+    bridge.onReset(reset);
+    const sibling = cards.card("hermes");
+    send.mockImplementation(async (c) =>
+      c.path === path
+        ? { status: 403, body: code("ACCESS_DENIED") }
+        : exchange(c),
+    );
+    if (path === "/catalog") {
+      expect(await bridge.catalog()).toBeNull();
+    } else if (path === "/invoke") {
+      expect(await bridge.invoke(invoke)).toMatchObject({
+        ...code("ACCESS_DENIED"),
+        status: 403,
+      });
+    } else {
+      await cards.refresh("codex");
+      const card = cards.card("codex");
+      expect(card).toMatchObject({ error: { status: 403 } });
+      expect(renderToStaticMarkup(createElement(QuotaReading, { card }))).toBe(
+        `<p role="alert">${bridgeCopy.denied}</p>`,
+      );
+    }
+    expect(bridge.state()).toEqual(paired);
+    expect(bridge.peek()).toEqual(paired);
+    expect(cards.card("hermes")).toBe(sibling);
+    expect(reset).not.toHaveBeenCalled();
+    expect(calls("/pair/revoke")).toHaveLength(0);
+    cards.dispose();
+  },
+);
+it("clears pairing and readings on /read-quota 401", async () => {
+  const { bridge, cards, send, exchange } = await pairedWithReading();
+  send.mockImplementation(async (c) =>
+    c.path === "/read-quota"
+      ? { status: 401, body: code("ACCESS_DENIED") }
+      : exchange(c),
+  );
+  await cards.refresh("codex");
+  expect(bridge.state()).toBeNull();
+  expect(bridge.peek()).toBeNull();
+  await bridge.pair({ value: "C".repeat(42) + "A" });
+  expect(cards.card("hermes").status).toBe("idle");
+  cards.dispose();
 });
 it("checks B1-B3, UTF-8 size, exact S1 and synthetic supported B7 before sending", async () => {
   const { bridge, form, calls } = fixture();

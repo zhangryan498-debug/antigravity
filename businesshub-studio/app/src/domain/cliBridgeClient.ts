@@ -331,7 +331,6 @@ export function createBridge(
       headers: {},
       signal: new AbortController().signal,
     });
-    if (turn === generation && status === 403) void clear(false, "denied");
     return generation === turn &&
       status === 200 &&
       closed(body, ["ok", "entries"]) &&
@@ -447,10 +446,10 @@ export function createBridge(
     const entry = entries.find((e) => e.cli === r.cli);
     if (!entry) return fail({ code: "CLI_UNSUPPORTED" });
     if (r.op === "invoke") {
-      const code = cliSelectionError(entry, r);
-      if (code) return fail({ code });
       if (!entry.nativeInvokeSupported)
         return fail({ code: "CLI_NATIVE_OUTPUT_UNSUPPORTED" });
+      const code = cliSelectionError(entry, r);
+      if (code) return fail({ code });
     }
     const controller = new AbortController();
     const abort = () => controller.abort();
@@ -505,7 +504,6 @@ export function createBridge(
       )
         return unavailable("unknown");
       if (result.status === 401) void clear(false, "expired");
-      if (result.status === 403 && !invoke) void clear(false, "denied");
       const reply = result.body;
       if (!validReply(reply, r, limits)) return ingress(result);
       if (!reply.ok)

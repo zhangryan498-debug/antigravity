@@ -1,6 +1,6 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { createBridge, BridgeFault, type TrustedHost } from "./cliBridge";
-import { closed, failureHttpStatus, ingressFailure, parseLimits } from "./cliContract";
+import { createBridge, BridgeFault } from "./cliBridge";
+import { closed, decodeSessionContext, validAccountId, validContextId, type ContextRoute, failureHttpStatus, ingressFailure, parseLimits } from "./cliContract";
 
 const methods = new Map([
   ["/health", "GET"], ["/catalog", "GET"], ["/pair", "POST"],
@@ -74,6 +74,7 @@ export function createHandler(config: ReturnType<typeof startupConfig>, bridge: 
       res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
       res.end(JSON.stringify(value));
     };
+    let pairAttempt = false;
     try {
       if (socket.remoteAddress !== config.host || socket.remoteFamily !== (ipv6 ? "IPv6" : "IPv4")) reject(403);
       if (header(req, "host") !== authority || header(req, "origin") !== config.origin) reject(403);
@@ -103,23 +104,31 @@ export function createHandler(config: ReturnType<typeof startupConfig>, bridge: 
       if (path === "/catalog") return send(200, { ok: true, entries: bridge.catalog() });
       const token = header(req, "x-businesshub-bridge-token");
       if (path !== "/pair") bridge.verifyToken(token);
+      else {
+        pairAttempt = true;
+        if (headerNames.includes(allowedLower[1])) reject(403);
+      }
+      let ctx;
+      try { ctx = decodeSessionContext(header(req, allowedLower[2]), path as ContextRoute); }
+      catch (err) { return reject(err instanceof Error && err.message === "ACCESS_DENIED" ? 403 : 400); }
       if (!/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(header(req, "content-type") ?? "")) reject(415);
       const body = await readJson(req, config.limits.maxRequestBodyBytes);
       if (cancellation.signal.aborted) throw new BridgeFault("CLI_CANCELLED", 499);
       if (path === "/pair") {
-        if (!closed(body, ["bootstrapCode"])) reject(400);
-        return send(200, { ok: true, ...bridge.pair(body.bootstrapCode) });
+        if (!closed(body, ["bootstrapCode"]) || typeof body.bootstrapCode !== "string") reject(400);
+        return send(200, bridge.pair(body.bootstrapCode, ctx, config.origin));
       }
       if (path === "/pair/revoke") {
         if (!closed(body, [])) reject(400);
-        bridge.revoke(token);
+        bridge.revoke(token, ctx, config.origin);
         return send(200, { ok: true });
       }
       if (body === null || typeof body !== "object" || !("op" in body)
           || body.op !== (path === "/invoke" ? "invoke" : "readQuota")) reject(400);
-      const reply = await bridge.operate(token, body, cancellation.signal);
+      const reply = await bridge.operate(token, ctx, config.origin, body, cancellation.signal);
       return send(reply.ok ? 200 : failureHttpStatus[reply.error.code], reply);
     } catch (err) {
+      if (pairAttempt) bridge.recordPairFailure();
       const fault = err instanceof BridgeFault ? err
         : cancellation.signal.aborted ? new BridgeFault("CLI_CANCELLED", 499) : new BridgeFault("CLI_PROCESS_ERROR", 502);
       if (fault.status === 413) res.setHeader("Connection", "close");
@@ -132,29 +141,24 @@ export function createHandler(config: ReturnType<typeof startupConfig>, bridge: 
   };
 }
 
-type LauncherHost = TrustedHost & {
-  onBindingChange(invalidate: () => void): () => void;
-};
-
-export function composeWorker(env: NodeJS.ProcessEnv, host?: LauncherHost, offline?: Parameters<typeof createBridge>[3]) {
-  const code = env.BH_LOCAL_WORKER_BOOTSTRAP_CODE;
+export function composeWorker(env: NodeJS.ProcessEnv, offline?: Parameters<typeof createBridge>[3]) {
+  const localAccountId = env.BH_LOCAL_WORKER_ACCOUNT_ID;
+  const bootstrapCode = env.BH_LOCAL_WORKER_BOOTSTRAP_CODE;
+  const holderUserId = env.BH_LOCAL_WORKER_HOLDER_USER_ID;
+  delete env.BH_LOCAL_WORKER_ACCOUNT_ID;
   delete env.BH_LOCAL_WORKER_BOOTSTRAP_CODE;
+  delete env.BH_LOCAL_WORKER_HOLDER_USER_ID;
+  if (!validAccountId(localAccountId) || !bootstrapCode || bootstrapCode.length < 43 || bootstrapCode.length > 128
+      || Buffer.from(bootstrapCode, "base64url").toString("base64url") !== bootstrapCode
+      || (holderUserId !== undefined && !validContextId(holderUserId))) throw new Error("INVALID_REQUEST");
   const config = startupConfig(env);
-  if (host && host.origin !== config.origin) throw new Error("INVALID_REQUEST");
-  const authority = host ?? { origin: config.origin, localAccountId: "", currentSession: () => undefined,
-    permitsTarget: () => false };
-  const bridge = createBridge(authority, config.limits, config.host === "::1" ? "ipv6" : "ipv4", offline,
-    code && /^[A-Za-z0-9_-]{43,128}$/.test(code) ? code : "");
-  const detach = host?.onBindingChange(bridge.invalidate);
-  function close() {
-    detach?.();
-    bridge.invalidate();
-  }
-  return { config, bridge, handle: createHandler(config, bridge), close };
+  const bridge = createBridge({ localAccountId, bootstrapCode, holderUserId }, config.limits,
+    config.host === "::1" ? "ipv6" : "ipv4", offline);
+  return { config, bridge, handle: createHandler(config, bridge), close: bridge.invalidate };
 }
 
-export function startWorker(env: NodeJS.ProcessEnv, host?: LauncherHost) {
-  const worker = composeWorker(env, host);
+export function startWorker(env: NodeJS.ProcessEnv) {
+  const worker = composeWorker(env);
   const server = createServer(worker.handle);
   server.once("close", worker.close);
   server.listen(worker.config.port, worker.config.host);

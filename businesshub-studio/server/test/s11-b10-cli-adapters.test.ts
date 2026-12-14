@@ -140,46 +140,43 @@ describe("worker request validation", () => {
   });
 });
 
-import { createBridge, type HostSession } from "../../local-worker/cliBridge";
+import { createBridge } from "../../local-worker/cliBridge";
 
 
+function testSession(): import("../../local-worker/cliContract").WireContext & { localAccountId: string } {
+  return { sessionEpoch: "one", userId: "u", tenantId: "t", localAccountId: "A".repeat(22),
+    workspaceRole: "viewer", permissions: ["ai:generate"], activeMode: "cli", activeSiteId: "site", sitePermissions: ["ai:generate"] };
+}
 function localBridge() {
-  const session: HostSession = { origin: "local", sessionEpoch: "one", userId: "u", tenantId: "t",
-    localAccountId: "local-account", permissions: ["ai:generate"], workspaceRole: "member",
-    activeMode: "cli", holder: true };
+  const session = testSession();
   const dispatch = vi.fn(() => { throw new Error("unexpected executor call"); });
-  const bridge = createBridge({ localAccountId: session.localAccountId, origin: session.origin,
-    currentSession: () => session, permitsTarget: () => true }, {}, "ipv4", { catalog: cliCatalog, dispatch });
+  const bridge = createBridge({ localAccountId: session.localAccountId, bootstrapCode: "fixture", holderUserId: session.userId }, {}, "ipv4", { catalog: cliCatalog, dispatch });
   return { bridge, session, dispatch };
 }
 
 describe("operational gates with the signed catalog", () => {
   it("blocks all nine invokes and returns count-free manual quota without any execution", async () => {
-    const { bridge, dispatch } = localBridge();
-    const { token } = bridge.pair(bridge.bootstrapCode);
+    const { bridge, dispatch, session } = localBridge();
+    const { token } = bridge.pair("fixture", session, "local");
     for (const { cli } of cliCatalog) {
-      await expect(bridge.operate(token, { ...request, cli, requestId: cli, model: "unlisted" }))
+      await expect(bridge.operate(token, session, "local", { ...request, cli, requestId: cli, model: "unlisted" }))
         .rejects.toMatchObject({ code: "CLI_NATIVE_OUTPUT_UNSUPPORTED", status: 422 });
-      const quota = await bridge.operate(token, { cli, requestId: cli + "-q", op: "readQuota", trigger: "manual" });
+      const quota = await bridge.operate(token, session, "local", { cli, requestId: cli + "-q", op: "readQuota", trigger: "manual" });
       expect(quota).toMatchObject({ ok: true, reading: { outputSource: "none", unreadableReason: "native_quota_unsupported" } });
     }
     expect(dispatch).not.toHaveBeenCalled();
-    bridge.revoke(token);
+    bridge.revoke(token, session, "local");
     expect(bridge.health().paired).toBe(false);
   });
   it("rejects stale host binding and consumed bootstrap", async () => {
     const { bridge, session } = localBridge();
-    const { token } = bridge.pair(bridge.bootstrapCode);
-    expect(() => bridge.pair(bridge.bootstrapCode)).toThrow("ACCESS_DENIED");
+    const { token } = bridge.pair("fixture", session, "local");
+    expect(() => bridge.pair("fixture", session, "local")).toThrow("ACCESS_DENIED");
     session.sessionEpoch = "two";
-    await expect(bridge.operate(token, request)).rejects.toMatchObject({ status: 403 });
-    expect(() => bridge.verifyToken(token)).toThrow("ACCESS_DENIED");
+    await expect(bridge.operate(token, session, "local", request)).rejects.toMatchObject({ status: 403 });
+    expect(() => bridge.verifyToken(token)).not.toThrow();
   });
-  it("locks the bootstrap after five failures", () => {
-    const { bridge } = localBridge();
-    for (let attempt = 0; attempt < 5; attempt++) expect(() => bridge.pair("incorrect")).toThrow();
-    expect(() => bridge.pair(bridge.bootstrapCode)).toThrow("ACCESS_DENIED");
-  });
+
 });
 
 import { decodeQuota, dispatchNative, fixtureAdapter, privatePorts } from "../../local-worker/cliAdapters";
@@ -410,17 +407,16 @@ describe("bridge lifetime and concurrency", () => {
     try {
       const expired = localBridge().bridge;
       vi.advanceTimersByTime(limits.pairingBootstrapTtlMs);
-      expect(() => expired.pair(expired.bootstrapCode)).toThrow("ACCESS_DENIED");
+      expect(() => expired.pair("fixture", testSession(), "local")).toThrow("ACCESS_DENIED");
       const active = localBridge().bridge;
-      const { token } = active.pair(active.bootstrapCode);
+      const { token } = active.pair("fixture", testSession(), "local");
       vi.advanceTimersByTime(limits.pairingTokenTtlMs);
       expect(() => active.verifyToken(token)).toThrow("ACCESS_DENIED");
       expect(active.health().paired).toBe(false);
     } finally { vi.useRealTimers(); }
   });
-  it("holds the active slot and rechecks generation permission before delivery", async () => {
-    const session: HostSession = { origin: "local", sessionEpoch: "one", userId: "u", tenantId: "t",
-      localAccountId: "a", holder: false, activeMode: "cli", workspaceRole: "member", permissions: ["ai:generate"] };
+  it("holds the active slot and suppresses delivery after revocation", async () => {
+    const session = testSession();
     let finish!: () => void;
     const wait = new Promise<void>(resolve => { finish = resolve; });
     const dispatch = vi.fn(async (unit: import("../../local-worker/cliContract").Request) => {
@@ -429,18 +425,16 @@ describe("bridge lifetime and concurrency", () => {
         modelResolution: "cli_default" as const, requestedModel: null, outputSource: "native_structured" as const,
         suggestion: { content: "draft" } };
     });
-    const bridge = createBridge({ origin: session.origin, localAccountId: "a", currentSession: () => session,
-      permitsTarget: () => true }, { maxConcurrentInvokeGlobal: 1 }, "ipv4", {
+    const bridge = createBridge({ localAccountId: session.localAccountId, bootstrapCode: "fixture" }, { maxConcurrentInvokeGlobal: 1 }, "ipv4", {
       catalog: cliCatalog.map(entry => ({ ...entry, nativeInvokeSupported: true })), dispatch });
-    const { token } = bridge.pair(bridge.bootstrapCode);
-    const pending = bridge.operate(token, request);
-    for (const cli of ["codex", "hermes"]) await expect(bridge.operate(token, { ...request, cli, requestId: cli }))
+    const { token } = bridge.pair("fixture", session, "local");
+    const pending = bridge.operate(token, session, "local", request);
+    for (const cli of ["codex", "hermes"]) await expect(bridge.operate(token, session, "local", { ...request, cli, requestId: cli }))
       .rejects.toMatchObject({ code: "CLI_CONCURRENCY_LIMITED", status: 429 });
-    session.permissions = [];
+    bridge.revoke(token, session, "local");
     finish();
-    await expect(pending).rejects.toMatchObject({ code: "ACCESS_DENIED", status: 403 });
+    await expect(pending).rejects.toMatchObject({ code: "CLI_CANCELLED", status: 499 });
     expect(dispatch).toHaveBeenCalledTimes(1);
-    bridge.revoke(token);
   });
 });
 

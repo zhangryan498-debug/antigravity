@@ -689,8 +689,8 @@ describe('P7 standalone worker operations under the fetch guard', () => {
     expect(installed.get('fetch')?.()).toBe(true);
     expect(() => fetch('http://fixture.invalid')).toThrow('P6 blocked: fetch');
     expect(attempts.splice(0)).toEqual(['fetch']);
-    const session = { origin: 'local', sessionEpoch: 'one', userId: 'u', tenantId: 't',
-      localAccountId: 'a', permissions: ['ai:generate'], workspaceRole: 'owner', activeMode: 'cli', holder: true };
+    const session = { activeSiteId: 'site', sitePermissions: ['ai:generate'], sessionEpoch: 'one', userId: 'u', tenantId: 't',
+      localAccountId: 'a', permissions: ['ai:generate'], workspaceRole: 'owner', activeMode: 'cli' } as const;
     const dispatch = vi.fn(async (unit: import('../../local-worker/cliContract').Request) => {
       if (unit.op === 'readQuota') return { cli: unit.cli, op: unit.op, requestId: unit.requestId, ok: true as const, reading: {
         outputSource: 'none' as const, status: 'unreadable' as const, unreadableReason: 'missing_data' as const,
@@ -701,28 +701,27 @@ describe('P7 standalone worker operations under the fetch guard', () => {
         modelResolution: 'cli_default' as const, requestedModel: null, outputSource: 'native_structured' as const,
         suggestion: { content: 'fixture' } };
     });
-    const bridge = createBridge({ origin: 'local', localAccountId: 'a', currentSession: () => session,
-      permitsTarget: () => true }, {}, 'ipv4', { catalog: cliCatalog.map(entry => ({ ...entry,
+    const bridge = createBridge({ bootstrapCode: 'fixture', localAccountId: session.localAccountId }, {}, 'ipv4', { catalog: cliCatalog.map(entry => ({ ...entry,
         nativeInvokeSupported: true, nativeQuotaSupported: true })), dispatch });
-    const { token } = bridge.pair(bridge.bootstrapCode);
+    const { token } = bridge.pair('fixture', session, 'local');
     const invoke = { cli: 'codex', op: 'invoke', prompt: { target: { kind: 'site', field: 'headline' }, maxChars: 160 } };
     try {
       for (const requestId of ['success', 'unit-one', 'unit-two']) {
-        await expect(bridge.operate(token, { ...invoke, requestId })).resolves.toMatchObject({ ok: true, requestId });
+        await expect(bridge.operate(token, session, 'local', { ...invoke, requestId })).resolves.toMatchObject({ ok: true, requestId });
         expect(attempts).toEqual([]);
       }
-      await expect(bridge.operate(token, { ...invoke, requestId: 'refusal', model: 'unlisted' }))
+      await expect(bridge.operate(token, session, 'local', { ...invoke, requestId: 'refusal', model: 'unlisted' }))
         .rejects.toMatchObject({ code: 'LLM_MODEL_NOT_ALLOWED' });
       expect(attempts).toEqual([]);
-      await expect(bridge.operate(token, { ...invoke, requestId: 'failure' }))
+      await expect(bridge.operate(token, session, 'local', { ...invoke, requestId: 'failure' }))
         .resolves.toMatchObject({ ok: false, error: { code: 'CLI_PROCESS_ERROR' } });
       expect(attempts).toEqual([]);
-      await expect(bridge.operate(token, { cli: 'codex', op: 'readQuota', requestId: 'quota', trigger: 'manual' }))
+      await expect(bridge.operate(token, session, 'local', { cli: 'codex', op: 'readQuota', requestId: 'quota', trigger: 'manual' }))
         .resolves.toMatchObject({ ok: true, reading: { unreadableReason: 'missing_data' } });
       expect(attempts).toEqual([]);
       expect(dispatch.mock.calls.map(([unit]) => unit.requestId)).toEqual(['success', 'unit-one', 'unit-two', 'failure', 'quota']);
       expect(p7.calls).toEqual([]);
-    } finally { bridge.revoke(token); }
+    } finally { bridge.revoke(token, session, 'local'); }
     expect(p7.calls).toEqual([]);
   });
 });

@@ -2,29 +2,10 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { dispatchNative } from "./cliAdapters";
 import { cliCatalog, type CatalogEntry } from "./cliCatalog";
 import { parseLimits, validReply, validRequest, type CliId, type Limits, type Request, type Reply,
-  type Target, type Refusal, type InvokeFailure } from "./cliContract";
+  type WireContext, type PairSuccess, BRIDGE_PROTOCOL_VERSION, sameSessionContext, type Refusal, type InvokeFailure } from "./cliContract";
 
-export interface HostSession {
-  origin: string;
-  sessionEpoch: string;
-  userId: string;
-  tenantId: string;
-  activeSiteId?: string;
-  workspaceRole: string;
-  siteRole?: string;
-  permissions: readonly string[];
-  activeMode: string;
-  localAccountId: string;
-  holder: boolean;
-}
-
-export interface TrustedHost {
-  readonly localAccountId: string;
-  readonly origin: string;
-  currentSession(): HostSession | undefined;
-  permitsTarget(session: HostSession, target: Target): boolean;
-}
-
+interface Launcher { localAccountId: string; bootstrapCode: string; holderUserId?: string }
+type BoundSnapshot = WireContext & { localAccountId: string; holder: boolean; origin: string };
 type Dispatch = (request: Request, entry: CatalogEntry, limits: Limits, signal: AbortSignal) => Promise<Reply>;
 type FaultCode = Refusal["code"] | InvokeFailure["code"];
 export class BridgeFault extends Error {
@@ -39,21 +20,14 @@ function matches(secret: string, supplied: unknown) {
   return bytes.length === expected.length && timingSafeEqual(bytes, expected);
 }
 
-const bindingKeys = ["origin", "sessionEpoch", "userId", "tenantId", "activeSiteId", "workspaceRole",
-  "siteRole", "activeMode", "localAccountId"] as const;
-function sameSession(old: HostSession, current: HostSession) {
-  return bindingKeys.every(key => old[key] === current[key]);
-}
-
-export function createBridge(host: TrustedHost, settings: unknown = {}, hostFamily: "ipv4" | "ipv6" = "ipv4",
-    offline?: { catalog: readonly CatalogEntry[]; dispatch: Dispatch }, launcherCode?: string) {
+export function createBridge(launcher: Launcher, settings: unknown = {}, hostFamily: "ipv4" | "ipv6" = "ipv4",
+    offline?: { catalog: readonly CatalogEntry[]; dispatch: Dispatch }) {
   const limits = parseLimits(settings);
   const catalog = offline?.catalog ?? cliCatalog;
-  const bootstrapCode = launcherCode ?? (offline ? nonce() : "");
   const bootstrapDeadline = Date.now() + limits.pairingBootstrapTtlMs;
   let spent = false;
   let failures = 0;
-  let pairing: { token: string; pairingId: string; session: HostSession; expires: number } | undefined;
+  let pairing: { token: string; pairingId: string; session: BoundSnapshot; expires: number } | undefined;
   let expiryTimer: ReturnType<typeof setTimeout> | undefined;
   const seen = new Set<string>();
   const pending = new Map<AbortController, { cli: CliId; op: Request["op"] }>();
@@ -73,37 +47,42 @@ export function createBridge(host: TrustedHost, settings: unknown = {}, hostFami
     if (!bound || !matches(bound.token, token)) throw new BridgeFault("ACCESS_DENIED", 401);
     return bound;
   }
-  function pair(code: unknown) {
-    const session = host.currentSession();
-    if (!bootstrapCode || spent || failures >= 5 || Date.now() >= bootstrapDeadline || !matches(bootstrapCode, code)
-        || !session || session.origin !== host.origin || !host.localAccountId
-        || session.localAccountId !== host.localAccountId || !session.userId || !session.tenantId
-        || !session.sessionEpoch || session.activeMode !== "cli") {
-      failures++;
+  function recordPairFailure() {
+    if (!spent && failures < 5 && Date.now() < bootstrapDeadline) failures++;
+  }
+  function pair(code: string, ctx: WireContext, origin: string): PairSuccess {
+    const now = Date.now();
+    if (spent || failures >= 5 || now >= bootstrapDeadline || !matches(launcher.bootstrapCode, code))
       throw new BridgeFault("ACCESS_DENIED", 401);
-    }
+    const { localAccountId } = launcher;
+    if (ctx.activeMode !== "cli" || (ctx.localAccountId !== undefined && ctx.localAccountId !== localAccountId))
+      throw new BridgeFault("ACCESS_DENIED", 403);
+    const holder = ctx.userId === launcher.holderUserId;
+    const session = structuredClone({ ...ctx, origin, localAccountId, holder });
+    Object.freeze(session.permissions);
+    Object.freeze(session.sitePermissions);
     spent = true;
-    const expires = Date.now() + limits.pairingTokenTtlMs;
-    pairing = { token: nonce(), pairingId: nonce(), session: { ...session }, expires };
+    const expires = now + limits.pairingTokenTtlMs;
+    pairing = { token: nonce(), pairingId: nonce(), session: Object.freeze(session), expires };
     expiryTimer = setTimeout(invalidate, limits.pairingTokenTtlMs);
     expiryTimer.unref();
-    return { token: pairing.token, pairingId: pairing.pairingId, bindingEpoch: session.sessionEpoch,
+    return { ok: true, holder, localAccountId, token: pairing.token, pairingId: pairing.pairingId, bindingEpoch: session.sessionEpoch,
       expiresAt: new Date(expires).toISOString() };
   }
-  function authorized(session: HostSession, request: Request) {
+  function authorized(session: BoundSnapshot, request: Request) {
     if (request.op === "invoke")
-      return session.permissions.includes("ai:generate") && host.permitsTarget(session, request.prompt.target);
+      return request.prompt.target.kind === "site"
+        ? !!session.activeSiteId
+          && session.sitePermissions?.[0] === "ai:generate"
+        : session.permissions[0] === "ai:generate";
     const privileged = (role?: string) => role === "owner" || role === "admin";
     return session.holder || privileged(session.workspaceRole) || (Boolean(session.activeSiteId) && privileged(session.siteRole));
   }
-  async function operate(token: unknown, body: unknown, signal?: AbortSignal): Promise<Reply> {
+  async function operate(token: unknown, ctx: WireContext, origin: string, body: unknown, signal?: AbortSignal): Promise<Reply> {
     const bound = verifyToken(token);
     if (!validRequest(body, limits)) throw new BridgeFault("INVALID_REQUEST", 400);
-    const session = host.currentSession();
-    if (!session || !sameSession(bound.session, session)) {
-      invalidate();
-      throw new BridgeFault("ACCESS_DENIED", 403);
-    }
+    const session = bound.session;
+    verifyBinding(session, ctx, origin);
     const { cli, op, requestId } = body;
     if (!authorized(session, body)) throw new BridgeFault("ACCESS_DENIED", 403);
     if (seen.has(requestId)) throw new BridgeFault("INVALID_REQUEST", 400);
@@ -141,10 +120,7 @@ export function createBridge(host: TrustedHost, settings: unknown = {}, hostFami
       } catch {
         reply = undefined;
       }
-      const fresh = host.currentSession();
-      if (!fresh || !sameSession(bound.session, fresh)) invalidate();
       if (controller.signal.aborted || active() !== bound) throw new BridgeFault("CLI_CANCELLED", 499, correlation);
-      if (!fresh || !authorized(fresh, expected)) throw new BridgeFault("ACCESS_DENIED", 403, correlation);
       if (!validReply(reply, expected, limits)) {
         if (op === "readQuota") return { cli, op, requestId, ok: true, reading: { status: "unreadable",
           outputSource: "none", unreadableReason: "parse_error", submissionBlocked: false, refreshedAt: new Date().toISOString() } };
@@ -156,8 +132,11 @@ export function createBridge(host: TrustedHost, settings: unknown = {}, hostFami
       pending.delete(controller);
     }
   }
-  return { bootstrapCode, pair, verifyToken(token: unknown) { verifyToken(token); },
-    revoke(token: unknown) { verifyToken(token); invalidate(); }, invalidate, operate,
-    health: () => ({ ok: true, protocolVersion: "q13c-r4", transport: "loopback_http",
+  function verifyBinding(session: BoundSnapshot, ctx: WireContext, origin: string) {
+    if (origin !== session.origin || !sameSessionContext(session, ctx)) throw new BridgeFault("ACCESS_DENIED", 403);
+  }
+  return { recordPairFailure, pair, verifyToken(token: unknown) { verifyToken(token); },
+    revoke(token: unknown, ctx: WireContext, origin: string) { verifyBinding(verifyToken(token).session, ctx, origin); invalidate(); }, invalidate, operate,
+    health: () => ({ ok: true, protocolVersion: BRIDGE_PROTOCOL_VERSION, transport: "loopback_http",
       hostFamily, paired: Boolean(active()), limits }), catalog: () => catalog };
 }

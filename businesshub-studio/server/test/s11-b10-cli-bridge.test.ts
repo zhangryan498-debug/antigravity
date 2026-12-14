@@ -140,9 +140,9 @@ describe("offline HTTP harness", () => {
     expect(disconnected.socket.destroyed).toBe(true);
   });
 });
-import { createBridge, type HostSession } from "../../local-worker/cliBridge";
+import { createBridge } from "../../local-worker/cliBridge";
 import { cliCatalog } from "../../local-worker/cliCatalog";
-import { validRequest, validReply } from "../../local-worker/cliContract";
+import { type WireContext, validRequest, validReply } from "../../local-worker/cliContract";
 import { composeWorker, startupConfig } from "../../local-worker/httpServer";
 
 const origin = "http://127.0.0.1:4173";
@@ -153,17 +153,18 @@ const invoke = { requestId: "unit", cli: "codex", op: "invoke",
 const quota = { requestId: "quota", cli: "codex", op: "readQuota", trigger: "manual" };
 
 function worker(env = {}, offline?: Parameters<typeof createBridge>[3]) {
-  const bootstrapCode = "a".repeat(43);
-  const startupEnv = { BH_LOCAL_WORKER_BOOTSTRAP_CODE: bootstrapCode, ...env };
-  const changed = new Set<() => void>();
-  const permitsTarget = vi.fn(() => true);
-  const session: HostSession = { origin, sessionEpoch: "one", userId: "user", tenantId: "tenant",
-    workspaceRole: "owner", permissions: ["ai:generate"], activeMode: "cli", localAccountId: "account", holder: false };
-  const { bridge, handle, close, config } = composeWorker(startupEnv, {
-    origin, localAccountId: "account", currentSession: () => session, permitsTarget,
-    onBindingChange(listener) { changed.add(listener); return () => { changed.delete(listener); }; },
-  }, offline);
-  expect(startupEnv).not.toHaveProperty("BH_LOCAL_WORKER_BOOTSTRAP_CODE");
+  const bootstrapCode = Buffer.alloc(32, 7).toString("base64url");
+  const localAccountId = Buffer.alloc(16, 2).toString("base64url");
+  const startupEnv = { BH_LOCAL_WORKER_BOOTSTRAP_CODE: bootstrapCode, BH_LOCAL_WORKER_ACCOUNT_ID: localAccountId, ...env };
+  const session: WireContext = { sessionEpoch: "one", userId: "user", tenantId: "tenant", activeSiteId: "site",
+    workspaceRole: "owner", permissions: ["ai:generate"], sitePermissions: ["ai:generate"], activeMode: "cli" };
+  const { bridge, handle, close, config } = composeWorker(startupEnv, offline);
+  for (const suffix of ["BOOTSTRAP_CODE", "ACCOUNT_ID", "HOLDER_USER_ID"])
+    expect(startupEnv).not.toHaveProperty("BH_LOCAL_WORKER_" + suffix);
+  function contextHeader(url: string) {
+    const ctx = { ...(url === "/pair" ? {} : { localAccountId }), ...session, ...(url === "/invoke" ? { targetOwned: true as const } : {}) };
+    return ["X-BusinessHub-Session-Context", encodeSessionContext(ctx)];
+  }
   async function run(opts: RequestOptions = {}) {
     const io = exchange({ chunks: ["{"], rawHeaders: headers, ...opts });
     await handle(io.request, io.response);
@@ -174,7 +175,7 @@ function worker(env = {}, offline?: Parameters<typeof createBridge>[3]) {
     return { status, headers: io.response.getHeaders(), read: io.bodyRead, body: status === 204 ? undefined : JSON.parse(body) };
   }
   async function post(url: string, body: unknown, token?: string) {
-    const result = await run({ url, chunks: [JSON.stringify(body)], rawHeaders: [...headers, ...json,
+    const result = await run({ url, chunks: [JSON.stringify(body)], rawHeaders: [...headers, ...json, ...contextHeader(url),
       ...(token ? ["X-BusinessHub-Bridge-Token", token] : [])] });
     if (validRequest(body, config.limits) && (result.status === 200 || result.status >= 422))
       expect(validReply(result.body, body, config.limits)).toBe(true);
@@ -186,10 +187,68 @@ function worker(env = {}, offline?: Parameters<typeof createBridge>[3]) {
     expect(result.status).toBe(200);
     return result.body.token as string;
   }
-  return { run, post, pair, handle, bridge, session, changed, close, permitsTarget };
+  return { run, post, pair, handle, bridge, session, close, bootstrapCode, contextHeader, localAccountId };
 }
 
 describe("worker ingress", () => {
+  it("consumes the private handoff even when startup fails", () => {
+    for (const bad of [
+      { BH_LOCAL_WORKER_ACCOUNT_ID: "" }, { BH_LOCAL_WORKER_ACCOUNT_ID: "B".repeat(22) },
+      { BH_LOCAL_WORKER_BOOTSTRAP_CODE: "" }, { BH_LOCAL_WORKER_BOOTSTRAP_CODE: "B".repeat(43) },
+      ...["", "  ", " leading", "bad\x7f", "\ud800", "x".repeat(257)].map(value => ({ BH_LOCAL_WORKER_HOLDER_USER_ID: value })),
+      { BH_LOCAL_WORKER_HOST: "::" },
+    ]) {
+      const env = { BH_LOCAL_WORKER_ACCOUNT_ID: "A".repeat(22), BH_LOCAL_WORKER_BOOTSTRAP_CODE: "A".repeat(43),
+        BH_LOCAL_WORKER_HOLDER_USER_ID: "user", ...bad };
+      expect(() => composeWorker(env)).toThrow("INVALID_REQUEST");
+      for (const suffix of ["BOOTSTRAP_CODE", "ACCOUNT_ID", "HOLDER_USER_ID"])
+        expect(env).not.toHaveProperty("BH_LOCAL_WORKER_" + suffix);
+    }
+  });
+  it.each(["BH_LOCAL_WORKER_ACCOUNT_ID", "BH_LOCAL_WORKER_BOOTSTRAP_CODE"])("rejects missing %s and clears the handoff", missing => {
+    const env: NodeJS.ProcessEnv = { BH_LOCAL_WORKER_ACCOUNT_ID: "A".repeat(22),
+      BH_LOCAL_WORKER_BOOTSTRAP_CODE: "A".repeat(43), BH_LOCAL_WORKER_HOLDER_USER_ID: "user" };
+    delete env[missing];
+    expect(() => composeWorker(env)).toThrow("INVALID_REQUEST");
+    expect(env).toEqual({});
+  });
+  it("returns exactly the paired identity and derives holder locally", async () => {
+    for (const holder of [undefined, "user", "different"]) {
+      const w = worker({ BH_LOCAL_WORKER_HOLDER_USER_ID: holder });
+      const body = { bootstrapCode: w.bootstrapCode };
+      const results = await Promise.all([w.post("/pair", body), w.post("/pair", body)]);
+      expect(results.map(r => r.status).sort()).toEqual([200, 401]);
+      const success = results.find(r => r.status === 200)!.body;
+      expect(validPairSuccess(success)).toBe(true);
+      expect(success).toMatchObject({ localAccountId: w.localAccountId, holder: holder === "user" });
+      w.close();
+    }
+  });
+  it.each(["account", "mode"])("checks proof before a %s mismatch and preserves the live code", async mismatch => {
+    const w = worker();
+    try {
+      w.session.localAccountId = mismatch === "account" ? "A".repeat(22) : w.localAccountId;
+      w.session.activeMode = mismatch === "mode" ? "cloud" : "cli";
+      expect((await w.post("/pair", { bootstrapCode: "wrong" })).status).toBe(401);
+      const proof = { bootstrapCode: w.bootstrapCode };
+      expect((await w.post("/pair", proof)).status).toBe(403);
+      w.session.localAccountId = w.localAccountId;
+      w.session.activeMode = "cli";
+      expect((await w.post("/pair", proof)).status).toBe(200);
+    } finally { w.close(); }
+  });
+  it("locks pairing on the fifth failure across ingress and credential checks", async () => {
+    const w = worker();
+    w.session.localAccountId = "A".repeat(22);
+    w.session.activeMode = "cloud";
+    expect((await w.post("/pair", { bootstrapCode: "wrong" })).status).toBe(401);
+    expect((await w.post("/pair", { bootstrapCode: w.bootstrapCode })).status).toBe(403);
+    expect((await w.run({ url: "/pair" })).status).toBe(400);
+    expect((await w.run({ url: "/pair", rawHeaders: [...headers, ...w.contextHeader("/pair")] })).status).toBe(415);
+    expect((await w.post("/pair", {}, "unsolicited")).status).toBe(403);
+    expect((await w.post("/pair", { bootstrapCode: w.bootstrapCode })).status).toBe(401);
+    w.close();
+  });
   it("pins peer, Host and Origin before target, token or malformed JSON", async () => {
     const w = worker();
     for (const opts of [{ address: "::ffff:127.0.0.1" }, { address: "192.0.2.1" }, { family: "IPv6" as const },
@@ -233,7 +292,7 @@ describe("worker ingress", () => {
       for (const rawHeaders of [headers, [...headers, "X-BusinessHub-Bridge-Token", "wrong"]])
         expect(await w.run({ url, rawHeaders })).toMatchObject({ status: 401, read: false });
     const token = await w.pair();
-    const authenticated = [...headers, "X-BusinessHub-Bridge-Token", token];
+    const authenticated = [...headers, ...w.contextHeader("/invoke"), "X-BusinessHub-Bridge-Token", token];
     expect(await w.run({ rawHeaders: authenticated })).toMatchObject({ status: 415, read: false });
     const rawHeaders = [...authenticated, ...json];
     expect(await w.run({ rawHeaders, chunks: ["{", "é".repeat(2048)] })).toMatchObject({ status: 413, body: { error: { code: "BRIDGE_BODY_TOO_LARGE" } } });
@@ -248,21 +307,21 @@ describe("worker ingress", () => {
     try {
       const spent = worker();
       const token = await spent.pair();
-      expect((await spent.post("/pair", { bootstrapCode: spent.bridge.bootstrapCode })).status).toBe(401);
+      expect((await spent.post("/pair", { bootstrapCode: spent.bootstrapCode })).status).toBe(401);
       const expired = worker();
       clock.mockReturnValue(now + 310000);
-      expect((await expired.post("/pair", { bootstrapCode: expired.bridge.bootstrapCode })).status).toBe(401);
+      expect((await expired.post("/pair", { bootstrapCode: expired.bootstrapCode })).status).toBe(401);
       clock.mockReturnValue(now + 29000000);
       expect(await spent.run({ rawHeaders: [...headers, "X-BusinessHub-Bridge-Token", token] })).toMatchObject({ status: 401, read: false });
       const locked = worker();
       for (let n = 0; n < 5; n++) expect((await locked.post("/pair", { bootstrapCode: "-" })).status).toBe(401);
-      expect((await locked.post("/pair", { bootstrapCode: locked.bridge.bootstrapCode })).status).toBe(401);
+      expect((await locked.post("/pair", { bootstrapCode: locked.bootstrapCode })).status).toBe(401);
     } finally { clock.mockRestore(); }
   });
 
   it("keeps all nine production entries closed and rejects invalid input before capability checks", async () => {
     const w = worker();
-    expect(await w.run({ method: "GET", url: "/health" })).toMatchObject({ status: 200, read: false, body: { protocolVersion: "q13c-r4" } });
+    expect(await w.run({ method: "GET", url: "/health" })).toMatchObject({ status: 200, read: false, body: { protocolVersion: "q13c-r5" } });
     const catalog = await w.run({ method: "GET", url: "/catalog" });
     expect(catalog.body.entries).toHaveLength(9);
     const token = await w.pair();
@@ -278,32 +337,29 @@ describe("worker ingress", () => {
   });
 
   it("denies missing authority and enforces invoke permission and target", async () => {
-    const code = "a".repeat(43);
-    const standalone = composeWorker({ BH_LOCAL_WORKER_BOOTSTRAP_CODE: code });
-    expect(() => standalone.bridge.pair(code)).toThrow("ACCESS_DENIED");
-    standalone.close();
+    expect(() => composeWorker({})).toThrow("INVALID_REQUEST");
     const w = worker();
     const token = await w.pair();
     w.session.permissions = [];
     expect((await w.post("/invoke", invoke, token)).status).toBe(403);
     w.session.permissions = ["ai:generate"];
-    w.permitsTarget.mockReturnValue(false);
+    w.session.sitePermissions = [];
     expect((await w.post("/invoke", invoke, token)).status).toBe(403);
     w.close();
-    expect(w.changed.size).toBe(0);
+
   });
 
   it("enforces fresh session and quota roles", async () => {
-    for (const [role, holder, expected] of [["owner", false, 200], ["admin", false, 200], ["member", true, 200], ["member", false, 403]] as const) {
-      const w = worker();
-      Object.assign(w.session, { workspaceRole: role, holder });
+    for (const [role, holder, expected] of [["owner", false, 200], ["admin", false, 200], ["viewer", true, 200], ["viewer", false, 403]] as const) {
+      const w = worker(holder ? { BH_LOCAL_WORKER_HOLDER_USER_ID: "user" } : {});
+      w.session.workspaceRole = role;
       expect((await w.post("/read-quota", quota, await w.pair())).status).toBe(expected);
       w.bridge.invalidate();
     }
     for (const key of ["sessionEpoch", "localAccountId", "workspaceRole"] as const) {
       const w = worker();
       const token = await w.pair();
-      w.session[key] = "changed";
+      Object.assign(w.session, { [key]: key === "workspaceRole" ? "viewer" : key === "localAccountId" ? "A".repeat(22) : "changed" });
       expect((await w.post("/read-quota", quota, token)).status).toBe(403);
     }
   });
@@ -354,7 +410,7 @@ describe("worker startup and operation limits", () => {
     }
   });
 
-  it.each(["revoke", "disconnect", "abort", "binding change"])("terminates a pending child on %s and omits per-call logs", async mode => {
+  it.each(["revoke", "disconnect", "abort", "shutdown"])("terminates a pending child on %s and omits per-call logs", async mode => {
     const spies = (["log","info","debug","warn","error","trace"] as const)
       .map(name => vi.spyOn(console, name).mockImplementation(() => {}));
     const writes = [process.stdout, process.stderr].map(stream => vi.spyOn(stream, "write").mockReturnValue(true));
@@ -376,14 +432,13 @@ describe("worker startup and operation limits", () => {
       const token = await w.pair();
       expect((await w.post("/read-quota", quota, token)).status).toBe(200);
       expect((await w.post("/invoke", { ...invoke, requestId: "bad-model", model: "unknown" }, token)).status).toBe(422);
-      const io = exchange({ rawHeaders: [...headers, ...json, "X-BusinessHub-Bridge-Token", token], chunks: [JSON.stringify(invoke)] });
+      const io = exchange({ rawHeaders: [...headers, ...json, ...w.contextHeader("/invoke"), "X-BusinessHub-Bridge-Token", token], chunks: [JSON.stringify(invoke)] });
       const pending = w.handle(io.request, io.response);
       await started;
       expect(await w.post("/invoke", { ...invoke, requestId: "over-cap" }, token)).toMatchObject({ status: 429 });
       if (mode === "revoke") expect((await w.post("/pair/revoke", {}, token)).status).toBe(200);
-      else if (mode === "binding change") {
-        w.session.sessionEpoch = "two";
-        for (const invalidate of w.changed) invalidate();
+      else if (mode === "shutdown") {
+        w.close();
         expect(w.bridge.health().paired).toBe(false);
         expect(terminateTree).toHaveBeenCalledTimes(1);
       }

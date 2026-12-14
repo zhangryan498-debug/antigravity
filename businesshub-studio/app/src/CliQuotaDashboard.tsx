@@ -1,10 +1,11 @@
 import { useLayoutEffect } from "react";
 import { TARGET_FIELD_MAX_LENGTH, type CliId, type Generated, type Prompt, type Target } from "../../local-worker/cliContract";
 import type { CloudSession, SuggestionTarget } from "./domain/cloudClient";
-import { createBridge, type BridgeError, type LiveSession } from "./domain/cliBridgeClient";
+import { createBridge, type BridgeError } from "./domain/cliBridgeClient";
 import { createCliSelection } from "./domain/modelSelectorCli";
-import { GenerationModelController } from "./domain/modelSelectorWiring";
-import { GenerationModelField } from "./GenerationModelField";
+import { useCliBridge } from "./useGenerationModelSelector";
+import type { GenerationModelController, WiringSnapshot } from "./domain/modelSelectorWiring";
+import { GenerationModelField, modelRejectionMessage } from "./GenerationModelField";
 import { useEffect, useId, useReducer, useRef, useState } from "react";
 import { cliCatalog } from "../../local-worker/cliCatalog";
 import type { Amount, WindowResult } from "../../local-worker/cliContract";
@@ -219,30 +220,8 @@ export function CliQuotaDashboard({ bridge }: { bridge: Bridge }) {
   );
 }
 
-export function useCliMode(session: CloudSession | null, editor?: string | null) {
-  const [enabled, setEnabled] = useState(false);
-  const [previous, setPrevious] = useState({ session, editor });
-  if (previous.editor !== editor || previous.session?.token !== session?.token ||
-      previous.session?.user.id !== session?.user.id || previous.session?.tenant.id !== session?.tenant.id ||
-      previous.session?.role !== session?.role ||
-      JSON.stringify(previous.session?.permissions) !== JSON.stringify(session?.permissions) ||
-      JSON.stringify(previous.session?.siteRoles) !== JSON.stringify(session?.siteRoles)) {
-    setPrevious({ session, editor });
-    setEnabled(false);
-  }
-  return {
-    active: enabled && !!session,
-    control: (disabled: boolean) => (
-      <label>
-        <input type="checkbox" checked={enabled} disabled={disabled}
-          onChange={e => setEnabled(e.target.checked)} /> Local CLI
-      </label>
-    ),
-  };
-}
-
 export type CliItem = { label: string; target: Target; draft?: Prompt["draft"] };
-type Preview = { item: CliItem; result: Generated; name: string };
+type Preview = { item: CliItem; result: Generated; name: string; applied?: boolean };
 
 function matches(item: CliItem, target: SuggestionTarget) {
   return item.target.field === target.field && (target.kind === "product"
@@ -250,17 +229,28 @@ function matches(item: CliItem, target: SuggestionTarget) {
     : item.target.kind === "site");
 }
 
-function failureMessage(result: BridgeError, name: string) {
+export function failureMessage(result: BridgeError, name: string, maxChars: number, model?: string) {
   const { error } = result;
+  const render = (copy: string) => copy.replaceAll("<cliName>", name);
   switch (error.code) {
     case "ACCESS_DENIED": return result.status === 401 ? bridgeCopy.expired : bridgeCopy.denied;
-    case "BRIDGE_UNAVAILABLE": return error.delivery === "unsent" ? bridgeCopy.unsent : bridgeCopy.uncertain;
-    case "CLI_NATIVE_OUTPUT_UNSUPPORTED": return bridgeCopy.native;
-    case "CLI_CONCURRENCY_LIMITED": return bridgeCopy.busy;
+    case "BRIDGE_UNAVAILABLE": return render(error.delivery === "unsent" ? bridgeCopy.unsent : bridgeCopy.uncertain);
+    case "CLI_NATIVE_OUTPUT_UNSUPPORTED": return render(bridgeCopy.native);
+    case "CLI_CONCURRENCY_LIMITED": return render(bridgeCopy.busy);
     case "BRIDGE_BODY_TOO_LARGE": return bridgeCopy.tooLarge;
-    case "CLI_TIMEOUT": return bridgeCopy.timeout;
-    case "CLI_CANCELLED": return bridgeCopy.cancelInvoke;
-    case "LLM_MODEL_NOT_ALLOWED": case "CLI_REASONING_EFFORT_NOT_ALLOWED": return "";
+    case "CLI_TIMEOUT": return render(bridgeCopy.timeout);
+    case "CLI_CANCELLED": return render(bridgeCopy.cancelInvoke);
+    case "CLI_UNSUPPORTED": return "The selected CLI is not supported by the local worker bridge. Choose one of the covered CLIs and try again.";
+    case "CLI_OUTPUT_SCHEMA_INVALID":
+      if (error.failedCheck === "json_parse") return `Generation failed because ${name} returned output that could not be parsed as valid JSON. Raw CLI output is not displayed; no draft was changed.`;
+      if (error.failedCheck === "max_length") return `Generation failed because ${name} returned copy exceeding the ${maxChars}-character limit. Raw CLI output is not displayed; no draft was changed.`;
+      return `Generation failed because ${name} returned output that did not match the required copy schema. Raw CLI output is not displayed; no draft was changed.`;
+    case "CLI_OUTPUT_TOO_LARGE": return `Generation failed because the output from ${name} exceeded the local worker output size limit and the process was stopped. Raw CLI output is not displayed.`;
+    case "CLI_PROCESS_ERROR": return `Generation failed because the local ${name} process exited with an error. Raw CLI output is not displayed; try again manually.`;
+    case "CLI_NOT_AUTHENTICATED": return `${name} is not authenticated on this workstation. Sign in to ${name} locally, then submit again manually.`;
+    case "CLI_NOT_INSTALLED": return `${name} is not installed or is unavailable on this workstation. Install the CLI locally or ensure the local worker is running; BusinessHub Studio does not fall back to a cloud server.`;
+    case "LLM_MODEL_NOT_ALLOWED": return modelRejectionMessage(name, model);
+    case "CLI_REASONING_EFFORT_NOT_ALLOWED": return `The selected reasoning effort is not allowed for ${name} with this model selection. Choose an enabled option or leave reasoning effort unset to use the CLI default.`;
     case "INVALID_REQUEST": return bridgeCopy.invalid;
     default: return `Local generation failed for ${name}. No draft was changed.`;
   }
@@ -278,23 +268,64 @@ function Identity({ result, name }: Preview) {
   return <p>Verified model: {effectiveModel}</p>;
 }
 
-export function CliForm({ session, siteId, items, batch, tone, editor, apply }: {
+function batchHalt(error: BridgeError["error"], label: string, completed: number, total: number) {
+  const reason = error.code === "CLI_CANCELLED" ? "Batch halted after cancellation."
+    : error.code === "BRIDGE_UNAVAILABLE" && error.delivery === "unknown"
+      ? "Batch halted after the local worker connection dropped or returned an unparseable reply."
+      : `Batch halted because item "${label}" failed.`;
+  return `${reason} Remaining ${total - completed - 1} unstarted items were not started, ${completed} completed local preview items were preserved, no automatic retries will run, and your one-shot model and reasoning-effort selection was cleared.`;
+}
+
+type ApplyDraft = (target: Target, text: string) => boolean;
+
+export function CliPreview({ preview, apply, discard, confirm }: {
+  preview: Preview;
+  apply: ApplyDraft;
+  discard: () => void;
+  confirm: () => void;
+}) {
+  const { item, result, applied } = preview;
+  const [text, setText] = useState(result.suggestion.content);
+  const id = useId();
+  return (
+    <article aria-labelledby={id}>
+      <h4 id={id}>{item.label} · {item.target.field}</h4>
+      <Identity {...preview} />
+      {applied ? <p role="status">Applied to your local draft. Use the normal workspace save action to persist this change.</p> : <>
+        <strong>Local preview (unsaved)</strong>
+        {result.suggestion.rationale && <>
+          <h5>Rationale (read-only)</h5>
+          <p>{result.suggestion.rationale}</p>
+        </>}
+        <label htmlFor={id + "-text"}>Editable preview text</label>
+        <textarea id={id + "-text"} aria-describedby={id + "-help"} value={text}
+          onChange={event => setText(event.target.value)} />
+        <p id={id + "-help"} className="field-hint">This preview stays in your browser until you apply it to your local draft. Changes are persisted only when you use the normal workspace save action; no separate suggestion record is created on the server.</p>
+        <button type="button" className="button button-primary" disabled={!text.trim()}
+          onClick={() => { if (apply(item.target, text)) confirm(); }}>Apply to local draft</button>
+        <button type="button" className="button button-secondary" onClick={discard}>Discard preview</button>
+      </>}
+    </article>
+  );
+}
+
+export function CliForm({ session, controller, snapshot, siteId, items, batch, tone, editor, apply }: {
+  controller: GenerationModelController;
+  snapshot: WiringSnapshot;
   session: CloudSession;
   siteId?: string;
   items: CliItem[];
   batch?: CliItem[];
   tone?: string;
   editor?: () => Prompt["draft"];
-  apply?: (field: string, text: string) => void;
+  apply: ApplyDraft;
 }) {
   const id = useId();
-  const live = useRef<LiveSession | null>(null);
-  const running = useRef<AbortController | null>(null);
   const batching = useRef(false);
-  const [epoch] = useState(() => crypto.randomUUID());
-  const [bridge] = useState(() => createBridge(() => live.current));
+  const { bridge, running, live } = useCliBridge(session, snapshot, siteId,
+    target => (batching.current ? batch ?? [] : items).some(item => matches(item, target)));
+  const [summary, setSummary] = useState("");
   const [selection] = useState(() => createCliSelection("codex"));
-  const [controller] = useState(() => new GenerationModelController({ cli: true }));
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const [previews, setPreviews] = useState<Preview[]>([]);
@@ -303,37 +334,34 @@ export function CliForm({ session, siteId, items, batch, tone, editor, apply }: 
   const permitted = session.permissions.includes("ai:generate") ||
     (!!siteId && session.siteRoles?.some(g => g.siteId === siteId && g.permissions.includes("ai:generate")));
 
-  useLayoutEffect(() => {
-    live.current = {
-      session, sessionEpoch: epoch, activeMode: "cli", activeSiteId: siteId,
-      owns: target => (batching.current ? batch ?? [] : items).some(item => matches(item, target)),
-    };
-    bridge.sync();
-  });
-  useLayoutEffect(() => {
-    const unsubscribe = bridge.onReset(() => {
-      selection.reset();
-      setPreviews([]);
-      setMessage("");
-    });
-    return () => {
-      unsubscribe();
-      live.current = null;
-      running.current?.abort();
-      void bridge.disconnect();
-    };
-  }, [bridge, selection]);
+  useLayoutEffect(() => bridge.onReset(() => {
+    running.current?.abort();
+    running.current = null;
+    batching.current = false;
+    setBusy(false);
+    selection.reset();
+    setPreviews([]);
+    setMessage("");
+    setSummary("");
+  }), [bridge, running, selection]);
+
+  if (snapshot.mode !== "cli") return null;
 
   async function generate(queue: CliItem[]) {
     if (running.current || !permitted || !queue.length) return;
     const abort = new AbortController();
     running.current = abort;
-    batching.current = queue === batch;
+    const isBatch = queue === batch;
+    batching.current = isBatch;
+    const total = queue.length;
+    let completed = 0;
+    setSummary("");
     setBusy(true);
     setMessage("");
     const { model, reasoningEffort } = selection.getSnapshot();
     try {
       for (const item of queue) {
+        if (isBatch) setSummary(`Generating locally with ${name} (${completed} of ${total} completed). Each item runs as an independent local request.`);
         const { target } = item;
         const key = `${target.kind}.${target.field}` as keyof typeof TARGET_FIELD_MAX_LENGTH;
         const draft = editor ? editor() : item.draft;
@@ -351,22 +379,29 @@ export function CliForm({ session, siteId, items, batch, tone, editor, apply }: 
         const result = await selection.invoke(bridge, {
           prompt, requestId: crypto.randomUUID().replaceAll("-", ""),
         }, siteId, abort.signal);
-        if (!live.current) return;
+        if (!live.current || running.current !== abort) return;
         if (!result.ok || abort.signal.aborted) {
-          const copy = abort.signal.aborted ? bridgeCopy.cancelInvoke :
-            !result.ok ? failureMessage(result, name) : "";
-          setMessage(copy.replace("<cliName>", name));
-          break;
+          const failure: BridgeError = abort.signal.aborted || result.ok
+            ? { ok: false, error: { code: "CLI_CANCELLED" } } : result;
+          setMessage(failureMessage(failure, name, prompt.maxChars, model));
+          if (isBatch) setSummary(batchHalt(failure.error, item.label, completed, total));
+          return;
         }
         setPreviews(old => [...old.filter(p => !matches(p.item, target)), { item, result, name }]);
+        completed++;
       }
+      if (isBatch) setSummary(`Batch finished: ${completed} of ${total} local preview items are ready for review. Your one-shot model and reasoning-effort selection has been cleared.`);
     } finally {
-      running.current = null;
-      batching.current = false;
-      setBusy(false);
+      if (running.current === abort) {
+        selection.reset();
+        running.current = null;
+        batching.current = false;
+        setBusy(false);
+      }
     }
   }
 
+  const visible = previews.filter(p => p.applied || [...items, ...(batch ?? [])].some(i => matches(i, p.item.target)));
   return (
     <div className="generation-model-field" style={{ gridColumn: "1 / -1", minWidth: 0 }}>
       <CliQuotaDashboard bridge={bridge} />
@@ -376,12 +411,13 @@ export function CliForm({ session, siteId, items, batch, tone, editor, apply }: 
           <select aria-label="CLI" value={entry.cli} onChange={event => {
             selection.selectCli(event.target.value as CliId);
             setEntry(selection.getSnapshot().entry);
+            setSummary("");
             setMessage("");
           }}>
             {cliCatalog.map(c => <option key={c.cli} value={c.cli}>{c.displayName}</option>)}
           </select>
         </label>
-        <GenerationModelField id={id} controller={controller} snapshot={controller.getSnapshot()}
+        <GenerationModelField id={id} controller={controller} snapshot={snapshot}
           kind={editor ? "inline" : "single"} cliSelection={selection} />
         <strong>Local CLI data disclosure</strong>
         <p>Sending to local {name}: only this item's target kind (product or site), target field, character limit, optional tone and language, and (for product targets) this single product's name and category. No item IDs, tenant, customer, cross-item, or secret data is sent.</p>
@@ -400,17 +436,12 @@ export function CliForm({ session, siteId, items, batch, tone, editor, apply }: 
         {batching.current ? "Cancel batch" : "Cancel generation"}
       </button>}
       {message && <p role="alert">{message}</p>}
-      {previews.filter(p => [...items, ...(batch ?? [])].some(i => matches(i, p.item.target))).map(p => (
-        <article key={p.result.requestId}>
-          <Identity {...p} />
-          <label>{p.item.label} · {p.item.target.field}
-            <textarea defaultValue={p.result.suggestion.content} />
-          </label>
-          {apply && <button type="button" className="button button-secondary" onClick={event => {
-            const text = event.currentTarget.closest("article")?.querySelector("textarea")?.value;
-            if (text) apply(p.item.target.field, text);
-          }}>Apply to draft</button>}
-        </article>
+      {summary && <p role={message ? "alert" : "status"}>{summary}</p>}
+      {visible.length > 0 && <h3>Local draft preview</h3>}
+      {visible.map(p => (
+        <CliPreview key={p.result.requestId} preview={p} apply={apply}
+          confirm={() => setPreviews(old => old.map(x => x === p ? { ...x, applied: true } : x))}
+          discard={() => setPreviews(old => old.filter(x => x !== p))} />
       ))}
     </div>
   );

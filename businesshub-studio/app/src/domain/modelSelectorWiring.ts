@@ -337,7 +337,7 @@ export class GenerationModelController {
     this.contexts.clear();
     this.settledUnknown.clear();
     this.acceptedAt.clear();
-    this.state = initialSelectorState("cloud");
+    this.state = initialSelectorState(mode === "cli" ? "cli" : "cloud");
     this.mode = mode;
     this.probeSeq += 1;
     const seq = this.probeSeq;
@@ -352,6 +352,7 @@ export class GenerationModelController {
    */
   private reprobe(): void {
     if (!this.identity || !this.loader) return;
+    if (this.mode === "cli") this.state = initialSelectorState("cloud");
     this.mode = "probing";
     this.probeSeq += 1;
     this.probing = this.probe(this.probeSeq, this.loader);
@@ -408,6 +409,11 @@ export class GenerationModelController {
    * started gets its own reconciliation read at once.
    */
   private applyFresh(read: AiModelsResponse, startedSettleSeq: number): void {
+    // Only an explicit mode from the models read can switch a cloud controller.
+    if ("mode" in read && read.mode === "cli") {
+      this.resetTo("cli");
+      return;
+    }
     const [userId, tenantId] = JSON.parse(this.identity ?? "[]") as [string, string];
     const context = contextFromModels(userId, tenantId, read);
     const key = contextKey(context);
@@ -471,7 +477,7 @@ export class GenerationModelController {
       loader().then(
         (read) => {
           if (!isCurrentLatest()) return;
-          if (read.provider !== effect.context.provider || read.region !== effect.context.region) {
+          if (("mode" in read && read.mode === "cli") || read.provider !== effect.context.provider || read.region !== effect.context.region) {
             // The server moved this tenant to another tuple: a context switch.
             this.applyFresh(read, started);
           } else {
@@ -499,7 +505,7 @@ export class GenerationModelController {
    * one); after a failed or forbidden read, re-probes keeping in-flight state.
    */
   readonly reload = (): void => {
-    if (this.mode === "failed" || this.mode === "forbidden") {
+    if (this.mode === "failed" || this.mode === "forbidden" || (this.mode === "cli" && !this.options.cli)) {
       this.reprobe();
       return;
     }
@@ -533,7 +539,7 @@ export class GenerationModelController {
    */
   readonly reopen = (): void => {
     if (this.options.cli || this.mode === "legacy" || this.mode === "probing") return;
-    if (this.mode === "failed" || this.mode === "forbidden") {
+    if (this.mode === "failed" || this.mode === "forbidden" || this.mode === "cli") {
       this.reprobe();
       return;
     }

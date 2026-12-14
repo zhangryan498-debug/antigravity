@@ -1,3 +1,9 @@
+import { CliForm, CliPreview, CliQuotaDashboard, failureMessage } from "../CliQuotaDashboard";
+import { GenerationModelField } from "../GenerationModelField";
+import { Catalog } from "../features";
+import type { BridgeError, createBridge } from "./cliBridgeClient";
+import type { CliSelection } from "./modelSelectorCli";
+import type { Generated } from "../../../local-worker/cliContract";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import {
   createElement,
@@ -28,6 +34,7 @@ import {
   fetchShopifyState,
   fetchSiteDetail,
   fetchWorkspace,
+  batchGenerateSuggestions,
   generateSuggestion,
   getAiModels,
   listAuditLogs,
@@ -204,6 +211,7 @@ vi.mock("react", async (importOriginal) => {
     ...real,
     useState: route("useState"),
     useEffect: route("useEffect"),
+    useLayoutEffect: (...args: unknown[]) => hk.st.active ? own.useEffect(...args) : table.useLayoutEffect(...args),
     useRef: route("useRef"),
     useMemo: route("useMemo"),
     useId: route("useId"),
@@ -229,6 +237,7 @@ vi.mock("./cloudClient", async (importOriginal) => {
     "fetchAiBudget",
     "getAiModels",
     "listSuggestions",
+    "batchGenerateSuggestions",
     "generateSuggestion",
     "actOnSuggestion",
     "listAuditLogs",
@@ -946,6 +955,7 @@ type WorkbenchProps = Parameters<typeof CloudWorkbench>[0];
 async function mountWorkbench(s: CloudSession, overrides: Partial<WorkbenchProps> = {}) {
   const props: WorkbenchProps = {
     localState: fixture(),
+    onLocalDraft: vi.fn(),
     session: s,
     onSessionChange: vi.fn(),
     serverSnapshot: "",
@@ -4113,5 +4123,233 @@ describe("DEF-COPY-02: default site upload copy uses 默认站点 and preserves 
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+});
+
+const COPY: Record<number, string> = {
+  "12": "Generating locally with <cliName> (<completedCount> of <totalCount> completed). Each item runs as an independent local request.",
+  "15": "Batch finished: <completedCount> of <totalCount> local preview items are ready for review. Your one-shot model and reasoning-effort selection has been cleared.",
+  "16": "Batch halted because item \"<itemLabel>\" failed. Remaining <remainingCount> unstarted items were not started, <completedCount> completed local preview items were preserved, no automatic retries will run, and your one-shot model and reasoning-effort selection was cleared.",
+  "17": "Batch halted after cancellation. Remaining <remainingCount> unstarted items were not started, <completedCount> completed local preview items were preserved, no automatic retries will run, and your one-shot model and reasoning-effort selection was cleared.",
+  "18": "Batch halted after the local worker connection dropped or returned an unparseable reply. Remaining <remainingCount> unstarted items were not started, <completedCount> completed local preview items were preserved, no automatic retries will run, and your one-shot model and reasoning-effort selection was cleared.",
+  "19": "Local draft preview",
+  "20": "Local preview (unsaved)",
+  "21": "Rationale (read-only)",
+  "22": "Editable preview text",
+  "23": "Apply to local draft",
+  "24": "Discard preview",
+  "25": "This preview stays in your browser until you apply it to your local draft. Changes are persisted only when you use the normal workspace save action; no separate suggestion record is created on the server.",
+  "26": "Applied to your local draft. Use the normal workspace save action to persist this change.",
+  "30": "The selected reasoning effort is not allowed for <cliName> with this model selection. Choose an enabled option or leave reasoning effort unset to use the CLI default.",
+  "51": "Generation was cancelled and termination was requested for the local <cliName> process. Because the request was already dispatched, delivery, execution, and usage outcome may be uncertain. No automatic retry will run; submit again manually if needed.",
+  "53": "Local generation with <cliName> timed out and the local process was stopped. Because the request was already dispatched, delivery, execution, and usage outcome may be uncertain. No automatic retry will run; submit again manually if needed.",
+  "54": "The local CLI worker connection was lost or returned an unparseable reply after dispatch. Delivery, execution, process state, and usage outcome for <cliName> are uncertain. No automatic retry or cloud fallback will run; check local worker status before trying again manually.",
+  "56": "The selected CLI is not supported by the local worker bridge. Choose one of the covered CLIs and try again.",
+  "61": "Generation failed because <cliName> returned output that could not be parsed as valid JSON. Raw CLI output is not displayed; no draft was changed.",
+  "62": "Generation failed because <cliName> returned output that did not match the required copy schema. Raw CLI output is not displayed; no draft was changed.",
+  "63": "Generation failed because <cliName> returned copy exceeding the <maxChars>-character limit. Raw CLI output is not displayed; no draft was changed.",
+  "64": "Generation failed because the output from <cliName> exceeded the local worker output size limit and the process was stopped. Raw CLI output is not displayed.",
+  "65": "Generation failed because the local <cliName> process exited with an error. Raw CLI output is not displayed; try again manually.",
+  "66": "<cliName> is not authenticated on this workstation. Sign in to <cliName> locally, then submit again manually.",
+  "67": "<cliName> is not installed or is unavailable on this workstation. Install the CLI locally or ensure the local worker is running; BusinessHub Studio does not fall back to a cloud server.",
+  "462": "Model \"<modelId>\" is not on the reviewed static model list for <cliName>. Choose an allowed model from the list, or leave the model unset to use <cliName>'s default model."
+};
+
+describe("S11-F5 controller-owned local generation", () => {
+  type Props = Parameters<typeof CliForm>[0];
+  const formProps = (root: unknown) =>
+    find(root, el => el.type === CliForm, "CLI form").props as Props;
+  const results = (root: unknown) => nodes(root).filter(el => el.type === CliPreview);
+  const banners = (root: unknown) => nodes(root).filter(el => el.type === "p").map(el => textOf(el.props.children));
+  const success = (requestId: string): Generated => ({
+    ok: true, op: "invoke", cli: "codex", requestId, modelResolution: "cli_default", requestedModel: null,
+    suggestion: { content: "initial", rationale: "reason" }, outputSource: "native_structured",
+  });
+
+  async function setup() {
+    m(getAiModels).mockResolvedValue({ mode: "cli" });
+    let state = fixture();
+    state.products = state.products.slice(0, 2).map(p => ({ ...p, description: "", seoTitle: "" }));
+    const h = await mountWorkbench(cloud("owner"), {
+      localState: state,
+      onLocalDraft(update) { state = update(state); return true; },
+    });
+    const props = formProps(h);
+    expect(props.snapshot).toBe(props.controller.getSnapshot());
+    expect(props.snapshot.mode).toBe("cli");
+    const form = mount(CliForm, { ...props });
+    const bridge = find(form, el => el.type === CliQuotaDashboard, "dashboard").props.bridge as ReturnType<typeof createBridge>;
+    const selection = find(form, el => el.type === GenerationModelField, "model").props.cliSelection as CliSelection;
+    const invoke = vi.spyOn(bridge, "invoke").mockImplementation(async r => success(r.requestId));
+    return { h, form, bridge, invoke, selection, state: () => state };
+  }
+
+  it.each(["a1", "legacy", "probing", "failed", "forbidden"] as const)("hides CLI in %s and tears down on exit", async mode => {
+    const { form, bridge, invoke, h } = await setup();
+    expect(nodes(h).some(el => el.type === "label" && el.props.children?.toString().includes("Local CLI"))).toBe(false);
+    const disconnect = vi.spyOn(bridge, "disconnect");
+    click(buttonIn(form, "\u751f\u6210\u6587\u6848\u5efa\u8bae"));
+    form.props.snapshot = { ...form.props.snapshot, mode };
+    form.rerender();
+    expect(form.tree).toBeNull();
+    expect(invoke.mock.calls[0][2]?.aborted).toBe(true);
+    expect(disconnect).toHaveBeenCalledOnce();
+    await form.settle();
+    expect(results(form)).toHaveLength(0);
+  });
+
+  it.each(["token change", "unmount"])("aborts the active generation on %s", async reason => {
+    const { form, invoke } = await setup();
+    click(buttonIn(form, "\u751f\u6210\u6587\u6848\u5efa\u8bae"));
+    const signal = invoke.mock.calls[0][2];
+    expect(signal?.aborted).toBe(false);
+    if (reason === "unmount") form.unmount();
+    else {
+      form.props.session = { ...form.props.session, token: "replacement" };
+      form.rerender();
+    }
+    expect(signal?.aborted).toBe(true);
+  });
+
+  it("leaves CLI on a cloud reread without leaking CLI selector state", async () => {
+    const { h } = await setup();
+    const { controller } = formProps(h);
+    m(getAiModels).mockResolvedValue({ provider: "openai", region: "global", eligibleModels: [],
+      effectiveDefault: null, rememberedModel: null, rememberedUnavailable: false, defaultUnavailable: false });
+    controller.reload();
+    expect(controller.getSnapshot().mode).toBe("probing");
+    await h.settle();
+    expect(controller.getSnapshot().mode).toBe("a1");
+    expect(nodes(h).some(el => el.type === CliForm)).toBe(false);
+  });
+
+  it("applies edited product and site text locally and discards without mutation", async () => {
+    const { h, form, state } = await setup();
+    const initial = state();
+    click(buttonIn(form, "\u751f\u6210\u6587\u6848\u5efa\u8bae"));
+    await form.settle();
+    const card = () => mount(CliPreview, results(form)[0].props as Parameters<typeof CliPreview>[0]);
+    const first = card();
+    expect(textOf(find(form, el => el.type === "h3", "heading").props.children)).toBe(COPY[19]);
+    for (const i of [20, 21, 22, 23, 24, 25]) expect(textOf(first.tree)).toContain(COPY[i]);
+    click(buttonIn(first, COPY[24]));
+    form.flush();
+    expect(results(form)).toHaveLength(0);
+    expect(state()).toBe(initial);
+    click(buttonIn(form, "\u751f\u6210\u6587\u6848\u5efa\u8bae"));
+    await form.settle();
+    const second = card();
+    change(find(second, el => el.type === "textarea", "text"), "edited");
+    second.flush();
+    click(buttonIn(second, COPY[23]));
+    form.flush();
+    expect(textOf(card().tree)).toContain(COPY[26]);
+    expect(state().products[0].description).toBe("edited");
+    for (const id of ["site-default", "site-b"]) {
+      aimAt(h, id);
+      const props = formProps(h);
+      const target = props.items[0].target;
+      if (target.kind !== "site") throw Error("expected site");
+      expect(props.apply(target, id)).toBe(true);
+      expect(state().site[target.field]).toBe("site-default");
+      if (id === "site-b") expect(state().sites?.find(s => s.id === id)?.draft[target.field]).toBe(id);
+    }
+    expect(generateSuggestion).not.toHaveBeenCalled();
+    expect(batchGenerateSuggestions).not.toHaveBeenCalled();
+    expect(h.props.onApplyServerState).not.toHaveBeenCalled();
+  });
+
+  it("Catalog writes only the matching form fields and keeps archived controls visible", async () => {
+    vi.stubGlobal("document", { activeElement: null });
+    class Field { value = ""; }
+    for (const name of ["HTMLElement", "HTMLInputElement", "HTMLTextAreaElement"]) vi.stubGlobal(name, Field);
+    m(getAiModels).mockResolvedValue({ mode: "cli" });
+    const state = fixture();
+    const h = mount(Catalog, { state, cloudSession: cloud("owner"), onAdd: vi.fn(), onEdit: vi.fn(),
+      onApprove: vi.fn(), onImportBatch: vi.fn(), onApply: vi.fn() });
+    await h.settle();
+    click(byLabel(h, "\u7f16\u8f91 " + state.products[0].name));
+    await h.settle();
+    const form = find(h, el => el.type === "form" && "ref" in el && !!el.ref, "product form");
+    const fields = { description: new Field(), seoTitle: new Field() };
+    if (!("ref" in form)) throw Error("missing form ref");
+    (form.ref as { current: unknown }).current = { elements: { namedItem: (k: keyof typeof fields) => fields[k] } };
+    const props = formProps(h);
+    for (const { target } of props.items) expect(props.apply(target, target.field)).toBe(true);
+    expect(fields).toMatchObject({ description: { value: "description" }, seoTitle: { value: "seoTitle" } });
+    expect(props.apply({ kind: "product", productId: "other", field: "description" }, "bad")).toBe(false);
+    expect(h.props.onEdit).not.toHaveBeenCalled();
+    expect(generateSuggestion).not.toHaveBeenCalled();
+    state.products[0].status = "archived";
+    h.rerender();
+    expect(nodes(h).some(el => el.type === CliForm)).toBe(false);
+    expect(nodes(h).some(el => el.props.className === "inline-ai-actions")).toBe(true);
+  });
+
+  const cases: [number, number, BridgeError["error"] | null][] = [
+    [15, 0, null], [16, 65, { code: "CLI_PROCESS_ERROR" }], [16, 53, { code: "CLI_TIMEOUT" }],
+    [17, 51, { code: "CLI_CANCELLED" }], [18, 54, { code: "BRIDGE_UNAVAILABLE", delivery: "unknown" }],
+  ];
+  it.each(cases)("batch row %i with detail %i preserves completed previews", async (row, detail, error) => {
+    const { form, invoke, selection, state } = await setup();
+    const name = selection.getSnapshot().entry.displayName;
+    selection.selectModel("reviewed");
+    selection.selectEffort("low");
+    invoke.mockResolvedValueOnce(success("one"));
+    if (error) invoke.mockResolvedValueOnce({ ok: false, error });
+    click(buttonIn(form, "\u4e00\u952e\u6279\u91cf"));
+    form.flush();
+    const fill = (i: number) => COPY[i].replace("<cliName>", name).replace("<totalCount>", "4")
+      .replace("<completedCount>", i === 12 ? "0" : error ? "1" : "4")
+      .replace("<remainingCount>", "2").replace("<itemLabel>", state().products[0].name);
+    expect(banners(form)).toContain(fill(12));
+    await form.settle();
+    expect(banners(form)).toContain(fill(row));
+    if (detail) expect(banners(form)).toContain(fill(detail));
+    expect(invoke).toHaveBeenCalledTimes(error ? 2 : 4);
+    expect(results(form)).toHaveLength(error ? 1 : 4);
+    expect(selection.getSnapshot()).toMatchObject({ model: undefined, reasoningEffort: undefined });
+    if (!error) {
+      for (const [index, el] of results(form).entries()) {
+        const p = el.props as Parameters<typeof CliPreview>[0];
+        expect(p.apply(p.preview.item.target, String(index))).toBe(true);
+      }
+      expect(state().products).toMatchObject([{ description: "0", seoTitle: "1" }, { description: "2", seoTitle: "3" }]);
+      expect(batchGenerateSuggestions).not.toHaveBeenCalled();
+      expect(generateSuggestion).not.toHaveBeenCalled();
+    }
+  });
+
+  it.each(["unlisted", "catalog drift"])("keeps the bounded model ID after %s rejection and reset", async reason => {
+    const { form, invoke, selection } = await setup();
+    const entry = { ...selection.getSnapshot().entry, nativeInvokeSupported: true, models: ["reviewed"] };
+    const selectCli = selection.selectCli;
+    vi.spyOn(selection, "selectCli").mockImplementationOnce(() => selectCli(entry));
+    change(find(form, el => el.props["aria-label"] === "CLI", "CLI"), entry.cli);
+    form.flush();
+    const unlisted = reason === "unlisted";
+    selection.selectModel(unlisted ? "  bad\n\u0000id\u007f" + "x".repeat(150) : "reviewed");
+    invoke.mockResolvedValueOnce({ ok: false, error: { code: "LLM_MODEL_NOT_ALLOWED" } });
+    click(buttonIn(form, "\u751f\u6210\u6587\u6848\u5efa\u8bae"));
+    await form.settle();
+    expect(invoke).toHaveBeenCalledTimes(unlisted ? 0 : 1);
+    expect(selection.getSnapshot().model).toBeUndefined();
+    expect(banners(form)).toContain(COPY[462].replaceAll("<cliName>", entry.displayName)
+      .replace("<modelId>", unlisted ? "badid" + "x".repeat(123) : "reviewed"));
+  });
+
+  const failures: [number, BridgeError["error"]][] = [
+    [56, { code: "CLI_UNSUPPORTED" }],
+    [61, { code: "CLI_OUTPUT_SCHEMA_INVALID", failedCheck: "json_parse" }],
+    [62, { code: "CLI_OUTPUT_SCHEMA_INVALID", failedCheck: "output_schema" }],
+    [63, { code: "CLI_OUTPUT_SCHEMA_INVALID", failedCheck: "max_length" }],
+    [64, { code: "CLI_OUTPUT_TOO_LARGE" }], [65, { code: "CLI_PROCESS_ERROR" }],
+    [66, { code: "CLI_NOT_AUTHENTICATED" }], [67, { code: "CLI_NOT_INSTALLED" }],
+    [30, { code: "CLI_REASONING_EFFORT_NOT_ALLOWED" }], [462, { code: "LLM_MODEL_NOT_ALLOWED" }],
+  ];
+  it.each(failures)("renders refusal row %i without raw diagnostics", (i, error) => {
+    const failure = { ok: false, error, stderr: "private", stdout: "private" } as const;
+    expect(failureMessage(failure, "Example", 75, "approved")).toBe(COPY[i].replaceAll("<cliName>", "Example")
+      .replace("<maxChars>", "75").replace("<modelId>", "approved"));
   });
 });

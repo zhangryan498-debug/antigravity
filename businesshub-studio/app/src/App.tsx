@@ -2078,6 +2078,12 @@ const createTask = (input: TaskInput) => {
           {view === "cloud" && (
             <CloudWorkbench
               localState={studio}
+              onLocalDraft={(update) => {
+                const next = update(studioRef.current);
+                if (next === studioRef.current) return false;
+                applyStudio(next);
+                return true;
+              }}
               session={cloudSession}
               onSessionChange={handleCloudSessionChange}
               serverSnapshot={

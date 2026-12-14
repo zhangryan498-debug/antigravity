@@ -47,7 +47,7 @@ import { Icon } from "./Icon";
 import { formatInlineSuggestionError } from "./p14ErrorCopy";
 import { ProductThumbCell } from "./ProductThumbCell";
 import { createPortal } from "react-dom";
-import { CliForm, useCliMode } from "./CliQuotaDashboard";
+import { CliForm } from "./CliQuotaDashboard";
 import { GenerationModelField } from "./GenerationModelField";
 import { useGenerationModelSelector } from "./useGenerationModelSelector";
 import { canSubmitFor, submitValue } from "./domain/modelSelectorWiring";
@@ -770,6 +770,15 @@ export function InteractiveStorefrontCanvas({
   );
 }
 
+export function applyInlineCliDraft(form: HTMLFormElement | null, productId: string,
+  target: import("./CliQuotaDashboard").CliItem["target"], text: string) {
+  if (target.kind !== "product" || target.productId !== productId) return false;
+  const el = form?.elements.namedItem(target.field);
+  if (!(el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement)) return false;
+  el.value = text;
+  return true;
+}
+
 export function Catalog({
   state,
   preset,
@@ -810,7 +819,6 @@ export function Catalog({
   const [editing, setEditing] = useState<string | null>(null);
   // A1r2 F2-S2: inline generation shares the session-scoped selector store;
   // opening or switching the edited product reopens it on the committed choice.
-  const cli = useCliMode(cloudSession ?? null, editing);
   const inlineModels = useGenerationModelSelector(cloudSession ?? null, {
     reopenKey: editing,
     open: Boolean(cloudSession && editing && editing !== "new"),
@@ -898,6 +906,7 @@ export function Catalog({
       `${p.name} ${p.sku}`.toLowerCase().includes(query.toLowerCase()),
   );
   const product = state.products.find((p) => p.id === editing);
+  const inlineCli = inlineModels.snapshot.mode === "cli" && inlineCloud && product && product.status !== "archived";
 
   // O7（R5/D4）：全选仅当前筛选可见行；切换筛选清空选择并提示。
   const visibleIds = list.map((p) => p.id);
@@ -1934,19 +1943,16 @@ export function Catalog({
                   : "本地结构化草稿模板"}
                 ）
               </span>
-              {inlineCloud && cli.control(Boolean(inlineAiBusy))}
-              {cli.active && cloudSession && product && product.status !== "archived" && (
-                <CliForm session={cloudSession} items={(["description", "seoTitle"] as const).map(field => ({
+              {inlineCli && cloudSession && product && (
+                <CliForm key={product.id} session={cloudSession} controller={inlineModels.controller}
+                  snapshot={inlineModels.snapshot} items={(["description", "seoTitle"] as const).map(field => ({
                   label: product.name, target: { kind: "product", productId: product.id, field },
                 }))} editor={() => {
                   const form = new FormData(editFormRef.current!);
                   return { name: String(form.get("name") ?? "").trim(), category: String(form.get("category") ?? "").trim() };
-                }} apply={(field, text) => {
-                  const el = editFormRef.current?.elements.namedItem(field);
-                  if (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) el.value = text;
-                }} />
+                }} apply={(target, text) => applyInlineCliDraft(editFormRef.current, product.id, target, text)} />
               )}
-              {!cli.active && inlineCloud ? (
+              {!inlineCli && inlineCloud ? (
                 <GenerationModelField
                   id={inlineModelFieldId}
                   kind="inline"
@@ -1954,7 +1960,7 @@ export function Catalog({
                   controller={inlineModels.controller}
                 />
               ) : null}
-              {!cli.active && <div className="inline-ai-actions">
+              {!inlineCli && <div className="inline-ai-actions">
                 {(["description", "seoTitle"] as const).map((field) => (
                   <button
                     key={field}
@@ -2057,7 +2063,7 @@ export function Catalog({
                 ))}
               </div>}
               {inlineAiBusy && <SkeletonRegion className="inline-ai-pending" />}
-              {!cli.active && !inlineAiBusy && inlineAiPreview && (
+              {!inlineCli && !inlineAiBusy && inlineAiPreview && (
                 <div className="inline-ai-preview" role="region" aria-label="AI 候选草稿预览">
                   <div className="inline-ai-preview-meta">
                     <strong>

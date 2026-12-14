@@ -58,6 +58,11 @@ export function GenerationModelField({ id, kind, snapshot, controller, cliSelect
   );
 }
 
+export function modelRejectionMessage(name: string, model?: string) {
+  const modelId = model?.replace(/\p{Cc}/gu, "").trim().slice(0, 128) ?? "";
+  return `Model "${modelId}" is not on the reviewed static model list for ${name}. Choose an allowed model from the list, or leave the model unset to use ${name}'s default model.`;
+}
+
 export function CliModelControls({ selection }: { selection: CliSelection }) {
   const id = useId();
   const { entry, model, reasoningEffort, allowed, efforts, error, rejectedModel } = useSyncExternalStore(
@@ -84,7 +89,7 @@ export function CliModelControls({ selection }: { selection: CliSelection }) {
         <div id={id + "-model-help"} className="field-hint">
           Applies to this request only and is not saved as a preference. Only models from this CLI's reviewed static list can be selected.
           {invalidModel ? (
-            <p role="alert" className="field-error">{`Model "${rejectedModel ?? ""}" is not on the reviewed static model list for ${name}. Choose an allowed model from the list, or leave the model unset to use ${name}'s default model.`}</p>
+            <p role="alert" className="field-error">{modelRejectionMessage(name, rejectedModel)}</p>
           ) : (
             <p role="status">{model === undefined
               ? `When no model is specified, ${name} uses its default model.`

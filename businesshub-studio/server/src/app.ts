@@ -82,6 +82,7 @@ export type ServerOptions = {
   fetchImpl?: typeof fetch;
   outboundClient?: OutboundClient;
   customTestTransport?: ConstructorParameters<typeof CustomTestAction>[1];
+  customTestNow?: () => number;
   corsOrigin?: string;
   corsOrigins?: string[];
   rateLimitPerMinute?: number;
@@ -448,7 +449,7 @@ export async function executeServerAutomationRun(opts: {
 export function createBusinessHubServer(options: ServerOptions) {
   const aiRequestBudget = new AiRequestBudget();
   const { repo } = options;
-  const testAction = new CustomTestAction(repo, options.customTestTransport);
+  const testAction = new CustomTestAction(repo, options.customTestTransport, options.customTestNow);
   const appEnv: AppEnv =
     options.appEnv ??
     (process.env.APP_ENV === "production" ||
@@ -1472,8 +1473,8 @@ export function createBusinessHubServer(options: ServerOptions) {
           const configRef = customTest[1];
           const revision = Number(customTest[2]);
           if (method === "GET") {
-            const lastResult = await testAction.lastResult(actor, configRef, revision);
-            sendJson(req, res, 200, { lastResult }, traceId);
+            const result = await testAction.lastResultWithExpiry(actor, configRef, revision);
+            sendJson(req, res, 200, result, traceId);
           } else {
             const body = customTestRequestSchema.omit({ configRef: true, revision: true }).safeParse(await readJsonBody(req));
             if (!body.success) throw new CustomInputError(422, "VALIDATION_FAILED");

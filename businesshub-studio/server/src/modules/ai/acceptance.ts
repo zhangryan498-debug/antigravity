@@ -1,6 +1,9 @@
-import { customGenerationSchema } from "../../contracts.js";
+import { request as httpRequest, type RequestOptions, type IncomingMessage } from "node:http";
+import { request as httpsRequest } from "node:https";
+import { OutboundClient, OutboundRequestError } from "../outbound.js";
+import { customTestRequestSchema, customTestResponseSchema, customGenerationSchema } from "../../contracts.js";
 import { CustomInputError, generateCustomAnthropic, generateCustomGemini, generateCustomOpenAi,
-  qualifyCustomAction, validateCustomConfig } from "./custom.js";
+  sendCustomTest, qualifyCustomAction, validateCustomConfig } from "./custom.js";
 import { selectableAiModels } from "./models.js";
 import type { LlmProviderId } from "../../contracts.js";
 import type { AiModelAcceptance, Repository } from "../../db/repository.js";
@@ -97,6 +100,122 @@ export async function dispatchCustomSpendAlerts(repo: Repository, actor: { tenan
     const display = { totalSpendUsd: Number(row.total_usd_micros) / 1e6 };
     for (const channel of ["in-app", "modal"] as const) {
       await sinks[channel]({ ...route, channel }, display);
+    }
+  }
+}
+
+type TestActor = { tenantId: string; userId: string };
+type TestTransport = NonNullable<ConstructorParameters<typeof OutboundClient>[0]>;
+type TestSuccess = ReturnType<typeof customTestResponseSchema.parse>;
+type TestOutcome = TestSuccess | { testPassed: false; code: string; failedCheck?: string; billing?: "unknown" };
+type TestBucket = { busy: boolean; sent: number[]; last?: { revision: number; expires: number; result: TestOutcome } };
+const hourMs = 3_600_000;
+
+// Observe a flushed request or an early HTTP response. DNS and connection failures before send do not debit.
+function testClient(options: TestTransport, sent: () => void) {
+  const observe = (request: typeof httpRequest) =>
+    (url: RequestOptions, callback: (response: IncomingMessage) => void) => {
+      const req = request(url, response => { sent(); callback(response); });
+      req.once("finish", sent);
+      return req;
+    };
+  return new OutboundClient({ ...options,
+    httpRequest: observe(options.httpRequest ?? httpRequest) as typeof httpRequest,
+    httpsRequest: observe(options.httpsRequest ?? httpsRequest) as typeof httpsRequest });
+}
+
+/** One instance per server. Only the explicit Test route calls run. */
+export class CustomTestAction {
+  private readonly buckets = new Map<string, TestBucket>();
+  constructor(private readonly repo: Repository, private readonly transport: TestTransport = {},
+    private readonly now: () => number = Date.now) {}
+
+  private key(actor: TestActor, ref: string) { return JSON.stringify([actor.tenantId, actor.userId, ref]); }
+
+  private prune() {
+    const now = this.now();
+    for (const [key, bucket] of this.buckets) {
+      bucket.sent = bucket.sent.filter(time => time > now - hourMs);
+      if (bucket.last && bucket.last.expires <= now) delete bucket.last;
+      if (!bucket.busy && !bucket.sent.length && !bucket.last) this.buckets.delete(key);
+    }
+  }
+
+  async lastResult(actor: TestActor, configRef: string, revision: number) {
+    await this.repo.customAi({ ...actor, action: { kind: "settings", configRef, revision } });
+    this.prune();
+    const last = this.buckets.get(this.key(actor, configRef))?.last;
+    return last?.revision === revision ? last.result : null;
+  }
+
+  async run(actor: TestActor, input: unknown, keys?: CredentialKeys, policy?: Parameters<typeof validateCustomConfig>[1]) {
+    const request = customTestRequestSchema.safeParse(input);
+    if (!request.success) throw new CustomInputError(422, "VALIDATION_FAILED");
+    const { configRef, revision } = request.data;
+    const settings = await this.repo.customAi({ ...actor, action: { kind: "settings", configRef, revision } });
+    await qualifyCustomAction(String(settings.baseUrl), "test");
+    this.prune();
+    const key = this.key(actor, configRef);
+    const bucket: TestBucket = this.buckets.get(key) ?? { busy: false, sent: [] };
+    if (bucket.busy || bucket.sent.length >= 10) throw new CustomInputError(429, "TEST_RATE_LIMITED", true);
+    this.buckets.set(key, bucket);
+    bucket.busy = true;
+    let sent = false;
+    const client = testClient(this.transport, () => {
+      if (!sent) bucket.sent.push(this.now());
+      sent = true;
+    });
+    const remember = (result: TestOutcome) => {
+      bucket.last = { revision, expires: this.now() + 24 * hourMs, result };
+    };
+    let token: string | undefined;
+    try {
+      const requested = request.data.model ?? settings.defaultModelId;
+      if (typeof requested !== "string" || !requested) throw new CustomInputError(422, "VALIDATION_FAILED");
+      const resolved = await this.repo.customAi({ ...actor, action: { kind: "resolve", configRef, revision, testModel: requested } }, keys);
+      if (typeof resolved.token !== "string") throw new AiSettingsError("VALIDATION_FAILED");
+      token = resolved.token;
+      const config = validateCustomConfig({ configName: settings.name, protocol: resolved.protocol, baseUrl: resolved.baseUrl,
+        apiKey: resolved.apiKey ?? undefined, defaultModelId: settings.defaultModelId ?? undefined,
+        prices: settings.prices, presetModels: settings.presetModels }, policy);
+      let returned: string | null = null;
+      let inputTokens: number | null = null;
+      let outputTokens: number | null = null;
+      let wire: Awaited<ReturnType<typeof sendCustomTest>>;
+      try {
+        wire = await sendCustomTest(config, request.data, client, (id, usage) => {
+          returned = id;
+          inputTokens = usage.inputTokens ?? null;
+          outputTokens = usage.outputTokens ?? null;
+        });
+      } catch (err) {
+        if (err instanceof OutboundRequestError || (sent && err instanceof CustomInputError)) {
+          const deniedBeforeSend = !sent && err.code === "OUTBOUND_DESTINATION_DENIED";
+          await this.repo.customAi({ ...actor, action: { kind: "attempt", token, configRef, revision, requested, returned, status: "failed",
+            errorCode: err.code, failedCheck: err instanceof CustomInputError ? err.failedCheck : undefined,
+            inputTokens: deniedBeforeSend ? 0 : inputTokens, outputTokens: deniedBeforeSend ? 0 : outputTokens } });
+          token = undefined;
+          remember({ testPassed: false, code: err.code, ...(err instanceof CustomInputError && err.failedCheck && { failedCheck: err.failedCheck }),
+            ...(err.code === "PROVIDER_TIMEOUT" && { billing: "unknown" as const }) });
+        }
+        if (err instanceof OutboundRequestError) {
+          throw new CustomInputError(err.statusCode, err.code, ["PROVIDER_TIMEOUT", "OUTBOUND_NETWORK_ERROR"].includes(err.code));
+        }
+        throw err;
+      }
+      const receipt = await this.repo.customAi({ ...actor, action: { kind: "attempt", token, configRef, revision, requested,
+        returned: wire.returnedModel, inputTokens: wire.inputTokens ?? null, outputTokens: wire.outputTokens ?? null } });
+      token = undefined;
+      const result = customTestResponseSchema.parse({ testPassed: true, requestedModel: requested, returnedModel: wire.returnedModel,
+        identityStatus: requested === wire.returnedModel ? "verified" : "unverified_model_identity", usageStatus: wire.usageStatus,
+        ...(wire.usageStatus === "returned" && { inputTokens: wire.inputTokens, outputTokens: wire.outputTokens }),
+        ...(typeof receipt.spendMicros === "number" ? { spendCalculated: true, costUsd: receipt.spendMicros / 1e6 } : { spendCalculated: false }) });
+      remember(result);
+      return result;
+    } finally {
+      bucket.busy = false;
+      if (!bucket.sent.length && !bucket.last) this.buckets.delete(key);
+      if (token) await this.repo.customAi({ ...actor, action: { kind: "releaseTest", token } });
     }
   }
 }

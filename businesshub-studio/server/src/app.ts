@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { randomBytes } from "node:crypto";
 import { getHeapStatistics } from "node:v8";
-import { AiGenerationSelectionError, prepareAiGeneration } from "./modules/ai/acceptance.js";
+import { AiGenerationSelectionError, CustomTestAction, prepareAiGeneration } from "./modules/ai/acceptance.js";
 import { readAiModels, selectableAiModels, type TenantAiModelContext } from "./modules/ai/models.js";
 import { CustomInputError } from "./modules/ai/custom.js";
 import { AiSettingsError, privateSettings, maskedAiCredential, readTenantAiContext, sealAiCredential } from "./modules/ai/settings.js";
@@ -13,6 +13,7 @@ import { legacyRows, permitsSiteReferences, WorkspaceChangeError } from "./modul
 import { ShopifyCredentialError, validateCredentialKeys, type CredentialKeys } from "./modules/shopify/credentials.js";
 import {
   createSiteSchema,
+  customTestRequestSchema,
   patchSiteSchema,
   listingSourceSchema,
   backupEnvelopeSchema,
@@ -80,6 +81,7 @@ export type ServerOptions = {
   aiQualifiedModels?: readonly QualifiedModelList[];
   fetchImpl?: typeof fetch;
   outboundClient?: OutboundClient;
+  customTestTransport?: ConstructorParameters<typeof CustomTestAction>[1];
   corsOrigin?: string;
   corsOrigins?: string[];
   rateLimitPerMinute?: number;
@@ -446,6 +448,7 @@ export async function executeServerAutomationRun(opts: {
 export function createBusinessHubServer(options: ServerOptions) {
   const aiRequestBudget = new AiRequestBudget();
   const { repo } = options;
+  const testAction = new CustomTestAction(repo, options.customTestTransport);
   const appEnv: AppEnv =
     options.appEnv ??
     (process.env.APP_ENV === "production" ||
@@ -807,7 +810,9 @@ export function createBusinessHubServer(options: ServerOptions) {
     try {
       const customSave = (method === "POST" && /^\/api\/v1\/tenants\/[^/]+\/ai\/custom-configs$/.test(path)) ||
         (method === "PATCH" && /^\/api\/v1\/tenants\/[^/]+\/ai\/custom-configs\/[a-f0-9]{32}\/[1-9]\d*$/.test(path));
-      if (!customSave) checkRateLimit(`ip:${clientIp}`, rateLimitMax);
+      const customTest = (method === "GET" || method === "POST") &&
+        /^\/api\/v1\/tenants\/[^/]+\/ai\/custom-configs\/([a-f0-9]{32})\/([1-9]\d*)\/test$/.exec(path);
+      if (!customSave && !customTest) checkRateLimit(`ip:${clientIp}`, rateLimitMax);
 
       // 1. Health & Provider Readiness (不泄漏任何密钥原文！)
       if (method === "GET" && path === "/api/v1/health") {
@@ -1460,6 +1465,24 @@ export function createBusinessHubServer(options: ServerOptions) {
           return;
         }
 
+        if (customTest) {
+          const { session } = await requireTenantAccess(req, tenantId, "ai:generate");
+          if (req.url?.includes("?")) throw new HttpError(422, "INVALID_AI_CONTEXT", "Model context is server-owned");
+          const actor = { tenantId, userId: session.user.id };
+          const configRef = customTest[1];
+          const revision = Number(customTest[2]);
+          if (method === "GET") {
+            const lastResult = await testAction.lastResult(actor, configRef, revision);
+            sendJson(req, res, 200, { lastResult }, traceId);
+          } else {
+            const body = customTestRequestSchema.omit({ configRef: true, revision: true }).safeParse(await readJsonBody(req));
+            if (!body.success) throw new CustomInputError(422, "VALIDATION_FAILED");
+            const result = await testAction.run(actor, { ...body.data, configRef, revision }, options.aiCredentialKeys,
+              { allowLoopback: options.customTestTransport?.allowCustomLoopback });
+            sendJson(req, res, 200, result, traceId);
+          }
+          return;
+        }
         const customPolicy = subPath === "/ai/custom-policy";
         const customAudit = subPath === "/ai/custom-audit";
         if ((customPolicy && (method === "GET" || method === "PUT")) || (customAudit && method === "GET")) {
@@ -2711,7 +2734,8 @@ export function createBusinessHubServer(options: ServerOptions) {
         return;
       }
       if (err instanceof CustomInputError) {
-        sendJson(req, res, err.statusCode, { error: { code: err.code, message: err.code, retryable: err.retryable } }, traceId);
+        sendJson(req, res, err.statusCode, { error: { code: err.code, message: err.code, retryable: err.retryable,
+          ...(err.failedCheck && { failedCheck: err.failedCheck }) } }, traceId);
         return;
       }
       if (err instanceof AiSettingsError && ["PERMISSION_DENIED", "CONFIG_UNAVAILABLE", "CREDENTIAL_REENTRY_REQUIRED", "VALIDATION_FAILED"].includes(err.code)) {

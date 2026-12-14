@@ -1,11 +1,12 @@
 import { isIP } from "node:net";
 import type { LookupAddress } from "node:dns";
-import { TARGET_FIELD_MAX_LENGTH, customModelSchema, customConfigSchema, customGenerationSchema, type CustomConfig, type CustomProtocol } from "../../contracts.js";
+import { TARGET_FIELD_MAX_LENGTH, customModelSchema, customConfigSchema, customGenerationSchema, customTestRequestSchema, type CustomConfig, type CustomProtocol } from "../../contracts.js";
 import { buildSafePrompts, MAX_OUTPUT_TOKENS, validateSuggestionOutput, type GenerationContext } from "./providers.js";
 import { isPublicAddress, type OutboundClient } from "../outbound.js";
 
 export class CustomInputError extends Error {
-  constructor(readonly statusCode: number, readonly code: string, readonly retryable = false) { super(code); }
+  constructor(readonly statusCode: number, readonly code: string, readonly retryable = false,
+    readonly failedCheck?: "json_parse" | "ok_field_mismatch") { super(code); }
 }
 
 function reject(code = "VALIDATION_FAILED"): never { throw new CustomInputError(422, code); }
@@ -131,10 +132,10 @@ function legacyList(config: CustomConfig, fetchList: ModelListFetcher) {
   return fetchList({ method: "GET", url: config.baseUrl + (anthropic ? "/v1/models" : "/models"), headers });
 }
 
-async function readCustomJson(response: Response, action: "generation" | "discovery"): Promise<unknown> {
+async function readCustomJson(response: Response, action: "generation" | "discovery" | "test"): Promise<unknown> {
   if (!response.ok) {
     const status = response.status;
-    if (action === "generation" && [400, 404, 422].includes(status)) {
+    if (action !== "discovery" && [400, 404, 422].includes(status)) {
       // The checked transport has already bounded the body. Only the exact indicator is public.
       const body: unknown = await response.json().catch(() => undefined);
       if (field(field(body, "error"), "code") === "model_not_found") {
@@ -145,7 +146,10 @@ async function readCustomJson(response: Response, action: "generation" | "discov
   }
   const invalidCode = action === "generation" ? "OUTPUT_SCHEMA_INVALID" : "PROVIDER_MODEL_LIST_INVALID";
   try { return await response.json(); }
-  catch { throw new CustomInputError(502, invalidCode); }
+  catch {
+    if (action === "test") throw new CustomInputError(502, "TEST_RESPONSE_INVALID", false, "json_parse");
+    throw new CustomInputError(502, invalidCode);
+  }
 }
 
 async function checkedCustomList(config: CustomConfig, client: OutboundClient) {
@@ -237,6 +241,48 @@ async function generateCustom(protocol: CustomProtocol, configInput: unknown, ge
   const data = await readCustomJson(response, "generation");
   const returnedModel = field(data, gemini ? "modelVersion" : "model");
   if (typeof returnedModel !== "string" || !returnedModel.trim()) throw new CustomInputError(502, "PROVIDER_IDENTITY_INVALID");
+  const raw = parseCustomContent(data, protocol);
+  const output = validateSuggestionOutput(raw, maxChars);
+  return { output, requestedModel: model, returnedModel,
+    identityStatus: model === returnedModel ? "verified" : "unverified_model_identity",
+    ...(model !== returnedModel && { identityNotice: "unverified model identity" }),
+    ...customUsage(field(data, gemini ? "usageMetadata" : "usage"), config, model),
+  };
+}
+
+/** One synthetic operation. The caller owns authorization, accounting and the Test allowance. */
+export async function sendCustomTest(config: CustomConfig, selection: unknown, client: OutboundClient,
+  recordReply: (id: string | null, usage: CustomUsage) => void) {
+  const parsed = customTestRequestSchema.safeParse(selection);
+  if (!parsed.success) return reject();
+  const { confirmed: _confirmed, ...input } = parsed.data;
+  const { model } = validateCustomGeneration(input, config);
+  await qualifyCustomAction(config.baseUrl, "test");
+  const { protocol } = config;
+  const prompt = 'Reply with {"ok":true}.';
+  const gemini = protocol === "gemini-generate-content";
+  const path = gemini ? "models/" + encodeURIComponent(model) + ":generateContent"
+    : protocol === "anthropic-messages" ? "v1/messages" : "chat/completions";
+  const body = gemini ? { contents: [{ role: "user", parts: [{ text: prompt }] }],
+    generationConfig: { maxOutputTokens: 16, responseMimeType: "application/json" } }
+    : { model, messages: [{ role: "user", content: prompt }], max_tokens: 16 };
+  const response = await client.requestCustom({ baseUrl: config.baseUrl, protocol, apiKey: config.apiKey ?? null,
+    action: "test", path, body: JSON.stringify(body) });
+  const data = await readCustomJson(response, "test");
+  const returnedModel = field(data, gemini ? "modelVersion" : "model");
+  const usage = customUsage(field(data, gemini ? "usageMetadata" : "usage"), config, model);
+  recordReply(typeof returnedModel === "string" ? returnedModel : null, usage);
+  if (typeof returnedModel !== "string" || !returnedModel.trim()) throw new CustomInputError(502, "PROVIDER_IDENTITY_INVALID");
+  const content = parseCustomContent(data, protocol);
+  if (content === null || typeof content !== "object" || Array.isArray(content))
+    throw new CustomInputError(502, "TEST_RESPONSE_INVALID", false, "json_parse");
+  if (field(content, "ok") !== true) throw new CustomInputError(502, "TEST_RESPONSE_INVALID", false, "ok_field_mismatch");
+  return { requestedModel: model, returnedModel, ...usage };
+}
+
+function parseCustomContent(data: unknown, protocol: CustomProtocol): unknown {
+  const gemini = protocol === "gemini-generate-content";
+  const anthropic = protocol === "anthropic-messages";
   const blocks = field(data, gemini ? "candidates" : anthropic ? "content" : "choices");
   let content: unknown;
   if (Array.isArray(blocks)) {
@@ -258,10 +304,5 @@ async function generateCustom(protocol: CustomProtocol, configInput: unknown, ge
     try { raw = JSON.parse(content); }
     catch { /* The shared validator rejects malformed content. */ }
   }
-  const output = validateSuggestionOutput(raw, maxChars);
-  return { output, requestedModel: model, returnedModel,
-    identityStatus: model === returnedModel ? "verified" : "unverified_model_identity",
-    ...(model !== returnedModel && { identityNotice: "unverified model identity" }),
-    ...customUsage(field(data, gemini ? "usageMetadata" : "usage"), config, model),
-  };
+  return raw;
 }

@@ -52,6 +52,7 @@ import {
   type SuggestionRecord,
   type SuggestionTarget,
 } from "./domain/cloudClient";
+import { CliForm, useCliMode, type CliItem } from "./CliQuotaDashboard";
 import { GenerationModelField } from "./GenerationModelField";
 import { useGenerationModelSelector } from "./useGenerationModelSelector";
 import { canSubmitFor, submitValue } from "./domain/modelSelectorWiring";
@@ -1185,7 +1186,8 @@ export function CloudWorkbench({
 
   // A1r2 F2-S2: one selector for this form; the single and batch buttons
   // submit through it ("single" / "batch"), and only batch locks it.
-  const models = useGenerationModelSelector(session);
+  const cli = useCliMode(session);
+  const models = useGenerationModelSelector(session, { open: Boolean(session && !cli.active) });
   const modelFieldId = useId();
   const singleBlocked = !canSubmitFor(models.snapshot, "single");
   const batchBlocked = !canSubmitFor(models.snapshot, "batch");
@@ -1248,9 +1250,18 @@ export function CloudWorkbench({
     });
   };
 
+  const productItem = (p: typeof activeProducts[number], field: typeof productField): CliItem => ({
+    label: p.name, target: { kind: "product", productId: p.id, field },
+    draft: { name: p.name, category: p.category },
+  });
+  const cliProduct = activeProducts.find(p => p.id === selectedProductId);
+  const cliItems: CliItem[] = targetScope === "site"
+    ? canGenerateSelectedSiteAi ? [{ label: selectedAiSiteId, target: { kind: "site", field: siteField } }] : []
+    : cliProduct ? [productItem(cliProduct, productField)] : [];
+
   const handleGenerateSuggestion = (e: FormEvent) => {
     e.preventDefault();
-    if (targetScope === "site" && !canGenerateSelectedSiteAi) return;
+    if (cli.active || (targetScope === "site" && !canGenerateSelectedSiteAi)) return;
     const target: SuggestionTarget =
       targetScope === "product"
         ? {
@@ -2785,7 +2796,14 @@ export function CloudWorkbench({
                 </>
               )}
 
-              {models.snapshot.mode === "legacy" ? (
+              {cli.control(Boolean(busy))}
+              {cli.active && session ? (
+                <CliForm key={targetScope === "site" ? selectedAiSiteId : "products"} session={session}
+                  siteId={targetScope === "site" ? selectedAiSiteId : undefined}
+                  items={cliItems} tone={tone} batch={targetScope === "product" ? missingCopyProducts.flatMap(p =>
+                    (["description", "seoTitle"] as const).filter(field => !p[field].trim()).map(field => productItem(p, field))
+                  ) : undefined} />
+              ) : models.snapshot.mode === "legacy" ? (
               <label>
                 <span>选择大模型接口</span>
                 <select
@@ -2827,7 +2845,7 @@ export function CloudWorkbench({
                 <span>{factInfo.value}</span>
               </div>
 
-              <div
+              {!cli.active && <div
                 className="cloud-form-actions"
                 style={{ gridColumn: "1 / -1" }}
               >
@@ -2855,7 +2873,7 @@ export function CloudWorkbench({
                 >
                   <BusyLabel busy={busy === "batch-ai"} idle={`一键批量补齐缺内容商品建议（当前缺文案 ${missingCopyProducts.length} 件）`} active="正在批量生成…" />
                 </button>
-              </div>
+              </div>}
             </form>
 
             {/* 建议审核列表 */}

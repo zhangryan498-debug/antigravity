@@ -47,6 +47,7 @@ import { Icon } from "./Icon";
 import { formatInlineSuggestionError } from "./p14ErrorCopy";
 import { ProductThumbCell } from "./ProductThumbCell";
 import { createPortal } from "react-dom";
+import { CliForm, useCliMode } from "./CliQuotaDashboard";
 import { GenerationModelField } from "./GenerationModelField";
 import { useGenerationModelSelector } from "./useGenerationModelSelector";
 import { canSubmitFor, submitValue } from "./domain/modelSelectorWiring";
@@ -809,6 +810,7 @@ export function Catalog({
   const [editing, setEditing] = useState<string | null>(null);
   // A1r2 F2-S2: inline generation shares the session-scoped selector store;
   // opening or switching the edited product reopens it on the committed choice.
+  const cli = useCliMode(cloudSession ?? null, editing);
   const inlineModels = useGenerationModelSelector(cloudSession ?? null, {
     reopenKey: editing,
     open: Boolean(cloudSession && editing && editing !== "new"),
@@ -1932,7 +1934,19 @@ export function Catalog({
                   : "本地结构化草稿模板"}
                 ）
               </span>
-              {inlineCloud ? (
+              {inlineCloud && cli.control(Boolean(inlineAiBusy))}
+              {cli.active && cloudSession && product && product.status !== "archived" && (
+                <CliForm session={cloudSession} items={(["description", "seoTitle"] as const).map(field => ({
+                  label: product.name, target: { kind: "product", productId: product.id, field },
+                }))} editor={() => {
+                  const form = new FormData(editFormRef.current!);
+                  return { name: String(form.get("name") ?? "").trim(), category: String(form.get("category") ?? "").trim() };
+                }} apply={(field, text) => {
+                  const el = editFormRef.current?.elements.namedItem(field);
+                  if (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) el.value = text;
+                }} />
+              )}
+              {!cli.active && inlineCloud ? (
                 <GenerationModelField
                   id={inlineModelFieldId}
                   kind="inline"
@@ -1940,7 +1954,7 @@ export function Catalog({
                   controller={inlineModels.controller}
                 />
               ) : null}
-              <div className="inline-ai-actions">
+              {!cli.active && <div className="inline-ai-actions">
                 {(["description", "seoTitle"] as const).map((field) => (
                   <button
                     key={field}
@@ -2041,9 +2055,9 @@ export function Catalog({
                     />
                   </button>
                 ))}
-              </div>
+              </div>}
               {inlineAiBusy && <SkeletonRegion className="inline-ai-pending" />}
-              {!inlineAiBusy && inlineAiPreview && (
+              {!cli.active && !inlineAiBusy && inlineAiPreview && (
                 <div className="inline-ai-preview" role="region" aria-label="AI 候选草稿预览">
                   <div className="inline-ai-preview-meta">
                     <strong>

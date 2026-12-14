@@ -784,6 +784,7 @@ type CustomAction =
   | { kind: "revoke" | "settings" | "beginEdit" | "cancelEdit"; configRef: string; revision: number }
   | { kind: "price"; configRef: string; revision: number; model: string; input: number | null; output: number | null }
   | { kind: "pin"; configRef: string; revision: number; model: string; effort: "low" | "medium" | "high" | null }
+  | { kind: "clearPin"; configRef: string; revision: number }
   | { kind: "consent"; configRef: string; revision: number; category: string }
   | { kind: "attempt"; configRef: string; revision: number; requested: string; returned?: string | null;
       token?: string; failedCheck?: "json_parse" | "ok_field_mismatch" | null;
@@ -945,6 +946,9 @@ function* customOperation({ tenantId, userId, action }: CustomInput, keys?: Cred
     if (action.effort !== null && !config.supports_reasoning_effort) throw new AiSettingsError("VALIDATION_FAILED");
     yield [`INSERT INTO custom_ai_pins VALUES (?,?,?,?,?,?) ON CONFLICT (tenant_id,user_id,config_ref,revision)
       DO UPDATE SET model_id=excluded.model_id,reasoning_effort=excluded.reasoning_effort`,tenantId,userId,configRef,revision,action.model,action.effort];
+  }
+  if (action.kind === "clearPin") {
+    yield ["DELETE FROM custom_ai_pins WHERE tenant_id=? AND user_id=? AND config_ref=? AND revision=?", tenantId, userId, configRef, revision];
   }
   if (action.kind === "consent") {
     yield [`INSERT INTO custom_ai_consents VALUES (?,?,?,?) ON CONFLICT (config_ref,recipient,category)

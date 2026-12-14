@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { randomBytes } from "node:crypto";
 import { getHeapStatistics } from "node:v8";
-import { AiGenerationSelectionError, CustomTestAction, prepareAiGeneration } from "./modules/ai/acceptance.js";
+import { AiGenerationSelectionError, CustomTestAction, prepareAiGeneration, runAcceptedCustomGeneration } from "./modules/ai/acceptance.js";
 import { readAiModels, selectableAiModels, type TenantAiModelContext } from "./modules/ai/models.js";
 import { CustomInputError } from "./modules/ai/custom.js";
 import { AiSettingsError, privateSettings, recordCustomConsent, maskedAiCredential, readTenantAiContext, sealAiCredential } from "./modules/ai/settings.js";
@@ -14,6 +14,7 @@ import { ShopifyCredentialError, validateCredentialKeys, type CredentialKeys } f
 import {
   createSiteSchema,
   customTestRequestSchema,
+  customGenerationSchema,
   patchSiteSchema,
   listingSourceSchema,
   backupEnvelopeSchema,
@@ -168,6 +169,9 @@ async function readRawBody(req: IncomingMessage): Promise<Buffer> {
   checkBodyMemory();
   return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
 }
+
+const singleCustomSuggestionSchema = generateSuggestionInputSchema.omit({ provider: true, model: true })
+  .extend(customGenerationSchema.shape).strict();
 
 async function readJsonBody(
   req: IncomingMessage,
@@ -1650,14 +1654,31 @@ export function createBusinessHubServer(options: ServerOptions) {
               if (cached.sourceSiteId && !(await siteAccess(session.user.id)).visible.has(cached.sourceSiteId)) {
                 throw new HttpError(404, "SITE_NOT_FOUND", "Site unavailable");
               }
-              const {suggestion} = z.object({suggestion:z.object({id:z.string()})}).parse(replay);
+              const { auditRef, ...payload } = z.object({
+                suggestion: z.object({ id: z.string() }).passthrough(),
+                custom: z.record(z.string(), z.unknown()).optional(),
+                auditRef: z.string().optional(),
+              }).passthrough().parse(replay);
+              const { suggestion } = payload;
               const live = await repo.getSuggestion(tenantId,suggestion.id);
               if (!live || (live.siteId && !(await siteAccess(session.user.id)).visible.has(live.siteId))) throw new HttpError(404,"SUGGESTION_NOT_FOUND","Suggestion unavailable");
               await authorizeGeneration(live.target.kind, live.siteId ?? "site-default");
-              sendJson(req,res,cached.statusCode,replay,traceId);
+              if (auditRef && payload.custom && hasPermission(role, "tenant:manage")) {
+                const { rows } = await repo.customAi({ tenantId, userId: session.user.id, action: { kind: "audit" } });
+                const row = Array.isArray(rows) && rows.find(entry => entry.audit_ref === auditRef);
+                if (row) payload.custom = { ...payload.custom, requestedModel: row.requested_id, returnedModel: row.returned_id };
+              }
+              sendJson(req,res,cached.statusCode,payload,traceId);
               return;
             }
           }
+          const fields = requestBody && typeof requestBody === "object" ? requestBody : {};
+          const customRequest = ["configRef", "revision", "reasoningEffort"].some(
+            field => Object.prototype.hasOwnProperty.call(fields, field),
+          );
+          const custom = customRequest ? singleCustomSuggestionSchema.safeParse(requestBody) : undefined;
+          if (custom && !custom.success) throw new CustomInputError(422,
+            custom.error.issues.some(issue => issue.path[0] === "model") ? "LLM_MODEL_NOT_ALLOWED" : "VALIDATION_FAILED");
           const input = generateSuggestionInputSchema.parse(requestBody);
           const siteDraft = await authorizeGeneration(input.target.kind, input.target.kind === "site" ? input.target.siteId : undefined);
           const tenant = (await repo.getTenant(tenantId))!;
@@ -1668,8 +1689,7 @@ export function createBusinessHubServer(options: ServerOptions) {
               "当前租户已开启 AI 成本熔断开关，暂停新建议生成",
             );
           }
-          const spentToday = await repo.getTodayAiSpendMicros(tenantId);
-          if (spentToday >= tenant.dailyBudgetUsdMicros) {
+          if (!custom && await repo.getTodayAiSpendMicros(tenantId) >= tenant.dailyBudgetUsdMicros) {
             throw new HttpError(
               429,
               "BUDGET_EXCEEDED",
@@ -1679,7 +1699,6 @@ export function createBusinessHubServer(options: ServerOptions) {
 
           const ws = await repo.getWorkspace(tenantId);
           if (siteDraft) ws.state.site = siteDraft;
-          const selected = await prepareAiGeneration(repo, tenantId, session.user.id, generation.order, input, getProviderConfig(), options);
           buildSafePrompts({ target: input.target, state: ws.state, maxChars: 1 });
           const { draft, target } = input;
           const promptState = draft && target.kind === "product"
@@ -1693,30 +1712,49 @@ export function createBusinessHubServer(options: ServerOptions) {
               }
             : ws.state;
           try {
-            const gen = await runValidatedSuggestionGeneration(
-              selected.provider,
-              input.target,
-              promptState,
-              selected.config,
-              {
-                tone: input.tone,
-                language: input.language,
-                fetchImpl: options.fetchImpl,
+            const runOfficial = async () => {
+              const selected = await prepareAiGeneration(repo, tenantId, session.user.id, generation.order, input, getProviderConfig(), options);
+              const gen = await runValidatedSuggestionGeneration(
+                selected.provider,
+                input.target,
+                promptState,
+                selected.config,
+                {
+                  tone: input.tone,
+                  language: input.language,
+                  fetchImpl: options.fetchImpl,
+                  tenantId,
+                  requestBudget: aiRequestBudget,
+                  beforeGenerate: async () => { if (selected.acceptance) await repo.acceptAiModelPreference(selected.acceptance); },
+                },
+              );
+              await repo.recordAiAttempt({
                 tenantId,
-                requestBudget: aiRequestBudget,
-                beforeGenerate: async () => { if (selected.acceptance) await repo.acceptAiModelPreference(selected.acceptance); },
-              },
-            );
-            await repo.recordAiAttempt({
-              tenantId,
-              provider: gen.provider,
-              model: gen.model,
-              status: "succeeded",
-              inputTokens: gen.inputTokens,
-              outputTokens: gen.outputTokens,
-              estimatedUsdMicros: gen.estimatedUsdMicros,
-              pricing: selected.config.modelPrice,
-            });
+                provider: gen.provider,
+                model: gen.model,
+                status: "succeeded",
+                inputTokens: gen.inputTokens,
+                outputTokens: gen.outputTokens,
+                estimatedUsdMicros: gen.estimatedUsdMicros,
+                pricing: selected.config.modelPrice,
+              });
+              return { ...gen, pricing: selected.config.modelPrice, custom: undefined, identity: undefined, auditRef: undefined };
+            };
+            const runCustom = async (data: z.infer<typeof singleCustomSuggestionSchema>) => {
+              const { target, draft: _draft, tone, language, ...selection } = data;
+              const actor = { tenantId, userId: session.user.id };
+              const settings = await repo.customAi({ ...actor, action: { kind: "settings",
+                configRef: selection.configRef, revision: selection.revision } });
+              const result = await runAcceptedCustomGeneration(repo, actor, selection,
+                { target, state: promptState, tone, language }, options.customTestTransport ?? options.outboundClient ?? outboundClient, options.aiCredentialKeys);
+              const { output, requestedModel, returnedModel, auditRef, ...receipt } = result;
+              return { output, generatedBy: "custom:" + settings.protocol, custom: receipt, pricing: undefined,
+                auditRef, identity: receipt.identityStatus === "unverified_model_identity"
+                  ? { requestedModel, returnedModel: returnedModel.slice(0, 256) } : undefined,
+                inputTokens: result.inputTokens ?? 0, outputTokens: result.outputTokens ?? 0,
+                estimatedUsdMicros: "costUsd" in result ? Math.round(result.costUsd * 1e6) : 0 };
+            };
+            const gen = custom?.success ? await runCustom(custom.data) : await runOfficial();
             const suggestion = await repo.createSuggestion({
               tenantId,
               target: input.target,
@@ -1744,23 +1782,25 @@ export function createBusinessHubServer(options: ServerOptions) {
                 generatedBy: gen.generatedBy,
                 target: input.target,
                 estimatedUsdMicros: gen.estimatedUsdMicros,
-                pricing: selected.config.modelPrice,
+                pricing: gen.pricing,
               },
             });
-            const payload = { suggestion };
+            const statusCode = gen.custom ? 200 : 201;
+            const payload = { suggestion, ...(gen.custom && { custom: gen.custom }) };
             if (idemKey) {
               await repo.saveIdempotencyRecord({
                 tenantId,
                 idemKey,
                 method,
                 path,
-                statusCode: 201,
-                response: payload,
+                statusCode,
+                response: gen.identity ? { ...payload, auditRef: gen.auditRef } : payload,
                 actorId: session.user.id,
                 digest: requestDigest(requestBody),
               });
             }
-            sendJson(req, res, 201, payload, traceId);
+            sendJson(req, res, statusCode, gen.identity
+              ? { ...payload, custom: { ...gen.custom, ...gen.identity } } : payload, traceId);
             return;
           } catch (err) {
             if (err instanceof LlmSuggestionError) {

@@ -196,22 +196,26 @@ function customUsage(value: unknown, config: CustomConfig, model: string): Custo
 }
 
 export async function generateCustomOpenAi(configInput: unknown, generationInput: unknown,
-  context: Omit<GenerationContext, "maxChars">, client: OutboundClient, policy: LocalPolicy = {}) {
-  return generateCustom("openai-compatible", configInput, generationInput, context, client, policy);
+  context: Omit<GenerationContext, "maxChars">, client: OutboundClient, policy: LocalPolicy = {},
+  recordReply?: (id: string | null, usage: CustomUsage) => void) {
+  return generateCustom("openai-compatible", configInput, generationInput, context, client, policy, recordReply);
 }
 
 export async function generateCustomAnthropic(configInput: unknown, generationInput: unknown,
-  context: Omit<GenerationContext, "maxChars">, client: OutboundClient, policy: LocalPolicy = {}) {
-  return generateCustom("anthropic-messages", configInput, generationInput, context, client, policy);
+  context: Omit<GenerationContext, "maxChars">, client: OutboundClient, policy: LocalPolicy = {},
+  recordReply?: (id: string | null, usage: CustomUsage) => void) {
+  return generateCustom("anthropic-messages", configInput, generationInput, context, client, policy, recordReply);
 }
 
 export async function generateCustomGemini(configInput: unknown, generationInput: unknown,
-  context: Omit<GenerationContext, "maxChars">, client: OutboundClient, policy: LocalPolicy = {}) {
-  return generateCustom("gemini-generate-content", configInput, generationInput, context, client, policy);
+  context: Omit<GenerationContext, "maxChars">, client: OutboundClient, policy: LocalPolicy = {},
+  recordReply?: (id: string | null, usage: CustomUsage) => void) {
+  return generateCustom("gemini-generate-content", configInput, generationInput, context, client, policy, recordReply);
 }
 
 async function generateCustom(protocol: CustomProtocol, configInput: unknown, generationInput: unknown,
-  context: Omit<GenerationContext, "maxChars">, client: OutboundClient, policy: LocalPolicy = {}) {
+  context: Omit<GenerationContext, "maxChars">, client: OutboundClient, policy: LocalPolicy = {},
+  recordReply?: (id: string | null, usage: CustomUsage) => void) {
   const config = validateCustomConfig(configInput, policy);
   await qualifyCustomAction(config.baseUrl, "generation");
   if (config.protocol !== protocol) return reject();
@@ -240,13 +244,15 @@ async function generateCustom(protocol: CustomProtocol, configInput: unknown, ge
   });
   const data = await readCustomJson(response, "generation");
   const returnedModel = field(data, gemini ? "modelVersion" : "model");
+  const usage = customUsage(field(data, gemini ? "usageMetadata" : "usage"), config, model);
+  recordReply?.(typeof returnedModel === "string" ? returnedModel : null, usage);
   if (typeof returnedModel !== "string" || !returnedModel.trim()) throw new CustomInputError(502, "PROVIDER_IDENTITY_INVALID");
   const raw = parseCustomContent(data, protocol);
   const output = validateSuggestionOutput(raw, maxChars);
   return { output, requestedModel: model, returnedModel,
     identityStatus: model === returnedModel ? "verified" : "unverified_model_identity",
     ...(model !== returnedModel && { identityNotice: "unverified model identity" }),
-    ...customUsage(field(data, gemini ? "usageMetadata" : "usage"), config, model),
+    ...usage,
   };
 }
 

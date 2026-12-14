@@ -1,4 +1,5 @@
 import { OUTBOUND_MAX_BYTES, OutboundRequestError } from "../src/modules/outbound.js";
+import { AiSettingsError } from "../src/modules/ai/settings.js";
 import { randomUUID } from "node:crypto";
 import type { AddressInfo } from "node:net";
 import { expect, it, vi } from "vitest";
@@ -128,6 +129,77 @@ it.each(scenarios)("persists completed suggestions across %s", async (scenario, 
     if (scenario === "oversize") expect(body.error.code).toBe("PROVIDER_BODY_TOO_LARGE");
     if (scenario === "pin") expect(body.error.code).toBe("PIN_REVALIDATION_REQUIRED");
     if (scenario === "consent") expect(body.error.code).toBe("CUSTOM_CONSENT_REQUIRED");
+  } finally {
+    await new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections(); });
+    await repo.close();
+  }
+});
+
+it.each([
+  ["localhost", 200, ""],
+  ["mixed localhost", 422, "OUTBOUND_DESTINATION_DENIED"],
+  ["invalid localhost path", 422, "VALIDATION_FAILED"],
+  ["valid", 200, ""],
+  ["opted out", 403, "PERMISSION_DENIED"],
+  ["foreign", 409, "CONFIG_UNAVAILABLE"],
+  ["revoked", 409, "CONFIG_UNAVAILABLE"],
+  ["stale", 409, "CONFIG_UNAVAILABLE"],
+  ["held", 422, "OUTBOUND_DESTINATION_DENIED"],
+  ["consent", 403, "CUSTOM_CONSENT_REQUIRED"],
+  ["missing default", 422, "VALIDATION_FAILED"],
+  ["static destination", 422, "OUTBOUND_DESTINATION_DENIED"],
+  ["item resolution", 503, "LLM_CREDENTIAL_UNAVAILABLE"],
+  ["item resolution", 422, "VALIDATION_FAILED"],
+  ["item resolution", 422, "CREDENTIAL_REENTRY_REQUIRED"],
+] as const)("checks %s before sending (%i %s)", async (scenario, status, code) => {
+  const repo = new SqliteRepository();
+  const f = await setupCustomFixture(repo);
+  const wire = outboundFixture();
+  const local = scenario.includes("localhost");
+  if (local) wire.lookup.mockResolvedValue([{ address: "127.0.0.1", family: 4 },
+    { address: scenario === "mixed localhost" ? "192.0.2.1" : "::1", family: scenario === "mixed localhost" ? 4 : 6 }]);
+  const server = createBusinessHubServer({ repo, aiCredentialKeys: f.keys, outboundClient: wire.client,
+    ...(local && { customTestTransport: { allowCustomLoopback: true, lookup: wire.lookup } }) });
+  try {
+    let ref = f.ref;
+    if (scenario === "foreign") ref = (await setupCustomFixture(repo)).ref;
+    if (scenario === "opted out") await f.call({ kind: "policy", enabled: false, timezone: "UTC", ceilingMicros: null });
+    if (scenario === "revoked") await f.call({ kind: "revoke", ...ref });
+    if (scenario === "stale") ref = { ...ref, revision: ref.revision + 1 };
+    if (local || scenario === "held" || scenario === "consent" || scenario === "static destination") {
+      const baseUrl = local ? "http://localhost" + (scenario === "invalid localhost path" ? "/a/../b" : "") :
+        scenario === "held" ? "https://dashscope.aliyuncs.com" :
+        scenario === "consent" ? "https://other.example" : "https://10.0.0.1";
+      const created = await f.call({ kind: "create", name: "Other", protocol: "openai-compatible", baseUrl, apiKey: "synthetic" });
+      ref = { configRef: String(created.configRef), revision: 1 };
+      if (scenario !== "consent") await f.call({ kind: "consent", ...ref, category: "products" });
+    }
+    const ws = await repo.getWorkspace(f.tenantId);
+    ws.state.products = scenario === "item resolution" ? ws.state.products.slice(0, 1).map(p => ({ ...p, description: "" })) : [];
+    vi.spyOn(repo, "getWorkspace").mockResolvedValue(ws);
+    const call = repo.customAi.bind(repo);
+    const actions = vi.spyOn(repo, "customAi").mockImplementation((request, keys) => {
+      if (scenario === "item resolution" && request.action.kind === "resolve") throw new AiSettingsError(code);
+      return call(request, keys);
+    });
+    const persist = vi.spyOn(repo, "createSuggestion");
+    const token = await repo.createSession(f.userId, f.tenantId);
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as AddressInfo).port;
+    const response = await fetch(`http://127.0.0.1:${port}/api/v1/tenants/${f.tenantId}/suggestions/batch-generate`, {
+      method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ ...ref, ...(scenario !== "missing default" && { model: "fixture" }), fields: ["description"], maxProducts: 1 }),
+    });
+    const body = await response.json();
+    expect(response.status, JSON.stringify(body)).toBe(status);
+    expect(body).toMatchObject(code ? { error: { code } } : { state: "completed", createdCount: 0, skippedCount: 0, suggestions: [] });
+    expect(actions.mock.calls.map(([request]) => request.action.kind)).toEqual(
+      expect.arrayContaining(["settings"]));
+    expect(actions.mock.calls.every(([request]) => ["settings", "resolve"].includes(request.action.kind))).toBe(true);
+    expect(persist).not.toHaveBeenCalled();
+    if (scenario === "localhost" || scenario === "mixed localhost") expect(wire.lookup.mock.calls).toEqual([["localhost"]]);
+    else expect(wire.lookup).not.toHaveBeenCalled();
+    expect(wire.calls).toHaveLength(0);
   } finally {
     await new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections(); });
     await repo.close();

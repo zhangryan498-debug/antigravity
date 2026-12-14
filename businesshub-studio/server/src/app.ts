@@ -111,6 +111,16 @@ class HttpError extends Error {
   }
 }
 
+function aiSettingsStatus(code: string) {
+  switch (code) {
+    case "PERMISSION_DENIED": return 403;
+    case "CONFIG_UNAVAILABLE": return 409;
+    case "CREDENTIAL_REENTRY_REQUIRED":
+    case "VALIDATION_FAILED": return 422;
+    default: return 503;
+  }
+}
+
 function requestDigest(body: unknown) {
   const canonical = JSON.stringify(body, (_key,value) => value && typeof value === "object" && !Array.isArray(value) ? Object.fromEntries(Object.keys(value).sort().map(key => [key,value[key]])) : value);
   return createHash("sha256").update(canonical).digest("hex");
@@ -1894,7 +1904,7 @@ export function createBusinessHubServer(options: ServerOptions) {
               sendJson(req, res, 200, { ...outcome, suggestions: created }, traceId);
             } else {
               const code = "code" in batch ? batch.code : (removed ? "PERMISSION_DENIED" : "CONFIG_UNAVAILABLE");
-              const status = ("statusCode" in batch ? batch.statusCode : undefined) ?? (removed || code === "PERMISSION_DENIED" ? 403 : 409);
+              const status = ("statusCode" in batch ? batch.statusCode : undefined) ?? (removed ? 403 : code === "PIN_REVALIDATION_REQUIRED" ? 409 : aiSettingsStatus(code));
               sendJson(req, res, status, { ...outcome, ...(!removed && { suggestions: created }),
                 causes: batch.causes, error: { code, message: code, retryable: "retryable" in batch && batch.retryable === true } }, traceId);
             }
@@ -2838,13 +2848,9 @@ export function createBusinessHubServer(options: ServerOptions) {
           ...(err.failedCheck && { failedCheck: err.failedCheck }) } }, traceId);
         return;
       }
-      if (err instanceof AiSettingsError && ["PERMISSION_DENIED", "CONFIG_UNAVAILABLE", "CREDENTIAL_REENTRY_REQUIRED", "VALIDATION_FAILED"].includes(err.code)) {
-        const status = err.code === "PERMISSION_DENIED" ? 403 : err.code === "CONFIG_UNAVAILABLE" ? 409 : 422;
-        sendJson(req, res, status, { error: { code: err.code, message: err.code } }, traceId);
-        return;
-      }
       if (err instanceof AiSettingsError) {
-        sendJson(req, res, 503, { error: { code: err.code, message: "AI credential configuration unavailable" } }, traceId);
+        const status = aiSettingsStatus(err.code);
+        sendJson(req, res, status, { error: { code: err.code, message: status === 503 ? "AI credential configuration unavailable" : err.code } }, traceId);
         return;
       }
       if (err instanceof ShopifyCredentialError) {

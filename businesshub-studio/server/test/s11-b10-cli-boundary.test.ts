@@ -468,20 +468,35 @@ describe('P5 guarded route rejection', () => {
     const { Readable } = await import('node:stream');
     const { randomBytes } = await import('node:crypto');
     const { createBusinessHubServer } = await import('../src/app');
-    const { SqliteRepository } = await import('../src/db/repository');
+    const { createDefaultStudioSeed } = await import('../src/contracts');
     const { readAiStartupConfig } = await import('../src/startup-config');
     const { syntheticPricedModels } = await import('./synthetic-model-prices');
-    const repo = new SqliteRepository();
-    try {
-      const actor = await repo.registerUserWithTenant({ email: 'p5@fixture.invalid', password: 'synthetic-password', displayName: 'P5', tenantName: 'P5' });
-      const token = await repo.createSession(actor.user.id, actor.tenant.id);
+    const actor = { user: { id: 'user_fixture', email: 'p5@fixture.invalid' }, tenant: { id: 'tenant_fixture', aiCircuitOpen: false, dailyBudgetUsdMicros: 10000000 } };
+    const token = 'fixture-session';
+    let settings: { provider: string; region: string; encryptedCredential: string } | null = null;
+    const repo = {
+      resolveSession: async (value: string) => value === token ? actor : null,
+      getMembership: async () => ({ status: 'active', role: 'owner' }),
+      getTenantAiSettings: async () => settings,
+      saveTenantAiSettings: async (_tenant: string, value: NonNullable<typeof settings>) => { settings = value; },
+      getTenantDefaultModel: async () => undefined,
+      getAiModelPreference: async () => null,
+      getSiteGenerationDraft: async () => undefined,
+      getTenant: async () => actor.tenant,
+      getTodayAiSpendMicros: async () => 0,
+      getWorkspace: async () => ({ state: createDefaultStudioSeed() }),
+      acceptAiModelPreference: async () => {},
+      recordAiAttempt: async () => {},
+      createSuggestion: async (value: object) => ({ id: 'suggestion_fixture', ...value }),
+    };
+    {
       const model = { modelId: 'fixture-model', displayName: 'Fixture' };
       const startup = readAiStartupConfig({ OPENAI_MODEL: model.modelId,
         AI_TENANT_ROUTES: JSON.stringify({ [actor.tenant.id]: { provider: 'openai', region: 'global' } }),
         AI_CREDENTIAL_KEYS: JSON.stringify({ '1': randomBytes(32).toString('hex') }) },
         [{ provider: 'openai', region: 'global', models: syntheticPricedModels('openai', [model]) }]);
       const transport = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => Response.json({ model: JSON.parse(String(init?.body)).model, choices: [{ message: { content: JSON.stringify({ content: 'Fixture', rationale: 'Synthetic' }) } }], usage: { prompt_tokens: 13, completion_tokens: 29 } }));
-      const server = createBusinessHubServer({ repo, ...startup, providerConfig: { allowMockFallback: false }, fetchImpl: transport });
+      const server = createBusinessHubServer({ repo: repo as never, ...startup, providerConfig: { allowMockFallback: false }, fetchImpl: transport });
       const listener = server.listeners('request')[0];
       async function request(method: string, suffix: string, body: unknown) {
         const req = Object.assign(Readable.from([Buffer.from(JSON.stringify(body))]), { method,
@@ -513,7 +528,7 @@ describe('P5 guarded route rejection', () => {
       expect(transport).toHaveBeenCalledTimes(1);
       expect(server.listening).toBe(false);
       expect((await p6).attempts).toEqual([]);
-    } finally { await repo.close(); }
+    }
   });
 });
 

@@ -1,3 +1,4 @@
+import { lookup } from "node:dns/promises";
 import { request as httpRequest, type RequestOptions, type IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { OUTBOUND_MAX_BYTES, OutboundClient, OutboundRequestError } from "../outbound.js";
@@ -67,6 +68,18 @@ export async function runAcceptedCustomGeneration(repo: Repository, actor: { ten
   await qualifyCustomAction(String(settings.baseUrl), "generation");
   // Resolve rechecks ownership, revision and workspace opt-in before decrypting the credential.
   const resolved = await repo.customAi({ ...actor, action: { kind: "resolve", configRef, revision } }, keys);
+  const dependencies = "requestCustom" in transport ? undefined : transport;
+  const allowLoopback = policy?.allowLoopback ?? dependencies?.allowCustomLoopback ?? (process.env.ALLOW_CUSTOM_AI_LOOPBACK === "1");
+  policy = { ...policy, allowLoopback };
+  const baseUrl = String(resolved.baseUrl);
+  if (allowLoopback && URL.canParse(baseUrl) && new URL(baseUrl).hostname === "localhost" && !policy.localhostAnswers) {
+    const resolve = dependencies?.lookup ?? (host => lookup(host, { all: true, verbatim: true }));
+    try {
+      policy.localhostAnswers = await resolve("localhost");
+    } catch {
+      throw new CustomInputError(502, "OUTBOUND_NETWORK_ERROR", true);
+    }
+  }
   const config = validateCustomConfig({ configName: settings.name, protocol: resolved.protocol, baseUrl: resolved.baseUrl,
     apiKey: resolved.apiKey ?? undefined, defaultModelId: settings.defaultModelId ?? undefined,
     reasoningEffort: settings.reasoningEffort ?? undefined, supportsReasoningEffort: settings.supportsReasoningEffort,
@@ -109,6 +122,9 @@ export async function runAcceptedCustomGeneration(repo: Repository, actor: { ten
       await repo.customAi({ ...actor, action: { ...attempt, returned,
         inputTokens: destinationDenied ? 0 : inputTokens, outputTokens: destinationDenied ? 0 : outputTokens,
         status: "failed", errorCode: err.code } });
+    }
+    if (err instanceof OutboundRequestError) {
+      throw new CustomInputError(err.statusCode, err.code, ["PROVIDER_TIMEOUT", "OUTBOUND_NETWORK_ERROR"].includes(err.code));
     }
     throw err;
   }

@@ -1689,8 +1689,7 @@ export function createBusinessHubServer(options: ServerOptions) {
               "当前租户已开启 AI 成本熔断开关，暂停新建议生成",
             );
           }
-          const spentToday = await repo.getTodayAiSpendMicros(tenantId);
-          if (spentToday >= tenant.dailyBudgetUsdMicros) {
+          if (!custom && await repo.getTodayAiSpendMicros(tenantId) >= tenant.dailyBudgetUsdMicros) {
             throw new HttpError(
               429,
               "BUDGET_EXCEEDED",
@@ -1747,7 +1746,7 @@ export function createBusinessHubServer(options: ServerOptions) {
               const settings = await repo.customAi({ ...actor, action: { kind: "settings",
                 configRef: selection.configRef, revision: selection.revision } });
               const result = await runAcceptedCustomGeneration(repo, actor, selection,
-                { target, state: promptState, tone, language }, options.outboundClient ?? outboundClient, options.aiCredentialKeys);
+                { target, state: promptState, tone, language }, options.customTestTransport ?? options.outboundClient ?? outboundClient, options.aiCredentialKeys);
               const { output, requestedModel, returnedModel, auditRef, ...receipt } = result;
               return { output, generatedBy: "custom:" + settings.protocol, custom: receipt, pricing: undefined,
                 auditRef, identity: receipt.identityStatus === "unverified_model_identity"

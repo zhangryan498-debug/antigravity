@@ -1,3 +1,4 @@
+import { OutboundRequestError } from "../src/modules/outbound.js";
 import { randomUUID } from "node:crypto";
 import type { AddressInfo } from "node:net";
 import { expect, it, vi } from "vitest";
@@ -29,17 +30,20 @@ it("rejects unauthenticated generation without outbound traffic", async () => {
   }
 });
 
-async function authenticated(reply: Record<string, unknown>) {
+async function authenticated(reply: Record<string, unknown>, local?: { host: string; answers: { address: string; family: number }[]; allow?: boolean }) {
   const repo = new SqliteRepository();
   const keys = { activeVersion: "1", keys: { "1": randomUUID() } };
   const wire = outboundFixture({ chunks: [Buffer.from(JSON.stringify(reply))] });
   const fetchImpl = vi.fn(async () => { throw new Error("Unexpected external fetch"); });
-  const server = createBusinessHubServer({ repo, aiCredentialKeys: keys, outboundClient: wire.client, fetchImpl });
+  if (local) wire.lookup.mockResolvedValue(local.answers);
+  const server = createBusinessHubServer({ repo, aiCredentialKeys: keys, outboundClient: wire.client, fetchImpl,
+    customTestTransport: local && { lookup: wire.lookup, allowCustomLoopback: local.allow,
+      httpRequest: wire.request as unknown as typeof import("node:http").request } });
   const { tenant, user } = await repo.registerUserWithTenant({ email: "owner@fixture.invalid", password: randomUUID(), displayName: "Owner", tenantName: "HTTP" });
   const actor = { tenantId: tenant.id, userId: user.id };
   const call = (action: Parameters<typeof repo.customAi>[0]["action"]) => repo.customAi({ ...actor, action }, keys);
   await call({ kind: "policy", enabled: true, ceilingMicros: 5, timezone: "UTC" });
-  const config = { name: "Gateway", protocol: "openai-compatible", baseUrl: "https://gateway.example", defaultModelId: "alpha", supportsReasoningEffort: true, apiKey: randomUUID() };
+  const config = { name: "Gateway", protocol: "openai-compatible", baseUrl: local ? "http://" + local.host : "https://gateway.example", defaultModelId: "alpha", supportsReasoningEffort: true, apiKey: randomUUID() };
   const ref = { configRef: String((await call({ kind: "create", ...config })).configRef), revision: 1 };
   await call({ kind: "consent", ...ref, category: "site" });
   await call({ kind: "price", ...ref, model: "alpha", input: 1, output: 2 });
@@ -141,5 +145,53 @@ it("pins explicit model, clears it for default, and revalidates revisions", asyn
     expect((await f.call({ kind: "settings", ...f.ref, revision: 2 })).pin).toMatchObject({ model_id: "alpha" });
     expect(f.wire.calls).toHaveLength(3);
     expect(f.repo.db.prepare("SELECT model_id FROM ai_model_preferences").all()).toEqual([{ model_id: "official" }]);
+  } finally { await f.close(); }
+});
+
+it("isolates official budget enforcement", async () => {
+  const f = await authenticated({ ...content, model: "alpha" });
+  try {
+    await f.repo.updateTenantBudget(f.actor.tenantId, { dailyBudgetUsdMicros: 0 });
+    const spend = vi.spyOn(f.repo, "getTodayAiSpendMicros");
+    expect(await f.send({ target, provider: "mock" })).toMatchObject({ status: 429, body: { error: { code: "BUDGET_EXCEEDED" } } });
+    expect(f.wire.calls).toHaveLength(0);
+    expect(f.fetchImpl).not.toHaveBeenCalled();
+    expect((await f.send({ target, ...f.ref })).status).toBe(200);
+    expect(spend).toHaveBeenCalledTimes(1);
+    expect(f.wire.calls).toHaveLength(1);
+  } finally { await f.close(); }
+});
+
+const ipv4 = { address: "127.0.0.1", family: 4 };
+const ipv6 = { address: "::1", family: 6 };
+const denied = { address: "10.0.0.1", family: 4 };
+it.each([
+  ...["127.0.0.1", "[::1]", "localhost"].flatMap(host => [false, true].map(enabled =>
+    ({ host, answers: [ipv4, ipv6], enabled, allow: undefined, status: enabled ? 200 : 422 }))),
+  { host: "localhost", answers: [ipv4], enabled: false, allow: true, status: 200 },
+  { host: "localhost", answers: [ipv4, denied], enabled: true, allow: undefined, status: 422 },
+  { host: "localhost", answers: [denied], enabled: true, allow: undefined, status: 422 },
+])("checks $host with $answers (enabled $enabled)", async ({ host, answers, enabled, allow, status }) => {
+  vi.stubEnv("ALLOW_CUSTOM_AI_LOOPBACK", enabled ? "1" : "");
+  const f = await authenticated({ ...content, model: "alpha" }, { host, answers, allow });
+  try {
+    const response = await f.send({ target, ...f.ref });
+    expect(response.status).toBe(status);
+    if (status === 422) expect(response.body.error).toMatchObject({ code: "OUTBOUND_DESTINATION_DENIED", retryable: false });
+    expect(f.wire.calls).toHaveLength(status === 200 ? 1 : 0);
+  } finally { vi.unstubAllEnvs(); await f.close(); }
+});
+
+it.each([
+  [504, "PROVIDER_TIMEOUT", true], [502, "OUTBOUND_NETWORK_ERROR", true],
+  [422, "OUTBOUND_DESTINATION_DENIED", false], [502, "OUTBOUND_REDIRECT_DENIED", false],
+  [502, "OUTBOUND_ENCODING_DENIED", false], [502, "PROVIDER_BODY_TOO_LARGE", false],
+] as const)("maps %i %s after recording one attempt", async (status, code, retryable) => {
+  const f = await authenticated({ ...content, model: "alpha" });
+  try {
+    const send = vi.spyOn(f.wire.client, "requestCustom").mockRejectedValue(new OutboundRequestError(code, status, code));
+    expect(await f.send({ target, ...f.ref })).toMatchObject({ status, body: { error: { code, retryable } } });
+    expect(send).toHaveBeenCalledTimes(1);
+    expect((await f.call({ kind: "audit" })).rows).toHaveLength(1);
   } finally { await f.close(); }
 });

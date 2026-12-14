@@ -134,6 +134,12 @@ async function setup(page: Page, { supported = true, member = false, cliMode = t
         }
         case "/invoke": {
           const body = req.postDataJSON();
+          // Site identity travels in the binding context, never in the prompt.
+          if (body.prompt.target.kind === "site") {
+            const context = decodeSessionContext(await req.headerValue(SESSION_CONTEXT_HEADER) ?? undefined, "/invoke");
+            expect(context.activeSiteId).toBe("site-default");
+            expect(body.prompt.target).not.toHaveProperty("siteId");
+          }
           invokes.push(body);
           const { cli, op, requestId, model } = body;
           await stub.beforeReply();
@@ -725,18 +731,53 @@ async function contrast(page: Page, ...selectors: string[]) {
   expect(Math.min(...ratios)).toBeGreaterThanOrEqual(4.5);
 }
 
-test("synthetic support exercises each CLI independently", async ({ page }) => {
-  const stub = await setup(page);
-  await pair(page);
-  for (const [i, entry] of cliCatalog.entries()) {
-    await page.getByRole("combobox", { name: "CLI", exact: true }).selectOption(entry.cli);
-    await submit(page).click();
-    await expect(preview(page)).toHaveValue("Offline suggestion");
-    expect(stub.invokes[i]).toMatchObject({ cli: entry.cli });
-    await page.getByRole("button", { name: "Discard preview" }).click();
-  }
-  await offline(stub);
-});
+for (const surface of ["CloudWorkbench single", "CloudWorkbench batch", "Catalog", "Builder", "SiteWorkspace"]) {
+  test(surface + " synthetic support exercises each CLI independently", async ({ page }) => {
+    const stub = await setup(page);
+    const site = surface === "Builder" || surface === "SiteWorkspace";
+    const isBatch = surface === "CloudWorkbench batch";
+    const form = surface === "Builder" ? builderForm(page)
+      : surface === "SiteWorkspace" ? page.getByTestId("site-workspace") : page;
+    if (site) {
+      await openSites(page);
+      const input = form.getByLabel(bridgeCopy.code);
+      await input.fill("offline-pairing");
+      await input.press("Enter");
+      await expect(form.getByText(bridgeCopy.paired)).toBeVisible();
+    } else {
+      if (surface === "Catalog") {
+        await catalog(page);
+        await page.getByRole("button", { name: "编辑 Noma Linen Shirt" }).click();
+      } else if (!isBatch) {
+        await target(page).selectOption("p-shirt");
+      }
+      await pair(page);
+    }
+
+    const generate = site ? form.getByRole("button", { name: "生成建议 · headline" })
+      : surface === "Catalog" ? page.getByRole("button", { name: "生成详情描述建议" })
+      : isBatch ? batch(page) : submit(page);
+    const targets = site ? [{ kind: "site", field: "headline" }]
+      : (isBatch ? ["description", "seoTitle"] : ["description"]).map(field =>
+        ({ kind: "product", productId: "p-shirt", field }));
+    const previews = form.getByRole("textbox", { name: "Editable preview text", exact: true });
+    expect(cliCatalog).toHaveLength(9);
+    for (const [i, entry] of cliCatalog.entries()) {
+      await form.getByRole("combobox", { name: "CLI", exact: true }).selectOption(entry.cli);
+      await generate.click();
+      await expect(previews).toHaveCount(targets.length);
+      expect(stub.invokes.slice(i * targets.length)).toMatchObject(
+        targets.map(target => ({ cli: entry.cli, prompt: { target } })));
+      for (const { field } of targets) {
+        await expect(previews.first(), field).toHaveValue("Offline suggestion");
+        await form.getByRole("button", { name: "Discard preview" }).first().click();
+      }
+      await expect(previews).toHaveCount(0);
+    }
+    expect(stub.invokes).toHaveLength(isBatch ? 18 : 9);
+    await offline(stub);
+  });
+}
 
 for (const change of ["logout", "target type", "active site"]) {
   test(change + " revokes old context and drops pending quota and preview", async ({ page }) => {

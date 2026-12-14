@@ -1,4 +1,4 @@
-﻿import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -43,7 +43,7 @@ describe('M2-S2 migration 006', () => {
           const db = repo.db;
           expect(workspaceRows(db)).toEqual(workspaces);
           expect(auditRows(db)).toEqual(audits);
-          expect(db.prepare('SELECT version FROM schema_migrations ORDER BY version').all().map(row => row.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+          expect(db.prepare('SELECT version FROM schema_migrations ORDER BY version').all().map(row => row.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
           const sites = db.prepare('SELECT * FROM sites ORDER BY tenant_id').all();
           expect(sites).toHaveLength(2);
           for (let i = 0; i < 2; i++) {
@@ -131,7 +131,7 @@ describe('M2-S4 migration 007', () => {
       for (let i = 0; i < 2; i++) {
         migrateSqlite(db);
         expect(prior(db)).toEqual(before);
-        expect(db.prepare('SELECT version FROM schema_migrations ORDER BY version').all().map(row => row.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+        expect(db.prepare('SELECT version FROM schema_migrations ORDER BY version').all().map(row => row.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
         expect(db.prepare('SELECT name FROM schema_migrations WHERE version = 7').get()?.name).toBe('site-listing-and-assortment');
         expect(db.prepare('SELECT * FROM site_product_flags').all()).toHaveLength(0);
         expect(db.prepare('SELECT * FROM site_listing_sources').all()).toHaveLength(0);

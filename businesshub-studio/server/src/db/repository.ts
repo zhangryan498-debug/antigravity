@@ -2,7 +2,7 @@ import { AiSettingsError, openCustomCredential, sealCustomCredential } from "../
 import type { CredentialKeys } from "../modules/shopify/credentials.js";
 import { listingBlockers, reconcileListing } from "../modules/workspace/siteReconciler.js";
 import type { ModelPrice } from "../modules/ai/providers.js";
-import { createHash, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, randomUUID, scryptSync, timingSafeEqual } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -1271,10 +1271,19 @@ export class SqliteRepository implements Repository {
   private readonly filePath?: string;
   private readonly editLocks = new Map<string, DatabaseSync>();
 
+  private readonly implicitEdits = new Map<string,string>();
+
   private editLockPath(ref: string) {
     if (!this.filePath || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(ref))
       throw new AiSettingsError("VALIDATION_FAILED");
     return this.filePath + ".edit-" + ref;
+  }
+
+  private acquireEditLock(ref: string) {
+    const lock = new DatabaseSync(this.editLockPath(ref));
+    try { lock.exec("BEGIN EXCLUSIVE"); } catch (error) { lock.close(); throw error; }
+    liveEditLocks.add(lock);
+    this.editLocks.set(ref, lock);
   }
 
   private releaseEditLock(ref: string) {
@@ -1349,14 +1358,47 @@ export class SqliteRepository implements Repository {
 
   async customAi(input: CustomInput, keys?: CredentialKeys) {
     const {action} = input;
+    if (this.filePath && (action.kind === "edit" ||
+      ((action.kind === "beginEdit" || action.kind === "cancelEdit") && action.editRef === undefined))) {
+      // The legacy API exposes one pending edit per owner/config revision on this connection.
+      const scope = JSON.stringify([input.tenantId,input.userId,action.configRef,action.revision]);
+      const active = this.implicitEdits.get(scope);
+      if (action.kind === "beginEdit") {
+        const ref = randomUUID();
+        this.acquireEditLock(ref);
+        try {
+          const begin: CustomInput = {...input,action:{...action,editRef:ref}};
+          function* mark(): Generator<Statement,Row,Row[]> {
+            if (active) yield ["DELETE FROM custom_ai_audit WHERE audit_ref=? AND secondary_cause='pending_edit'",active];
+            return yield* customOperation(begin,keys);
+          }
+          const result = this.applyTransaction(mark());
+          this.implicitEdits.set(scope, ref);
+          if (active) this.releaseEditLock(active);
+          return result;
+        } catch (error) {
+          this.releaseEditLock(ref);
+          throw error;
+        }
+      }
+      if (active && (action.kind === "edit" || action.kind === "cancelEdit") && action.configRef && action.revision !== undefined) {
+        const cancel: CustomInput = {...input,action:{kind:"cancelEdit",configRef:action.configRef,revision:action.revision,editRef:active}};
+        // A rejected commit rolls back the marker removal along with the settings change.
+        function* settle(): Generator<Statement,Row,Row[]> {
+          const result = yield* customOperation(cancel,keys);
+          return action.kind === "edit" ? yield* customOperation(input,keys) : result;
+        }
+        const result = this.applyTransaction(settle());
+        this.implicitEdits.delete(scope);
+        this.releaseEditLock(active);
+        return result;
+      }
+    }
     const fileEdit = this.filePath && (action.kind === "beginEdit" || action.kind === "cancelEdit");
     if (!fileEdit || !action.editRef) return this.testSettlements.run(input, keys, op => this.runSiteOperation(input, op));
     const ref = action.editRef;
     if (action.kind === "beginEdit") {
-      const lock = new DatabaseSync(this.editLockPath(ref));
-      try { lock.exec("BEGIN EXCLUSIVE"); } catch (error) { lock.close(); throw error; }
-      liveEditLocks.add(lock);
-      this.editLocks.set(ref, lock);
+      this.acquireEditLock(ref);
     }
     try {
       return await this.testSettlements.run(input, keys, op => this.runSiteOperation(input, op));
@@ -1371,6 +1413,10 @@ export class SqliteRepository implements Repository {
   async siteGrant(input: GrantInput) { return this.runSiteOperation(input,grantOperation(input)); }
 
   private async runSiteOperation<T extends Row>(input: {tenantId:string}, operation: Generator<Statement,T,Row[]>) {
+    return this.applyTransaction(operation);
+  }
+
+  private applyTransaction<T extends Row>(operation: Generator<Statement,T,Row[]>) {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const result = applySqliteOperation(this.db,operation);
@@ -1399,6 +1445,18 @@ export class SqliteRepository implements Repository {
   }
 
   async close(): Promise<void> {
+    if (this.implicitEdits.size) {
+      const refs = this.implicitEdits.values();
+      function* abandon(): Generator<Statement,Row,Row[]> {
+        for (const ref of refs) {
+          const [marker] = yield ["DELETE FROM custom_ai_audit WHERE audit_ref=? AND secondary_cause='pending_edit' RETURNING tenant_id,config_ref",ref];
+          if (marker) yield* refreshEditMarker(String(marker.tenant_id),String(marker.config_ref),new Date());
+        }
+        return {};
+      }
+      this.applyTransaction(abandon());
+      this.implicitEdits.clear();
+    }
     for (const ref of this.editLocks.keys()) this.releaseEditLock(ref);
     this.db.close();
   }

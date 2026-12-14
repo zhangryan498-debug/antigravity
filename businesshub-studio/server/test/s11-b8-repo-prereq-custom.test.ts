@@ -208,6 +208,51 @@ describe('batch retirement prerequisite', () => {
     expect(final).toEqual({edit_pending:0});
     expect(await inspect()).toEqual({causes:[]});
   });
+  it('records an unreferenced edit overlapping membership removal across reopen', async () => {
+    await prepareSettingsFixture();
+    await call({kind:'beginEdit',configRef:scope.configRef,revision:1});
+    await repo.removeMembership(scope.tenantId, scope.userId);
+    await repo.close(); repo = new SqliteRepository(join(dir,'fixture.sqlite'));
+    expect(await inspect()).toEqual({causes:['membership_removed','non_halting_edit']});
+  });
+  it('does not record an unreferenced edit cancelled before membership removal', async () => {
+    await prepareSettingsFixture();
+    await call({kind:'beginEdit',configRef:scope.configRef,revision:1});
+    await call({kind:'cancelEdit',configRef:scope.configRef,revision:1});
+    await repo.removeMembership(scope.tenantId, scope.userId);
+    await repo.close(); repo = new SqliteRepository(join(dir,'fixture.sqlite'));
+    expect(await inspect()).toEqual({causes:['membership_removed']});
+  });
+  it('retires only the implicit marker on commit and retains it on rollback', async () => {
+    const target = {configRef:scope.configRef, revision:1};
+    const explicit = randomUUID();
+    await call({kind:'beginEdit',...target,editRef:explicit});
+    await call({kind:'beginEdit',...target});
+    await call({kind:'beginEdit',...target});
+    const markers = () => repo.db.prepare("SELECT audit_ref FROM custom_ai_audit WHERE secondary_cause='pending_edit'").all();
+    await expect(edit(1,'',undefined)).rejects.toThrow('VALIDATION_FAILED');
+    expect(markers()).toHaveLength(2);
+    await edit(1,'New name',undefined);
+    expect(markers()).toEqual([{audit_ref:explicit}]);
+    await call({kind:'cancelEdit',...target,editRef:explicit});
+    expect(markers()).toHaveLength(0);
+  });
+
+  it('clears the implicit marker on connection close', async () => {
+    await prepareSettingsFixture();
+    const observer = new SqliteRepository(join(dir,'fixture.sqlite'));
+    try {
+      await call({kind:'beginEdit',configRef:scope.configRef,revision:1});
+      await repo.close();
+      repo = observer;
+      expect(repo.db.prepare('SELECT edit_pending FROM custom_ai_configs WHERE config_ref=?').get(scope.configRef)).toEqual({edit_pending:0});
+      await repo.removeMembership(scope.tenantId,scope.userId);
+      expect(await inspect()).toEqual({causes:['membership_removed']});
+    } finally {
+      if (repo !== observer) await observer.close();
+    }
+  });
+
   const startDiscoveryChild = async () => {
     const script = `
       const { SqliteRepository } = await import('./dist/db/repository.js');

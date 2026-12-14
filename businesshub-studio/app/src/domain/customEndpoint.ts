@@ -3,6 +3,8 @@
 // or the network. Client checks mirror the S11-B1 contract (server/src/contracts.ts,
 // server/src/modules/ai/custom.ts @ 37e81aeb); the server stays authoritative.
 
+import { z } from "zod";
+
 /**
  * Every user-visible string S11-F1 adds. Each literal is copied byte-for-byte from the
  * accepted S11-C1 spec (d168fc37:businesshub-studio/docs/copy/sweep11-custom-endpoint.md);
@@ -119,6 +121,7 @@ export const CUSTOM_ENDPOINT_COPY = {
     localSaved: "Saved locally. No endpoint request was sent, and your active revision was not changed.",
   },
   pricing: {
+    badgeSeparator: ": ",
     freeBadge: "$0.00 (Free · user-entered)",
     freeText: "Priced at $0.00 (user-entered free rate). Spend is recorded as $0.00.",
     pricedBadge: "User-entered rate",
@@ -452,6 +455,9 @@ export type CredentialStatus = "configured" | "keyless" | "none";
 
 export interface StoredCustomConfig {
   id: string;
+  revision?: number;
+  inactive?: boolean;
+  consentCategories?: string[];
   configName: string;
   protocol: Protocol;
   baseUrl: string;
@@ -647,4 +653,220 @@ export function credentialStatusCopy(status: CredentialStatus): string {
   if (status === "configured") return copy.ownership.credentialConfigured;
   if (status === "keyless") return copy.ownership.credentialKeyless;
   return copy.ownership.credentialNotConfigured;
+}
+
+// ---------------------------------------------------------------------------
+// S11-C1b 4222E1CF, sections 2–5, 7, 9 and 15.
+const staleConfiguration = "This configuration was updated in another session. Reload the latest configuration before saving your changes.";
+export const connectionCopy = {
+  reload: "Reload the latest configuration",
+  reconnect: "reconnect",
+  unavailable: "unavailable",
+  saved: "Saved. Models listed; generation not yet tested.",
+  merged: "Available models were deduplicated and added to your preset list.",
+  replaced: "Previous endpoint presets were cleared and replaced with the newly listed models.",
+  held: "Saved offline (inactive). Live model listing was skipped because this host is currently held pending qualification checks. No outbound request was sent.",
+  inactive: "Inactive (held host)",
+  holdHelp: "This configuration will remain inactive until the host hold clears and a live model-list fetch succeeds.",
+  blocked: "Testing is blocked while this host is held pending qualification checks. No outbound request can be sent.",
+  disclosure: "Data sent to your custom endpoint",
+  products: "Product copy generation sends only non-archived product fields: brand, product name, SKU, category, price (USD), existing description (truncated to 500 characters), existing SEO title, target field description, language, tone, character limit, and JSON formatting instructions.",
+  site: "Site hero copy generation sends only: brand, template name, current kicker, current headline, current description, current CTA, up to 5 ready featured products (name and category only), target field description, language, tone, character limit, and JSON formatting instructions.",
+  excluded: "Never sent: other tenants' data, archived products, customer identities, member lists or email addresses, tenant or user IDs, session cookies, store integration tokens, internal headers, server environment variables, internal file paths, audit logs, or credentials.",
+  boundary: "Responses from your endpoint are validated against the required JSON copy schema and character limits before saving. Returned instructions are never executed.",
+  consent: "Confirm outbound data sharing for this endpoint",
+  summary: "You are about to send approved product or site hero copy fields to <endpointOrigin> using the <protocol> protocol. Review the data categories above before confirming.",
+  approve: "I confirm that approved product and site hero copy fields may be sent to <endpointOrigin>.",
+  confirm: "Confirm and continue",
+  test: "Test connection",
+  pick: "Choose a model to test",
+  prompt: "This configuration has no default model ID. Pick a preset model or enter a valid model ID to run the connection test.",
+  missing: "Select or enter a model ID before confirming the test.",
+  notice: "Sends one short made-up message to <endpointOrigin> using your key. None of your store data is sent. The provider may charge for about 200 tokens.",
+  keyless: "Keyless local loopback mode is enabled for this configuration: no API key header will be sent with this test.",
+  send: "Confirm and send test",
+  helper: "No request is sent until you confirm. Sends one synthetic {\"ok\":true} check with no retries and a 15-second timeout.",
+  lifetime: "Test result stays visible for 24 hours or until a retiring configuration change (model, reasoning effort, base URL, protocol, or configuration name), whichever comes first. Unit-price and preset-only edits keep this result visible until its existing expiry.",
+  expired: "No current test result (expired or configuration revision changed).",
+  limit: "Test limit reached for this configuration (10 tests per configuration per hour, one at a time). Only tests actually sent to the endpoint count toward this limit. Wait before running another test; normal generation is not affected.",
+  pass: "Test passed. The endpoint returned {\"ok\": true} and matched model \"<modelId>\".",
+  mismatch: "Test passed — unverified model identity. The endpoint returned {\"ok\": true}, but returned model \"<returnedModelId>\" instead of requested \"<requestedModelId>\". This result is never counted as verified.",
+  json_parse: "Test failed (JSON parse check): the endpoint's reply could not be parsed as a JSON object. Raw reply text is not stored.",
+  ok_field_mismatch: "Test failed (required {\"ok\": true} field check): the endpoint returned JSON, but it did not contain \"ok\": true. Raw reply text is not stored.",
+  absent: "Token counts were not returned by this endpoint. Output was accepted without estimating tokens. Spend was not calculated and was not added to your daily total.",
+  malformed: "Malformed usage: the endpoint returned invalid token counts (partial, negative, non-integer, or non-numeric). Output was accepted, but cost was not estimated or calculated and was not added to your daily total.",
+  denied: "Only the account holder who owns this private configuration can view its credential status, replace, or revoke it.",
+  stale: staleConfiguration,
+  postCommitSync: {
+    readback: "Your configuration change was saved on the server, but the latest configuration could not be reloaded yet. Reload the latest configuration to view the active revision.",
+    pricePatch: "Your configuration change was saved on the server, but one or more unit-price updates could not be finished. Reload the latest configuration to check status and re-apply any unsaved unit prices.",
+  },
+  context: "Request rejected because workspace or user context cannot be overridden in the URL.",
+  unsent: "No request was sent, and this attempt does not count toward your hourly test limit.",
+  discovery: {
+    PROVIDER_MODEL_LIST_INVALID: "Save blocked. The endpoint returned an invalid model-list response. Your previous saved configuration was kept unchanged, and no candidate credential was stored. Check the selected protocol and server base URL, then try again.",
+    PROVIDER_MODEL_LIST_EMPTY: "Save blocked. The endpoint returned no usable models. Your previous saved configuration was kept unchanged, and no candidate credential was stored. Confirm that this endpoint exposes at least one valid model ID.",
+    VALIDATION_FAILED: "Save blocked. Fix the highlighted configuration fields and try again. Your previous saved configuration was kept unchanged.",
+    OUTBOUND_DESTINATION_DENIED: "Save blocked. This destination is not permitted by outbound security policy. Your previous saved configuration was kept unchanged, and no candidate credential was stored.",
+    OUTBOUND_NETWORK_ERROR: "Save blocked. The server could not be reached to list models. Check the base URL and TLS certificate status, then try again. Your previous saved configuration was kept unchanged, and no candidate credential was stored.",
+    OUTBOUND_REDIRECT_DENIED: "Save blocked. Redirects are blocked for security, and your credential was not forwarded. Check the exact server base URL and try again. Your previous saved configuration was kept unchanged.",
+    PROVIDER_BODY_TOO_LARGE: "Save blocked. The endpoint's model-list response exceeded the 6 MiB size limit. Your previous saved configuration was kept unchanged, and no candidate credential was stored.",
+    OUTBOUND_ENCODING_DENIED: "Save blocked. The endpoint returned an unsupported compressed response encoding while listing models. Your previous saved configuration was kept unchanged, and no candidate credential was stored.",
+    PROVIDER_HTTP_ERRORAuth: "Save blocked. The endpoint denied access while listing models. Verify your credential and endpoint permissions, then try again. Your previous saved configuration was kept unchanged, and no candidate credential was stored.",
+    PROVIDER_HTTP_ERROR: "Save blocked. The endpoint rejected the model-list request. Verify both the server base URL path and the selected protocol, then try again. Your previous saved configuration was kept unchanged.",
+    PROVIDER_HTTP_ERRORBusy: "Save blocked. The endpoint reported a temporary availability or upstream quota error while listing models. Try saving again later. Your previous saved configuration was kept unchanged, and no candidate credential was stored.",
+    PROVIDER_TIMEOUT: "Save blocked. The server did not respond in time while listing models (timeout). Do not assume the endpoint charged nothing: the provider may still have processed the request. Because the outcome is unclear, this attempt is not counted in your spend or usage totals. Your previous saved configuration was kept unchanged, and no candidate credential was stored. Try again later."
+  },
+  checks: {
+    PROVIDER_IDENTITY_INVALID: "Test failed (model identity check): the endpoint returned a missing or empty model identity.",
+    OUTBOUND_DESTINATION_DENIED: "Test failed (destination policy check): the destination is not permitted by outbound security policy. This blocked attempt does not count toward your hourly test limit.",
+    OUTBOUND_NETWORK_ERROR: "Test failed (network and TLS reachability check): the endpoint server could not be reached. Verify the base URL and TLS certificate status.",
+    OUTBOUND_REDIRECT_DENIED: "Test failed (redirect policy check): the endpoint returned a redirect, which is blocked. Your credential was not forwarded.",
+    PROVIDER_BODY_TOO_LARGE: "Test failed (response size limit check): the endpoint's response exceeded the 6 MiB limit.",
+    OUTBOUND_ENCODING_DENIED: "Test failed (response encoding check): the endpoint returned an unsupported compressed response encoding.",
+    PROVIDER_MODEL_NOT_FOUND: "Test failed (model lookup check): the endpoint reported that model \"<modelId>\" was not found.",
+    PROVIDER_HTTP_ERRORAuth: "Test failed (endpoint access check): the endpoint denied access. Verify your saved credential and endpoint permissions.",
+    PROVIDER_HTTP_ERROR: "Test failed (endpoint HTTP response check): the endpoint rejected the test request. Check both the server base URL path and model ID \"<modelId>\".",
+    PROVIDER_HTTP_ERRORBusy: "Test failed (endpoint availability check): the endpoint reported an upstream quota limit or temporary server error.",
+    PROVIDER_TIMEOUT: "Test failed (15-second timeout check): the server did not respond within 15 seconds. Do not assume this test was free upstream; because the outcome is unclear, it is not counted in your spend or usage totals."
+  }
+} as const;
+
+export type DataCategory = "products" | "site";
+export interface ConfigTarget { configRef: string; revision: number }
+export interface MaskedConfig extends ConfigTarget {
+  name: string;
+  protocol: Protocol;
+  baseUrl: string;
+  hasCredential: boolean;
+  inactive: boolean;
+  consentCategories: string[];
+  defaultModelId: string | null;
+  supportsReasoningEffort: boolean;
+  reasoningEffort: ReasoningEffort | null;
+  presetModels: string[];
+  prices: PriceRow[];
+  pin: unknown;
+}
+
+export function isHeldCustomHost(baseUrl: string) {
+  try {
+    return /^dashscope[^.]*\.aliyuncs\.com$/i.test(new URL(baseUrl).hostname);
+  } catch {
+    return false;
+  }
+}
+
+// Discovery, including merging fetched IDs into presets, is committed by the server.
+export function projectMaskedCustomConfig(raw: MaskedConfig, target: ConfigTarget, discovered = false): StoredCustomConfig {
+  if (raw?.configRef !== target.configRef || raw.revision !== target.revision ||
+      typeof raw.hasCredential !== "boolean" || !Array.isArray(raw.presetModels) ||
+      !Array.isArray(raw.consentCategories) || !PROTOCOLS.includes(raw.protocol)) {
+    throw { code: "PROVIDER_MODEL_LIST_INVALID" };
+  }
+  const presetModels = new Set<string>();
+  for (const entry of raw.presetModels) {
+    if (typeof entry !== "string") continue;
+    const checked = validateModelId(entry, raw.protocol);
+    if (checked.ok) presetModels.add(checked.value);
+  }
+  const inactive = raw.inactive || isHeldCustomHost(raw.baseUrl);
+  if (discovered && !inactive && !presetModels.size) throw { code: "PROVIDER_MODEL_LIST_EMPTY" };
+  return {
+    id: raw.configRef, revision: raw.revision, configName: raw.name, protocol: raw.protocol,
+    baseUrl: raw.baseUrl, inactive, defaultModelId: raw.defaultModelId,
+    credential: raw.hasCredential ? "configured" : isLoopbackBaseUrl(raw.baseUrl) ? "keyless" : "none",
+    presetModels: [...presetModels], supportsReasoningEffort: raw.supportsReasoningEffort,
+    reasoningEffort: raw.reasoningEffort ?? undefined,
+    consentCategories: raw.consentCategories.filter(c => c === "products" || c === "site"),
+    prices: raw.prices.map(({ model, inputUsdPerMillion, outputUsdPerMillion }) =>
+      ({ model, inputUsdPerMillion, outputUsdPerMillion })),
+  };
+}
+
+export function connectionError(error: unknown, testing = false, modelId = ""): string {
+  const e = error as { code?: string; stage?: string; details?: Record<string, unknown>; failedCheck?: string; retryable?: boolean };
+  const code = e?.code;
+  const c = connectionCopy;
+  if (code === "POST_COMMIT_SYNC_FAILED") {
+    return e.stage === "price_patch" ? c.postCommitSync.pricePatch : c.postCommitSync.readback;
+  }
+  const preflight = code === "PERMISSION_DENIED" ? c.denied
+    : code === "CONFIG_UNAVAILABLE" ? c.stale
+    : code === "INVALID_AI_CONTEXT" ? c.context
+    : code === "CREDENTIAL_REENTRY_REQUIRED" ? copy.form.credentialReentry
+    : code === "VALIDATION_FAILED" ? (testing ? c.missing : copy.errors.formInvalid) : null;
+  if (preflight) return testing ? preflight + " " + c.unsent : preflight;
+  if (testing && code === "TEST_RATE_LIMITED") return c.limit;
+  if (testing && code === "TEST_RESPONSE_INVALID") {
+    return (e.failedCheck ?? e.details?.failedCheck) === "ok_field_mismatch" ? c.ok_field_mismatch : c.json_parse;
+  }
+  const status = Number(e?.details?.upstreamStatus);
+  let key = code === "NETWORK_UNREACHABLE" ? "OUTBOUND_NETWORK_ERROR" : code;
+  if (code === "PROVIDER_HTTP_ERROR") {
+    if (status === 401 || status === 403) key += "Auth";
+    else if (status === 429 || status >= 500 || e.retryable) key += "Busy";
+  }
+  const catalog: Record<string, string> = testing ? c.checks : c.discovery;
+  return key && Object.prototype.hasOwnProperty.call(catalog, key) ? fillTemplate(catalog[key], { modelId: modelId.trim() || c.unavailable })
+    : testing ? c.checks.OUTBOUND_NETWORK_ERROR : copy.errors.formInvalid;
+}
+
+export interface TestDisplay { message: string; warning: boolean; usage?: string; expires: number; expiresAt?: string }
+
+const testLifetime = 86_400_000;
+const isoExpiry = z.iso.datetime({ offset: true });
+
+export interface TestStatus { lastResult: unknown; expiresAt?: unknown; expiresInMs?: unknown }
+
+export function restoreTestDisplay(status: TestStatus | null, fallbackModel = ""): TestDisplay | null {
+  if (status?.lastResult == null) return null;
+  const { lastResult, expiresAt, expiresInMs } = status;
+  const now = Date.now();
+  const iso = isoExpiry.safeParse(expiresAt).data;
+  const timestamp = iso ? Date.parse(iso) : NaN;
+  let expires: number;
+  if (expiresInMs != null) {
+    if (typeof expiresInMs !== "number" || !Number.isFinite(expiresInMs) || expiresInMs <= 0) return null;
+    expires = now + Math.min(expiresInMs, testLifetime);
+  } else {
+    if (!Number.isFinite(timestamp) || timestamp <= now) return null;
+    expires = Math.min(timestamp, now + testLifetime);
+  }
+  const display = testDisplay(lastResult, undefined, fallbackModel, expires);
+  if (Number.isFinite(timestamp)) display.expiresAt = iso;
+  return display;
+}
+
+export function testDisplay(raw: unknown, expected?: string, fallbackModel = "", expires = Date.now() + testLifetime): TestDisplay {
+  const c = connectionCopy;
+  const failure = (message: string) => ({ message, warning: true, expires });
+  if (!raw || typeof raw !== "object") return failure(c.json_parse);
+  const r = raw as Record<string, unknown>;
+  if (r.testPassed === false) {
+    // A stored test may have used an explicit model other than the default.
+    for (const candidate of [expected, r.requestedModel, fallbackModel]) {
+      if (typeof candidate !== "string") continue;
+      const model = validateModelId(candidate, "openai-compatible");
+      if (model.ok) return failure(connectionError(r, true, model.value));
+    }
+    return failure(connectionError(r, true));
+  }
+  if (r.testPassed !== true) return failure(c.ok_field_mismatch);
+  const { requestedModel, returnedModel } = r;
+  if (typeof requestedModel !== "string" || !requestedModel.trim() || (expected && requestedModel !== expected)
+    || typeof returnedModel !== "string" || !returnedModel.trim() || hasControlChars(returnedModel)) {
+    return failure(c.checks.PROVIDER_IDENTITY_INVALID);
+  }
+  const warning = requestedModel !== returnedModel;
+  if (r.identityStatus !== (warning ? "unverified_model_identity" : "verified")) {
+    return failure(c.checks.PROVIDER_IDENTITY_INVALID);
+  }
+  return {
+    warning, expires,
+    message: fillTemplate(warning ? c.mismatch : c.pass, {
+      modelId: requestedModel, requestedModelId: requestedModel, returnedModelId: returnedModel,
+    }),
+    usage: r.usageStatus === "absent" ? c.absent : r.usageStatus === "malformed_usage" ? c.malformed : undefined,
+  };
 }

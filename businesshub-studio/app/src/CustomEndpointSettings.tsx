@@ -1,11 +1,14 @@
-// Sweep #11 S11-F1 Slice 2: private custom endpoint settings panel inside ApiSettingsSection.
-// Strictly local: no network call and no browser storage on open, typing, render or any
-// form interaction here. Live S-2 model listing and S-10 Test are S11-F2. Every visible
-// string comes from CUSTOM_ENDPOINT_COPY (canonical S11-C1 @ d168fc37).
-import { useId, useRef, useState } from "react";
-import type { CloudSession } from "./domain/cloudClient";
+import { useEffect, useId, useRef, useState } from "react";
+import { customSettingsClient, type CustomPolicy, type CloudSession } from "./domain/cloudClient";
 import {
   CUSTOM_ENDPOINT_COPY as copy,
+  connectionCopy as live,
+  connectionError,
+  isHeldCustomHost,
+  validateBaseUrl,
+  validateModelId,
+  type DataCategory,
+  type TestDisplay,
   PROTOCOLS,
   REASONING_EFFORTS,
   canSeeRestrictedViews,
@@ -62,6 +65,7 @@ export interface EditingState {
   draft: CustomConfigDraft;
   errors: Partial<Record<DraftField, string>>;
   submitted: boolean;
+  reconnect?: boolean;
 }
 
 export interface CustomEndpointPanelState {
@@ -76,7 +80,6 @@ export interface CustomEndpointPanelState {
 
 export interface CustomEndpointSettingsProps {
   session: CloudSession;
-  /** Workspace opt-in state as last read; tenant:manage toggles it locally until S11-F2 wires the route. */
   optedIn?: boolean;
   workspaceTimezone?: string;
   /** Server loopback flag (5d(ii)); off unless the server reports it. */
@@ -134,6 +137,11 @@ export function editDraftState(
   if (!s.editing) return s;
   let draft = { ...s.editing.draft, ...change };
   const destinationEdit = "baseUrl" in change || "protocol" in change;
+  if (destinationEdit) {
+    draft = { ...draft, apiKey: "" };
+    const old = s.configs.find(c => c.id === s.editing?.id);
+    if (needsCredentialReentry(old, draft)) draft = { ...draft, presetModels: [], prices: [] };
+  }
   if (draft.keyless && destinationEdit && !isKeylessEligible(draft.baseUrl, draft.protocol, allowLoopback)) {
     draft = { ...draft, keyless: false };
   }
@@ -190,7 +198,6 @@ export function CustomEndpointSettings({
   initialState,
 }: CustomEndpointSettingsProps) {
   const id = useId();
-  const nextId = useRef(0);
   const [state, setState] = useState<CustomEndpointPanelState>(() => ({
     optedIn,
     configs: [],
@@ -202,30 +209,140 @@ export function CustomEndpointSettings({
     ...initialState,
   }));
   const access = customEndpointAccess(session.permissions, state.optedIn);
+  const [busy, setBusy] = useState(true);
+  const [error, setError] = useState("");
+  const [receipt, setReceipt] = useState<string[]>([]);
+  const [policy, setPolicy] = useState<CustomPolicy>({ enabled: false, timezone: null, ceilingMicros: null });
+  const [audit, setAudit] = useState<CustomEndpointAuditRow[]>([]);
+  const [reload, setReload] = useState(0);
+  const [ready, setReady] = useState(false);
+  const active = useRef<AbortController | null>(null);
+  const locked = useRef(false);
+  const { token, permissions, tenant, user } = session;
+  const canGenerate = permissions.includes("ai:generate");
+  const restricted = canSeeRestrictedViews(permissions);
+  const identity = JSON.stringify([tenant.id, user.id, canGenerate, restricted]);
+  const current = useRef(session);
+  useEffect(() => { current.current = session; });
+  useEffect(() => {
+    if (!canGenerate && !restricted) return;
+    const controller = new AbortController();
+    active.current = controller;
+    const { signal } = controller;
+    const client = customSettingsClient(current.current, signal);
+    locked.current = true;
+    setBusy(true);
+    setReady(false);
+    setError("");
+    setReceipt([]);
+    setState(s => ({ ...setOptedInState(s, false), configs: [], ceilingDraft: "", ceilingError: null }));
+    setAudit([]);
+    async function load() {
+      const next = await client.policy();
+      const [configs, rows] = await Promise.all([client.list(next.enabled), restricted ? client.audit() : []]);
+      signal.throwIfAborted();
+      setPolicy(next);
+      setState(s => ({ ...s, configs, optedIn: next.enabled,
+        ceilingDraft: next.ceilingMicros == null ? "" : String(next.ceilingMicros / 1e6) }));
+      setAudit(rows.map(row => ({
+        auditRef: row.audit_ref, configRef: row.config_ref, endpointOrigin: row.endpoint_origin ?? "",
+        requestedModelId: row.requested_id ?? "", returnedModelId: row.returned_id ?? "",
+        identityStatus: row.returned_id && row.requested_id === row.returned_id ? "verified"
+          : row.identity_status === "unverified model identity" ? "unverified"
+          : row.identity_status === "invalid" ? "invalid" : "notApplicable",
+        failedCheck: row.failed_check ?? "", userRef: "", timestamp: "", outcome: "", operation: "",
+      })));
+      setReady(true);
+    }
+    void load().catch(e => {
+      if (!signal.aborted) setError(connectionError(e));
+    }).finally(() => {
+      if (!signal.aborted) { locked.current = false; setBusy(false); }
+    });
+    return () => controller.abort();
+  }, [identity, token, canGenerate, restricted, reload]);
+
   if (access === "none") return null;
-  const restricted = canSeeRestrictedViews(session.permissions);
   const ownerName = ownerNameOf(session);
   const headingId = `${id}-heading`;
-
-  const patch = (next: Partial<CustomEndpointPanelState>) => setState((s) => ({ ...s, ...next }));
-
-  const editDraft = (change: Partial<CustomConfigDraft>) => setState((s) => editDraftState(s, change, allowLoopback));
-
+  const patch = (next: Partial<CustomEndpointPanelState>) => setState(s => ({ ...s, ...next }));
+  const editDraft = (change: Partial<CustomConfigDraft>) => setState(s => editDraftState(s, change, allowLoopback));
   const startAdd = () => patch({ editing: { draft: emptyDraft(), errors: {}, submitted: false }, revokedId: null });
-  const startEdit = (config: StoredCustomConfig) => setState((s) => startEditState(s, config));
+  const startEdit = (config: StoredCustomConfig) => setState(s => startEditState(s, config));
   const cancelEdit = () => patch({ editing: null });
 
-  const newConfigId = () => {
-    nextId.current += 1;
-    return `${id}-config-${nextId.current}`;
+  const run: RunAction = async (action, model) => {
+    const signal = active.current?.signal;
+    if (!ready || !signal || signal.aborted || locked.current) return;
+    locked.current = true;
+    setBusy(true);
+    setError("");
+    setReceipt([]);
+    try {
+      const apply = await action(customSettingsClient(session, signal));
+      signal.throwIfAborted();
+      apply();
+    } catch (e) {
+      if (!signal.aborted) setError(connectionError(e, model !== undefined, model));
+    } finally {
+      if (!signal.aborted) { locked.current = false; setBusy(false); }
+    }
   };
-  const save = () => setState((s) => saveState(s, allowLoopback, newConfigId));
 
-  const revoke = (configId: string) => setState((s) => revokeConfirmState(s, configId));
+  const save = () => {
+    const edit = state.editing;
+    if (!edit) return;
+    const result = validateDraft(edit.draft, { configs: state.configs, editingId: edit.id, allowLoopback });
+    patch({ editing: { ...edit, draft: clearCredential(edit.draft), submitted: true, errors: result.ok ? {} : result.errors } });
+    if (!result.ok) return;
+    const old = state.configs.find(c => c.id === edit.id);
+    if (edit.id && !old) return;
+    void run(async client => {
+      let saved;
+      try {
+        saved = await client.save(result, old, edit.reconnect);
+      } catch (e) {
+        if ((e as { code?: string })?.code !== "POST_COMMIT_SYNC_FAILED") throw e;
+        return () => {
+          setError(connectionError(e));
+          setState(s => old ? deleteConfigState(s, old.id) : { ...s, editing: null });
+        };
+      }
+      const { config, message, summary } = saved;
+      return () => {
+        setState(s => ({ ...s, configs: upsertConfig(s.configs, config, config.id),
+          editing: null, revokingId: null, revokedId: null }));
+        setReceipt([message, summary].filter(Boolean));
+      };
+    });
+  };
+
+  const revoke = (config: StoredCustomConfig) => run(async client => {
+    await client.revoke(config);
+    return () => {
+      setState(s => deleteConfigState(s, config.id));
+      setReceipt([copy.revoke.receipt]);
+    };
+  });
+
+  const updatePolicy = (enabled: boolean, ceilingMicros = policy.ceilingMicros) => run(async client => {
+    const next = await client.updatePolicy({ enabled, ceilingMicros, timezone: policy.timezone ?? workspaceTimezone });
+    const configs = next.enabled === state.optedIn ? state.configs : await client.list(next.enabled);
+    return () => {
+      setPolicy(next);
+      setState(s => ({ ...setOptedInState(s, next.enabled), configs, ceilingError: null,
+        ceilingDraft: next.ceilingMicros == null ? "" : String(next.ceilingMicros / 1e6) }));
+    };
+  });
 
   const saveCeiling = () => {
     const r = parseDailyCeiling(state.ceilingDraft);
-    patch({ ceilingError: r.ok ? null : r.error });
+    if (!r.ok) return patch({ ceilingError: r.error });
+    const micros = r.value === null ? null : Math.round(r.value * 1e6);
+    if (micros !== null && (!Number.isSafeInteger(micros) || micros <= 0 || micros / 1e6 !== r.value)) {
+      return patch({ ceilingError: copy.errors.amountInvalid });
+    }
+    void updatePolicy(state.optedIn, micros);
   };
 
   const ceilingId = `${id}-ceiling`;
@@ -236,6 +353,10 @@ export function CustomEndpointSettings({
     <section className="custom-endpoints" aria-labelledby={headingId}>
       <h3 id={headingId}>{copy.panel.heading}</h3>
 
+      {error && <div role="alert">{error} <button type="button" onClick={() => setReload(n => n + 1)}>{live.reload}</button></div>}
+      {receipt.map(line => <p key={line} role="status">{line}</p>)}
+      <fieldset disabled={busy || !ready} aria-busy={busy} aria-labelledby={headingId}
+        style={{ minWidth: 0, border: 0, padding: 0, margin: 0, overflowWrap: "anywhere" }}>
       {access === "manage" && (
         <div className="custom-endpoints__field">
           <label>
@@ -245,7 +366,7 @@ export function CustomEndpointSettings({
               aria-describedby={`${id}-optin-helper`}
               onChange={(e) => {
                 const checked = e.target.checked;
-                setState((s) => setOptedInState(s, checked));
+                void updatePolicy(checked);
               }}
             />{" "}
             {copy.optIn.toggleLabel}
@@ -271,15 +392,21 @@ export function CustomEndpointSettings({
             <ul className="custom-endpoints__list">
               {state.configs.map((config) => (
                 <ConfigCard
-                  key={config.id}
+                  key={config.id + "/" + config.revision}
+                  session={session}
+                  run={run}
+                  onConsent={consentCategories => setState(s => ({ ...s,
+                    configs: s.configs.map(c => c.id === config.id && c.revision === config.revision
+                      ? { ...c, consentCategories } : c),
+                  }))}
                   config={config}
                   ownerName={ownerName}
                   revoking={state.revokingId === config.id}
                   revoked={state.revokedId === config.id}
                   onEdit={() => startEdit(config)}
-                  onDelete={() => setState((s) => deleteConfigState(s, config.id))}
+                  onDelete={() => patch({ revokingId: config.id })}
                   onRevokeStart={() => patch({ revokingId: config.id, revokedId: null })}
-                  onRevokeConfirm={() => revoke(config.id)}
+                  onRevokeConfirm={() => revoke(config)}
                   onRevokeCancel={() => patch({ revokingId: null })}
                 />
               ))}
@@ -292,6 +419,7 @@ export function CustomEndpointSettings({
               existing={state.configs.find((c) => c.id === state.editing?.id)}
               allowLoopback={allowLoopback}
               onChange={editDraft}
+              onReconnect={reconnect => state.editing && patch({ editing: { ...state.editing, reconnect } })}
               onSave={save}
               onCancel={cancelEdit}
             />
@@ -320,7 +448,7 @@ export function CustomEndpointSettings({
             onChange={(e) => patch({ ceilingDraft: e.target.value, ceilingError: null })}
           />
           <p id={ceilingHelperId} className="custom-endpoints__helper">
-            {fillTemplate(copy.ceiling.helper, { workspaceTimezone })}
+            {fillTemplate(copy.ceiling.helper, { workspaceTimezone: policy.timezone ?? workspaceTimezone })}
           </p>
           {state.ceilingError && (
             <p id={ceilingErrorId} className="custom-endpoints__error" role="alert">
@@ -329,20 +457,26 @@ export function CustomEndpointSettings({
           )}
           <div className="custom-endpoints__actions">
             <button type="submit">{copy.actions.saveCeiling}</button>
-            <button type="button" onClick={() => patch({ ceilingDraft: "", ceilingError: null })}>
+            <button type="button" onClick={() => void updatePolicy(state.optedIn, null)}>
               {copy.actions.clearCeiling}
             </button>
           </div>
         </form>
       )}
 
-      {restricted && <AuditTable rows={auditRows} />}
+      {restricted && <AuditTable rows={ready ? audit : auditRows} />}
       {restricted && <RetiredTable rows={retiredRows} />}
+      </fieldset>
     </section>
   );
 }
 
+type RunAction = (action: (client: ReturnType<typeof customSettingsClient>) => Promise<() => void>, model?: string) => Promise<void>;
+
 function ConfigCard(props: {
+  session: CloudSession;
+  run: RunAction;
+  onConsent: (categories: string[]) => void;
   config: StoredCustomConfig;
   ownerName: string;
   revoking: boolean;
@@ -363,7 +497,7 @@ function ConfigCard(props: {
         <ul>
           {config.prices.map((row) => (
             <li key={row.model}>
-              {row.model}: {pricingCopy(pricingStatus(row)).badge}
+              {row.model}{copy.pricing.badgeSeparator}{pricingCopy(pricingStatus(row)).badge}
             </li>
           ))}
         </ul>
@@ -381,6 +515,7 @@ function ConfigCard(props: {
           </button>
         )}
       </div>
+      {config.revision && <ConnectionActions session={props.session} config={config} run={props.run} onConsent={props.onConsent} />}
       {props.revoking && (
         <div role="alertdialog" aria-label={copy.actions.revokeCredential}>
           <p>{copy.revoke.confirm}</p>
@@ -399,6 +534,157 @@ function ConfigCard(props: {
   );
 }
 
+function ConnectionActions({ session, config, run, onConsent }: {
+  session: CloudSession;
+  config: StoredCustomConfig;
+  run: RunAction;
+  onConsent: (categories: string[]) => void;
+}) {
+  const listId = useId();
+  const [category, setCategory] = useState<DataCategory | null>(null);
+  const [approved, setApproved] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [model, setModel] = useState(config.defaultModelId ?? "");
+  const [result, setResult] = useState<TestDisplay | null>(null);
+  const [readError, setReadError] = useState("");
+  const pending = useRef<AbortController | null>(null);
+  const destination = validateBaseUrl(typeof config.baseUrl === "string" ? config.baseUrl : "", config.protocol, true);
+  const held = !destination.ok || config.inactive || isHeldCustomHost(config.baseUrl);
+  const latest = useRef({ session, config });
+  useEffect(() => { latest.current = { session, config }; });
+  const checked = validateModelId(model, config.protocol);
+  const consent = config.consentCategories ?? [];
+
+  useEffect(() => {
+    setResult(null);
+    setReadError("");
+    if (held) return;
+    // The server owns the original expiry across reloads and non-retiring edits.
+    function restore() {
+      pending.current?.abort();
+      const request = new AbortController();
+      pending.current = request;
+      const { session, config } = latest.current;
+      void customSettingsClient(session, request.signal).last(config).then(last => {
+        if (!request.signal.aborted) {
+          setReadError("");
+          setResult(previous => {
+            if (previous?.expiresAt && last?.expiresAt === previous.expiresAt) {
+              const expires = Math.min(previous.expires, last.expires);
+              return expires > Date.now() ? { ...last, expires } : null;
+            }
+            return last && last.expires > Date.now() ? last : null;
+          });
+        }
+      }).catch(e => {
+        if (!request.signal.aborted) setReadError(connectionError(e, true));
+      });
+    }
+    restore();
+    window.addEventListener("focus", restore);
+    return () => {
+      window.removeEventListener("focus", restore);
+      pending.current?.abort();
+    };
+  }, [session.tenant.id, session.user.id, session.token, config.id, config.revision, held]);
+
+  useEffect(() => {
+    if (!result) return;
+    const timer = window.setTimeout(() => setResult(null), Math.max(0, result.expires - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [result]);
+
+  if (!destination.ok) return <p role="alert">{destination.error}</p>;
+  const endpointOrigin = new URL(destination.value).origin;
+
+  function confirmTest() {
+    if (!testing || held || !checked.ok) return;
+    setTesting(false);
+    pending.current?.abort();
+    void run(async client => {
+      try {
+        const display = await client.test(config, checked.value, testing);
+        return () => {
+          pending.current?.abort();
+          setReadError("");
+          setResult(display);
+        };
+      } catch (e) {
+        const code = (e as { code?: string })?.code;
+        if (code === "TEST_RATE_LIMITED" || code === "PERMISSION_DENIED" || code === "CONFIG_UNAVAILABLE" ||
+            code === "INVALID_AI_CONTEXT" || code === "VALIDATION_FAILED") throw e;
+        const display = { warning: true, message: connectionError(e, true, checked.value), expires: Date.now() + 86400000 };
+        return () => {
+          pending.current?.abort();
+          setReadError("");
+          setResult(display);
+        };
+      }
+    }, checked.value);
+  }
+
+  return (
+    <div className="custom-endpoints__field">
+      {held && <div><strong>{live.inactive}</strong><p>{live.holdHelp}</p><p>{live.blocked}</p></div>}
+      <button type="button" disabled={held} aria-expanded={testing} onClick={() => setTesting(true)}>{live.test}</button>
+      {testing && !held && (
+        <fieldset className="custom-endpoints__field">
+          <legend>{live.test}</legend>
+          {!config.defaultModelId && <p>{live.prompt}</p>}
+          <label>{live.pick}
+            <input list={listId} autoComplete="off" value={model} onChange={e => setModel(e.target.value)} />
+          </label>
+          <datalist id={listId}>{config.presetModels.map(m => <option key={m} value={m} />)}</datalist>
+          {!checked.ok && <p role="status">{model.trim() ? checked.error : live.missing}</p>}
+          <p>{fillTemplate(live.notice, { endpointOrigin })}</p>
+          {config.credential === "keyless" && <p>{live.keyless}</p>}
+          <p>{live.helper}</p>
+          <div className="custom-endpoints__actions">
+            <button type="button" disabled={!checked.ok} onClick={confirmTest}>{live.send}</button>
+            <button type="button" onClick={() => { setTesting(false); setModel(config.defaultModelId ?? ""); }}>{copy.actions.cancel}</button>
+          </div>
+        </fieldset>
+      )}
+      {readError && <p role="alert">{readError}</p>}
+      {!held && <div role="status">
+        {result?.warning ? <strong className="custom-endpoints__notice">{result.message}</strong> : result?.message ?? live.expired}
+        {result?.usage && <p>{result.usage}</p>}
+        {result && <p>{live.lifetime}</p>}
+      </div>}
+      <details>
+        <summary>{live.disclosure}</summary>
+        {(["products", "site"] as const).map(kind => (
+          <label key={kind} style={{ display: "block" }}>
+            <input type="checkbox" disabled={consent.includes(kind)} checked={consent.includes(kind) || category === kind}
+              onChange={e => { setApproved(false); setCategory(e.target.checked ? kind : null); }} /> {live[kind]}
+          </label>
+        ))}
+        <p>{live.excluded}</p>
+        <p>{live.boundary}</p>
+        {category && !consent.includes(category) && (
+          <fieldset>
+            <legend>{live.consent}</legend>
+            <p>{fillTemplate(live.summary, { endpointOrigin, protocol: config.protocol })}</p>
+            <label>
+              <input type="checkbox" checked={approved} onChange={e => setApproved(e.target.checked)} />{" "}
+              {fillTemplate(live.approve, { endpointOrigin })}
+            </label>
+            <button type="button" disabled={!approved} onClick={() => {
+              if (!approved) return;
+              setApproved(false);
+              void run(async client => {
+                const categories = await client.consent(config, category);
+                return () => { onConsent(categories); setCategory(null); };
+              });
+            }}>{live.confirm}</button>
+            <button type="button" onClick={() => { setApproved(false); setCategory(null); }}>{copy.actions.cancel}</button>
+          </fieldset>
+        )}
+      </details>
+    </div>
+  );
+}
+
 function FieldError({ id, error }: { id: string; error?: string }) {
   if (!error) return null;
   return (
@@ -414,6 +700,7 @@ function ConfigForm(props: {
   existing: StoredCustomConfig | undefined;
   allowLoopback: boolean;
   onChange: (change: Partial<CustomConfigDraft>) => void;
+  onReconnect: (checked: boolean) => void;
   onSave: () => void;
   onCancel: () => void;
 }) {
@@ -675,7 +962,13 @@ function ConfigForm(props: {
         <FieldError id={errId("prices")} error={errors.prices} />
       </div>
 
-      <p className="custom-endpoints__helper">{f.connectionDisclosure}</p>
+      {props.existing && !isHeldCustomHost(draft.baseUrl) && (
+        <label><input type="checkbox" checked={!!editing.reconnect}
+          onChange={e => props.onReconnect(e.target.checked)} /> {live.reconnect}</label>
+      )}
+      {!isHeldCustomHost(draft.baseUrl) && (!props.existing || editing.reconnect || draft.apiKey ||
+        needsCredentialReentry(props.existing, draft) || draft.keyless !== (props.existing.credential === "keyless")) &&
+        <p className="custom-endpoints__helper">{f.connectionDisclosure}</p>}
       <div className="custom-endpoints__actions">
         <button type="submit">{copy.actions.saveConfig}</button>
         <button type="button" onClick={props.onCancel}>

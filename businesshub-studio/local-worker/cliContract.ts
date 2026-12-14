@@ -278,3 +278,151 @@ export function validReply(value: unknown, request: Request, limits: Limits): va
     return true;
   } catch { return false; }
 }
+export const BRIDGE_PROTOCOL_VERSION = "q13c-r5" as const;
+export const SESSION_CONTEXT_HEADER = "X-BusinessHub-Session-Context" as const;
+export const BRIDGE_TOKEN_HEADER = "X-BusinessHub-Bridge-Token" as const;
+export const MAX_SESSION_CONTEXT_HEADER_BYTES = 4096 as const;
+export const MAX_SESSION_CONTEXT_DECODED_BYTES = 3072 as const;
+export const MAX_SESSION_CONTEXT_ID_BYTES = 256 as const;
+
+/** Real 7-member workspace/site role union matching app/src/domain/cloudClient.ts L21-L28. */
+export const BRIDGE_ROLES = [
+  "owner",
+  "admin",
+  "merchandiser",
+  "editor",
+  "operator",
+  "reviewer",
+  "viewer",
+] as const;
+export type BridgeRole = (typeof BRIDGE_ROLES)[number];
+
+/** Minimal "ai:generate"-only projection (never transmits unrelated permissions). */
+export type AiGeneratePermissionList = readonly [] | readonly ["ai:generate"];
+
+/**
+ * Closed browser session-context assertion transmitted exclusively via the single
+ * `X-BusinessHub-Session-Context` header in exact declaration order below.
+ * - HTTP `Origin` is the sole origin source of truth (never duplicated as a JSON key).
+ * - `holder` is strictly worker-derived (never client-supplied in JSON).
+ * - `sitePermissions` is present if and only if `activeSiteId` is present;
+ *   `siteRole` is optional and permitted only when `activeSiteId` is present.
+ * - `localAccountId` is optional on `POST /pair` (`PairSessionContext`, omitted normally)
+ *   and strictly required on `/invoke`, `/read-quota`, and `/pair/revoke` (`SessionContext`).
+ * - Runtime wire decoding accepts syntactically valid `1-64` UTF-8 byte `activeMode` strings
+ *   so non-`"cli"` modes fail closed with `403 ACCESS_DENIED` (authority) rather than `400`.
+ */
+export type PairSessionContext = {
+  sessionEpoch: string;
+  userId: string;
+  tenantId: string;
+  activeSiteId?: string;
+  workspaceRole: BridgeRole;
+  siteRole?: BridgeRole;
+  permissions: AiGeneratePermissionList;
+  sitePermissions?: AiGeneratePermissionList;
+  activeMode: "cli";
+  localAccountId?: string;
+};
+
+export type SessionContext = Omit<PairSessionContext, "localAccountId"> & {
+  localAccountId: string;
+};
+
+/** Invoke-only wire assertion (`targetOwned: true` serialized strictly last; excluded from BoundSnapshot). */
+export type InvokeContext = SessionContext & { targetOwned: true };
+
+export type PairBody = { bootstrapCode: string };
+export type PairSuccess = {
+  ok: true;
+  token: string;
+  pairingId: string;
+  bindingEpoch: string;
+  expiresAt: string;
+  localAccountId: string;
+  holder: boolean;
+};
+export type RevokeBody = Record<string, never>;
+export type RevokeSuccess = { ok: true };
+
+export type ContextRoute = "/pair" | "/invoke" | "/read-quota" | "/pair/revoke";
+// The decoder accepts a non-CLI mode so the authority check can return 403.
+export type WireContext = Omit<PairSessionContext, "activeMode"> & { activeMode: string; targetOwned?: true };
+export type HealthResponse = {
+  ok: true; protocolVersion: typeof BRIDGE_PROTOCOL_VERSION; transport: "loopback_http";
+  hostFamily: "ipv4" | "ipv6"; paired: boolean; limits: Limits;
+};
+
+export function validContextId(value: unknown, maxBytes = MAX_SESSION_CONTEXT_ID_BYTES as number): value is string {
+  return typeof value === "string" && value.length > 0 && value.trim() === value && !controls(value)
+    && !/[\uD800-\uDFFF]/u.test(value) && new TextEncoder().encode(value).length <= maxBytes;
+}
+
+export function validAccountId(value: unknown): value is string {
+  return typeof value === "string" && value.length === 22 && /^[A-Za-z0-9_-]{21}[AQgw]$/.test(value);
+}
+
+const requiredContextKeys = ["sessionEpoch", "userId", "tenantId", "workspaceRole", "permissions", "activeMode"];
+const contextOrder = ["sessionEpoch", "userId", "tenantId", "activeSiteId", "workspaceRole", "siteRole",
+  "permissions", "sitePermissions", "activeMode", "localAccountId", "targetOwned"] as const;
+
+export function validSessionContext(value: unknown, route: ContextRoute): value is WireContext {
+  if (!closed(value, requiredContextKeys, contextOrder)) return false;
+  const role = (v: unknown) => BRIDGE_ROLES.some(r => r === v);
+  const permissions = (v: unknown) => Array.isArray(v) && (v.length === 0 || (v.length === 1 && v[0] === "ai:generate"));
+  return validContextId(value.sessionEpoch) && validContextId(value.userId) && validContextId(value.tenantId)
+    && validContextId(value.activeMode, 64) && role(value.workspaceRole) && permissions(value.permissions)
+    && (value.activeSiteId === undefined ? value.sitePermissions === undefined && value.siteRole === undefined
+      : validContextId(value.activeSiteId) && permissions(value.sitePermissions) && (value.siteRole === undefined || role(value.siteRole)))
+    && (value.localAccountId === undefined ? route === "/pair" : validAccountId(value.localAccountId))
+    && (route === "/invoke" ? value.targetOwned === true : value.targetOwned === undefined);
+}
+
+function packed(value: unknown) {
+  const bytes = new TextEncoder().encode(JSON.stringify(value));
+  if (bytes.length > MAX_SESSION_CONTEXT_DECODED_BYTES) throw new Error("INVALID_REQUEST");
+  return btoa(String.fromCharCode(...bytes)).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+}
+
+export function encodeSessionContext(ctx: WireContext) {
+  return packed(Object.fromEntries(contextOrder.filter(k => Object.hasOwn(ctx, k)).map(k => [k, ctx[k]])));
+}
+
+export function decodeSessionContext(raw: string | undefined, route: ContextRoute): WireContext {
+  if (!raw || raw.length > MAX_SESSION_CONTEXT_HEADER_BYTES || raw.length % 4 === 1 || /[^A-Za-z0-9_-]/.test(raw))
+    throw new Error("INVALID_REQUEST");
+  let parsed: unknown;
+  try {
+    const bytes = Uint8Array.from(atob(raw.replaceAll("-", "+").replaceAll("_", "/")), c => c.charCodeAt(0));
+    parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes));
+  } catch { throw new Error("INVALID_REQUEST"); }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || packed(parsed) !== raw) throw new Error("INVALID_REQUEST");
+  const v = parsed as Record<string, unknown>;
+  if (Object.hasOwn(v, "holder") || (typeof v.activeSiteId === "string" && !v.activeSiteId.trim())
+      || (v.activeSiteId === undefined && (Object.hasOwn(v, "siteRole") || Object.hasOwn(v, "sitePermissions")))
+      || (route === "/invoke" && (!Object.hasOwn(v, "targetOwned") || v.targetOwned === false))) throw new Error("ACCESS_DENIED");
+  if (!validSessionContext(v, route) || encodeSessionContext(v) !== raw) throw new Error("INVALID_REQUEST");
+  return v;
+}
+
+export function sameSessionContext(a: WireContext, b: WireContext) {
+  return contextOrder.every(k => k === "targetOwned" || (Object.hasOwn(a, k) === Object.hasOwn(b, k)
+    && (k === "permissions" || k === "sitePermissions" ? JSON.stringify(a[k]) === JSON.stringify(b[k]) : a[k] === b[k])));
+}
+
+export function validPairSuccess(value: unknown): value is PairSuccess {
+  if (!closed(value, ["ok", "token", "pairingId", "bindingEpoch", "expiresAt", "localAccountId", "holder"])) return false;
+  const nonce = (v: unknown) => typeof v === "string" && v.length === 43 && /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/.test(v);
+  const time = typeof value.expiresAt === "string" ? Date.parse(value.expiresAt) : NaN;
+  return value.ok === true && nonce(value.token) && nonce(value.pairingId) && validContextId(value.bindingEpoch)
+    && Number.isFinite(time) && new Date(time).toISOString() === value.expiresAt
+    && validAccountId(value.localAccountId) && typeof value.holder === "boolean";
+}
+
+export function validHealthResponse(value: unknown): value is HealthResponse {
+  if (!closed(value, ["ok", "protocolVersion", "transport", "hostFamily", "paired", "limits"])
+      || value.ok !== true || value.protocolVersion !== BRIDGE_PROTOCOL_VERSION || value.transport !== "loopback_http"
+      || (value.hostFamily !== "ipv4" && value.hostFamily !== "ipv6") || typeof value.paired !== "boolean"
+      || !closed(value.limits, Object.keys(bounds))) return false;
+  try { parseLimits(value.limits); return true; } catch { return false; }
+}

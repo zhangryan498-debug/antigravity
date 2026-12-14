@@ -18,10 +18,10 @@ export function startupConfig(env: NodeJS.ProcessEnv) {
   const portText = env.BH_LOCAL_WORKER_PORT ?? "4181";
   const port = Number(portText);
   const origin = env.BH_LOCAL_WORKER_ORIGIN ?? "http://127.0.0.1:4173";
-  const url = new URL(origin);
+
   if ((host !== "127.0.0.1" && host !== "::1") || !/^[1-9]\d*$/.test(portText)
       || port < 1024 || port > 65535 || port === 4173 || port === 4180
-      || url.origin !== origin || url.protocol !== "http:" || !["127.0.0.1", "[::1]"].includes(url.hostname))
+      || !["http://127.0.0.1:4173", "http://[::1]:4173"].includes(origin))
     throw new Error("INVALID_REQUEST");
   const fields = new Map(Object.keys(parseLimits()).map(key =>
     ["BH_BRIDGE_" + key.replace(/[A-Z]/g, char => "_" + char).toUpperCase(), key]));
@@ -82,20 +82,23 @@ export function createHandler(config: ReturnType<typeof startupConfig>, bridge: 
       if (!/^\/(?:[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_-]+)*)?$/.test(path)) reject(400);
       const method = methods.get(path);
       if (!method) reject(404);
+      const headerNames = req.rawHeaders.filter((_, i) => i % 2 === 0).map(name => name.toLowerCase());
+      const unsolicited = headerNames.some(name => name === allowedLower[1] || name === allowedLower[2]);
       if (req.method === "OPTIONS") {
         const requested = header(req, "access-control-request-method");
-        if (!requested) reject(400);
+        if (!requested || !/^[!#$%&'*+.^_`|~a-zA-Z0-9-]+$/.test(requested)) reject(400);
         if (requested !== method) reject(405);
-        const names = req.headersDistinct["access-control-request-headers"] ?? [];
-        const rawNames = req.rawHeaders.filter((_, i) => i % 2 === 0 && req.rawHeaders[i].toLowerCase() === "access-control-request-headers");
         const requestedHeaders = header(req, "access-control-request-headers");
-        if (rawNames.length > 1 || names.length > 1 || (requestedHeaders !== undefined &&
-            requestedHeaders.split(",").some(name => !allowedLower.includes(name.trim().toLowerCase())))) reject(403);
+        const names = requestedHeaders?.split(",").map(name => name.replace(/^[ \t]+|[ \t]+$/g, "").toLowerCase()) ?? [];
+        if (headerNames.filter(name => name === "access-control-request-headers").length > 1
+            || new Set(names).size !== names.length || names.some(name => !allowedLower.includes(name))
+            || unsolicited) reject(403);
         res.writeHead(204, { "Access-Control-Allow-Methods": method, "Access-Control-Allow-Headers": allowedHeaders.join(", ") });
         res.end();
         return;
       }
       if (req.method !== method) reject(405);
+      if (req.method === "GET" && unsolicited) reject(403);
       if (path === "/health") return send(200, bridge.health());
       if (path === "/catalog") return send(200, { ok: true, entries: bridge.catalog() });
       const token = header(req, "x-businesshub-bridge-token");

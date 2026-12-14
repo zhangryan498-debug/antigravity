@@ -402,3 +402,66 @@ describe("worker startup and operation limits", () => {
     } finally { for (const spy of [...spies, ...writes]) spy.mockRestore(); }
   });
 });
+
+import { decodeSessionContext, encodeSessionContext, sameSessionContext, validHealthResponse,
+  validPairSuccess, parseLimits as effectiveLimits } from "../../local-worker/cliContract";
+
+describe("standalone session context wire contract", () => {
+  const base = { sessionEpoch: "1", userId: "用户", tenantId: "tenant", workspaceRole: "viewer",
+    permissions: [], activeMode: "cli", localAccountId: "AAAAAAAAAAAAAAAAAAAAAA" } as const;
+  const raw = (text: string) => Buffer.from(text).toString("base64url");
+  it("matches independent wire bytes and excludes only invoke ownership from binding", () => {
+    const invoke = { ...base, targetOwned: true } as const;
+    expect(encodeSessionContext(invoke)).toBe(raw(JSON.stringify(invoke)));
+    expect(decodeSessionContext(encodeSessionContext(invoke), "/invoke")).toEqual(invoke);
+    expect(sameSessionContext(base, invoke)).toBe(true);
+    expect(sameSessionContext(base, { ...base, permissions: ["ai:generate"] })).toBe(false);
+    expect(sameSessionContext(base, { ...base, activeSiteId: "site", sitePermissions: [] })).toBe(false);
+  });
+  it("rejects duplicate keys, alternate order, invalid UTF-8 and malformed identifiers", () => {
+    for (const input of [raw(JSON.stringify(base).replace('{"sessionEpoch":', '{"sessionEpoch":"x","sessionEpoch":')),
+      raw(JSON.stringify({ tenantId: base.tenantId, ...Object.fromEntries(Object.entries(base)) })),
+      raw(JSON.stringify({ ...base, userId: "\ud800" })), "_w", "a".repeat(4097)])
+      expect(() => decodeSessionContext(input, "/read-quota")).toThrow("INVALID_REQUEST");
+  });
+  it("classifies explicit authority failures before schema errors", () => {
+    for (const extra of [{ holder: false }, { activeSiteId: " " }, { sitePermissions: [] }])
+      expect(() => decodeSessionContext(raw(JSON.stringify({ ...base, ...extra, unknown: 1 })), "/pair")).toThrow("ACCESS_DENIED");
+    expect(() => decodeSessionContext(encodeSessionContext(base), "/invoke")).toThrow("ACCESS_DENIED");
+  });
+  it("validates closed versioned health and pairing replies", () => {
+    const health = { ok: true, protocolVersion: "q13c-r5", hostFamily: "ipv6", transport: "loopback_http", paired: false, limits: effectiveLimits() };
+    expect(validHealthResponse(health)).toBe(true);
+    expect(validHealthResponse({ ...health, limits: {} })).toBe(false);
+    const reply = { ok: true, token: "A".repeat(43), pairingId: "B".repeat(42) + "A", bindingEpoch: "1",
+      expiresAt: "2026-12-14T00:00:00.000Z", localAccountId: base.localAccountId, holder: false };
+    expect(validPairSuccess(reply)).toBe(true);
+    expect(validPairSuccess({ ...reply, token: "B".repeat(43) })).toBe(false);
+  });
+});
+
+describe("standalone transport ingress", () => {
+  it("requires a literal app origin on port 4173 independently of worker family", () => {
+    for (const host of ["::1", "127.0.0.1"]) {
+      for (const app of ["http://[::1]:4173", "http://127.0.0.1:4173"])
+        expect(startupConfig({ BH_LOCAL_WORKER_HOST: host, BH_LOCAL_WORKER_ORIGIN: app }).origin).toBe(app);
+      for (const app of ["http://127.0.0.1", "http://[::1]:4181", "http://localhost:4173"])
+        expect(() => startupConfig({ BH_LOCAL_WORKER_HOST: host, BH_LOCAL_WORKER_ORIGIN: app })).toThrow();
+    }
+  });
+
+  it("rejects unsolicited headers and ambiguous preflight before reading body", async () => {
+    const w = worker();
+    const method = ["Access-Control-Request-Method", "GET"];
+    for (const name of ["X-BusinessHub-Session-Context", "X-BusinessHub-Bridge-Token"]) {
+      for (const verb of ["GET", "OPTIONS"])
+        expect(await w.run({ url: "/health", method: verb, rawHeaders: [...headers, ...method, name, ""] }))
+          .toMatchObject({ status: 403, read: false });
+    }
+    for (const value of ["Content-Type,content-type", ",Content-Type", "Content-Type,"])
+      expect(await w.run({ url: "/health", method: "OPTIONS", rawHeaders: [...headers, ...method, "Access-Control-Request-Headers", value] }))
+        .toMatchObject({ status: 403, read: false });
+    expect(await w.run({ url: "/health", method: "OPTIONS", rawHeaders: [...headers, "Access-Control-Request-Method", "GET POST"] }))
+      .toMatchObject({ status: 400, read: false });
+  });
+});

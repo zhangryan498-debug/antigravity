@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { randomBytes } from "node:crypto";
 import { getHeapStatistics } from "node:v8";
-import { AiGenerationSelectionError, CustomTestAction, prepareAiGeneration } from "./modules/ai/acceptance.js";
+import { AiGenerationSelectionError, CustomTestAction, prepareAiGeneration, runAcceptedCustomGeneration } from "./modules/ai/acceptance.js";
 import { readAiModels, selectableAiModels, type TenantAiModelContext } from "./modules/ai/models.js";
 import { CustomInputError } from "./modules/ai/custom.js";
 import { AiSettingsError, privateSettings, recordCustomConsent, maskedAiCredential, readTenantAiContext, sealAiCredential } from "./modules/ai/settings.js";
@@ -14,6 +14,7 @@ import { ShopifyCredentialError, validateCredentialKeys, type CredentialKeys } f
 import {
   createSiteSchema,
   customTestRequestSchema,
+  customGenerationSchema,
   patchSiteSchema,
   listingSourceSchema,
   backupEnvelopeSchema,
@@ -168,6 +169,9 @@ async function readRawBody(req: IncomingMessage): Promise<Buffer> {
   checkBodyMemory();
   return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
 }
+
+const singleCustomSuggestionSchema = generateSuggestionInputSchema.omit({ provider: true, model: true })
+  .extend(customGenerationSchema.shape).strict();
 
 async function readJsonBody(
   req: IncomingMessage,
@@ -1658,6 +1662,13 @@ export function createBusinessHubServer(options: ServerOptions) {
               return;
             }
           }
+          const fields = requestBody && typeof requestBody === "object" ? requestBody : {};
+          const customRequest = ["configRef", "revision", "reasoningEffort"].some(
+            field => Object.prototype.hasOwnProperty.call(fields, field),
+          );
+          const custom = customRequest ? singleCustomSuggestionSchema.safeParse(requestBody) : undefined;
+          if (custom && !custom.success) throw new CustomInputError(422,
+            custom.error.issues.some(issue => issue.path[0] === "model") ? "LLM_MODEL_NOT_ALLOWED" : "VALIDATION_FAILED");
           const input = generateSuggestionInputSchema.parse(requestBody);
           const siteDraft = await authorizeGeneration(input.target.kind, input.target.kind === "site" ? input.target.siteId : undefined);
           const tenant = (await repo.getTenant(tenantId))!;
@@ -1679,7 +1690,6 @@ export function createBusinessHubServer(options: ServerOptions) {
 
           const ws = await repo.getWorkspace(tenantId);
           if (siteDraft) ws.state.site = siteDraft;
-          const selected = await prepareAiGeneration(repo, tenantId, session.user.id, generation.order, input, getProviderConfig(), options);
           buildSafePrompts({ target: input.target, state: ws.state, maxChars: 1 });
           const { draft, target } = input;
           const promptState = draft && target.kind === "product"
@@ -1693,30 +1703,47 @@ export function createBusinessHubServer(options: ServerOptions) {
               }
             : ws.state;
           try {
-            const gen = await runValidatedSuggestionGeneration(
-              selected.provider,
-              input.target,
-              promptState,
-              selected.config,
-              {
-                tone: input.tone,
-                language: input.language,
-                fetchImpl: options.fetchImpl,
+            const runOfficial = async () => {
+              const selected = await prepareAiGeneration(repo, tenantId, session.user.id, generation.order, input, getProviderConfig(), options);
+              const gen = await runValidatedSuggestionGeneration(
+                selected.provider,
+                input.target,
+                promptState,
+                selected.config,
+                {
+                  tone: input.tone,
+                  language: input.language,
+                  fetchImpl: options.fetchImpl,
+                  tenantId,
+                  requestBudget: aiRequestBudget,
+                  beforeGenerate: async () => { if (selected.acceptance) await repo.acceptAiModelPreference(selected.acceptance); },
+                },
+              );
+              await repo.recordAiAttempt({
                 tenantId,
-                requestBudget: aiRequestBudget,
-                beforeGenerate: async () => { if (selected.acceptance) await repo.acceptAiModelPreference(selected.acceptance); },
-              },
-            );
-            await repo.recordAiAttempt({
-              tenantId,
-              provider: gen.provider,
-              model: gen.model,
-              status: "succeeded",
-              inputTokens: gen.inputTokens,
-              outputTokens: gen.outputTokens,
-              estimatedUsdMicros: gen.estimatedUsdMicros,
-              pricing: selected.config.modelPrice,
-            });
+                provider: gen.provider,
+                model: gen.model,
+                status: "succeeded",
+                inputTokens: gen.inputTokens,
+                outputTokens: gen.outputTokens,
+                estimatedUsdMicros: gen.estimatedUsdMicros,
+                pricing: selected.config.modelPrice,
+              });
+              return { ...gen, pricing: selected.config.modelPrice, custom: undefined };
+            };
+            const runCustom = async (data: z.infer<typeof singleCustomSuggestionSchema>) => {
+              const { target, draft: _draft, tone, language, ...selection } = data;
+              const actor = { tenantId, userId: session.user.id };
+              const settings = await repo.customAi({ ...actor, action: { kind: "settings",
+                configRef: selection.configRef, revision: selection.revision } });
+              const result = await runAcceptedCustomGeneration(repo, actor, selection,
+                { target, state: promptState, tone, language }, options.outboundClient ?? outboundClient, options.aiCredentialKeys);
+              const { output, requestedModel: _requested, returnedModel: _returned, ...receipt } = result;
+              return { output, generatedBy: "custom:" + settings.protocol, custom: receipt, pricing: undefined,
+                inputTokens: result.inputTokens ?? 0, outputTokens: result.outputTokens ?? 0,
+                estimatedUsdMicros: "costUsd" in result ? Math.round(result.costUsd * 1e6) : 0 };
+            };
+            const gen = custom?.success ? await runCustom(custom.data) : await runOfficial();
             const suggestion = await repo.createSuggestion({
               tenantId,
               target: input.target,
@@ -1744,10 +1771,10 @@ export function createBusinessHubServer(options: ServerOptions) {
                 generatedBy: gen.generatedBy,
                 target: input.target,
                 estimatedUsdMicros: gen.estimatedUsdMicros,
-                pricing: selected.config.modelPrice,
+                pricing: gen.pricing,
               },
             });
-            const payload = { suggestion };
+            const payload = { suggestion, ...(gen.custom && { custom: gen.custom }) };
             if (idemKey) {
               await repo.saveIdempotencyRecord({
                 tenantId,

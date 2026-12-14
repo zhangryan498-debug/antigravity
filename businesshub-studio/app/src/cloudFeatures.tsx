@@ -1187,9 +1187,11 @@ export function CloudWorkbench({
   // submit through it ("single" / "batch"), and only batch locks it.
   const models = useGenerationModelSelector(session);
   const modelFieldId = useId();
-  const custom = useCustomGeneration(session, targetScope === "product" ? "products" : "site");
-  const singleBlocked = custom.active ? custom.blocked : !canSubmitFor(models.snapshot, "single");
-  const batchBlocked = custom.active || !canSubmitFor(models.snapshot, "batch");
+  const cli = models.snapshot.mode === "cli";
+  const customGeneration = useCustomGeneration(cli ? null : session, targetScope === "product" ? "products" : "site");
+  const custom = cli ? null : customGeneration;
+  const singleBlocked = custom?.active ? custom.blocked : !canSubmitFor(models.snapshot, "single");
+  const batchBlocked = custom?.active || !canSubmitFor(models.snapshot, "batch");
 
   // M2-S8 (A1 L158, Q1 = A): site AI targets one visible site.
   const visibleSites = session ? listVisibleCloudSites(session, localState) : [];
@@ -1276,7 +1278,7 @@ export function CloudWorkbench({
     const ticket = beginRequest();
     try {
       setSiteAiError(null);
-      const res = custom.active
+      const res = custom?.active
         ? await custom.submit({ target, tone, language: "zh-CN" }, () => isLive(ticket))
         : submitValue(
         await models.controller.submit(
@@ -2788,8 +2790,8 @@ export function CloudWorkbench({
                 </>
               )}
 
-              <CustomGenerationField id={modelFieldId} custom={custom} busy={Boolean(busy)} />
-              {custom.active ? null : models.snapshot.mode === "legacy" ? (
+              {custom && <CustomGenerationField id={modelFieldId} custom={custom} busy={Boolean(busy)} />}
+              {custom?.active ? null : models.snapshot.mode === "legacy" ? (
               <label>
                 <span>选择大模型接口</span>
                 <select
@@ -2862,7 +2864,7 @@ export function CloudWorkbench({
               </div>
             </form>
 
-            <CustomResultWarnings warnings={custom.state?.warnings} />
+            {custom && <CustomResultWarnings warnings={custom.state?.warnings} />}
             {/* 建议审核列表 */}
             <div
               className="suggestion-queue"

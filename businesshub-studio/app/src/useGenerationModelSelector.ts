@@ -98,12 +98,13 @@ export function useGenerationModelSelector(
 }
 
 import { customSettingsClient, generateCustomSuggestion } from "./domain/cloudClient";
-import { connectionError, generationCopy, type DataCategory, type StoredCustomConfig } from "./domain/customEndpoint";
+import { CUSTOM_ENDPOINT_COPY, connectionError, generationCopy, type DataCategory, type StoredCustomConfig } from "./domain/customEndpoint";
 import { customSelection, generationError, resultWarnings, type Choice } from "./domain/modelSelectorCustom";
 
 type GenerationState = {
   session: CloudSession;
   signal: AbortSignal;
+  enabled: boolean | null;
   configs: StoredCustomConfig[];
   selected: string;
   choice: Choice;
@@ -112,6 +113,22 @@ type GenerationState = {
   error?: string;
   warnings?: ReturnType<typeof resultWarnings>;
 };
+
+async function refreshGeneration(previous: GenerationState): Promise<GenerationState> {
+  const client = customSettingsClient(previous.session, previous.signal);
+  const { enabled } = await client.policy();
+  const configs = enabled ? await client.list(enabled) : [];
+  const old = previous.configs.find(row => row.id === previous.selected);
+  const fresh = configs.find(row => row.id === previous.selected);
+  const changed = old && fresh && old.revision !== fresh.revision;
+  const retired = changed ? previous.retired ?? old.pin ??
+    (previous.choice.model || previous.choice.reasoningEffort ? previous.choice : undefined) : previous.retired;
+  let error: string | undefined;
+  if (previous.selected && !enabled) error = CUSTOM_ENDPOINT_COPY.optIn.disabledMemberView;
+  else if (previous.selected && !fresh) error = generationCopy.revoked;
+  else if (changed && !retired) error = generationCopy.CONFIG_UNAVAILABLE;
+  return { ...previous, enabled, configs, loading: false, retired, error };
+}
 
 export function useCustomGeneration(session: CloudSession | null, category: DataCategory) {
   const [stored, set] = useState<GenerationState>();
@@ -126,17 +143,8 @@ export function useCustomGeneration(session: CloudSession | null, category: Data
     if (signal.aborted) return;
     set({ ...previous, loading: true });
     try {
-      const client = customSettingsClient(previous.session, signal);
-      const policy = await client.policy();
-      const configs = await client.list(policy.enabled);
-      if (signal.aborted) return;
-      const old = previous.configs.find(row => row.id === previous.selected);
-      const fresh = configs.find(row => row.id === previous.selected);
-      const changed = old && fresh && old.revision !== fresh.revision;
-      const retired = changed ? previous.retired ?? old.pin ??
-        (previous.choice.model || previous.choice.reasoningEffort ? previous.choice : undefined) : previous.retired;
-      set({ ...previous, configs, loading: false, retired, choice: changed ? { model: "" } : previous.choice,
-        error: previous.selected && !fresh ? generationCopy.revoked : changed && !retired ? generationCopy.CONFIG_UNAVAILABLE : undefined });
+      const next = await refreshGeneration(previous);
+      if (!signal.aborted) set(next);
     } catch (error) {
       if (!signal.aborted) set({ ...previous, loading: false, error: connectionError(error) });
     }
@@ -152,7 +160,7 @@ export function useCustomGeneration(session: CloudSession | null, category: Data
       return;
     }
     const controller = new AbortController();
-    void load({ session, signal: controller.signal, configs: [], selected: "", choice: { model: "" }, loading: true });
+    void load({ session, signal: controller.signal, enabled: null, configs: [], selected: "", choice: { model: "" }, loading: true });
     return () => controller.abort();
     // A resource refresh recreates session objects without changing custom access.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -160,7 +168,7 @@ export function useCustomGeneration(session: CloudSession | null, category: Data
 
   function select(selected: string) {
     if (!state) return;
-    set({ ...state, selected, choice: { model: "" }, retired: undefined, error: undefined });
+    set({ ...state, selected, choice: { model: "" }, retired: undefined, error: undefined, warnings: undefined });
   }
   function choose(choice: Choice) {
     if (state) set({ ...state, choice, retired: undefined, error: undefined });
@@ -168,31 +176,31 @@ export function useCustomGeneration(session: CloudSession | null, category: Data
   async function submit(input: Parameters<typeof generateCustomSuggestion>[1], live: () => boolean) {
     if (!state || !config || !selection?.ok || state.loading || state.signal.aborted) return null;
     const { signal } = state;
-    const client = customSettingsClient(state.session, signal);
-    const reset = { ...state, choice: { model: "" }, error: undefined, warnings: undefined };
+    const pending = { ...state, error: undefined, warnings: undefined };
     try {
-      const configs = await client.list((await client.policy()).enabled);
+      const next = await refreshGeneration(pending);
       if (!live() || signal.aborted) return null;
+      const { configs } = next;
       const fresh = configs.find(row => row.id === config.id);
       if (!fresh || fresh.revision !== config.revision) {
-        await load(state);
+        set(next);
         return null;
       }
       const checked = customSelection(fresh, input.target.kind === "product" ? "products" : "site", state.choice);
       if (!checked.ok) {
-        set({ ...state, configs, error: checked.error });
+        set({ ...next, error: checked.error });
         return null;
       }
-      set(reset);
+      set(next);
       const result = await generateCustomSuggestion(state.session, input, checked.body, signal);
       if (!live() || signal.aborted) return null;
       const pin = checked.body.model || checked.body.reasoningEffort
         ? { model: checked.model, reasoningEffort: checked.body.reasoningEffort ?? fresh.reasoningEffort } : undefined;
-      set({ ...reset, configs: configs.map(row => row.id === fresh.id ? { ...fresh, pin } : row),
+      set({ ...next, choice: { model: "" }, configs: configs.map(row => row.id === fresh.id ? { ...fresh, pin } : row),
         warnings: resultWarnings(result.custom) });
       return result;
     } catch (error) {
-      if (!signal.aborted && live()) set({ ...reset, error: generationError(error, config, selection.model, input.target) });
+      if (!signal.aborted && live()) set({ ...pending, error: generationError(error, config, selection.model, input.target) });
       return null;
     }
   }

@@ -72,7 +72,7 @@ export function CustomGenerationField({ id, custom, busy }: {
   id: string; custom: ReturnType<typeof useCustomGeneration>; busy: boolean;
 }) {
   const { state, config, selection, choose, select, reload, active } = custom;
-  if (!state) return null;
+  if (!state || (state.enabled === false && !active)) return null;
   const { choice, retired, configs, loading } = state;
   const problem = state.error || (selection && !selection.ok ? selection.error : "");
   const selectedModel = choice.model || config?.defaultModelId || "";
@@ -83,7 +83,7 @@ export function CustomGenerationField({ id, custom, busy }: {
       <legend>{copy.config}</legend>
       {configs.length > 0 || active ? (
         <select aria-label={copy.config} value={state.selected} onChange={e => select(e.target.value)}>
-          <option value="">{copy.recovery[2]}</option>
+          <option value="">{D4["D4-02A"]}</option>
           {active && !config && <option value={state.selected} disabled>{connectionCopy.unavailable}</option>}
           {configs.map(row => <option key={row.id} value={row.id}>
             {row.configName}{row.inactive ? " · " + connectionCopy.inactive : ""}

@@ -1,4 +1,4 @@
-﻿import { randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import type { AddressInfo } from "node:net";
 import { get as rawGet } from "node:http";
 import { customSpendAlertsResponseSchema } from "../src/contracts.js";
@@ -35,20 +35,37 @@ it("authorizes custom alert reads before validating any query and returns a priv
     const forbidden = await get("?userId=someone", memberToken);
     expect(forbidden.status).toBe(403);
     expect((await forbidden.json()).error.code).toBe("PERMISSION_DENIED");
-    const bareStatus = await new Promise<number | undefined>((resolve, reject) => {
+    // Preserve a literal trailing question mark on the wire.
+    const getError = async (suffix: string, token: string) => {
       const url = new URL(base);
-      rawGet({ hostname: url.hostname, port: url.port, path: url.pathname + "?", headers: { Authorization: `Bearer ${ownerToken}` } }, res => {
-        res.resume(); resolve(res.statusCode);
-      }).on("error", reject);
-    });
-    expect(bareStatus).toBe(422);
-    for (const query of [ "?userId=someone", "?anything=1"]) expect((await get(query, ownerToken)).status).toBe(422);
+      const res = await new Promise<import("node:http").IncomingMessage>((resolve, reject) => {
+        rawGet({ hostname: url.hostname, port: url.port, path: url.pathname + suffix, headers: { Authorization: `Bearer ${token}` } }, resolve)
+          .on("error", reject);
+      });
+      let body = "";
+      for await (const chunk of res.setEncoding("utf8")) body += chunk;
+      return { status: res.statusCode, code: JSON.parse(body).error?.code };
+    };
+    for (const query of ["?", "?foo=1", "?userId=someone"]) {
+      expect(await getError(query, ownerToken)).toEqual({ status: 422, code: "INVALID_AI_CONTEXT" });
+    }
     const response = await get("", ownerToken);
     expect(response.status).toBe(200);
     expect(response.headers.get("cache-control")).toContain("private");
     expect(response.headers.get("cache-control")).toContain("no-store");
     const body = await response.json();
     expect(body).toEqual({ enabled: true, ceilingMicros: 200, timezone: "UTC", localDay: new Date().toISOString().slice(0, 10), alerts: [] });
+
+    await repo.upsertMemberRole({ tenantId: foreign.tenant.id, email: owner.user.email, role: "viewer" });
+    const crossTenantOwnerToken = await repo.createSession(owner.user.id, foreign.tenant.id);
+    repo.db.prepare("UPDATE memberships SET status='active' WHERE tenant_id=? AND user_id=?").run(owner.tenant.id, foreign.user.id);
+    repo.db.prepare("UPDATE tenants SET status='inactive' WHERE id=?").run(owner.tenant.id);
+    for (const [userId, token] of [[owner.user.id, crossTenantOwnerToken], [foreign.user.id, foreignToken]]) {
+      await expect(readAs(userId)).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+      for (const suffix of ["", "?", "?foo=1"]) {
+        expect.soft(await getError(suffix, token)).toEqual({ status: 403, code: "TENANT_ACCESS_DENIED" });
+      }
+    }
   } finally {
     await new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections(); });
     await repo.close();

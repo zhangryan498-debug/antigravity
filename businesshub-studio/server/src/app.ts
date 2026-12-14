@@ -1501,6 +1501,8 @@ export function createBusinessHubServer(options: ServerOptions) {
         }
         if (method === "GET" && subPath === "/ai/custom-alerts") {
           const { session } = await requireTenantAccess(req, tenantId, "tenant:manage");
+          const tenant = await repo.getTenant(tenantId);
+          if (tenant?.status !== "active") throw new HttpError(403, "TENANT_ACCESS_DENIED", "Active tenant required");
           if (url.search || req.url?.includes("?")) throw new HttpError(422, "INVALID_AI_CONTEXT", "Model context is server-owned");
           const summary = await repo.customAi({ tenantId, userId: session.user.id, action: { kind: "alertsSummary" } });
           res.setHeader("Cache-Control", "private, no-store");

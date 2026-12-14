@@ -219,7 +219,7 @@ cleanup_test() {
   # Await release of owned ports (bounded). On timeout WITHHOLD removal.
   i=0; ports_free=0
   while [ "$i" -lt 10 ]; do
-    if port_free 4180 && port_free 4173 && port_free 4199; then ports_free=1; break; fi
+    if port_free 4180 && port_free 4173 && port_free 4181 && port_free 4199; then ports_free=1; break; fi
     sleep 0.2; i=$((i + 1))
   done
   if [ "$ports_free" -ne 1 ]; then
@@ -252,6 +252,10 @@ port_free() {
 make_shims() {
   bin="$1"
   mkdir -p "$bin"
+  for opener in open xdg-open; do
+    printf '#!/bin/sh\nexit 0\n' > "$bin/$opener"
+    chmod +x "$bin/$opener"
+  done
   cat > "$bin/npm" <<EOF
 #!/bin/sh
 echo "NPMARGV: \$*" >> "\$BH_FIX_NPMLOG"
@@ -275,6 +279,8 @@ if [ -n "${BH_FIX_LSOF_CALLS:-}" ]; then echo called >> "$BH_FIX_LSOF_CALLS"; fi
 case "$*" in
   '-nP -iTCP:4180 -sTCP:LISTEN -t') pidfile="$BH_FIX_PID4180" ;;
   '-nP -iTCP:4173 -sTCP:LISTEN -t') pidfile="$BH_FIX_PID4173" ;;
+  '-nP -iTCP:4181 -sTCP:LISTEN -t') pidfile="${BH_FIX_PID4180%/*}/pid4181" ;;
+  '-nP -iTCP@127.0.0.1:4181 -sTCP:LISTEN -t') pidfile="${BH_FIX_PID4180%/*}/worker.shell" ;;
   *) echo 'unexpected lsof arguments' >&2; exit 2 ;;
 esac
 case "${BH_FIX_LSOF_MODE:-normal}" in
@@ -323,6 +329,21 @@ EOF
 make_fixture() {
   root="$1"; with_env="$2"
   mkdir -p "$root/app/node_modules/.bin" "$root/server/dist"
+  mkdir -p "$root/local-worker/dist" "$root/server/node_modules/typescript/bin"
+  printf '%s\n' 'if (process.argv[2] !== "-p" || !process.argv[3].endsWith("tsconfig.build.json")) process.exit(1)' > "$root/server/node_modules/typescript/bin/tsc"
+  cat > "$root/local-worker/dist/httpServer.js" <<'EOF'
+const http = require('node:http');
+const env = process.env;
+require('node:fs').writeFileSync(env.BH_FIX_WORKER_PIDFILE, String(process.pid));
+if (!/^[A-Za-z0-9_-]{22}$/.test(env.BH_LOCAL_WORKER_ACCOUNT_ID) ||
+    !/^[A-Za-z0-9_-]{43}$/.test(env.BH_LOCAL_WORKER_BOOTSTRAP_CODE)) process.exit(1);
+http.createServer((req, res) => {
+  if (req.url !== '/health' || req.headers.host !== '127.0.0.1:4181' ||
+      req.headers.origin !== 'http://127.0.0.1:4173') res.statusCode = 403;
+  res.end(JSON.stringify({ protocolVersion: 'q13c-r5' }));
+}).listen(4181, '127.0.0.1');
+setTimeout(() => process.exit(1), 60000).unref();
+EOF
   printf '{"name":"fixture-app","version":"0.0.0","private":true}\n' > "$root/app/package.json"
   printf '{"name":"fixture-server","version":"0.0.0","private":true,"scripts":{"build":"node -e \\"\\"","start":"node dist/index.js"}}\n' > "$root/server/package.json"
   cat > "$root/server/dist/index.js" <<'EOF'
@@ -398,7 +419,7 @@ launcher_snapshot() {
       lsof -nP -iTCP:4173 -iTCP:4180 -iTCP:4199 -sTCP:LISTEN 2>/dev/null
     fi
     "$REAL_NODE" -e 'Promise.all([4173,4180].map(async port=>{try{const r=await fetch(`http://127.0.0.1:${port}`,{signal:AbortSignal.timeout(1000)});console.log(`port=${port} http=${r.status}`)}catch{console.log(`port=${port} http=000`)}}))'
-    for fact in launcher.code launcher.signal forced started_srv started_app started_child cleaned_by_launcher; do
+    for fact in launcher.code launcher.signal forced started_worker started_srv started_app started_child cleaned_by_launcher; do
       [ ! -f "$1/$fact" ] || printf '%s=%s\n' "$fact" "$(cat "$1/$fact")"
     done
   } > "$snapshot" 2>&1
@@ -412,6 +433,9 @@ run_launcher() {
     mkdir -p "$root/.realbin"
     cat > "$root/.realbin/node" <<EOF
 #!/bin/sh
+case "\$1" in */local-worker/dist/httpServer.js) echo "\$\$" > "$root/worker.shell" ;;
+  *) [ -z "\${BH_LOCAL_WORKER_ACCOUNT_ID+x}\${BH_LOCAL_WORKER_BOOTSTRAP_CODE+x}\${BH_LOCAL_WORKER_HOLDER_USER_ID+x}" ] || exit 92 ;;
+esac
 if [ -n "\${BH_FIX_NODEARGV:-}" ]; then ( IFS='|'; printf 'NODEARGV: %s\n' "\$*" >> "\$BH_FIX_NODEARGV" ); fi
 exec "$REAL_NODE" "\$@"
 EOF
@@ -441,6 +465,7 @@ EOF
     export BH_FIX_NODEARGV="$root/node.argv"
     export BH_FIX_PID4180="$root/pid4180"
     export BH_FIX_PID4173="$root/pid4173"
+    export BH_FIX_WORKER_PIDFILE="$root/worker.pid"
     export BH_FIX_SRV_PIDFILE="$root/srv.pid"
     export BH_FIX_APP_PIDFILE="$root/app.pid"
     export BH_FIX_CHILD_PIDFILE="$root/child.pid"
@@ -476,6 +501,7 @@ EOF
   done
   sleep 0.5
   # Proof of REAL startup while services are alive, before asking launcher to exit.
+  check_started "$root" worker
   check_started "$root" srv
   check_started "$root" app
   check_started "$root" child
@@ -538,7 +564,7 @@ EOF
   left=1
   while [ "$i" -lt 16 ]; do
     left=0
-    for svc in srv app child; do
+    for svc in worker srv app child; do
       f="$root/$svc.pid"
       if [ -f "$f" ]; then
         p="$(cat "$f" 2>/dev/null || echo '')"
@@ -569,7 +595,7 @@ EOF
 # cleanup removed descendants before any fixture fallback.
 launcher_success() {
   root="$1"
-  for svc in srv app child; do
+  for svc in worker srv app child; do
     [ "$(cat "$root/started_$svc" 2>/dev/null)" = yes ] || return 1
   done
   grep -q '已成功启动' "$root/run.log" 2>/dev/null || return 1
@@ -588,8 +614,177 @@ echo "== U-17 launcher fixtures against: $LAUNCHER"
 echo "== shell: $SH win=$IS_WIN"
 
 # --- static contracts -------------------------------------------------------
+# Observe only pass/fail inside the worker. Never persist handoff values.
+for holder_case in absent present; do
+  (
+    . "$LAUNCHER"
+    worker_account=AAAAAAAAAAAAAAAAAAAAAA
+    worker_code=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB
+    holder_set=''; worker_holder=''
+    [ "$holder_case" = absent ] || { holder_set=x; worker_holder=fixture-holder; }
+    mkdir -p "$WORK/handoff"
+    cat > "$WORK/handoff/node" <<'SHIM'
+#!/bin/sh
+[ "$#" = 1 ] && [ "${1##*/}" = httpServer.js ] &&
+  [ "${#BH_LOCAL_WORKER_ACCOUNT_ID}" = 22 ] && [ "${#BH_LOCAL_WORKER_BOOTSTRAP_CODE}" = 43 ] || exit 91
+case "$EXPECTED_HOLDER" in
+  absent) [ -z "${BH_LOCAL_WORKER_HOLDER_USER_ID+x}" ] ;;
+  present) [ "$BH_LOCAL_WORKER_HOLDER_USER_ID" = fixture-holder ] ;;
+esac
+SHIM
+    chmod +x "$WORK/handoff/node"
+    export PATH="$WORK/handoff:$PATH" EXPECTED_HOLDER="$holder_case"
+    unset BH_LOCAL_WORKER_ACCOUNT_ID BH_LOCAL_WORKER_BOOTSTRAP_CODE BH_LOCAL_WORKER_HOLDER_USER_ID
+    start_local_worker "$WORK/handoff"
+    [ "$BH_OWN_PIDS" = " $worker_pid" ] && wait "$worker_pid" &&
+      [ -z "${BH_LOCAL_WORKER_ACCOUNT_ID+x}${BH_LOCAL_WORKER_BOOTSTRAP_CODE+x}${BH_LOCAL_WORKER_HOLDER_USER_ID+x}" ] || exit 1
+    own_job_running() { return 0; }
+    show_worker_code > "$WORK/redirected"
+    [ ! -s "$WORK/redirected" ]
+  )
+  check $? "worker handoff: $holder_case holder, owned PID, private environment, empty redirected display"
+done
+# Execute the production HTTP probe with an in-memory transport. Record only
+# public request metadata. A second attempt would be visible in the call count.
+cat > "$WORK/probe.cjs" <<'EOF'
+const http = require('node:http');
+const { EventEmitter } = require('node:events');
+const fs = require('node:fs');
+http.get = (url, options, callback) => {
+  const mode = process.env.PROBE_MODE;
+  fs.appendFileSync(process.env.PROBE_CALLS, [url.href, options.headers.Host, options.headers.Origin].join(' ') + '\n');
+  const res = new EventEmitter();
+  res.setEncoding = () => {};
+  res.statusCode = mode === 'forbidden' ? 403 : mode === 'redirect' ? 302 : 200;
+  const bodies = { stale: '{"protocolVersion":"q13c-r4"}', missing: '{}', malformed: '{',
+    family: '{"protocolVersion":"q13c-r5","hostFamily":"wrong"}' };
+  callback(res);
+  res.emit('data', bodies[mode] || '{"protocolVersion":"q13c-r5"}');
+  res.emit('end');
+  return new EventEmitter();
+};
+EOF
+for address in 127.0.0.1 ::1; do
+  authority=127.0.0.1:4181
+  [ "$address" != ::1 ] || authority='[::1]:4181'
+  for origin in 'http://127.0.0.1:4173' 'http://[::1]:4173'; do
+    for mode in ok stale missing malformed forbidden redirect family foreign exited; do
+      : > "$WORK/probe.calls"
+      (
+        . "$LAUNCHER"
+        export PROBE_MODE="$mode" PROBE_CALLS="$WORK/probe.calls"
+        BH_LOCAL_WORKER_HOST="$address" BH_LOCAL_WORKER_ORIGIN="$origin"
+        configure_worker || exit 99
+        node() { "$REAL_NODE" -r "$WORK/probe.cjs" "$@"; }
+        own_job_running() { [ "$1" = 123 ] && [ "$mode" != exited ]; }
+        lsof() { [ "$*" = "-nP -iTCP@$authority -sTCP:LISTEN -t" ] || return 2
+          if [ "$mode" = foreign ]; then echo 456; else echo 123; fi; }
+        wait_url "http://$worker_authority/health" 2 123 worker
+      )
+      result=$?
+      expected=1; [ "$mode" != ok ] || expected=0
+      request="http://$authority/health $authority $origin"
+      [ "$mode" != exited ] || request=''
+      [ "$result" = "$expected" ] && [ "$(cat "$WORK/probe.calls")" = "$request" ]
+      check $? "worker $address $origin $mode: pinned request and readiness result"
+    done
+  done
+done
 "$SH" -n "$LAUNCHER" 2>/dev/null
 check $? "launcher parses under sh -n"
+
+# Run main with a synthetic home, the real worker setup and EXIT trap, and a
+# recording job table. A missing registration or omitted stop leaves "live".
+mkdir -p "$WORK/Users/fixture-principal/businesshub-studio/server" "$WORK/l1-bin"
+printf '#!/bin/sh\nexit 0\n' > "$WORK/l1-bin/node"
+chmod +x "$WORK/l1-bin/node"
+for scenario in EXIT INT TERM HUP family foreign redirected terminal omit-cleanup; do
+  printf 'live\n' > "$WORK/state"
+  : > "$WORK/order"
+  MODE="$scenario" CASE_ROOT="$WORK" PATH="$WORK/l1-bin:$PATH" "$SH" -c '
+    . "$1"
+    find_root() { echo "$CASE_ROOT/Users/fixture-principal/businesshub-studio"; }
+    node_version_ok() { :; }; load_node_paths() { :; }; open() { :; }
+    require_ports_free() { echo ports >> "$CASE_ROOT/order"; }
+    init_env_file() { echo config >> "$CASE_ROOT/order"; }
+    install_deps() { echo deps >> "$CASE_ROOT/order"; }
+    npm() { echo api-build >> "$CASE_ROOT/order"; }
+    node() {
+      case "$1" in
+        -v) echo v26 ;;
+        -p) case "$2" in *"(16)"*) printf "%022d\n" 0 ;; *) printf "%043d\n" 0 ;; esac ;;
+        */typescript/bin/tsc)
+          [ "$1" = "$(find_root)/server/node_modules/typescript/bin/tsc" ] &&
+          [ "$2" = -p ] && [ "$3" = "$(find_root)/local-worker/tsconfig.build.json" ] || return 1
+          echo worker-build >> "$CASE_ROOT/order" ;;
+        *) return 99 ;;
+      esac
+    }
+    worker_probe() { [ "$MODE" != family ]; }
+    lsof() { if [ "$MODE" = foreign ]; then echo 999999; else echo "$worker_pid"; fi; }
+    own_job_running() { return 0; }
+    eval "$(declare -f wait_url | sed "1s/wait_url/l1_wait_url/")"
+    wait_url() {
+      [ "${4:-}" = worker ] || return 0
+      observed_worker="$3"
+      echo readiness >> "$CASE_ROOT/order"
+      l1_wait_url "$@"
+    }
+    start_server() { (:) & }
+    start_app() { (:) & }
+    job_active() { [ "$1" = "$observed_worker" ] && [ "$(cat "$CASE_ROOT/state")" = live ]; }
+    pgrep() { return 1; }
+    kill() {
+      if [ "$*" = "-TERM -- -$observed_worker" ]; then
+        echo stopped > "$CASE_ROOT/state"
+      else
+        echo unexpected >> "$CASE_ROOT/signals"; return 1
+      fi
+    }
+    # Only the terminal predicate is simulated. Print and guard are production.
+    function [ {
+      if [[ "$1" = -t && "$2" = 1 ]]; then [[ "$MODE" = terminal ]]; else builtin [ "$@"; fi
+    }
+    supervise_services() {
+      case "$MODE" in
+        INT|TERM|HUP) builtin kill "-$MODE" "$$" ;;
+        omit-cleanup) BH_OWN_PIDS="" ;;
+      esac
+    }
+    export BH_LOCAL_WORKER_HOLDER_USER_ID=private-holder
+    main
+  ' _ "$LAUNCHER" > "$WORK/banner" 2>&1 < /dev/null
+  result=$?
+  expected=0
+  case "$scenario" in INT) expected=130 ;; TERM) expected=143 ;; HUP) expected=129 ;; family|foreign) expected=1 ;; esac
+  state="$(cat "$WORK/state")"
+  expected_state=stopped; [ "$scenario" != omit-cleanup ] || expected_state=live
+  [ "$state" = "$expected_state" ] && [ "$result" = "$expected" ] && [ ! -s "$WORK/signals" ]
+  check $? "worker $scenario: exit $expected, $expected_state before fallback, zero foreign signals"
+  [ "$(tr '\n' ' ' < "$WORK/order")" = 'ports config deps api-build worker-build readiness ' ]
+  check $? "worker $scenario: build ordering and pinned local compiler"
+  codes="$(grep -cx '0\{43\}' "$WORK/banner")"
+  wanted=0; [ "$scenario" != terminal ] || wanted=1
+  [ "$codes" = "$wanted" ] && ! grep -Eq 'fixture-principal|private-holder|(^|[^0])0{22}([^0]|$)' "$WORK/banner"
+  check $? "worker $scenario: private output and code count"
+  if [ "$scenario" = redirected ] || [ "$scenario" = terminal ]; then
+    grep -Fq '项目目录: businesshub-studio' "$WORK/banner" && grep -Fq '配置: server/.env' "$WORK/banner"
+    check $? "worker $scenario: both neutral banners reached"
+  fi
+done
+
+if [ "${1:-}" = --worker-shims ]; then
+  "$REAL_NODE" -e 'const fs = require("node:fs"); for (const path of process.argv.slice(1)) {
+    const bytes = fs.readFileSync(path);
+    if (!bytes.includes(10) || bytes.includes(13) || bytes.subarray(0,3).equals(Buffer.from([239,187,191]))) process.exit(1);
+  }' "$LAUNCHER" "$0"
+  check $? "launcher and harness use LF without CR or BOM"
+  trap - EXIT
+  remove_root "$WORK"; cleanup_status=$?
+  code="$(combine_rc "$FAIL" "$cleanup_status")"
+  echo "== WORKER SHIMS: pass=$PASS fail=$FAIL cleanup=$cleanup_status exit=$code"
+  exit "$code"
+fi
 if grep -q 'kill $OLD' "$LAUNCHER"; then rc=1; else rc=0; fi
 check $rc "launcher contains no lsof-pid kill of port occupants"
 if grep -q 'BASH_SOURCE' "$LAUNCHER" && "$SH" -c 'source "$1" >/dev/null 2>&1; type find_root >/dev/null 2>&1' _ "$LAUNCHER"; then rc=0; else rc=1; fi
@@ -604,6 +799,7 @@ check $rc "launcher checks ports before config init AND before installing"
 readiness_exit_case() (
   readiness_case="$1"; readiness_root="$2"
   . "${3:-$LAUNCHER}"
+  prepare_worker() { :; }
   find_root() { printf '%s\n' "$readiness_root"; }
   load_node_paths() { :; }
   node_version_ok() { return 0; }
@@ -888,6 +1084,8 @@ EOF
   PATH="$RACE_ROOT/bin:$PATH" "$SH" -c '
     . "$1"
     ROOT="$2"; CASE="$3"; LAUNCH_PID=$$
+    # Keep this two-service registration-race fixture focused on its original jobs.
+    prepare_worker() { :; }; show_worker_code() { :; }; supervise_services() { wait; }
     if ! type -P sleep >/dev/null 2>&1; then
       sleep() { read -t "$1" -r _ < /dev/zero || true; }
     fi
@@ -1137,6 +1335,7 @@ mkdir -p "$O2_INT/server"
   . "$1"
   find_root() { echo "$2"; }
   ROOT="$2"
+  prepare_worker() { :; }; show_worker_code() { :; }; supervise_services() { wait; }
   find_root() { printf "%s\n" "$ROOT"; }
   load_node_paths() { :; }; node_version_ok() { return 0; }
   require_ports_free() { return 0; }; init_env_file() { :; }; install_deps() { :; }
@@ -1308,7 +1507,7 @@ check $? "added: real reap failure propagates to cleanup and suite exit incl. pr
 RT="$WORK/t-stuck"
 mkdir -p "$RT"
 printf '已成功启动\n' > "$RT/run.log"
-for svc in srv app child; do echo yes > "$RT/started_$svc"; done
+for svc in worker srv app child; do echo yes > "$RT/started_$svc"; done
 echo no > "$RT/forced"; echo yes > "$RT/runner_stopped"; echo yes > "$RT/cleaned_by_launcher"; echo yes > "$RT/runner_retired"
 echo sent > "$RT/launcher.signal"
 if launcher_success "$RT"; then rc=1; else rc=0; fi
@@ -1813,6 +2012,25 @@ done
 )
 check $? "T10: missing shim refuses before launcher or fallback npm executes"
 
+# L1: invalid worker configuration must be refused before setup or services.
+# Setup hooks are inert and record invocation; no network or install occurs.
+L1_REFUSAL="$WORK/l1-invalid-host"
+mkdir -p "$L1_REFUSAL"
+BH_LOCAL_WORKER_HOST=192.0.2.1 "$SH" -c '
+  . "$1"
+  fixture_root="$2"
+  find_root() { printf "%s\n" "$fixture_root"; }
+  load_node_paths() { :; }; node_version_ok() { return 0; }
+  node() { echo v26.0.0; }; npm() { :; }; pause_on_exit() { :; }
+  require_ports_free() { :; }
+  init_env_file() { echo config >> "$fixture_root/setup"; }
+  install_deps() { echo install >> "$fixture_root/setup"; return 91; }
+  main
+' _ "$LAUNCHER" "$L1_REFUSAL" > "$L1_REFUSAL/run.log" 2>&1 < /dev/null
+L1_CODE=$?
+[ "$L1_CODE" -ne 0 ] && [ ! -e "$L1_REFUSAL/setup" ]
+check $? "L1: invalid worker host refused before config and dependencies"
+
 # --- scenario A: ports occupied by foreign (fixture-owned) sentinels ---------
 RA="$WORK/a"
 make_fixture "$RA" no
@@ -1878,6 +2096,7 @@ o1_fixture() {
   printf '#!/bin/sh\nexec "%s" "$@"\n' "$REAL_NODE" > "$O1/.shims/node"
   chmod +x "$O1/.shims/node"
   remove_root "$O1/app/node_modules" || bad "O1: remove fixture app dependencies"
+  remove_root "$O1/server/node_modules" || bad "O1: remove fixture server dependencies"
 }
 o1_assert_refusal() {
   label="$1"; expected="$2"; code="$3"
@@ -1906,7 +2125,7 @@ for O1_MODE in capture-stdout capture-stderr nul multiple; do
     capture-*) [ ! -e "$O1/lsof.calls" ]; check $? "O1 $O1_MODE: lsof never called" ;;
   esac
 done
-for O1_PORT in 4180 4173; do
+for O1_PORT in 4180 4173 4181; do
   for O1_ADDRESS in ipv4-wildcard ipv6-wildcard ipv4-loopback ipv6-only-wildcard; do
     case "$O1_ADDRESS" in
       ipv4-wildcard) O1_HOST=0.0.0.0; O1_ONLY=false ;;
@@ -1936,7 +2155,7 @@ make_shims "$RB/.shims"
 run_launcher "$RB" "$RB/run.log" no || bad "B: runner control flow failed (timeout/retire/missing exit)"
 if grep -q 'ci --ignore-scripts --no-audit' "$RB/npm.log" 2>/dev/null && ! grep -q '^NPMARGV: install' "$RB/npm.log" 2>/dev/null; then rc=0; else rc=1; fi
 check $rc "B: dependencies installed with npm ci lockfile flags (not npm install)"
-for svc in srv app child; do
+for svc in worker srv app child; do
   if [ "$(cat "$RB/started_$svc" 2>/dev/null)" = yes ]; then rc=0; else rc=1; fi
   check $rc "B: synthetic $svc really started (pid file present, owned, alive)"
 done
@@ -1950,7 +2169,7 @@ if [ ! -f "$RB/pwned" ]; then rc=0; else rc=1; fi
 check $rc "B: .env values never executed by shell (no sourcing side effect)"
 if port_free 4180 && port_free 4173; then rc=0; else rc=1; fi
 check $rc "B: ports released after launcher shutdown"
-for svc in srv app child; do reap_optional "$RB/$svc.pid"; done
+for svc in worker srv app child; do reap_optional "$RB/$svc.pid"; done
 
 # --- scenario C: space path, config present ----------------------------------
 RC="$WORK/c space/fixture root"
@@ -1965,7 +2184,7 @@ if grep -q 'c space/fixture root/server/.env|dist/index.js' "$RC/node.argv" 2>/d
 check $rc "C: space-path env-file is a single intact argument in recorded argv"
 if launcher_success "$RC"; then rc=0; else rc=1; fi
 check $rc "C: space-path expected exit + sent signal + job stopped + own trees cleaned before fallback"
-for svc in srv app child; do reap_optional "$RC/$svc.pid"; done
+for svc in worker srv app child; do reap_optional "$RC/$svc.pid"; done
 
 # --- scenario D: no-space path, truly absent config (R17-2) ------------------
 RD="$WORK/d"
@@ -1982,7 +2201,7 @@ if grep -q '^NODEARGV: dist/index.js$' "$RD/node.argv" 2>/dev/null && ! grep -q 
 check $rc "D: recorded Node argv is only dist/index.js (no env-file, no config created)"
 if launcher_success "$RD"; then rc=0; else rc=1; fi
 check $rc "D: plain-path no-config expected exit + sent signal + job stopped + cleaned before fallback"
-for svc in srv app child; do reap_optional "$RD/$svc.pid"; done
+for svc in worker srv app child; do reap_optional "$RD/$svc.pid"; done
 
 # --- scenario E: space path, truly absent config (R17-2) ---------------------
 RE="$WORK/e space/fixture root"
@@ -1999,7 +2218,7 @@ if grep -q '^NODEARGV: dist/index.js$' "$RE/node.argv" 2>/dev/null && ! grep -q 
 check $rc "E: space-path recorded Node argv is only dist/index.js (no env-file)"
 if launcher_success "$RE"; then rc=0; else rc=1; fi
 check $rc "E: space-path no-config expected exit + sent signal + job stopped + cleaned before fallback"
-for svc in srv app child; do reap_optional "$RE/$svc.pid"; done
+for svc in worker srv app child; do reap_optional "$RE/$svc.pid"; done
 
 # --- scenario I: initialization from .env.example only (R17-2 separate) ------
 RI="$WORK/i"
@@ -2014,7 +2233,7 @@ if grep -q '^NODEARGV: --env-file=.*|dist/index.js$' "$RI/node.argv" 2>/dev/null
 check $rc "I: initialized config passed as one --env-file argument"
 if launcher_success "$RI"; then rc=0; else rc=1; fi
 check $rc "I: initialization expected exit + sent signal + job stopped + cleaned before fallback"
-for svc in srv app child; do reap_optional "$RI/$svc.pid"; done
+for svc in worker srv app child; do reap_optional "$RI/$svc.pid"; done
 
 # --- scenario F: locked-install failure propagates ---------------------------
 RF="$WORK/f"
@@ -2025,7 +2244,7 @@ if [ "$(cat "$RF/launcher.code" 2>/dev/null || echo 0)" -eq 7 ]; then rc=0; else
 check $rc "F: npm ci exit 7 propagates as launcher exit 7"
 if [ "$(cat "$RF/started_srv" 2>/dev/null)" = no ]; then rc=0; else rc=1; fi
 check $rc "F: no service started after locked-install failure"
-for svc in srv app child; do reap_optional "$RF/$svc.pid"; done
+for svc in worker srv app child; do reap_optional "$RF/$svc.pid"; done
 
 # --- scenario G: Node 22.4 must be rejected (>=22.5 gate) --------------------
 RG="$WORK/g"
@@ -2036,7 +2255,7 @@ if grep -q '22.5' "$RG/run.log" 2>/dev/null && [ "$(cat "$RG/launcher.code" 2>/d
 check $rc "G: Node 22.4 rejected with >=22.5 message and nonzero exit"
 if [ -f "$RG/npm.log" ]; then rc=1; else rc=0; fi
 check $rc "G: no install attempted when Node gate fails"
-for svc in srv app child; do reap_optional "$RG/$svc.pid"; done
+for svc in worker srv app child; do reap_optional "$RG/$svc.pid"; done
 
 # --- scenario H: unrelated fixture sentinel survives own-tree cleanup --------
 RH="$WORK/h"

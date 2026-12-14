@@ -14,6 +14,7 @@ import { ShopifyCredentialError, validateCredentialKeys, type CredentialKeys } f
 import {
   createSiteSchema,
   customTestRequestSchema,
+  customSpendAlertsResponseSchema,
   customGenerationSchema,
   patchSiteSchema,
   listingSourceSchema,
@@ -1496,6 +1497,16 @@ export function createBusinessHubServer(options: ServerOptions) {
           if (!Number.isSafeInteger(revision)) throw new CustomInputError(422, "VALIDATION_FAILED");
           const result = await recordCustomConsent(repo, tenantId, session.user.id, consent[1], revision, await readJsonBody(req));
           sendJson(req, res, 200, result, traceId);
+          return;
+        }
+        if (method === "GET" && subPath === "/ai/custom-alerts") {
+          const { session } = await requireTenantAccess(req, tenantId, "tenant:manage");
+          const tenant = await repo.getTenant(tenantId);
+          if (tenant?.status !== "active") throw new HttpError(403, "TENANT_ACCESS_DENIED", "Active tenant required");
+          if (url.search || req.url?.includes("?")) throw new HttpError(422, "INVALID_AI_CONTEXT", "Model context is server-owned");
+          const summary = await repo.customAi({ tenantId, userId: session.user.id, action: { kind: "alertsSummary" } });
+          res.setHeader("Cache-Control", "private, no-store");
+          sendJson(req, res, 200, customSpendAlertsResponseSchema.parse(summary), traceId);
           return;
         }
         const customPolicy = subPath === "/ai/custom-policy";

@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { lookup } from "node:dns/promises";
 import { request as httpRequest, type RequestOptions, type IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
@@ -56,62 +57,97 @@ export async function prepareAiGeneration(repo: Repository, tenantId: string, us
 export async function runAcceptedCustomGeneration(repo: Repository, actor: { tenantId: string; userId: string },
   selection: unknown, context: Parameters<typeof generateCustomOpenAi>[2], transport: OutboundClient | TestTransport,
   keys?: CredentialKeys, policy?: Parameters<typeof validateCustomConfig>[1]) {
+  return runCustomItem(repo, actor, selection, context, transport, keys, policy);
+}
+
+async function prepareCustomSelection(repo: Repository, actor: TestActor, selection: unknown,
+  category: "products" | "site", keys?: CredentialKeys) {
   const parsed = customGenerationSchema.safeParse(selection);
   if (!parsed.success) throw new CustomInputError(422,
     parsed.error.issues.some(issue => issue.path[0] === "model") ? "LLM_MODEL_NOT_ALLOWED" : "VALIDATION_FAILED");
   const { configRef, revision } = parsed.data;
   const settings = await repo.customAi({ ...actor, action: { kind: "settings", configRef, revision } });
-  const category = context.target.kind === "product" ? "products" : "site";
   if (!Array.isArray(settings.consentCategories) || !settings.consentCategories.includes(category)) {
     throw new CustomInputError(403, "CUSTOM_CONSENT_REQUIRED");
   }
   await qualifyCustomAction(String(settings.baseUrl), "generation");
   // Resolve rechecks ownership, revision and workspace opt-in before decrypting the credential.
   const resolved = await repo.customAi({ ...actor, action: { kind: "resolve", configRef, revision } }, keys);
-  const dependencies = "requestCustom" in transport ? undefined : transport;
-  const allowLoopback = policy?.allowLoopback ?? dependencies?.allowCustomLoopback ?? (process.env.ALLOW_CUSTOM_AI_LOOPBACK === "1");
-  policy = { ...policy, allowLoopback };
   const stored = customConfigSchema.safeParse({ configName: settings.name, protocol: resolved.protocol, baseUrl: resolved.baseUrl,
     apiKey: resolved.apiKey ?? undefined, defaultModelId: settings.defaultModelId ?? undefined,
     reasoningEffort: settings.reasoningEffort ?? undefined, supportsReasoningEffort: settings.supportsReasoningEffort,
     prices: settings.prices, presetModels: settings.presetModels });
   if (!stored.success) throw new CustomInputError(422, "VALIDATION_FAILED");
   const config = stored.data;
-  const resolveLocalhost = allowLoopback && !policy.localhostAnswers &&
+  const selected = validateCustomGeneration(parsed.data, config);
+  return { config, selected, input: parsed.data };
+}
+
+async function customGenerationPolicy(config: ReturnType<typeof customConfigSchema.parse>,
+  transport: OutboundClient | TestTransport, policy?: Parameters<typeof validateCustomConfig>[1]) {
+  const dependencies = "requestCustom" in transport ? undefined : transport;
+  const allowLoopback = policy?.allowLoopback ?? dependencies?.allowCustomLoopback ?? (process.env.ALLOW_CUSTOM_AI_LOOPBACK === "1");
+  const localPolicy = { ...policy, allowLoopback };
+  const resolveLocalhost = allowLoopback && !localPolicy.localhostAnswers &&
     /^https?:\/\/localhost(?::[0-9]+)?(?:\/|$)/i.test(config.baseUrl) && URL.canParse(config.baseUrl) &&
     new URL(config.baseUrl).port !== "0";
+  if (!resolveLocalhost) return { policy: localPolicy, resolvedLocalhost: false };
+  // Check static rules on the equivalent loopback literal before looking up the original host.
+  validateCustomConfig({ ...config, baseUrl: config.baseUrl.replace(/^(https?:\/\/)localhost/i, (_, scheme: string) => scheme + "127.0.0.1") }, localPolicy);
+  const resolve = dependencies?.lookup ?? (host => lookup(host, { all: true, verbatim: true }));
+  try {
+    localPolicy.localhostAnswers = await resolve("localhost");
+  } catch {
+    throw new OutboundRequestError("OUTBOUND_NETWORK_ERROR", 502, "Localhost lookup failed");
+  }
+  return { policy: localPolicy, resolvedLocalhost: true };
+}
+
+async function runCustomItem(repo: Repository, actor: { tenantId: string; userId: string },
+  selection: unknown, context: Parameters<typeof generateCustomOpenAi>[2], transport: OutboundClient | TestTransport,
+  keys?: CredentialKeys, policy?: Parameters<typeof validateCustomConfig>[1],
+  batch?: {ref:string; index:number; previousRevision?:number; dispatched:boolean}) {
+  const { config, selected, input } = await prepareCustomSelection(repo, actor, selection,
+    context.target.kind === "product" ? "products" : "site", keys);
+  const { configRef, revision } = input;
   const generate = { "openai-compatible": generateCustomOpenAi, "anthropic-messages": generateCustomAnthropic,
     "gemini-generate-content": generateCustomGemini }[config.protocol];
-  const selected = validateCustomGeneration(parsed.data, config);
   let replyObserved = false;
   const client = "requestCustom" in transport ? transport : new OutboundClient(transport);
   // Each protocol passes its final serialized body to this boundary.
+  let batchToken: string | undefined;
   const acceptedClient = new class extends OutboundClient {
     override async requestCustom(request: Parameters<OutboundClient["requestCustom"]>[0]) {
       if (Buffer.byteLength(request.body ?? "", "utf8") > OUTBOUND_MAX_BYTES) {
         throw new CustomInputError(413, "PROVIDER_BODY_TOO_LARGE");
       }
-      await repo.customAi({ ...actor, action: parsed.data.model !== undefined || parsed.data.reasoningEffort !== undefined
+      if (!batch || batch.index === 0) await repo.customAi({ ...actor, action: input.model !== undefined || input.reasoningEffort !== undefined
         ? { kind: "pin", configRef, revision, model: selected.model, effort: selected.reasoningEffort ?? null }
         : { kind: "clearPin", configRef, revision } });
+      if (batch) {
+        const admitted = await repo.customAi({...actor,action:{kind:"resolveBatch",configRef,revision,
+          model:selected.model,batch:{ref:batch.ref,index:batch.index},previousRevision:batch.previousRevision}},keys);
+        if (typeof admitted.token !== "string") throw new AiSettingsError("VALIDATION_FAILED");
+        batchToken = admitted.token;
+        batch.dispatched = true;
+      }
       return client.requestCustom(request);
     }
   }();
   let returned: string | null = null;
   let inputTokens: number | null = null;
   let outputTokens: number | null = null;
-  const attempt = { kind: "attempt", configRef, revision, requested: selected.model } as const;
+  const attempt = () => ({ kind: "attempt", configRef, revision, requested: selected.model,
+    ...(batch && {batch:{ref:batch.ref,index:batch.index}}), ...(batchToken && {batchToken}) } as const);
+  const release = async () => {
+    if (batchToken) await repo.customAi({...actor,action:{kind:"releaseBatch",token:batchToken}});
+  };
+  let resolvedLocalhost = false;
   let result: Awaited<ReturnType<typeof generate>>;
   try {
-    if (resolveLocalhost) {
-      const resolve = dependencies?.lookup ?? (host => lookup(host, { all: true, verbatim: true }));
-      try {
-        policy.localhostAnswers = await resolve("localhost");
-      } catch {
-        throw new OutboundRequestError("OUTBOUND_NETWORK_ERROR", 502, "Localhost lookup failed");
-      }
-    }
-    result = await generate(config, parsed.data, context, acceptedClient, policy, (id, usage) => {
+    const local = await customGenerationPolicy(config, transport, policy);
+    resolvedLocalhost = local.resolvedLocalhost;
+    result = await generate(config, input, context, acceptedClient, local.policy, (id, usage) => {
       replyObserved = true;
       returned = id?.slice(0, 256) ?? null;
       inputTokens = usage.inputTokens ?? null;
@@ -120,25 +156,89 @@ export async function runAcceptedCustomGeneration(repo: Repository, actor: { ten
   } catch (err) {
     // DNS, connection and timeout failures are auditable attempts even without an HTTP reply.
     const transportFailure = err instanceof OutboundRequestError && (err.statusCode === 502 || err.statusCode === 504);
-    const destinationDenied = (err instanceof OutboundRequestError || (resolveLocalhost && err instanceof CustomInputError)) &&
+    const destinationDenied = (err instanceof OutboundRequestError || (resolvedLocalhost && err instanceof CustomInputError)) &&
       err.statusCode === 422 && err.code === "OUTBOUND_DESTINATION_DENIED";
     if (destinationDenied || transportFailure || (err instanceof CustomInputError && err.statusCode === 502) ||
         (replyObserved && err instanceof LlmSuggestionError)) {
-      await repo.customAi({ ...actor, action: { ...attempt, returned,
+      await repo.customAi({ ...actor, action: { ...attempt(), returned,
         inputTokens: destinationDenied ? 0 : inputTokens, outputTokens: destinationDenied ? 0 : outputTokens,
         status: "failed", errorCode: err.code } });
-    }
+    } else await release();
     if (err instanceof OutboundRequestError) {
       throw new CustomInputError(err.statusCode, err.code, ["PROVIDER_TIMEOUT", "OUTBOUND_NETWORK_ERROR"].includes(err.code));
     }
     throw err;
   }
-  const receipt = await repo.customAi({ ...actor, action: { ...attempt, returned, inputTokens, outputTokens } });
+  const receipt = await repo.customAi({ ...actor, action: { ...attempt(), returned, inputTokens, outputTokens } });
   // A price can change during generation. Return the cost committed by the repository.
   const { costUsd: _estimate, ...output } = result;
   return typeof receipt.spendMicros === "number"
     ? { ...output, auditRef: receipt.auditRef, spendCalculated: true, costUsd: receipt.spendMicros / 1e6 }
     : { ...output, auditRef: receipt.auditRef, spendCalculated: false };
+}
+
+/** Execute sequentially so every queued send sees the last committed settings and retirement evidence. */
+export async function runAcceptedCustomBatch(repo: Repository, actor: TestActor, input: unknown,
+  contexts: readonly Parameters<typeof generateCustomOpenAi>[2][], transport: OutboundClient | TestTransport,
+  keys?: CredentialKeys, policy?: Parameters<typeof validateCustomConfig>[1],
+  persistItem?: (context: Parameters<typeof generateCustomOpenAi>[2], item: Awaited<ReturnType<typeof runCustomItem>>) => Promise<void>) {
+  const parsed = customGenerationSchema.safeParse(input);
+  if (!parsed.success) throw new CustomInputError(422,
+    parsed.error.issues.some(issue => issue.path[0] === "model") ? "LLM_MODEL_NOT_ALLOWED" : "VALIDATION_FAILED");
+  if (!contexts.length) {
+    const { config } = await prepareCustomSelection(repo, actor, parsed.data, "products", keys);
+    try {
+      const local = await customGenerationPolicy(config, transport, policy);
+      validateCustomConfig(config, local.policy);
+    } catch (err) {
+      if (err instanceof OutboundRequestError) {
+        throw new CustomInputError(err.statusCode, err.code, ["PROVIDER_TIMEOUT", "OUTBOUND_NETWORK_ERROR"].includes(err.code));
+      }
+      throw err;
+    }
+  }
+  const batchRef = randomBytes(16).toString("hex");
+  const {configRef} = parsed.data;
+  let selection = parsed.data;
+  const completed: {output:Awaited<ReturnType<typeof runCustomItem>>["output"];auditRef:string}[] = [];
+  for (const [index,context] of contexts.entries()) {
+    const previousRevision = selection.revision;
+    const inspect = () => repo.inspectCustomBatchRetirement({...actor,configRef,revision:previousRevision,batchRef,itemIndex:index-1});
+    const batch = {ref:batchRef,index,previousRevision,dispatched:false};
+    // Re-read retirement and revision once if queued admission lost a race with an edit.
+    for (const retry of [false,true]) {
+      try {
+        if (index > 0) {
+          const {causes} = await inspect();
+          if (causes.length) return {state:"halted",completed,causes} as const;
+          const {rows} = await repo.customAi({...actor,action:{kind:"list"}});
+          const revision = Array.isArray(rows) && rows.find(r => r.config_ref === configRef)?.revision;
+          if (!revision) throw new AiSettingsError("CONFIG_UNAVAILABLE");
+          if (retry && Number(revision) === selection.revision) throw new AiSettingsError("CONFIG_UNAVAILABLE");
+          if (Number(revision) !== selection.revision) {
+            const settings = await repo.customAi({...actor,action:{kind:"settings",configRef,revision:Number(revision)}});
+            const pin = settings.pin as {model_id:string; reasoning_effort?:"low"|"medium"|"high"} | null;
+            if ((selection.model || selection.reasoningEffort) && !pin) return {state:"paused",completed,code:"PIN_REVALIDATION_REQUIRED"} as const;
+            selection = {configRef,revision:Number(revision),...(pin && {model:pin.model_id,reasoningEffort:pin.reasoning_effort ?? undefined})};
+          }
+        }
+        const item = await runCustomItem(repo,actor,selection,context,transport,keys,policy,batch);
+        await persistItem?.(context, item);
+        completed.push({output:item.output,auditRef:String(item.auditRef)});
+        break;
+      } catch (error) {
+        if (!(error instanceof AiSettingsError || error instanceof CustomInputError || error instanceof LlmSuggestionError)) throw error;
+        if (index && !retry && !batch.dispatched && error instanceof AiSettingsError && error.code === "CONFIG_UNAVAILABLE") continue;
+        if (index && error instanceof AiSettingsError) {
+          const {causes} = await inspect();
+          if (causes.length) return {state:"halted",completed,causes} as const;
+        }
+        return {state:error.code === "CUSTOM_CONSENT_REQUIRED" ? "paused" : "halted",completed,code:error.code,
+          ...(!(error instanceof AiSettingsError) && {statusCode:error.statusCode,retryable:error.retryable})} as const;
+      }
+    }
+  }
+  return {state:"completed",completed} as const;
 }
 
 type SpendAlertChannel = "in-app" | "modal";

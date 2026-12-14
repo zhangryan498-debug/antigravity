@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { randomBytes } from "node:crypto";
 import { getHeapStatistics } from "node:v8";
-import { AiGenerationSelectionError, CustomTestAction, prepareAiGeneration, runAcceptedCustomGeneration } from "./modules/ai/acceptance.js";
+import { AiGenerationSelectionError, CustomTestAction, prepareAiGeneration, runAcceptedCustomBatch, runAcceptedCustomGeneration } from "./modules/ai/acceptance.js";
 import { readAiModels, selectableAiModels, type TenantAiModelContext } from "./modules/ai/models.js";
 import { CustomInputError } from "./modules/ai/custom.js";
 import { AiSettingsError, privateSettings, recordCustomConsent, maskedAiCredential, readTenantAiContext, sealAiCredential } from "./modules/ai/settings.js";
@@ -112,6 +112,16 @@ class HttpError extends Error {
   }
 }
 
+function aiSettingsStatus(code: string) {
+  switch (code) {
+    case "PERMISSION_DENIED": return 403;
+    case "CONFIG_UNAVAILABLE": return 409;
+    case "CREDENTIAL_REENTRY_REQUIRED":
+    case "VALIDATION_FAILED": return 422;
+    default: return 503;
+  }
+}
+
 function requestDigest(body: unknown) {
   const canonical = JSON.stringify(body, (_key,value) => value && typeof value === "object" && !Array.isArray(value) ? Object.fromEntries(Object.keys(value).sort().map(key => [key,value[key]])) : value);
   return createHash("sha256").update(canonical).digest("hex");
@@ -171,6 +181,8 @@ async function readRawBody(req: IncomingMessage): Promise<Buffer> {
   return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
 }
 
+const batchCustomSuggestionSchema = batchGenerateInputSchema.omit({ provider: true, model: true })
+  .extend(customGenerationSchema.shape).strict();
 const singleCustomSuggestionSchema = generateSuggestionInputSchema.omit({ provider: true, model: true })
   .extend(customGenerationSchema.shape).strict();
 
@@ -1842,7 +1854,13 @@ export function createBusinessHubServer(options: ServerOptions) {
             tenantId,
             "ai:generate",
           );
-          const input = batchGenerateInputSchema.parse(await readJsonBody(req));
+          const body = await readJsonBody(req);
+          const customRequest = body && typeof body === "object" &&
+            ["configRef", "revision", "reasoningEffort"].some(field => Object.hasOwn(body, field));
+          const custom = customRequest ? batchCustomSuggestionSchema.safeParse(body) : undefined;
+          if (custom && !custom.success) throw new CustomInputError(422,
+            custom.error.issues.some(issue => issue.path[0] === "model") ? "LLM_MODEL_NOT_ALLOWED" : "VALIDATION_FAILED");
+          const input = batchGenerateInputSchema.parse(body);
           const tenant = (await repo.getTenant(tenantId))!;
           if (tenant.aiCircuitOpen) {
             throw new HttpError(
@@ -1863,6 +1881,46 @@ export function createBusinessHubServer(options: ServerOptions) {
             .slice(0, input.maxProducts);
 
           const created: Suggestion[] = [];
+          if (custom?.success) {
+            const { fields, maxProducts: _maxProducts, tone, language, ...selection } = custom.data;
+            const actor = { tenantId, userId: session.user.id };
+            const contexts = candidates.flatMap(product => fields.filter(field => !product[field].trim()).map(field => ({
+              target: { kind: "product" as const, productId: product.id, field }, state: ws.state, tone, language,
+            })));
+            const batch = await runAcceptedCustomBatch(repo, actor, selection, contexts,
+              options.customTestTransport ?? options.outboundClient ?? outboundClient, options.aiCredentialKeys, undefined,
+              async (context, item) => {
+                const cost = { inputTokens: item.inputTokens ?? 0, outputTokens: item.outputTokens ?? 0,
+                  estimatedUsdMicros: "costUsd" in item ? Math.round(item.costUsd * 1e6) : 0 };
+                const suggestion = await repo.createSuggestion({
+                  tenantId, target: context.target, content: item.output.content, rationale: item.output.rationale,
+                  generatedBy: "custom", source: "llm_suggestion", promptVersion: PROMPT_VERSION,
+                  reviewStatus: "pending", cost, createdBy: session.user.id,
+                }, {
+                  tenantId, actorId: session.user.id, actorEmail: session.user.email, actorRole: role,
+                  action: "ai.suggestion_generated", resourceType: "suggestion", traceId,
+                  metadata: { auditRef: item.auditRef },
+                });
+                const { output: _output, auditRef: _ref, requestedModel, returnedModel, ...receipt } = item;
+                const custom = { ...receipt, ...(receipt.identityStatus === "unverified_model_identity" && {
+                  requestedModel: requestedModel.slice(0, 256), returnedModel: returnedModel.slice(0, 256),
+                }) };
+                const responseItem = { ...suggestion, custom };
+                created.push(responseItem);
+              });
+            const outcome = { state: batch.state, createdCount: created.length, skippedCount: 0 };
+            const removed = batch.causes?.includes("membership_removed");
+            if (!removed) await requireTenantAccess(req, tenantId, "ai:generate");
+            if (batch.state === "completed") {
+              sendJson(req, res, 200, { ...outcome, suggestions: created }, traceId);
+            } else {
+              const code = "code" in batch ? batch.code : (removed ? "PERMISSION_DENIED" : "CONFIG_UNAVAILABLE");
+              const status = ("statusCode" in batch ? batch.statusCode : undefined) ?? (removed ? 403 : code === "PIN_REVALIDATION_REQUIRED" ? 409 : aiSettingsStatus(code));
+              sendJson(req, res, status, { ...outcome, ...(!removed && { suggestions: created }),
+                causes: batch.causes, error: { code, message: code, retryable: "retryable" in batch && batch.retryable === true } }, traceId);
+            }
+            return;
+          }
           let skippedCount = 0;
           const selected = await prepareAiGeneration(repo, tenantId, session.user.id, generation.order, input, getProviderConfig(), options);
           if (selected.acceptance && await repo.getTodayAiSpendMicros(tenantId) >= tenant.dailyBudgetUsdMicros) {
@@ -2801,13 +2859,9 @@ export function createBusinessHubServer(options: ServerOptions) {
           ...(err.failedCheck && { failedCheck: err.failedCheck }) } }, traceId);
         return;
       }
-      if (err instanceof AiSettingsError && ["PERMISSION_DENIED", "CONFIG_UNAVAILABLE", "CREDENTIAL_REENTRY_REQUIRED", "VALIDATION_FAILED"].includes(err.code)) {
-        const status = err.code === "PERMISSION_DENIED" ? 403 : err.code === "CONFIG_UNAVAILABLE" ? 409 : 422;
-        sendJson(req, res, status, { error: { code: err.code, message: err.code } }, traceId);
-        return;
-      }
       if (err instanceof AiSettingsError) {
-        sendJson(req, res, 503, { error: { code: err.code, message: "AI credential configuration unavailable" } }, traceId);
+        const status = aiSettingsStatus(err.code);
+        sendJson(req, res, status, { error: { code: err.code, message: status === 503 ? "AI credential configuration unavailable" : err.code } }, traceId);
         return;
       }
       if (err instanceof ShopifyCredentialError) {

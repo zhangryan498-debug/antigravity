@@ -689,6 +689,8 @@ export const customSpendAlertAckRequestSchema = z.object({
   threshold: z.union([z.literal(80), z.literal(100)]),
 }).strict();
 
+export const customSpendAlertAckActionSchema = customSpendAlertAckRequestSchema.extend({ kind: z.literal("ackAlert") });
+
 export const customSpendAlertAckResponseSchema = z.discriminatedUnion("claimed", [
   z.object({ claimed: z.literal(true), alert: customSpendAlertItemSchema }).strict(),
   z.object({ claimed: z.literal(false), alert: z.null() }).strict(),

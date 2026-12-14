@@ -9,11 +9,10 @@ import { DatabaseSync } from "node:sqlite";
 import { permitsSiteReferences, legacyRows, authorizeWorkspaceChange, siteProjection, WorkspaceChangeError } from "../modules/workspace/permissions.js";
 import { isDeepStrictEqual } from "node:util";
 import pg from "pg";
-import { z } from "zod";
 import { migrateSqlite } from "./migrations.js";
 import {
   createDefaultStudioSeed,
-  customSpendAlertAckRequestSchema,
+  customSpendAlertAckActionSchema,
   customSpendAlertAckResponseSchema,
   customSpendAlertItemSchema,
   hasPermission,
@@ -797,7 +796,6 @@ type CustomAction =
       status?: "succeeded" | "failed"; errorCode?: string | null;
       inputTokens: number | null; outputTokens: number | null; batch?: { ref: string; index: number } };
 
-const ackActionSchema = customSpendAlertAckRequestSchema.extend({ kind: z.literal("ackAlert") });
 
 type CustomInput = { tenantId: string; userId: string; action: CustomAction };
 
@@ -850,7 +848,7 @@ function* customOperation({ tenantId, userId, action }: CustomInput, keys?: Cred
       tenantId, Number(action.enabled),action.ceilingMicros,action.timezone];
     return {};
   }
-  if (action.kind === "ackAlert" && !ackActionSchema.safeParse(action).success) {
+  if (action.kind === "ackAlert" && !customSpendAlertAckActionSchema.safeParse(action).success) {
     throw new AiSettingsError("VALIDATION_FAILED");
   }
   const [policy] = yield ["SELECT * FROM custom_ai_workspace WHERE tenant_id=?",tenantId];

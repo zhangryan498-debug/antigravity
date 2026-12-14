@@ -64,49 +64,49 @@ function Start-Owned($exe,$arguments,$directory,$extra) {
         $script:identity = $extra
         if ($case -eq 'early') { $proc.Exited=$true }
     } else { $script:publicBlocks.Add((Get-ChildBlock $extra)) }
-    if ($arguments -like '*--strictPort') { $proc.Exited=$true }
+    if ($arguments -like '*--strictPort') {
+        $proc.Exited=$true
+        if ($case -eq 'exitAtVite') { $script:started[0].Exited=$true }
+    }
     return $proc
 }
 function Get-NetTCPConnection($LocalAddress,$LocalPort,$State) {
     if ($LocalAddress -cne $expectedAddress -or $LocalPort -ne $expectedPort -or $State -ne 'Listen') { throw 'listener mismatch' }
     [pscustomobject]@{OwningProcess=$(if ($case -eq 'foreign') { 909 } else { 101 })}
 }
-function New-HealthRequest($url) {
-    $script:urls.Add($url)
-    $req = [pscustomobject]@{Host=''; Headers=@{}; AllowAutoRedirect=$true; Proxy='system'; Timeout=0; ReadWriteTimeout=0}
-    $req | Add-Member ScriptMethod GetResponse {
-        $script:requests.Add($this)
-        if ($case -eq 'timeout' -or ($case -eq 'retry' -and $script:requests.Count -eq 1)) {
-            throw [Net.WebException]::new('refused', [Net.WebExceptionStatus]::ConnectFailure)
-        }
-        $status = 200
-        $body = '{"protocolVersion":"q13c-r5"}'
-        if ($case -eq '403' -or $case -eq 'redirect') { $status=if ($case -eq '403') {403} else {302} }
-        if ($case -eq 'stale') { $body='{"protocolVersion":"q13c-r4"}' }
-        if ($case -eq 'missing') { $body='{}' }
-        if ($case -eq 'trailingComma') { $body='{"protocolVersion":"q13c-r5",}' }
-        if ($case -eq 'wrongReportedFamily') { $body='{"protocolVersion":"q13c-r5","hostFamily":"ipv6"}' }
-        if ($case -eq 'midProbeExit') { $script:started[0].Exited=$true }
-        if ($case -eq 'invalid') { $body='{' }
-        if ($case -eq 'array') { $body='{"protocolVersion":["q13c-r5"]}' }
-        if ($case -eq 'case') { $body='{"ProtocolVersion":"q13c-r5"}' }
-        if ($case -eq 'hostMismatch' -or $case -eq 'familyMismatch') {
-            $listener = if ($case -eq 'familyMismatch') { '[::1]:4181' } else { '127.0.0.1:5000' }
-            if ($this.Host -cne $listener) { $status=403 }
-        }
-        $res = [pscustomobject]@{StatusCode=$status; Body=$body}
-        $res | Add-Member ScriptMethod GetResponseStream { [IO.MemoryStream]::new([Text.Encoding]::UTF8.GetBytes($this.Body)) }
-        $res | Add-Member ScriptMethod Dispose {}
-        return $res
+function Get-HealthResponse($address, $port, [byte[]]$request) {
+    # Capture precisely the bytes and destination passed to the socket boundary.
+    $script:urls.Add("$address|$port")
+    $wire = [Text.Encoding]::ASCII.GetString($request)
+    $script:requests.Add($wire)
+    if ($case -eq 'timeout' -or ($case -eq 'retry' -and $requests.Count -eq 1)) { return $null }
+    $status = 200
+    $body = '{"protocolVersion":"q13c-r5"}'
+    switch ($case) {
+        '403' { $status=403 }
+        'redirect' { $status=302 }
+        'stale' { $body='{"protocolVersion":"q13c-r4"}' }
+        'missing' { $body='{}' }
+        'invalid' { $body='{' }
+        'trailingComma' { $body='{"protocolVersion":"q13c-r5",}' }
+        'wrongReportedFamily' { $body='{"protocolVersion":"q13c-r5","hostFamily":"ipv6"}' }
+        'midProbeExit' { $script:started[0].Exited=$true }
+        'array' { $body='{"protocolVersion":["q13c-r5"]}' }
+        'case' { $body='{"ProtocolVersion":"q13c-r5"}' }
+        'nulVersion' { $body='{"protocolVersion":"q13c-r5\u0000"}' }
+        'softVersion' { $body='{"protocolVersion":"q13c-r5\u00ad"}' }
+        'nulFamily' { $body='{"protocolVersion":"q13c-r5","hostFamily":"ipv4\u0000"}' }
+        'familyMismatch' { if (!$wire.Contains("`r`nHost: [::1]:4181`r`n")) { $status=403 } }
+        'hostMismatch' { if (!$wire.Contains("`r`nHost: 127.0.0.1:5000`r`n")) { $status=403 } }
     }
-    return $req
+    "HTTP/1.0 $status Result`r`nConnection: close`r`n`r`n$body"
 }
 function Start-Sleep { param($Milliseconds) }
 function Show-Code($code) { $script:terminal.Add($code) }
 
 $previousAccount = $null
 $previousCode = $null
-foreach ($case in 'v4','v4cross','v6','v6cross','min','max','retry','timeout','occupied','reservedApi','reservedVite','low','high','nonDecimal','badHost','badOrigin','403','redirect','stale','missing','invalid','trailingComma','wrongReportedFamily','midProbeExit','array','case','early','foreign','familyMismatch','hostMismatch') {
+foreach ($case in 'v4','v4cross','v6','v6cross','min','max','retry','timeout','occupied','reservedApi','reservedVite','low','high','nonDecimal','badHost','badOrigin','softHost','softOrigin','403','redirect','stale','missing','invalid','trailingComma','wrongReportedFamily','midProbeExit','array','case','nulVersion','softVersion','nulFamily','exitAtVite','early','foreign','familyMismatch','hostMismatch') {
     foreach ($list in 'steps','publicBlocks','urls','terminal') { Set-Variable $list ([Collections.Generic.List[string]]::new()) -Scope Script }
     $script:requests=[Collections.Generic.List[object]]::new()
     $script:started=[Collections.Generic.List[object]]::new()
@@ -130,11 +130,13 @@ foreach ($case in 'v4','v4cross','v6','v6cross','min','max','retry','timeout','o
     if ($case -in 'min','max') { $expectedPort=[int]$ports[$case] }
     if ($case -eq 'badHost') { $env:BH_LOCAL_WORKER_HOST='localhost' }
     if ($case -eq 'badOrigin') { $env:BH_LOCAL_WORKER_ORIGIN='http://localhost:4173' }
+    if ($case -eq 'softHost') { $env:BH_LOCAL_WORKER_HOST='127.0.0.1'+[char]0xad }
+    if ($case -eq 'softOrigin') { $env:BH_LOCAL_WORKER_ORIGIN=$expectedOrigin+[char]0xad }
     $success=$true
     try { Invoke-Launcher } catch { $success=$false }
     $valid=$case -in 'v4','v4cross','v6','v6cross','min','max','retry'
     Assert-Source "$case outcome" ($success -eq $valid)
-    if ($case -in 'reservedApi','reservedVite','low','high','nonDecimal','badHost','badOrigin','occupied') {
+    if ($case -in 'reservedApi','reservedVite','low','high','nonDecimal','badHost','badOrigin','softHost','softOrigin','occupied') {
         Assert-Source "$case preflight refusal" ($steps.Count -eq [int]($case -eq 'occupied') -and $started.Count -eq 0 -and $terminal.Count -eq 0)
         continue
     }
@@ -142,7 +144,14 @@ foreach ($case in 'v4','v4cross','v6','v6cross','min','max','retry','timeout','o
     $attempts = if ($case -eq 'timeout') { 50 } elseif ($case -eq 'retry') { 2 } else { 1 }
     if ($case -eq 'early') { Assert-Source 'early exit before HTTP' ($urls.Count -eq 0) }
     else {
-        Assert-Source "$case exact request without fallback" ($urls.Count -eq $attempts -and @($urls | Select-Object -Unique).Count -eq 1 -and $urls[0] -ceq "http://$authority/health" -and $requests.Count -eq $attempts -and $requests[0].Host -ceq $authority -and $requests[0].Headers.Origin -ceq $expectedOrigin -and !$requests[0].AllowAutoRedirect -and $null -eq $requests[0].Proxy)
+        $expectedWire="GET /health HTTP/1.0`r`nHost: $authority`r`nOrigin: $expectedOrigin`r`nConnection: close`r`n`r`n"
+        $badDest=@($urls | Where-Object { ![string]::Equals($_,"$expectedAddress|$expectedPort",[StringComparison]::Ordinal) })
+        $badWire=@($requests | Where-Object { ![string]::Equals($_,$expectedWire,[StringComparison]::Ordinal) })
+        Assert-Source "$case exact serialized request without fallback" ($urls.Count -eq $attempts -and $requests.Count -eq $attempts -and !$badDest.Count -and !$badWire.Count)
+    }
+    if ($case -eq 'exitAtVite') {
+        Assert-Source 'late worker exit withholds code and cleans owned children in reverse order' ($started.Count -eq 3 -and ($stopped -join ',') -eq '103,102,101' -and $terminal.Count -eq 0)
+        continue
     }
     if (!$valid) {
         Assert-Source "$case stops only owned worker and withholds code" ($started.Count -eq 1 -and ($stopped -join ',') -eq '101' -and $terminal.Count -eq 0)

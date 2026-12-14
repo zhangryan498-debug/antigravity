@@ -148,46 +148,55 @@ function New-Opaque($length) {
     [Convert]::ToBase64String($bytes).TrimEnd('=').Replace('+','-').Replace('/','_')
 }
 
-function New-HealthRequest($url) { [Net.HttpWebRequest]::CreateHttp($url) }
-
-function Read-Health($url, $authority, $origin) {
-    $request = New-HealthRequest $url
-    $request.Host = $authority
-    $request.Headers['Origin'] = $origin
-    $request.AllowAutoRedirect = $false
-    $request.Proxy = $null
-    $request.Timeout = 500
-    $request.ReadWriteTimeout = 500
-    try { $response = $request.GetResponse() }
-    catch {
-        $failure = $_.Exception
-        while ($failure -isnot [Net.WebException] -and $failure.InnerException) { $failure = $failure.InnerException }
-        if ($failure.Status -eq 'ConnectFailure') { return $null }
-        if ($failure.Response) { $failure.Response.Dispose() }
-        throw
-    }
+# HttpWebRequest expands IPv6 in Host on .NET Framework. Send the literal header
+# bytes to the validated IP, with HTTP/1.0 close framing and no proxy or redirects.
+function Get-HealthResponse($address, $port, [byte[]]$request) {
+    $ip = [Net.IPAddress]::Parse($address)
+    $client = [Net.Sockets.TcpClient]::new($ip.AddressFamily)
     try {
-        if ([int]$response.StatusCode -ne 200) { throw 'Health status rejected.' }
-        $reader = [IO.StreamReader]::new($response.GetResponseStream())
-        try {
-            $chars = [char[]]::new(8193)
-            $count = $reader.ReadBlock($chars, 0, $chars.Length)
-            if ($count -eq $chars.Length) { throw 'Health body too large.' }
-            [string]::new($chars, 0, $count)
-        } finally { $reader.Dispose() }
-    } finally { $response.Dispose() }
+        try { $client.Connect($ip, $port) }
+        catch [Net.Sockets.SocketException] {
+            if ($_.Exception.GetBaseException().SocketErrorCode -eq 'ConnectionRefused') { return $null }
+            throw
+        }
+        $stream = $client.GetStream()
+        $stream.WriteTimeout = 500
+        $stream.Write($request, 0, $request.Length)
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $bytes = [byte[]]::new(16385)
+        $count = 0
+        do {
+            $remaining = 500 - $clock.ElapsedMilliseconds
+            if ($remaining -le 0) { throw 'Health response timed out.' }
+            $stream.ReadTimeout = $remaining
+            $read = $stream.Read($bytes, $count, $bytes.Length - $count)
+            $count += $read
+            if ($count -eq $bytes.Length) { throw 'Health response too large.' }
+        } while ($read -gt 0)
+        [Text.UTF8Encoding]::new($false,$true).GetString($bytes,0,$count)
+    } finally { $client.Dispose() }
+}
+
+function Read-Health($address, $port, $authority, $origin) {
+    $request = "GET /health HTTP/1.0`r`nHost: $authority`r`nOrigin: $origin`r`nConnection: close`r`n`r`n"
+    $response = Get-HealthResponse $address $port ([Text.Encoding]::ASCII.GetBytes($request))
+    if ($null -eq $response) { return $null }
+    $parts = $response -split "\r\n\r\n", 2
+    if ($parts.Count -ne 2 -or $parts[0] -cnotmatch '\AHTTP/1\.[01] 200(?: [^\r\n]*)?(?:\r\n|\z)' -or
+        $parts[1].Length -gt 8192) { throw 'Health response rejected.' }
+    $parts[1]
 }
 
 function Wait-Worker($worker, $address, $port, $origin) {
-    $authority = if ($address -ceq '::1') { "[::1]:$port" } else { "127.0.0.1:$port" }
+    $authority = if ([string]::Equals($address,'::1',[StringComparison]::Ordinal)) { "[::1]:$port" } else { "127.0.0.1:$port" }
     for ($i = 0; $i -lt 50; $i++) {
         if ($worker.Exited) { throw 'Worker exited.' }
-        $body = Read-Health "http://$authority/health" $authority $origin
+        $body = Read-Health $address $port $authority $origin
         if ($null -ne $body) {
             $health = [Windows.Data.Json.JsonObject,Windows.Data.Json,ContentType=WindowsRuntime]::Parse($body)
-            $family = if ($address -ceq '::1') { 'ipv6' } else { 'ipv4' }
-            if ($health.GetNamedString('protocolVersion') -cne 'q13c-r5' -or
-                ($health.ContainsKey('hostFamily') -and $health.GetNamedString('hostFamily') -cne $family) -or
+            $family = if ([string]::Equals($address,'::1',[StringComparison]::Ordinal)) { 'ipv6' } else { 'ipv4' }
+            if (![string]::Equals($health.GetNamedString('protocolVersion'),'q13c-r5',[StringComparison]::Ordinal) -or
+                ($health.ContainsKey('hostFamily') -and ![string]::Equals($health.GetNamedString('hostFamily'),$family,[StringComparison]::Ordinal)) -or
                 $worker.Exited) { throw 'Worker health rejected.' }
             $socket = @(Get-NetTCPConnection -LocalAddress $address -LocalPort $port -State Listen -ErrorAction Stop)
             if ($socket.Count -ne 1 -or $socket[0].OwningProcess -ne $worker.Pid -or $worker.Exited) {
@@ -213,7 +222,7 @@ function Invoke-Launcher {
     if ($null -eq $address) { $address = '127.0.0.1' }
     if ($null -eq $origin) { $origin = 'http://127.0.0.1:4173' }
     if ($null -eq $portText) { $portText = '4181' }
-    if ($address -cnotin '127.0.0.1','::1' -or $origin -cnotin 'http://127.0.0.1:4173','http://[::1]:4173' -or
+    if (!(('127.0.0.1','::1').Contains($address)) -or !(('http://127.0.0.1:4173','http://[::1]:4173').Contains($origin)) -or
         $portText -cnotmatch '\A[1-9][0-9]{3,4}\z' -or [int]$portText -lt 1024 -or [int]$portText -gt 65535 -or
         [int]$portText -in 4173,4180) { throw 'Invalid worker configuration.' }
 
@@ -244,6 +253,7 @@ function Invoke-Launcher {
         $owned.Add($api)
         $vite = Start-Owned cmd.exe '/d /c npm.cmd --prefix app run dev -- --host 127.0.0.1 --port 4173 --strictPort' '.' @{}
         $owned.Add($vite)
+        if ($worker.Exited) { throw 'Worker exited before code display.' }
         Show-Code $workerEnv.BH_LOCAL_WORKER_BOOTSTRAP_CODE
         while (!$worker.Exited -and !$api.Exited -and !$vite.Exited) { Start-Sleep -Milliseconds 200 }
         if ($worker.Exited -or $api.Exited -or $vite.Code -ne 0) { throw 'BusinessHub service exited.' }

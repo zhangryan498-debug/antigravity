@@ -399,6 +399,9 @@ const reviewedBaselines = [
   { commit: '0ff736c38c497c810f20280b5630f5694845d93e', app: 'f42a628eca263f3652b7d27f73bc5c8e282f820c',
     src: '9fa78c9bbeacb8b62d32013cf7f7f1e30dd96ad2', predicates: 48, rows: 54,
     digest: '496c9f091d86ee1b9d400c8a8ca634d316dd4c2e6b3aee842a7216770873b169' },
+  { commit: 'd4b1bd93a1f97fe8970aa6c4019becf6ade1c6bf', app: 'e1e52948337fe030d03b80da0927c0816f0f4d15',
+    src: '0588c4831fa779abcb2717c77871164f45109fd5', predicates: 48, rows: 54,
+    digest: '30104979df6c898d9b8f4b6ecaf11e1a2df592620ba1b34c76137f602b4c4c12' },
 ] as const;
 
 function reviewedSource(files: Record<string, Buffer>) {
@@ -467,7 +470,8 @@ describe('P5 guarded custom acceptance', () => {
       defaultModelId: 'Vendor/Model', supportsReasoningEffort: false, prices: [], presetModels: [] };
     const baseline = reviewedSource(diskTree(path.resolve(process.cwd(), 'src')));
     const expectsPin = baseline.commit === '835f752368c5c5dff534406def50d3deb24cae43' ||
-      baseline.commit === '0ff736c38c497c810f20280b5630f5694845d93e';
+      baseline.commit === '0ff736c38c497c810f20280b5630f5694845d93e' ||
+      baseline.commit === 'd4b1bd93a1f97fe8970aa6c4019becf6ade1c6bf';
     const expectedActions = expectsPin ? ['settings', 'resolve', 'pin', 'attempt'] : ['settings', 'resolve', 'attempt'];
     const customAi = vi.fn(async ({ action }: { action: { kind: string } }) => {
       if (action.kind === 'settings') return settings;

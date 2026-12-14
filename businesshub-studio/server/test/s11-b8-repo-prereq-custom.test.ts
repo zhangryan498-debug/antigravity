@@ -119,4 +119,92 @@ describe('batch retirement prerequisite', () => {
     expect(repo.db.prepare('SELECT edit_pending FROM custom_ai_configs WHERE config_ref=?').get(scope.configRef)).toEqual({edit_pending:0});
     expect(await inspect()).toEqual({causes:[]});
   });
+  it('retains both causes when membership is removed during reconnect with the saved credential', async () => {
+    await prepareSettingsFixture();
+    const wire = outboundFixture({chunks:[]});
+    const began = Promise.withResolvers<void>();
+    const response = Promise.withResolvers<Response>();
+    vi.spyOn(wire.client, 'requestCustom').mockImplementationOnce(() => { began.resolve(); return response.promise; });
+    const pending = privateSettings(repo, scope.tenantId, scope.userId, 'PATCH',
+      {configRef:scope.configRef, revision:1}, {configName:'Renamed', reconnect:true}, wire.client, keys);
+    const settled = pending.then(() => null, error => error);
+    let error: unknown;
+    try {
+      await Promise.race([began.promise, settled.then(() => { throw new Error('discovery did not start'); })]);
+      await repo.removeMembership(scope.tenantId, scope.userId);
+    } finally {
+      response.resolve(Response.json({data:[{id:'fixture'}]}));
+      error = await settled;
+    }
+    expect(error).toMatchObject({code:'PERMISSION_DENIED'});
+    await repo.close(); repo = new SqliteRepository(join(dir,'fixture.sqlite'));
+    expect(await inspect()).toEqual({causes:['membership_removed','non_halting_edit']});
+  });
+
+  it('clears the non-halting marker after failed discovery', async () => {
+    await prepareSettingsFixture();
+    const wire = outboundFixture({chunks:[Buffer.from('{"data":[]}')]});
+    await expect(privateSettings(repo, scope.tenantId, scope.userId, 'PATCH',
+      {configRef:scope.configRef, revision:1}, {configName:'Renamed', reconnect:true}, wire.client, keys))
+      .rejects.toMatchObject({code:'PROVIDER_MODEL_LIST_EMPTY'});
+    expect(wire.calls).toHaveLength(1);
+    expect(repo.db.prepare('SELECT edit_pending FROM custom_ai_configs WHERE config_ref=?').get(scope.configRef)).toEqual({edit_pending:0});
+    expect(await inspect()).toEqual({causes:[]});
+  });
+
+  it('preserves discovery evidence across a concurrent revision bump and cleans up the stale request', async () => {
+    await prepareSettingsFixture();
+    const wire = outboundFixture();
+    const began = Promise.withResolvers<void>();
+    const response = Promise.withResolvers<Response>();
+    vi.spyOn(wire.client, 'requestCustom').mockImplementationOnce(() => { began.resolve(); return response.promise; });
+    const patch = (body:unknown) => privateSettings(repo, scope.tenantId, scope.userId, 'PATCH',
+      {configRef:scope.configRef, revision:1}, body, wire.client, keys);
+    const pending = patch({reconnect:true,configName:'Older'}).then(() => null, error => error);
+    const marker = () => repo.db.prepare('SELECT edit_pending FROM custom_ai_configs WHERE config_ref=?').get(scope.configRef);
+    try {
+      await Promise.race([began.promise, pending.then(() => { throw new Error('discovery did not start'); })]);
+      expect(await patch({configName:'Newer'})).toMatchObject({revision:2});
+      expect(marker()).toEqual({edit_pending:1});
+    } finally {
+      response.resolve(Response.json({data:[{id:'fixture'}]}));
+      await pending;
+    }
+    expect(await pending).toMatchObject({code:'CONFIG_UNAVAILABLE'});
+    expect(marker()).toEqual({edit_pending:0});
+  });
+
+  it('keeps the marker until both overlapping discoveries settle', async () => {
+    await prepareSettingsFixture();
+    const wire = outboundFixture({chunks:[]});
+    const began = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+    const response = [Promise.withResolvers<Response>(), Promise.withResolvers<Response>()];
+    vi.spyOn(wire.client, 'requestCustom')
+      .mockImplementationOnce(() => { began[0].resolve(); return response[0].promise; })
+      .mockImplementationOnce(() => { began[1].resolve(); return response[1].promise; });
+    const start = (name:string) => privateSettings(repo, scope.tenantId, scope.userId, 'PATCH',
+      {configRef:scope.configRef, revision:1}, {configName:name, reconnect:true}, wire.client, keys);
+    const first = start('First').then(() => null, error => error);
+    const second = start('Second').then(() => null, error => error);
+    let initial: unknown, intermediate: unknown, failure: unknown, final: unknown;
+    try {
+      await Promise.race([Promise.all(began.map(item => item.promise)),
+        first.then(() => { throw new Error('first discovery did not start'); }),
+        second.then(() => { throw new Error('second discovery did not start'); })]);
+      initial = repo.db.prepare('SELECT edit_pending FROM custom_ai_configs WHERE config_ref=?').get(scope.configRef);
+      response[0].resolve(Response.json({data:[]}));
+      failure = await first;
+      intermediate = repo.db.prepare('SELECT edit_pending FROM custom_ai_configs WHERE config_ref=?').get(scope.configRef);
+    } finally {
+      response[0].resolve(Response.json({data:[]}));
+      response[1].resolve(Response.json({data:[]}));
+      await Promise.all([first, second]);
+      final = repo.db.prepare('SELECT edit_pending FROM custom_ai_configs WHERE config_ref=?').get(scope.configRef);
+    }
+    expect(failure).toMatchObject({code:'PROVIDER_MODEL_LIST_EMPTY'});
+    expect(initial).toEqual({edit_pending:1});
+    expect(intermediate).toEqual({edit_pending:1});
+    expect(final).toEqual({edit_pending:0});
+    expect(await inspect()).toEqual({causes:[]});
+  });
 });

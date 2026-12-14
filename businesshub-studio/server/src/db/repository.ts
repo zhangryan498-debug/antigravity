@@ -781,7 +781,8 @@ type CustomAction =
       presetModels?: string[]; configRef?: string; revision?: number }
   | { kind: "resolve"; configRef: string; revision: number; testModel?: string }
   | { kind: "releaseTest"; token: string }
-  | { kind: "revoke" | "settings" | "beginEdit" | "cancelEdit"; configRef: string; revision: number }
+  | { kind: "revoke" | "settings"; configRef: string; revision: number }
+  | { kind: "beginEdit" | "cancelEdit"; editRef?: string; configRef: string; revision: number }
   | { kind: "price"; configRef: string; revision: number; model: string; input: number | null; output: number | null }
   | { kind: "pin"; configRef: string; revision: number; model: string; effort: "low" | "medium" | "high" | null }
   | { kind: "clearPin"; configRef: string; revision: number }
@@ -835,6 +836,12 @@ function* inspectBatchRetirement(scope: BatchScope): Generator<Statement,{causes
   return {causes:[...causes]};
 }
 
+function* refreshEditMarker(tenantId: string, configRef: string, now: Date): Generator<Statement,void,Row[]> {
+  yield [`UPDATE custom_ai_configs SET edit_pending=CASE WHEN EXISTS (
+    SELECT 1 FROM custom_ai_audit WHERE tenant_id=? AND config_ref=? AND secondary_cause='pending_edit' AND expires_at>?
+  ) THEN 1 ELSE 0 END WHERE config_ref=?`,tenantId,configRef,now.toISOString(),configRef];
+}
+
 function* customOperation({ tenantId, userId, action }: CustomInput, keys?: CredentialKeys): Generator<Statement, Row, Row[]> {
   const now = new Date();
   const expires = new Date(now.getTime() + 90 * 86400000).toISOString();
@@ -860,7 +867,7 @@ function* customOperation({ tenantId, userId, action }: CustomInput, keys?: Cred
         THEN t.reason ELSE NULL END AS failed_check
       FROM custom_ai_audit a LEFT JOIN custom_ai_attempt_refs r ON r.audit_ref=a.audit_ref
       LEFT JOIN ai_attempts t ON t.id=r.attempt_id AND t.tenant_id=a.tenant_id
-      WHERE a.tenant_id=? AND a.expires_at>? AND (a.retirement_cause IS NULL OR a.retirement_cause<>'credential_replaced') ORDER BY a.audit_ref`, tenantId,now.toISOString()];
+      WHERE a.tenant_id=? AND a.expires_at>? AND (a.secondary_cause IS NULL OR a.secondary_cause<>'pending_edit') AND (a.retirement_cause IS NULL OR a.retirement_cause<>'credential_replaced') ORDER BY a.audit_ref`, tenantId,now.toISOString()];
     for (const row of rows) if (row.failed_check == null) delete row.failed_check;
     return { rows };
   }
@@ -874,7 +881,10 @@ function* customOperation({ tenantId, userId, action }: CustomInput, keys?: Cred
     yield [`INSERT INTO custom_ai_workspace VALUES (?,?,?,?) ON CONFLICT (tenant_id) DO UPDATE SET
       enabled=excluded.enabled,ceiling_usd_micros=excluded.ceiling_usd_micros,timezone=excluded.timezone`,
       tenantId, Number(action.enabled),action.ceilingMicros,action.timezone];
-    if (!action.enabled) yield ["UPDATE custom_ai_configs SET edit_pending=0 WHERE tenant_id=? AND edit_pending=1",tenantId];
+    if (!action.enabled) {
+      yield ["DELETE FROM custom_ai_audit WHERE tenant_id=? AND secondary_cause='pending_edit'",tenantId];
+      yield ["UPDATE custom_ai_configs SET edit_pending=0 WHERE tenant_id=? AND edit_pending=1",tenantId];
+    }
     return {};
   }
   const [policy] = yield ["SELECT * FROM custom_ai_workspace WHERE tenant_id=?",tenantId];
@@ -904,6 +914,14 @@ function* customOperation({ tenantId, userId, action }: CustomInput, keys?: Cred
   const configRef = action.kind === "create" ? randomBytes(16).toString("hex") : action.configRef;
   if (!configRef) throw new AiSettingsError("CONFIG_UNAVAILABLE");
   const [config] = yield ["SELECT * FROM custom_ai_configs WHERE tenant_id=? AND user_id=? AND config_ref=?",tenantId,userId,configRef];
+  // A concurrent settings save may advance the revision while discovery is in flight.
+  // Release only this request's marker, under the original owner and revision.
+  if (config && action.kind === "cancelEdit" && action.editRef) {
+    yield [`DELETE FROM custom_ai_audit WHERE audit_ref=? AND tenant_id=? AND config_ref=?
+      AND revision=? AND secondary_cause='pending_edit'`,action.editRef,tenantId,configRef,action.revision];
+    yield* refreshEditMarker(tenantId,configRef,now);
+    return {};
+  }
   if (action.kind !== "create" && (!config || Number(config.revision) !== action.revision)) throw new AiSettingsError("CONFIG_UNAVAILABLE");
   const revision = Number(config?.revision ?? 0);
   const context = { tenantId,userId,configRef,revision,baseUrl:String(config?.base_url),protocol:String(config?.protocol) };
@@ -915,6 +933,7 @@ function* customOperation({ tenantId, userId, action }: CustomInput, keys?: Cred
     if (!isLoopback && (url.protocol === "http:" || keyless)) throw new AiSettingsError("VALIDATION_FAILED");
     if (!["http:","https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash ||
         !["openai-compatible","anthropic-messages","gemini-generate-content"].includes(action.protocol) || !action.name.trim()) throw new AiSettingsError("VALIDATION_FAILED");
+    if (config?.edit_pending) yield* refreshEditMarker(tenantId,configRef,now);
     const recipientChanged = config && (action.baseUrl !== context.baseUrl || action.protocol !== context.protocol);
     const model = action.defaultModelId === undefined ? config?.default_model_id ?? null : action.defaultModelId;
     const supports = action.supportsReasoningEffort ?? Boolean(config?.supports_reasoning_effort);
@@ -923,7 +942,7 @@ function* customOperation({ tenantId, userId, action }: CustomInput, keys?: Cred
     const presets = action.presetModels === undefined && !recipientChanged ? String(config?.preset_models_json ?? "[]") : JSON.stringify(action.presetModels ?? []);
     if (config && !recipientChanged && action.apiKey === undefined && action.name === config.name &&
         model === config.default_model_id && supports === Boolean(config.supports_reasoning_effort) && effort === config.reasoning_effort) {
-      yield ["UPDATE custom_ai_configs SET preset_models_json=?, edit_pending=0 WHERE config_ref=?",presets,configRef];
+      yield ["UPDATE custom_ai_configs SET preset_models_json=? WHERE config_ref=?",presets,configRef];
       return { configRef, revision };
     }
     let candidate = action.apiKey;
@@ -942,7 +961,7 @@ function* customOperation({ tenantId, userId, action }: CustomInput, keys?: Cred
         yield ["DELETE FROM custom_ai_consents WHERE config_ref=?",configRef];
         yield ["DELETE FROM custom_ai_prices WHERE config_ref=?",configRef];
       }
-      yield [`UPDATE custom_ai_configs SET name=?, revision=?, protocol=?, base_url=?, endpoint_origin=?, encrypted_credential=?, edit_pending=0 WHERE config_ref=?`,
+      yield [`UPDATE custom_ai_configs SET name=?, revision=?, protocol=?, base_url=?, endpoint_origin=?, encrypted_credential=? WHERE config_ref=?`,
         action.name,revision+1,action.protocol,action.baseUrl,url.origin,encrypted,configRef];
     } else {
       yield ["INSERT INTO custom_ai_configs (config_ref,tenant_id,user_id,name,revision,protocol,base_url,endpoint_origin,encrypted_credential) VALUES (?,?,?,?,?,?,?,?,?)",configRef,tenantId,userId,action.name,1,action.protocol,action.baseUrl,url.origin,encrypted];
@@ -952,7 +971,12 @@ function* customOperation({ tenantId, userId, action }: CustomInput, keys?: Cred
     return { configRef, revision: revision + 1 };
   }
   if (action.kind === "beginEdit" || action.kind === "cancelEdit") {
-    yield ["UPDATE custom_ai_configs SET edit_pending=? WHERE config_ref=?", Number(action.kind === "beginEdit"),configRef];
+    if (action.kind === "beginEdit" && action.editRef) {
+      yield [`INSERT INTO custom_ai_audit (audit_ref,tenant_id,config_ref,revision,endpoint_origin,secondary_cause,expires_at)
+        VALUES (?,?,?,?,'','pending_edit',?)`,action.editRef,tenantId,configRef,revision,expires];
+    }
+    if (action.kind === "cancelEdit") yield* refreshEditMarker(tenantId,configRef,now);
+    else yield ["UPDATE custom_ai_configs SET edit_pending=1 WHERE config_ref=?",configRef];
     return {};
   }
   if (action.kind === "settings") {

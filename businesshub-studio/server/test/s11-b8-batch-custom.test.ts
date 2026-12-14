@@ -1,48 +1,109 @@
-﻿import { describe, expect, it } from "vitest";
+import { randomUUID } from "node:crypto";
+import { expect, it, vi } from "vitest";
+import { createDefaultStudioSeed } from "../src/contracts.js";
+import { SqliteRepository } from "../src/db/repository.js";
+import { runAcceptedCustomBatch } from "../src/modules/ai/acceptance.js";
+import { privateSettings } from "../src/modules/ai/settings.js";
+import { OUTBOUND_MAX_BYTES } from "../src/modules/outbound.js";
+import { outboundFixture } from "./helpers/outbound-fixture.js";
+import { setupCustomFixture } from "./s11-b8-fixture-custom.test.js";
 
-// Contract vectors only: wire these to the custom batch implementation when it exists.
-// Index 0 completes before the event; index 1 is next; index 2 is queued.
-type Scenario = {
-  name: string;
-  event: string;
-  sent: number[];
-  completed: number[];
-  state: "completed" | "paused" | "halted";
-  preferenceOperationsMax: 1;
-  history: "opaque-pointer-only";
-  error?: string;
-  causes?: string[];
-};
+const scenarios = [
+  ["price edit","completed",3,3], ["preset edit","completed",3,3], ["revision re-pin","paused",1,1],
+  ["consent pause","paused",1,1], ["revoke","halted",1,1], ["delete","halted",1,1],
+  ["rotate commit","halted",1,1], ["recipient key re-entry commit","halted",1,1],
+  ["failed candidate","completed",3,3], ["membership removal and edit","halted",1,1],
+  ["destination denial","halted",1,1], ["oversized input","halted",1,1], ["ordinary failure","halted",2,1],
+] as const;
 
-const scenarios: Scenario[] = [
-  { name: "price edit", event: "Change unit price after item 0; keep revision", sent: [0, 1, 2], completed: [0, 1, 2], state: "completed", preferenceOperationsMax: 1, history: "opaque-pointer-only" },
-  { name: "preset edit", event: "Change presets after item 0; keep revision", sent: [0, 1, 2], completed: [0, 1, 2], state: "completed", preferenceOperationsMax: 1, history: "opaque-pointer-only" },
-  { name: "revision re-pin", event: "Rename after item 0; observe before pin revalidation", sent: [0], completed: [0], state: "paused", preferenceOperationsMax: 1, history: "opaque-pointer-only" },
-  { name: "consent pause", event: "Change recipient after item 0; observe before required consent", sent: [0], completed: [0], state: "paused", preferenceOperationsMax: 1, history: "opaque-pointer-only" },
-  { name: "revoke", event: "Revoke key after item 0", sent: [0], completed: [0], state: "halted", preferenceOperationsMax: 1, history: "opaque-pointer-only" },
-  { name: "delete", event: "Delete key after item 0", sent: [0], completed: [0], state: "halted", preferenceOperationsMax: 1, history: "opaque-pointer-only" },
-  { name: "rotate commit", event: "Commit successful key replacement after item 0", sent: [0], completed: [0], state: "halted", preferenceOperationsMax: 1, history: "opaque-pointer-only" },
-  { name: "recipient key re-entry commit", event: "Change base URL and commit successful re-entered key after item 0", sent: [0], completed: [0], state: "halted", preferenceOperationsMax: 1, history: "opaque-pointer-only" },
-  { name: "failed candidate", event: "Fail key replacement discovery after item 0; preserve original config", sent: [0, 1, 2], completed: [0, 1, 2], state: "completed", preferenceOperationsMax: 1, history: "opaque-pointer-only" },
-  { name: "membership removal and edit", event: "Remove member concurrently with non-halting edit after item 0", sent: [0], completed: [0], state: "halted", preferenceOperationsMax: 1, history: "opaque-pointer-only", causes: ["membership removal", "non-halting edit"] },
-  { name: "destination denial", event: "Deny destination before item 1 dispatch", sent: [0], completed: [0], state: "halted", preferenceOperationsMax: 1, history: "opaque-pointer-only", error: "OUTBOUND_DESTINATION_DENIED" },
-  { name: "oversized input", event: "Reject oversized item 1 before dispatch", sent: [0], completed: [0], state: "halted", preferenceOperationsMax: 1, history: "opaque-pointer-only", error: "PROVIDER_BODY_TOO_LARGE" },
-  { name: "ordinary failure", event: "Dispatch item 1 and fail its provider response", sent: [0, 1], completed: [0], state: "halted", preferenceOperationsMax: 1, history: "opaque-pointer-only" },
-];
-
-describe("S11-B8 offline contract vectors", () => {
-  it("defines unique, internally consistent three-item scenarios", () => {
-    expect(new Set(scenarios.map(s => s.name)).size).toBe(scenarios.length);
-    for (const s of scenarios) {
-      expect(s.completed.every(index => s.sent.includes(index))).toBe(true);
-      expect(s.sent.every(index => [0, 1, 2].includes(index))).toBe(true);
-      expect(s.preferenceOperationsMax).toBe(1);
-      expect(s.history).toBe("opaque-pointer-only");
+it.each(scenarios)("enforces %s at the next dispatch", async (scenario,state,sends,count) => {
+  const repo = new SqliteRepository();
+  try {
+    const f = await setupCustomFixture(repo);
+    const {ref,call} = f;
+    await call({kind:"consent",...ref,category:"site"});
+    const context = () => ({state:createDefaultStudioSeed(),target:{kind:"site",field:"headline"} as const});
+    const contexts = [context(),context(),context()];
+    const chunks = [Buffer.from(JSON.stringify({model:"fixture",choices:[{message:{content:'{"content":"Copy"}'}}],
+      usage:{prompt_tokens:1,completion_tokens:2}}))];
+    const wire = outboundFixture({chunks});
+    const edit = {kind:"edit",...ref,name:"Fixture",baseUrl:"https://gateway.example/v1",protocol:"openai-compatible"} as const;
+    const original = repo.customAi.bind(repo);
+    let changed = false;
+    const calls = vi.spyOn(repo,"customAi").mockImplementation(async (input,keys) => {
+      const result = await original(input,keys);
+      if (input.action.kind !== "attempt" || changed) return result;
+      changed = true;
+      switch (scenario) {
+        case "price edit": await call({kind:"price",...ref,model:"fixture",input:1,output:2}); break;
+        case "preset edit": await call({...edit,presetModels:["extra"]}); break;
+        case "revision re-pin": await call({...edit,name:"Renamed"}); break;
+        case "consent pause": repo.db.prepare("DELETE FROM custom_ai_consents WHERE category='site'").run(); break;
+        case "revoke": case "delete": await call({kind:"revoke",...ref}); break;
+        case "rotate commit": await call({...edit,apiKey:randomUUID()}); break;
+        case "recipient key re-entry commit": await call({...edit,baseUrl:"https://other.invalid",apiKey:randomUUID()}); break;
+        case "failed candidate": {
+          const discovery = outboundFixture({chunks:[Buffer.from('{"data":[]}')]});
+          await expect(privateSettings(repo,f.tenantId,f.userId,"PATCH",ref,{apiKey:"candidate"},discovery.client,f.keys))
+            .rejects.toMatchObject({code:"PROVIDER_MODEL_LIST_EMPTY"});
+          break;
+        }
+        case "membership removal and edit":
+          await call({kind:"beginEdit",...ref});
+          await repo.removeMembership(f.tenantId,f.userId);
+          break;
+        case "destination denial": wire.lookup.mockResolvedValue([{address:"127.0.0.1",family:4}]); break;
+        case "oversized input": contexts[1].state.site.brand = "界".repeat(Math.ceil(OUTBOUND_MAX_BYTES/3)); break;
+        case "ordinary failure": chunks[0] = Buffer.from("{}"); break;
+      }
+      return result;
+    });
+    const result = await runAcceptedCustomBatch(repo,{tenantId:f.tenantId,userId:f.userId},
+      {...ref,model:"fixture"},contexts,wire.client,f.keys);
+    expect(result.state,JSON.stringify(result)).toBe(state);
+    expect(wire.calls).toHaveLength(sends);
+    expect(result.completed).toHaveLength(count);
+    for (const item of result.completed) {
+      expect(item).toEqual({output:expect.objectContaining({content:"Copy"}),auditRef:expect.stringMatching(/^[a-f0-9]{32}$/)});
+      const row = repo.db.prepare("SELECT requested_id,expires_at FROM custom_ai_audit WHERE audit_ref=?").get(item.auditRef);
+      expect(row?.requested_id).toBe("fixture");
+      expect(Date.parse(String(row?.expires_at))-Date.now()).toBeCloseTo(90*86400000,-5);
     }
-  });
-  it.each(scenarios)("defines the dispatch boundary for $name", scenario => {
-    expect(scenario.sent).toEqual([0, 1, 2].slice(0, scenario.sent.length));
-    expect(scenario.completed).toEqual(scenario.state === "completed" ? [0, 1, 2] : [0]);
-    if (scenario.state === "paused") expect(scenario.sent).toEqual(scenario.completed);
-  });
+    expect(calls.mock.calls.filter(([{action}]) => action.kind === "pin" || action.kind === "clearPin")).toHaveLength(1);
+    if (scenario === "oversized input") expect(result).toMatchObject({code:"PROVIDER_BODY_TOO_LARGE",statusCode:413});
+    if (scenario === "destination denial") expect(result).toMatchObject({code:"OUTBOUND_DESTINATION_DENIED"});
+    if (scenario === "membership removal and edit") expect(result).toMatchObject({causes:["membership_removed","non_halting_edit"]});
+  } finally { await repo.close(); }
+});
+
+it.each(["rotation","revocation","policy disable","membership removal"])("settles the admitted item after %s", async race => {
+  const repo = new SqliteRepository();
+  try {
+    const {ref,call,tenantId,userId} = await setupCustomFixture(repo);
+    await call({kind:"policy",enabled:true,ceilingMicros:5,timezone:"UTC"});
+    await call({kind:"price",...ref,model:"fixture",input:1,output:2});
+    const batch = {ref:"b".repeat(32),index:0};
+    const resolve = {kind:"resolveBatch",...ref,model:"fixture",batch} as const;
+    const {token} = await call(resolve);
+    if (race === "rotation") expect(await call({kind:"edit",...ref,name:"Fixture",protocol:"openai-compatible",
+      baseUrl:"https://gateway.example/v1",apiKey:"replacement"})).toMatchObject({revision:2});
+    if (race === "revocation") await call({kind:"revoke",...ref});
+    if (race === "policy disable") await call({kind:"policy",enabled:false,timezone:"UTC",ceilingMicros:null});
+    if (race === "membership removal") await repo.removeMembership(tenantId,userId);
+    await expect(call(resolve)).rejects.toThrow();
+    const attempt = {kind:"attempt",...ref,requested:"fixture",returned:"fixture",batchToken:String(token),
+      batch,inputTokens:1,outputTokens:2} as const;
+    await expect(call({...attempt,batch:{...batch,index:1}})).rejects.toThrow();
+    const receipt = await call(attempt);
+    expect(receipt.spendMicros).toBe(5);
+    await expect(call(attempt)).rejects.toThrow();
+    const row = repo.db.prepare(`SELECT a.revision,a.requested_id,a.returned_id,t.status,b.item_index FROM custom_ai_audit a
+      JOIN custom_ai_attempt_refs r USING(audit_ref) JOIN ai_attempts t ON t.id=r.attempt_id
+      JOIN custom_ai_batch_entries b USING(audit_ref) WHERE b.batch_ref=? AND a.audit_ref=?`).get(batch.ref,String(receipt.auditRef));
+    expect(row).toEqual({revision:1,requested_id:"fixture",returned_id:"fixture",status:"succeeded",item_index:0});
+    expect(repo.db.prepare("SELECT spend_units FROM custom_ai_daily_spend WHERE tenant_id=? AND user_id=?").get(tenantId,userId))
+      .toEqual({spend_units:(5n*10n**324n).toString()});
+    expect(repo.db.prepare("SELECT threshold,total_usd_micros FROM custom_ai_threshold_alerts ORDER BY threshold").all())
+      .toEqual([{threshold:80,total_usd_micros:5},{threshold:100,total_usd_micros:5}]);
+  } finally { await repo.close(); }
 });

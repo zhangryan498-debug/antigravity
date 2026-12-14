@@ -780,6 +780,8 @@ type CustomAction =
       defaultModelId?: string | null; supportsReasoningEffort?: boolean; reasoningEffort?: "low" | "medium" | "high" | null;
       presetModels?: string[]; configRef?: string; revision?: number }
   | { kind: "resolve"; configRef: string; revision: number; testModel?: string }
+  | { kind: "resolveBatch"; configRef: string; revision: number; model: string; batch: {ref:string; index:number}; previousRevision?: number }
+  | { kind: "releaseBatch"; token: string }
   | { kind: "releaseTest"; token: string }
   | { kind: "revoke" | "settings"; configRef: string; revision: number }
   | { kind: "beginEdit" | "cancelEdit"; editRef?: string; configRef: string; revision: number }
@@ -788,7 +790,7 @@ type CustomAction =
   | { kind: "clearPin"; configRef: string; revision: number }
   | { kind: "consent"; configRef: string; revision: number; category: string }
   | { kind: "attempt"; configRef: string; revision: number; requested: string; returned?: string | null;
-      token?: string; failedCheck?: "json_parse" | "ok_field_mismatch" | null;
+      token?: string; batchToken?: string; failedCheck?: "json_parse" | "ok_field_mismatch" | null;
       status?: "succeeded" | "failed"; errorCode?: string | null;
       inputTokens: number | null; outputTokens: number | null; batch?: { ref: string; index: number } };
 
@@ -910,7 +912,7 @@ function* customOperation({ tenantId, userId, action }: CustomInput, keys?: Cred
     yield ["INSERT INTO custom_ai_attempt_refs (attempt_id,audit_ref) VALUES (?,?)",attemptId,auditRef];
     return {};
   }
-  if (action.kind === "releaseTest") throw new AiSettingsError("VALIDATION_FAILED");
+  if (action.kind === "releaseTest" || action.kind === "releaseBatch") throw new AiSettingsError("VALIDATION_FAILED");
   const configRef = action.kind === "create" ? randomBytes(16).toString("hex") : action.configRef;
   if (!configRef) throw new AiSettingsError("CONFIG_UNAVAILABLE");
   const [config] = yield ["SELECT * FROM custom_ai_configs WHERE tenant_id=? AND user_id=? AND config_ref=?",tenantId,userId,configRef];
@@ -989,13 +991,24 @@ function* customOperation({ tenantId, userId, action }: CustomInput, keys?: Cred
       prices:prices.map(p => ({model:p.model_id,inputUsdPerMillion:p.input_usd_per_million,outputUsdPerMillion:p.output_usd_per_million})),
       consentCategories:consents.map(c => c.category) };
   }
-  if (action.kind === "resolve") {
+  if (action.kind === "resolve" || action.kind === "resolveBatch") {
     let snapshot: AttemptSnapshot | undefined;
-    if ("testModel" in action) {
-      if (typeof action.testModel !== "string" || !action.testModel || action.testModel.length > 256) throw new AiSettingsError("VALIDATION_FAILED");
-      const [price] = yield ["SELECT input_usd_per_million,output_usd_per_million FROM custom_ai_prices WHERE config_ref=? AND model_id=?",configRef,action.testModel];
+    if (action.kind === "resolveBatch") {
+      const {ref,index} = action.batch;
+      if (!/^[a-f0-9]{32}$/.test(ref) || !Number.isSafeInteger(index) || index < 0)
+        throw new AiSettingsError("VALIDATION_FAILED");
+      if (index > 0) {
+        const prior = yield* inspectBatchRetirement({tenantId,userId,configRef,revision:action.previousRevision ?? 0,
+          batchRef:ref,itemIndex:index-1});
+        if (prior.causes.length) throw new AiSettingsError("CONFIG_UNAVAILABLE");
+      }
+    }
+    if (action.kind === "resolveBatch" || "testModel" in action) {
+      const model = action.kind === "resolveBatch" ? action.model : action.testModel;
+      if (typeof model !== "string" || !model || model.length > 256) throw new AiSettingsError("VALIDATION_FAILED");
+      const [price] = yield ["SELECT input_usd_per_million,output_usd_per_million FROM custom_ai_prices WHERE config_ref=? AND model_id=?",configRef,model];
       snapshot = { tenantId,userId,configRef,revision,protocol:context.protocol,endpointOrigin:String(config.endpoint_origin),
-        requested:action.testModel,price,timezone:String(policy.timezone),ceilingMicros:policy.ceiling_usd_micros };
+        requested:model,price,timezone:String(policy.timezone),ceilingMicros:policy.ceiling_usd_micros };
     }
     return { ...context, ...(snapshot && {snapshot}), apiKey: config.encrypted_credential === null ? null : openCustomCredential(context,String(config.encrypted_credential),keys) };
   }
@@ -1104,6 +1117,39 @@ class TestSettlements {
       result.token = token;
     }
     return result;
+  }
+}
+
+class CustomSettlements extends TestSettlements {
+  private readonly batches = new Map<string, {snapshot:AttemptSnapshot; ref:string; index:number}>();
+
+  override async run(input: CustomInput, keys: CredentialKeys | undefined,
+    transact: (operation: Generator<Statement,Row,Row[]>) => Promise<Row>): Promise<Row> {
+    const { action } = input;
+    if (action.kind === "resolveBatch") {
+      const {snapshot,...config} = await transact(customOperation(input,keys));
+      const token = randomBytes(32).toString("hex");
+      this.batches.set(token,{snapshot:snapshot as AttemptSnapshot,...action.batch});
+      return {...config,token};
+    }
+    if (action.kind === "releaseBatch" || (action.kind === "attempt" && action.batchToken !== undefined)) {
+      const token = action.kind === "releaseBatch" ? action.token : action.batchToken!;
+      const entry = this.batches.get(token);
+      if (!entry || entry.snapshot.userId !== input.userId || entry.snapshot.tenantId !== input.tenantId)
+        throw new AiSettingsError("VALIDATION_FAILED");
+      if (action.kind === "attempt" && (action.configRef !== entry.snapshot.configRef ||
+        action.revision !== entry.snapshot.revision || action.requested !== entry.snapshot.requested ||
+        action.batch?.ref !== entry.ref || action.batch?.index !== entry.index)) throw new AiSettingsError("VALIDATION_FAILED");
+      this.batches.delete(token);
+      if (action.kind === "releaseBatch") return {};
+      try {
+        return await transact(recordAttempt(entry.snapshot,action,false,new Date()));
+      } catch (error) {
+        this.batches.set(token,entry);
+        throw error;
+      }
+    }
+    return super.run(input,keys,transact);
   }
 }
 
@@ -1354,7 +1400,7 @@ export class SqliteRepository implements Repository {
     return this.runSiteOperation(scope, inspectBatchRetirement(scope));
   }
 
-  private readonly testSettlements = new TestSettlements();
+  private readonly testSettlements = new CustomSettlements();
 
   async customAi(input: CustomInput, keys?: CredentialKeys) {
     const {action} = input;
@@ -2548,7 +2594,7 @@ export class PostgresRepository implements Repository {
     return this.runSiteOperation(scope, inspectBatchRetirement(scope), true);
   }
 
-  private readonly testSettlements = new TestSettlements();
+  private readonly testSettlements = new CustomSettlements();
 
   async customAi(input: CustomInput, keys?: CredentialKeys) {
     return this.testSettlements.run(input, keys, op => this.runSiteOperation(input, op, false, input.userId));

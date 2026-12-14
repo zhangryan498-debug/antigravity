@@ -10,7 +10,7 @@ export async function setupCustomFixture(repo: SqliteRepository) {
   const call = (action: Parameters<SqliteRepository['customAi']>[0]['action']) =>
     repo.customAi({ tenantId, userId, action }, keys);
   await call({ kind: 'policy', enabled: true, timezone: 'UTC', ceilingMicros: null });
-  const configRef = String((await call({ kind: 'create', name: 'Fixture', protocol: 'openai-compatible', baseUrl: 'https://fixture.invalid/v1', apiKey: 'synthetic-key' })).configRef);
+  const configRef = String((await call({ kind: 'create', name: 'Fixture', protocol: 'openai-compatible', baseUrl: 'https://gateway.example/v1', apiKey: 'synthetic-key' })).configRef);
   const ref = { configRef, revision: 1 };
   await call({ kind: 'consent', ...ref, category: 'products' });
   await call({ kind: 'pin', ...ref, model: 'fixture', effort: null });

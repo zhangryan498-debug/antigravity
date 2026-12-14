@@ -749,7 +749,7 @@ function* registryOperation(input: Omit<RegistryInput,"action"> & {action: Regis
   return result;
 }
 
-function applySqliteOperation(db: DatabaseSync, operation: Generator<Statement,Row,Row[]>) {
+function applySqliteOperation<T extends Row>(db: DatabaseSync, operation: Generator<Statement,T,Row[]>) {
   let step = operation.next();
   while (!step.done) {
     const [sql,...params] = step.value;
@@ -758,7 +758,7 @@ function applySqliteOperation(db: DatabaseSync, operation: Generator<Statement,R
   return step.value;
 }
 
-async function applyPostgresOperation(client: pg.PoolClient, operation: Generator<Statement,Row,Row[]>) {
+async function applyPostgresOperation<T extends Row>(client: pg.PoolClient, operation: Generator<Statement,T,Row[]>) {
   let step = operation.next();
   while (!step.done) {
     const [sql,...params] = step.value;
@@ -801,6 +801,40 @@ function customPriceUnits(price: number): bigint {
   return BigInt(whole + fraction) * 10n ** BigInt(324 + Number(exponent) - fraction.length);
 }
 
+type BatchScope = {tenantId:string; userId:string; configRef:string; revision:number; batchRef:string; itemIndex:number};
+
+// The random attempt ID binds the opaque reference to its scope after membership removal.
+function batchAuditRef(scope: BatchScope, attemptId: string) {
+  return createHash("sha256").update(JSON.stringify([attemptId, scope.tenantId, scope.userId,
+    scope.configRef, scope.revision, scope.batchRef, scope.itemIndex])).digest("hex").slice(0, 32);
+}
+
+function* inspectBatchRetirement(scope: BatchScope): Generator<Statement,{causes:string[]},Row[]> {
+  const now = new Date().toISOString();
+  const [entry] = yield [`SELECT a.audit_ref,r.attempt_id FROM custom_ai_batch_entries b
+    JOIN custom_ai_audit a ON a.audit_ref=b.audit_ref
+    JOIN custom_ai_attempt_refs r ON r.audit_ref=a.audit_ref
+    WHERE b.batch_ref=? AND b.item_index=? AND a.tenant_id=? AND a.config_ref=? AND a.revision=? AND a.expires_at>?`,
+    scope.batchRef,scope.itemIndex,scope.tenantId,scope.configRef,scope.revision,now];
+  if (!entry || entry.audit_ref !== batchAuditRef(scope, String(entry.attempt_id)))
+    throw new AiSettingsError("CONFIG_UNAVAILABLE");
+  const events = yield [`SELECT retirement_cause,secondary_cause,expires_at FROM custom_ai_audit
+    WHERE tenant_id=? AND config_ref=? AND revision>=? AND retirement_cause IS NOT NULL ORDER BY revision,audit_ref`,
+    scope.tenantId,scope.configRef,scope.revision];
+  const causes = new Set<string>();
+  for (const event of events) {
+    if (String(event.expires_at) <= now) throw new AiSettingsError("CONFIG_UNAVAILABLE");
+    causes.add(String(event.retirement_cause));
+    if (event.secondary_cause) causes.add(String(event.secondary_cause));
+  }
+  if (!causes.size) {
+    const [config] = yield ["SELECT revision FROM custom_ai_configs WHERE tenant_id=? AND user_id=? AND config_ref=?",
+      scope.tenantId,scope.userId,scope.configRef];
+    if (!config) throw new AiSettingsError("CONFIG_UNAVAILABLE");
+  }
+  return {causes:[...causes]};
+}
+
 function* customOperation({ tenantId, userId, action }: CustomInput, keys?: CredentialKeys): Generator<Statement, Row, Row[]> {
   const now = new Date();
   const expires = new Date(now.getTime() + 90 * 86400000).toISOString();
@@ -826,7 +860,7 @@ function* customOperation({ tenantId, userId, action }: CustomInput, keys?: Cred
         THEN t.reason ELSE NULL END AS failed_check
       FROM custom_ai_audit a LEFT JOIN custom_ai_attempt_refs r ON r.audit_ref=a.audit_ref
       LEFT JOIN ai_attempts t ON t.id=r.attempt_id AND t.tenant_id=a.tenant_id
-      WHERE a.tenant_id=? AND a.expires_at>? ORDER BY a.audit_ref`, tenantId,now.toISOString()];
+      WHERE a.tenant_id=? AND a.expires_at>? AND (a.retirement_cause IS NULL OR a.retirement_cause<>'credential_replaced') ORDER BY a.audit_ref`, tenantId,now.toISOString()];
     for (const row of rows) if (row.failed_check == null) delete row.failed_check;
     return { rows };
   }
@@ -840,6 +874,7 @@ function* customOperation({ tenantId, userId, action }: CustomInput, keys?: Cred
     yield [`INSERT INTO custom_ai_workspace VALUES (?,?,?,?) ON CONFLICT (tenant_id) DO UPDATE SET
       enabled=excluded.enabled,ceiling_usd_micros=excluded.ceiling_usd_micros,timezone=excluded.timezone`,
       tenantId, Number(action.enabled),action.ceilingMicros,action.timezone];
+    if (!action.enabled) yield ["UPDATE custom_ai_configs SET edit_pending=0 WHERE tenant_id=? AND edit_pending=1",tenantId];
     return {};
   }
   const [policy] = yield ["SELECT * FROM custom_ai_workspace WHERE tenant_id=?",tenantId];
@@ -898,6 +933,10 @@ function* customOperation({ tenantId, userId, action }: CustomInput, keys?: Cred
     }
     const encrypted = candidate === null ? null : sealCustomCredential({...context, revision:revision+1, baseUrl:action.baseUrl, protocol:action.protocol},candidate,keys);
     if (config) {
+      if (action.apiKey !== undefined && (candidate !== null || config.encrypted_credential !== null)) {
+        yield [`INSERT INTO custom_ai_audit (audit_ref,tenant_id,config_ref,revision,endpoint_origin,retirement_cause,expires_at)
+          VALUES (?,?,?,?,'','credential_replaced',?)`,randomBytes(16).toString("hex"),tenantId,configRef,revision,expires];
+      }
       yield ["DELETE FROM custom_ai_pins WHERE config_ref=?",configRef];
       if (recipientChanged) {
         yield ["DELETE FROM custom_ai_consents WHERE config_ref=?",configRef];
@@ -981,8 +1020,9 @@ function* recordAttempt(snapshot: AttemptSnapshot, action: Extract<CustomAction,
     ? !test || action.status !== "failed" || (action.failedCheck !== "json_parse" && action.failedCheck !== "ok_field_mismatch")
     : action.failedCheck != null) throw new AiSettingsError("VALIDATION_FAILED");
   if (requested.length > 256 || (!test && (action.returned?.length ?? 0) > 256) || (action.batch && !/^[a-f0-9]{32}$/.test(action.batch.ref))) throw new AiSettingsError("VALIDATION_FAILED");
-  const auditRef = randomBytes(16).toString("hex");
   const attemptId = randomBytes(16).toString("hex");
+  const auditRef = action.batch ? batchAuditRef({tenantId,userId,configRef,revision,
+    batchRef:action.batch.ref,itemIndex:action.batch.index}, attemptId) : randomBytes(16).toString("hex");
   const status = action.returned?.trim() && requested !== action.returned ? "unverified model identity" : null;
   yield [`INSERT INTO custom_ai_audit (audit_ref,tenant_id,config_ref,revision,endpoint_origin,requested_id,returned_id,identity_status,expires_at)
     VALUES (?,?,?,?,?,?,?,?,?)`,auditRef,tenantId,configRef,revision,endpointOrigin,requested,action.returned ?? null,status,expires];
@@ -1044,6 +1084,7 @@ class TestSettlements {
 }
 
 export interface Repository {
+  inspectCustomBatchRetirement(scope: BatchScope): Promise<{causes:string[]}>;
   customAi(input: CustomInput, keys?: CredentialKeys): Promise<Row>;
   getSiteGenerationDraft(tenantId: string, siteId: string, userId: string): Promise<StudioState["site"] | undefined>;
   listSiteRoles(tenantId: string,userId: string): Promise<SiteRoleView[]>;
@@ -1223,6 +1264,10 @@ export class SqliteRepository implements Repository {
     if (["list","detail","manifest"].includes(input.action.kind)) await this.runSiteOperation(input,registryOperation({...input,action:{kind:"initialize"}}));
     return this.runSiteOperation(input,registryOperation(input)); }
 
+  async inspectCustomBatchRetirement(scope: BatchScope) {
+    return this.runSiteOperation(scope, inspectBatchRetirement(scope));
+  }
+
   private readonly testSettlements = new TestSettlements();
 
   async customAi(input: CustomInput, keys?: CredentialKeys) {
@@ -1231,7 +1276,7 @@ export class SqliteRepository implements Repository {
 
   async siteGrant(input: GrantInput) { return this.runSiteOperation(input,grantOperation(input)); }
 
-  private async runSiteOperation(input: {tenantId:string}, operation: Generator<Statement,Row,Row[]>) {
+  private async runSiteOperation<T extends Row>(input: {tenantId:string}, operation: Generator<Statement,T,Row[]>) {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const result = applySqliteOperation(this.db,operation);
@@ -2339,6 +2384,10 @@ export class PostgresRepository implements Repository {
     if (["list","detail","manifest"].includes(input.action.kind)) await this.runSiteOperation(input,registryOperation({...input,action:{kind:"initialize"}}));
     return this.runSiteOperation(input,registryOperation(input),input.action.kind === "manifest",input.action.kind === "listingSource" ? input.actorId : undefined); }
 
+  async inspectCustomBatchRetirement(scope: BatchScope) {
+    return this.runSiteOperation(scope, inspectBatchRetirement(scope), true);
+  }
+
   private readonly testSettlements = new TestSettlements();
 
   async customAi(input: CustomInput, keys?: CredentialKeys) {
@@ -2347,7 +2396,7 @@ export class PostgresRepository implements Repository {
 
   async siteGrant(input: GrantInput) { return this.runSiteOperation(input,grantOperation(input)); }
 
-  private async runSiteOperation(input: {tenantId:string}, operation: Generator<Statement,Row,Row[]>, snapshotRead = false, sourceActor?: string, lockWorkspace = false) {
+  private async runSiteOperation<T extends Row>(input: {tenantId:string}, operation: Generator<Statement,T,Row[]>, snapshotRead = false, sourceActor?: string, lockWorkspace = false) {
     const client = await this.pool.connect();
     try {
       await client.query(snapshotRead ? "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" : "BEGIN");

@@ -137,10 +137,26 @@ export async function privateSettings(repo: Repository, tenantId: string, userId
   if (old && method === "GET") return {...old, inactive: heldCustomHost(String(old.baseUrl))};
   if (target && method === "DELETE") return run({kind: "revoke", ...target});
   if (!(await run({kind: "readPolicy"})).enabled) throw new AiSettingsError("PERMISSION_DENIED");
+  async function nonHaltingEdit<T>(current: NonNullable<typeof target>, write: () => Promise<T>) {
+    await run({kind: "beginEdit", ...current});
+    try {
+      return await write();
+    } catch (error) {
+      try { await run({kind: "cancelEdit", ...current}); }
+      catch (cleanup) {
+        if (!(cleanup instanceof AiSettingsError && ["CONFIG_UNAVAILABLE","PERMISSION_DENIED"].includes(cleanup.code))) throw cleanup;
+      }
+      throw error;
+    }
+  }
   const price = priceEdit.safeParse(body);
   if (target && price.success) {
     const {model, inputUsdPerMillion: input, outputUsdPerMillion: output} = price.data.price;
-    return withSettingsWrite(target.configRef, () => run({kind: "price", ...target, model, input, output}));
+    return withSettingsWrite(target.configRef, () => nonHaltingEdit(target, async () => {
+      const result = await run({kind: "price", ...target, model, input, output});
+      await run({kind: "cancelEdit", ...target});
+      return result;
+    }));
   }
   const raw = body && typeof body === "object" ? body as Record<string, unknown> : {};
   const parsed = privateEdit.safeParse(body);
@@ -194,6 +210,7 @@ export async function privateSettings(repo: Repository, tenantId: string, userId
   return withSettingsWrite(target.configRef, async () => {
     const current = await run({kind: "settings", ...target});
     if (!isDeepStrictEqual(old, current)) throw new AiSettingsError("CONFIG_UNAVAILABLE");
-    return save();
+    return input.apiKey === undefined || (input.apiKey === null && !old?.hasCredential)
+      ? nonHaltingEdit(target, save) : save();
   });
 }

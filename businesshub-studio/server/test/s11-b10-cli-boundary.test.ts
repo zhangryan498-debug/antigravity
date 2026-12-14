@@ -393,6 +393,9 @@ const reviewedBaselines = [
   { commit: '5f77f39652072033155be68bb3382bf6858ecf1f', app: 'c817f430f008a13af9aa4180a89b7e3e5f94a420',
     src: 'e073ca7eecb1330cc11815070414c96ebc8d668c', predicates: 47, rows: 53,
     digest: '95addbf4f6e62b458736709e074b2aa03f8493f5886a7045e0f57757d320cfc3' },
+  { commit: '835f752368c5c5dff534406def50d3deb24cae43', app: 'ebdf4345acfefadca36505f0e148b3e8854b90f6',
+    src: '455e163d62cd731ea3798a158eb7bbb63be7cd3b', predicates: 47, rows: 53,
+    digest: '3f74fbecf1b43341c4574a434faf50c4141422113245144f4f4086a14096d799' },
 ] as const;
 
 function reviewedSource(files: Record<string, Buffer>) {

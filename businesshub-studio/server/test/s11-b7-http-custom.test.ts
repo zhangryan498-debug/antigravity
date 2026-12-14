@@ -195,3 +195,33 @@ it.each([
     expect((await f.call({ kind: "audit" })).rows).toHaveLength(1);
   } finally { await f.close(); }
 });
+
+it.each([
+  ["mixed", 422, "OUTBOUND_DESTINATION_DENIED", false, 1],
+  ["lookup error", 502, "OUTBOUND_NETWORK_ERROR", true, 1],
+  ["opt-out", 422, "OUTBOUND_DESTINATION_DENIED", false, 0],
+  ["invalid selection", 422, "VALIDATION_FAILED", false, 0],
+] as const)("records only runtime localhost DNS failures: %s", async (mode, status, code, retryable, attempts) => {
+  const f = await authenticated({ ...content, model: "alpha" }, {
+    host: "localhost:9999", answers: [ipv4, denied], allow: mode !== "opt-out",
+  });
+  try {
+    if (mode === "lookup error") f.wire.lookup.mockRejectedValue(new Error("offline lookup failure"));
+    const operations = vi.spyOn(f.repo, "customAi");
+    const response = await f.send({ target, ...f.ref, ...(mode === "invalid selection" && { reasoningEffort: "invalid" }) });
+    expect(response).toMatchObject({ status, body: { error: { code, retryable } } });
+    const actions = operations.mock.calls.map(([input]) => input.action).filter(action => action.kind === "attempt");
+    expect(actions).toHaveLength(attempts);
+    if (mode === "mixed") {
+      expect(actions[0]).toMatchObject({ inputTokens: 0, outputTokens: 0 });
+      expect(f.repo.db.prepare("SELECT spend_units FROM custom_ai_daily_spend").all()).toEqual([{ spend_units: "0" }]);
+    }
+    expect(f.repo.db.prepare("SELECT id FROM ai_attempts").all()).toHaveLength(attempts);
+    expect((await f.call({ kind: "audit" })).rows).toHaveLength(attempts);
+    expect(f.repo.db.prepare("SELECT t.status,t.error_code,a.requested_id FROM ai_attempts t " +
+      "JOIN custom_ai_attempt_refs r ON t.id=r.attempt_id JOIN custom_ai_audit a ON a.audit_ref=r.audit_ref").all())
+      .toEqual(attempts ? [{ status: "failed", error_code: code, requested_id: "alpha" }] : []);
+    expect(f.wire.lookup).toHaveBeenCalledTimes(attempts);
+    expect(f.wire.calls).toHaveLength(0);
+  } finally { await f.close(); }
+});

@@ -2,7 +2,7 @@ import { lookup } from "node:dns/promises";
 import { request as httpRequest, type RequestOptions, type IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { OUTBOUND_MAX_BYTES, OutboundClient, OutboundRequestError } from "../outbound.js";
-import { customTestRequestSchema, customTestResponseSchema, customGenerationSchema } from "../../contracts.js";
+import { customConfigSchema, customTestRequestSchema, customTestResponseSchema, customGenerationSchema } from "../../contracts.js";
 import { CustomInputError, generateCustomAnthropic, generateCustomGemini, generateCustomOpenAi,
   sendCustomTest, qualifyCustomAction, validateCustomConfig, validateCustomGeneration } from "./custom.js";
 import { selectableAiModels } from "./models.js";
@@ -71,19 +71,15 @@ export async function runAcceptedCustomGeneration(repo: Repository, actor: { ten
   const dependencies = "requestCustom" in transport ? undefined : transport;
   const allowLoopback = policy?.allowLoopback ?? dependencies?.allowCustomLoopback ?? (process.env.ALLOW_CUSTOM_AI_LOOPBACK === "1");
   policy = { ...policy, allowLoopback };
-  const baseUrl = String(resolved.baseUrl);
-  if (allowLoopback && URL.canParse(baseUrl) && new URL(baseUrl).hostname === "localhost" && !policy.localhostAnswers) {
-    const resolve = dependencies?.lookup ?? (host => lookup(host, { all: true, verbatim: true }));
-    try {
-      policy.localhostAnswers = await resolve("localhost");
-    } catch {
-      throw new CustomInputError(502, "OUTBOUND_NETWORK_ERROR", true);
-    }
-  }
-  const config = validateCustomConfig({ configName: settings.name, protocol: resolved.protocol, baseUrl: resolved.baseUrl,
+  const stored = customConfigSchema.safeParse({ configName: settings.name, protocol: resolved.protocol, baseUrl: resolved.baseUrl,
     apiKey: resolved.apiKey ?? undefined, defaultModelId: settings.defaultModelId ?? undefined,
     reasoningEffort: settings.reasoningEffort ?? undefined, supportsReasoningEffort: settings.supportsReasoningEffort,
-    prices: settings.prices, presetModels: settings.presetModels }, policy);
+    prices: settings.prices, presetModels: settings.presetModels });
+  if (!stored.success) throw new CustomInputError(422, "VALIDATION_FAILED");
+  const config = stored.data;
+  const resolveLocalhost = allowLoopback && !policy.localhostAnswers &&
+    /^https?:\/\/localhost(?::[0-9]+)?(?:\/|$)/i.test(config.baseUrl) && URL.canParse(config.baseUrl) &&
+    new URL(config.baseUrl).port !== "0";
   const generate = { "openai-compatible": generateCustomOpenAi, "anthropic-messages": generateCustomAnthropic,
     "gemini-generate-content": generateCustomGemini }[config.protocol];
   const selected = validateCustomGeneration(parsed.data, config);
@@ -107,6 +103,14 @@ export async function runAcceptedCustomGeneration(repo: Repository, actor: { ten
   const attempt = { kind: "attempt", configRef, revision, requested: selected.model } as const;
   let result: Awaited<ReturnType<typeof generate>>;
   try {
+    if (resolveLocalhost) {
+      const resolve = dependencies?.lookup ?? (host => lookup(host, { all: true, verbatim: true }));
+      try {
+        policy.localhostAnswers = await resolve("localhost");
+      } catch {
+        throw new OutboundRequestError("OUTBOUND_NETWORK_ERROR", 502, "Localhost lookup failed");
+      }
+    }
     result = await generate(config, parsed.data, context, acceptedClient, policy, (id, usage) => {
       replyObserved = true;
       returned = id?.slice(0, 256) ?? null;
@@ -116,7 +120,8 @@ export async function runAcceptedCustomGeneration(repo: Repository, actor: { ten
   } catch (err) {
     // DNS, connection and timeout failures are auditable attempts even without an HTTP reply.
     const transportFailure = err instanceof OutboundRequestError && (err.statusCode === 502 || err.statusCode === 504);
-    const destinationDenied = err instanceof OutboundRequestError && err.statusCode === 422 && err.code === "OUTBOUND_DESTINATION_DENIED";
+    const destinationDenied = (err instanceof OutboundRequestError || (resolveLocalhost && err instanceof CustomInputError)) &&
+      err.statusCode === 422 && err.code === "OUTBOUND_DESTINATION_DENIED";
     if (destinationDenied || transportFailure || (err instanceof CustomInputError && err.statusCode === 502) ||
         (replyObserved && err instanceof LlmSuggestionError)) {
       await repo.customAi({ ...actor, action: { ...attempt, returned,

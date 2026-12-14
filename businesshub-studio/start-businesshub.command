@@ -145,7 +145,7 @@ port_in_use() {
 # 端口被无关进程占用时明确报错退出，绝不 kill 无关进程
 require_ports_free() {
   local port status
-  for port in 4180 4173; do
+  for port in 4180 4173 "${BH_LOCAL_WORKER_PORT-4181}"; do
     port_in_use "$port"; status=$?
     case "$status" in
       0)
@@ -301,6 +301,61 @@ cleanup() {
   return 1
 }
 
+configure_worker() {
+  worker_host="${BH_LOCAL_WORKER_HOST-127.0.0.1}"
+  worker_port="${BH_LOCAL_WORKER_PORT-4181}"
+  worker_origin="${BH_LOCAL_WORKER_ORIGIN-http://127.0.0.1:4173}"
+  case "$worker_host" in
+    127.0.0.1) worker_authority="$worker_host:$worker_port" ;;
+    ::1) worker_authority="[::1]:$worker_port" ;;
+    *) return 1 ;;
+  esac
+  case "$worker_origin" in 'http://127.0.0.1:4173'|'http://[::1]:4173') ;; *) return 1 ;; esac
+  [[ "$worker_port" =~ ^[1-9][0-9]{3,4}$ ]] &&
+    ((worker_port >= 1024 && worker_port <= 65535 && worker_port != 4173 && worker_port != 4180))
+}
+
+build_local_worker() {
+  node "$1/server/node_modules/typescript/bin/tsc" -p "$1/local-worker/tsconfig.build.json"
+}
+
+start_local_worker() {
+  local root="$1"
+  BH_REGISTERING=1
+  (
+    export BH_LOCAL_WORKER_ACCOUNT_ID="$worker_account" BH_LOCAL_WORKER_BOOTSTRAP_CODE="$worker_code"
+    if [ "$holder_set" = x ]; then export BH_LOCAL_WORKER_HOLDER_USER_ID="$worker_holder"; fi
+    cd "$root" && exec node "$root/local-worker/dist/httpServer.js"
+  ) < /dev/null &
+  worker_pid=$!
+  finish_registration "$worker_pid"
+}
+
+worker_probe() {
+  BH_HEALTH_URL="$1" BH_HEALTH_ORIGIN="$worker_origin" node -e '
+    const url = new URL(process.env.BH_HEALTH_URL);
+    const req = require("node:http").get(url, {
+      headers: { Host: url.host, Origin: process.env.BH_HEALTH_ORIGIN }
+    }, res => {
+      if (res.statusCode !== 200) process.exit(1);
+      let body = "";
+      res.setEncoding("utf8");
+      res.on("data", chunk => { body += chunk; if (body.length > 8192) process.exit(1); });
+      res.on("error", () => process.exit(1));
+      res.on("end", () => {
+        try {
+          const health = JSON.parse(body);
+          const family = url.hostname === "[::1]" ? "ipv6" : "ipv4";
+          process.exit(health.protocolVersion === "q13c-r5" &&
+            (!("hostFamily" in health) || health.hostFamily === family) ? 0 : 1);
+        } catch { process.exit(1); }
+      });
+    });
+    req.on("error", err => process.exit(err.code === "ECONNREFUSED" ? 2 : 1));
+    setTimeout(() => process.exit(1), 2000).unref();
+  '
+}
+
 wait_url() {
   local url="$1"
   local retries="${2:-40}"
@@ -308,7 +363,18 @@ wait_url() {
   local i=0
   while [ "$i" -lt "$retries" ]; do
     own_job_running "$pid" || return 1
-    if node -e "fetch('$url').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))" 2>/dev/null; then
+    if [ "${4:-}" = worker ]; then
+      local probe_status listener
+      worker_probe "$url" 2>/dev/null; probe_status=$?
+      case "$probe_status" in
+        0)
+          listener="$(lsof -nP -iTCP@"$worker_authority" -sTCP:LISTEN -t)" &&
+            [ "$listener" = "$pid" ] && own_job_running "$pid"
+          return $? ;;
+        2) ;;
+        *) return 1 ;;
+      esac
+    elif BH_HEALTH_URL="$url" node -e 'fetch(process.env.BH_HEALTH_URL).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))' 2>/dev/null; then
       own_job_running "$pid"
       return $?
     fi
@@ -340,7 +406,36 @@ start_app() {
   finish_registration "$pid"
 }
 
+prepare_worker() {
+  local root="$1"
+  build_local_worker "$root" || return 1
+  worker_account="$(node -p 'require("node:crypto").randomBytes(16).toString("base64url")')" &&
+    worker_code="$(node -p 'require("node:crypto").randomBytes(32).toString("base64url")')" &&
+    [[ "$worker_account" =~ ^[A-Za-z0-9_-]{22}$ && "$worker_code" =~ ^[A-Za-z0-9_-]{43}$ ]] || return 1
+  start_local_worker "$root"
+  unset worker_account worker_holder
+  wait_url "http://$worker_authority/health" 40 "$worker_pid" worker
+}
+
+show_worker_code() {
+  own_job_running "$worker_pid" || return 1
+  if [ -t 1 ]; then printf '%s\n' "$worker_code"; fi
+}
+
+supervise_services() {
+  while own_job_running "$worker_pid" && own_job_running "$server_pid" && own_job_running "$app_pid"; do
+    sleep 0.2
+  done
+  return 1
+}
+
 main() {
+  set +ax
+  unset worker_holder worker_account worker_code
+  local worker_host worker_port worker_origin worker_authority worker_pid worker_account worker_code
+  local holder_set="${BH_LOCAL_WORKER_HOLDER_USER_ID+x}" worker_holder="${BH_LOCAL_WORKER_HOLDER_USER_ID-}"
+  unset BH_LOCAL_WORKER_ACCOUNT_ID BH_LOCAL_WORKER_BOOTSTRAP_CODE BH_LOCAL_WORKER_HOLDER_USER_ID
+  configure_worker || fail "Invalid local worker configuration."
   local ROOT_DIR server_pid app_pid
   ROOT_DIR="$(find_root)" || {
     echo "========================================================"
@@ -370,7 +465,7 @@ main() {
 
   echo "========================================================"
   echo "🚀 BusinessHub Studio v0.3.0 全栈工作台启动器"
-  echo "📂 项目目录: $ROOT_DIR"
+  echo "📂 项目目录: businesshub-studio"
   echo "🟢 Node 版本: $(node -v)"
   echo "========================================================"
 
@@ -388,6 +483,7 @@ main() {
 
   echo "⚙️  正在编译并启动双轨后端服务 (http://127.0.0.1:4180)..."
   (cd "$ROOT_DIR/server" && npm run build) || fail "后端编译失败，请检查上方输出日志。"
+  prepare_worker "$ROOT_DIR" || { echo "Local worker startup failed." >&2; exit 1; }
   start_server "$ROOT_DIR"
   server_pid=$!
   if ! wait_url "http://127.0.0.1:4180/api/v1/health" 40 "$server_pid"; then
@@ -403,12 +499,14 @@ main() {
 
   own_job_running "$server_pid" || fail "后端服务已退出，启动失败。"
   own_job_running "$app_pid" || fail "前端服务已退出，启动失败。"
+  show_worker_code || exit 1
+  unset worker_code
 
   echo ""
   echo "========================================================"
   echo "✅ BusinessHub Studio v0.3.0 已成功启动！"
   echo "👉 前端操作后台: http://127.0.0.1:4173"
-  echo "🔑 模型与 Shopify 配置: $ROOT_DIR/server/.env"
+  echo "🔑 模型与 Shopify 配置: server/.env"
   echo "💡 使用期间请保持本终端窗口开启；关闭窗口或按 Ctrl+C 即可停止服务。"
   echo "========================================================"
 
@@ -418,7 +516,7 @@ main() {
     xdg-open "http://127.0.0.1:4173" >/dev/null 2>&1 || true
   fi
 
-  wait
+  supervise_services
 }
 
 # 被 source 时只暴露函数供测试使用，不自动执行 main

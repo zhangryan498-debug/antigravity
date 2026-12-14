@@ -1,4 +1,8 @@
 import {
+  connectionCopy, CUSTOM_ENDPOINT_COPY, isHeldCustomHost, projectMaskedCustomConfig, restoreTestDisplay, testDisplay, validateModelId,
+  type ConfigTarget, type DataCategory, type DraftValidation, type MaskedConfig, type StoredCustomConfig, type TestStatus,
+} from "./customEndpoint";
+import {
   DEFAULT_SITE_ID,
   findSite,
   findSiteMetadata,
@@ -349,6 +353,8 @@ async function requestJson<T>(
               message?: string;
               retryable?: boolean;
               currentRevision?: number;
+              failedCheck?: string;
+              upstreamStatus?: number;
               details?: unknown;
             };
           }).error
@@ -372,7 +378,9 @@ async function requestJson<T>(
       retryable: errObj?.retryable,
       currentRevision: errObj?.currentRevision,
       traceId,
-      details,
+      details: errObj?.failedCheck || errObj?.upstreamStatus
+        ? { ...details, failedCheck: errObj.failedCheck, upstreamStatus: errObj.upstreamStatus }
+        : details,
     });
   }
 
@@ -1619,4 +1627,115 @@ export async function patchSiteWithConflictRetention(
       return { status: "conflict", retainedEdits, reloaded, error: again };
     }
   }
+}
+
+export interface CustomPolicy { enabled: boolean; timezone: string | null; ceilingMicros: number | null }
+interface CustomAuditRecord {
+  audit_ref: string; config_ref: string; endpoint_origin: string | null;
+  requested_id: string | null; returned_id: string | null; identity_status: string | null; failed_check?: string;
+}
+
+export function configTarget(config: StoredCustomConfig): ConfigTarget {
+  if (!config.revision) throw { code: "CONFIG_UNAVAILABLE" };
+  return { configRef: config.id, revision: config.revision };
+}
+
+export function customSettingsClient(session: CloudSession, signal: AbortSignal, fetchImpl?: typeof fetch) {
+  const root = "/api/v1/tenants/" + encodeURIComponent(session.tenant.id) + "/ai/custom-";
+  const manage = session.permissions.includes("tenant:manage");
+  const generate = session.permissions.includes("ai:generate");
+  async function request<T>(path: string, method = "GET", body?: unknown) {
+    signal.throwIfAborted();
+    const allowed = path === "policy" ? manage || (method === "GET" && generate)
+      : path === "audit" ? manage : generate;
+    if (!allowed) throw new CloudApiError({ code: "PERMISSION_DENIED", statusCode: 403, message: connectionCopy.denied });
+    return requestJson<T>(root + path, { token: session.token, method, body, signal, fetchImpl });
+  }
+  function path({ configRef, revision }: ConfigTarget) {
+    if (!/^[a-f0-9]{32}$/.test(configRef) || !Number.isSafeInteger(revision) || revision < 1) {
+      throw { code: "CONFIG_UNAVAILABLE" };
+    }
+    return "configs/" + configRef + "/" + revision;
+  }
+  async function read(target: ConfigTarget, discovered = false) {
+    return projectMaskedCustomConfig(await request<MaskedConfig>(path(target)), target, discovered);
+  }
+  async function list(enabled: boolean) {
+    if (!enabled || !generate) return [];
+    const { rows } = await request<{ rows: { config_ref: string; name: string; revision: number }[] }>("configs");
+    return Promise.all(rows.map(row => read({ configRef: row.config_ref, revision: row.revision })));
+  }
+  async function save(input: Extract<DraftValidation, { ok: true }>, old?: StoredCustomConfig, reconnect = false) {
+    const { config: next, apiKey } = input;
+    const { configName, protocol, baseUrl, supportsReasoningEffort, reasoningEffort, defaultModelId } = next;
+    const changed = !!old && (protocol !== old.protocol || baseUrl !== old.baseUrl);
+    const keyless = next.credential === "keyless";
+    if (changed && !keyless && !apiKey) throw { code: "CREDENTIAL_REENTRY_REQUIRED" };
+    const replacing = !!apiKey || (keyless && (changed || old?.credential === "configured"));
+    const discover = !isHeldCustomHost(baseUrl) && (!old || changed || replacing || reconnect);
+    const retiring = !old || changed || replacing || configName !== old.configName ||
+      defaultModelId !== old.defaultModelId || supportsReasoningEffort !== old.supportsReasoningEffort ||
+      reasoningEffort !== old.reasoningEffort;
+    // B4 accepts an omitted default, but cannot clear a previously stored one.
+    if (old?.defaultModelId && !defaultModelId) throw { code: "VALIDATION_FAILED" };
+    const presetsChanged = JSON.stringify(old?.presetModels) !== JSON.stringify(next.presetModels);
+    let anyWriteCommitted = false;
+    let target = old && configTarget(old);
+    if (!target || retiring || reconnect || presetsChanged) {
+      const body = {
+        configName, protocol, baseUrl, supportsReasoningEffort, reasoningEffort,
+        defaultModelId: defaultModelId ?? undefined, presetModels: changed ? [] : next.presetModels,
+        apiKey: replacing ? apiKey : undefined, reconnect: reconnect || undefined,
+      };
+      target = await request<ConfigTarget>(target ? path(target) : "configs", target ? "PATCH" : "POST", body);
+      anyWriteCommitted = true;
+    }
+    const previous = changed ? [] : old?.prices ?? [];
+    const prices = [...next.prices];
+    for (const row of previous) {
+      if (!prices.some(p => p.model === row.model)) {
+        prices.push({ model: row.model, inputUsdPerMillion: null, outputUsdPerMillion: null });
+      }
+    }
+    let stage: "price_patch" | "readback" = "price_patch";
+    let config: StoredCustomConfig;
+    try {
+      for (const price of prices) {
+        if (previous.some(p => p.model === price.model && p.inputUsdPerMillion === price.inputUsdPerMillion &&
+          p.outputUsdPerMillion === price.outputUsdPerMillion)) continue;
+        await request(path(target), "PATCH", { price });
+        anyWriteCommitted = true;
+      }
+      stage = "readback";
+      config = await read(target, discover);
+    } catch (cause) {
+      if (!anyWriteCommitted || signal.aborted || (cause as { name?: string })?.name === "AbortError") throw cause;
+      throw { code: "POST_COMMIT_SYNC_FAILED", stage, committedTarget: target, cause };
+    }
+    const c = connectionCopy;
+    const message = config.inactive ? c.held : discover ? c.saved
+      : old?.revision === config.revision ? CUSTOM_ENDPOINT_COPY.saveStatus.localSaved : "";
+    return { config, message, summary: discover ? (changed ? c.replaced : c.merged) : "" };
+  }
+  return {
+    list, save,
+    policy: () => request<CustomPolicy>("policy"),
+    updatePolicy: (value: CustomPolicy) => request<CustomPolicy>("policy", "PUT", value),
+    audit: async () => (await request<{ rows: CustomAuditRecord[] }>("audit")).rows,
+    revoke: (config: StoredCustomConfig) => request(path(configTarget(config)), "DELETE"),
+    async consent(config: StoredCustomConfig, category: DataCategory) {
+      const result = await request<{ consentCategories: string[] }>(path(configTarget(config)) + "/consent", "POST", { category });
+      return result.consentCategories.filter(c => c === "products" || c === "site");
+    },
+    async last(config: StoredCustomConfig) {
+      const status = await request<TestStatus | null>(path(configTarget(config)) + "/test");
+      return restoreTestDisplay(status, config.defaultModelId ?? "");
+    },
+    async test(config: StoredCustomConfig, model: string, confirmed: boolean) {
+      const checked = validateModelId(model, config.protocol);
+      if (confirmed !== true || config.inactive || isHeldCustomHost(config.baseUrl) || !checked.ok) return null;
+      const raw = await request(path(configTarget(config)) + "/test", "POST", { confirmed: true, model: checked.value });
+      return testDisplay(raw, checked.value);
+    },
+  };
 }

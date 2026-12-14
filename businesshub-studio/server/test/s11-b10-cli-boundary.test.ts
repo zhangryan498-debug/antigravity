@@ -393,6 +393,12 @@ const reviewedBaselines = [
   { commit: '5f77f39652072033155be68bb3382bf6858ecf1f', app: 'c817f430f008a13af9aa4180a89b7e3e5f94a420',
     src: 'e073ca7eecb1330cc11815070414c96ebc8d668c', predicates: 47, rows: 53,
     digest: '95addbf4f6e62b458736709e074b2aa03f8493f5886a7045e0f57757d320cfc3' },
+  { commit: '835f752368c5c5dff534406def50d3deb24cae43', app: 'ebdf4345acfefadca36505f0e148b3e8854b90f6',
+    src: '455e163d62cd731ea3798a158eb7bbb63be7cd3b', predicates: 47, rows: 53,
+    digest: '3f74fbecf1b43341c4574a434faf50c4141422113245144f4f4086a14096d799' },
+  { commit: '0ff736c38c497c810f20280b5630f5694845d93e', app: 'f42a628eca263f3652b7d27f73bc5c8e282f820c',
+    src: '9fa78c9bbeacb8b62d32013cf7f7f1e30dd96ad2', predicates: 48, rows: 54,
+    digest: '496c9f091d86ee1b9d400c8a8ca634d316dd4c2e6b3aee842a7216770873b169' },
 ] as const;
 
 function reviewedSource(files: Record<string, Buffer>) {
@@ -459,9 +465,14 @@ describe('P5 guarded custom acceptance', () => {
     const actor = { tenantId: 'tenant_fixture', userId: 'user_fixture' };
     const settings = { name: 'Fixture', baseUrl: 'https://gateway.example/v1', consentCategories: ['site'],
       defaultModelId: 'Vendor/Model', supportsReasoningEffort: false, prices: [], presetModels: [] };
+    const baseline = reviewedSource(diskTree(path.resolve(process.cwd(), 'src')));
+    const expectsPin = baseline.commit === '835f752368c5c5dff534406def50d3deb24cae43' ||
+      baseline.commit === '0ff736c38c497c810f20280b5630f5694845d93e';
+    const expectedActions = expectsPin ? ['settings', 'resolve', 'pin', 'attempt'] : ['settings', 'resolve', 'attempt'];
     const customAi = vi.fn(async ({ action }: { action: { kind: string } }) => {
       if (action.kind === 'settings') return settings;
       if (action.kind === 'resolve') return { protocol: 'openai-compatible', baseUrl: settings.baseUrl, apiKey: 'synthetic-key' };
+      if (expectsPin && action.kind === 'pin') return;
       if (action.kind === 'attempt') return { spendMicros: 250000 };
       throw new Error('Unexpected action');
     });
@@ -476,9 +487,13 @@ describe('P5 guarded custom acceptance', () => {
     expect(requestCustom).not.toHaveBeenCalled();
     await expect(run(selection.model)).resolves.toMatchObject({ requestedModel: selection.model,
       returnedModel: selection.model, output: { content: 'Fixture' }, spendCalculated: true, costUsd: 0.25 });
-    expect(customAi.mock.calls.map(([call]) => call.action.kind)).toEqual(['settings', 'resolve', 'attempt']);
+    expect(customAi.mock.calls.map(([call]) => call.action.kind)).toEqual(expectedActions);
     expect(customAi.mock.calls[0][0]).toMatchObject({ ...actor, action: { kind: 'settings', configRef: 'cfg_1', revision: 1 } });
-    expect(customAi.mock.calls[2][0]).toMatchObject({ ...actor, action: { kind: 'attempt', requested: selection.model, returned: selection.model } });
+    if (expectsPin) {
+      expect(customAi.mock.calls[2][0]).toEqual({ ...actor, action: { kind: 'pin', ...selection, effort: null } });
+      expect(customAi.mock.invocationCallOrder[2]).toBeLessThan(requestCustom.mock.invocationCallOrder[0]);
+    }
+    expect(customAi.mock.calls[expectedActions.length - 1][0]).toMatchObject({ ...actor, action: { kind: 'attempt', requested: selection.model, returned: selection.model } });
     expect(requestCustom).toHaveBeenCalledOnce();
     expect(requestCustom.mock.calls[0][0]).toMatchObject({ baseUrl: settings.baseUrl, protocol: 'openai-compatible', action: 'generation', path: 'chat/completions' });
     expect((await p6).attempts).toEqual([]);

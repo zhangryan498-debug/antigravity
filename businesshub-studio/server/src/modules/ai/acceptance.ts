@@ -116,8 +116,8 @@ export async function runAcceptedCustomGeneration(repo: Repository, actor: { ten
   // A price can change during generation. Return the cost committed by the repository.
   const { costUsd: _estimate, ...output } = result;
   return typeof receipt.spendMicros === "number"
-    ? { ...output, spendCalculated: true, costUsd: receipt.spendMicros / 1e6 }
-    : { ...output, spendCalculated: false };
+    ? { ...output, auditRef: receipt.auditRef, spendCalculated: true, costUsd: receipt.spendMicros / 1e6 }
+    : { ...output, auditRef: receipt.auditRef, spendCalculated: false };
 }
 
 type SpendAlertChannel = "in-app" | "modal";

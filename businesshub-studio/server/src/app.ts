@@ -1654,11 +1654,21 @@ export function createBusinessHubServer(options: ServerOptions) {
               if (cached.sourceSiteId && !(await siteAccess(session.user.id)).visible.has(cached.sourceSiteId)) {
                 throw new HttpError(404, "SITE_NOT_FOUND", "Site unavailable");
               }
-              const {suggestion} = z.object({suggestion:z.object({id:z.string()})}).parse(replay);
+              const { auditRef, ...payload } = z.object({
+                suggestion: z.object({ id: z.string() }).passthrough(),
+                custom: z.record(z.string(), z.unknown()).optional(),
+                auditRef: z.string().optional(),
+              }).passthrough().parse(replay);
+              const { suggestion } = payload;
               const live = await repo.getSuggestion(tenantId,suggestion.id);
               if (!live || (live.siteId && !(await siteAccess(session.user.id)).visible.has(live.siteId))) throw new HttpError(404,"SUGGESTION_NOT_FOUND","Suggestion unavailable");
               await authorizeGeneration(live.target.kind, live.siteId ?? "site-default");
-              sendJson(req,res,cached.statusCode,replay,traceId);
+              if (auditRef && payload.custom && hasPermission(role, "tenant:manage")) {
+                const { rows } = await repo.customAi({ tenantId, userId: session.user.id, action: { kind: "audit" } });
+                const row = Array.isArray(rows) && rows.find(entry => entry.audit_ref === auditRef);
+                if (row) payload.custom = { ...payload.custom, requestedModel: row.requested_id, returnedModel: row.returned_id };
+              }
+              sendJson(req,res,cached.statusCode,payload,traceId);
               return;
             }
           }
@@ -1729,7 +1739,7 @@ export function createBusinessHubServer(options: ServerOptions) {
                 estimatedUsdMicros: gen.estimatedUsdMicros,
                 pricing: selected.config.modelPrice,
               });
-              return { ...gen, pricing: selected.config.modelPrice, custom: undefined };
+              return { ...gen, pricing: selected.config.modelPrice, custom: undefined, identity: undefined, auditRef: undefined };
             };
             const runCustom = async (data: z.infer<typeof singleCustomSuggestionSchema>) => {
               const { target, draft: _draft, tone, language, ...selection } = data;
@@ -1738,8 +1748,10 @@ export function createBusinessHubServer(options: ServerOptions) {
                 configRef: selection.configRef, revision: selection.revision } });
               const result = await runAcceptedCustomGeneration(repo, actor, selection,
                 { target, state: promptState, tone, language }, options.outboundClient ?? outboundClient, options.aiCredentialKeys);
-              const { output, requestedModel: _requested, returnedModel: _returned, ...receipt } = result;
+              const { output, requestedModel, returnedModel, auditRef, ...receipt } = result;
               return { output, generatedBy: "custom:" + settings.protocol, custom: receipt, pricing: undefined,
+                auditRef, identity: receipt.identityStatus === "unverified_model_identity"
+                  ? { requestedModel, returnedModel: returnedModel.slice(0, 256) } : undefined,
                 inputTokens: result.inputTokens ?? 0, outputTokens: result.outputTokens ?? 0,
                 estimatedUsdMicros: "costUsd" in result ? Math.round(result.costUsd * 1e6) : 0 };
             };
@@ -1774,6 +1786,7 @@ export function createBusinessHubServer(options: ServerOptions) {
                 pricing: gen.pricing,
               },
             });
+            const statusCode = gen.custom ? 200 : 201;
             const payload = { suggestion, ...(gen.custom && { custom: gen.custom }) };
             if (idemKey) {
               await repo.saveIdempotencyRecord({
@@ -1781,13 +1794,14 @@ export function createBusinessHubServer(options: ServerOptions) {
                 idemKey,
                 method,
                 path,
-                statusCode: 201,
-                response: payload,
+                statusCode,
+                response: gen.identity ? { ...payload, auditRef: gen.auditRef } : payload,
                 actorId: session.user.id,
                 digest: requestDigest(requestBody),
               });
             }
-            sendJson(req, res, 201, payload, traceId);
+            sendJson(req, res, statusCode, gen.identity
+              ? { ...payload, custom: { ...gen.custom, ...gen.identity } } : payload, traceId);
             return;
           } catch (err) {
             if (err instanceof LlmSuggestionError) {

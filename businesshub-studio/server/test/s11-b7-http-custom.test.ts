@@ -46,8 +46,8 @@ async function authenticated(reply: Record<string, unknown>) {
   const token = await repo.createSession(user.id, tenant.id);
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   const root = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  const send = async (body: Record<string, unknown>, tenantId = tenant.id, bearer = token) => {
-    const response = await fetch(`${root}/api/v1/tenants/${tenantId}/suggestions/generate`, { method: "POST", headers: { Authorization: `Bearer ${bearer}`, "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const send = async (body: Record<string, unknown>, tenantId = tenant.id, bearer = token, idemKey = "") => {
+    const response = await fetch(`${root}/api/v1/tenants/${tenantId}/suggestions/generate`, { method: "POST", headers: { "Idempotency-Key": idemKey, Authorization: `Bearer ${bearer}`, "Content-Type": "application/json" }, body: JSON.stringify(body) });
     return { status: response.status, body: await response.json() };
   };
   const close = async () => { await new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections(); }); await repo.close(); };
@@ -58,7 +58,7 @@ const target = { kind: "site", field: "headline" };
 const content = { choices: [{ message: { content: '{"content":"Copy"}' } }] };
 
 it.each([
-  ["alpha", 201, "verified"], ["different", 201, "unverified_model_identity"],
+  ["alpha", 200, "verified"], ["different", 200, "unverified_model_identity"],
   [undefined, 502, "PROVIDER_IDENTITY_INVALID"], ["", 502, "PROVIDER_IDENTITY_INVALID"],
 ] as const)("returns identity outcome for %s", async (model, status, outcome) => {
   const f = await authenticated({ ...content, model, usage: { prompt_tokens: 1, completion_tokens: 2 } });
@@ -75,11 +75,34 @@ it.each([
   } finally { await f.close(); }
 });
 
+it("replays a mismatch from restricted audit with one provider call", async () => {
+  const f = await authenticated({ ...content, model: "different" });
+  try {
+    const key = randomUUID();
+    const send = () => f.send({ target, ...f.ref, model: "alpha" }, undefined, undefined, key);
+    const initial = await send();
+    const replay = await send();
+    for (const response of [initial, replay]) {
+      expect(response).toMatchObject({ status: 200, body: { custom: {
+        identityStatus: "unverified_model_identity", requestedModel: "alpha", returnedModel: "different",
+        usageStatus: "absent", spendCalculated: false,
+      } } });
+      expect(response.body).not.toHaveProperty("auditRef");
+    }
+    expect(replay.body.suggestion).toEqual(initial.body.suggestion);
+    const cached = await f.repo.getIdempotencyRecord(f.actor.tenantId, key);
+    expect(cached?.response).toHaveProperty("auditRef");
+    expect(JSON.stringify(cached)).not.toMatch(/alpha|different/);
+    expect(JSON.stringify(await f.repo.listSuggestions(f.actor.tenantId, 50))).not.toMatch(/alpha|different/);
+    expect(f.wire.calls).toHaveLength(1);
+  } finally { await f.close(); }
+});
+
 it.each([[undefined, "absent"], [{ prompt_tokens: -1 }, "malformed_usage"]] as const)("reports usage %s", async (usage, status) => {
   const f = await authenticated({ ...content, model: "alpha", usage });
   try {
     const result = await f.send({ target, ...f.ref, model: "alpha" });
-    expect(result.status).toBe(201);
+    expect(result.status).toBe(200);
     expect(result.body.custom).toMatchObject({ identityStatus: "verified", usageStatus: status, spendCalculated: false });
     if (usage) expect(result.body.custom.usageNotice).toBe("malformed usage");
   } finally { await f.close(); }
@@ -107,14 +130,14 @@ it("pins explicit model, clears it for default, and revalidates revisions", asyn
   const f = await authenticated({ ...content, model: "alpha" });
   try {
     f.repo.db.prepare("INSERT INTO ai_model_preferences (tenant_id,user_id,provider,region,model_id,display_name) VALUES (?,?,?,?,?,?)").run(f.actor.tenantId, f.actor.userId, "openai", "global", "official", "Official");
-    expect((await f.send({ target, ...f.ref, model: "alpha" })).status).toBe(201);
+    expect((await f.send({ target, ...f.ref, model: "alpha" })).status).toBe(200);
     expect((await f.call({ kind: "settings", ...f.ref })).pin).toMatchObject({ model_id: "alpha" });
-    expect((await f.send({ target, ...f.ref })).status).toBe(201);
+    expect((await f.send({ target, ...f.ref })).status).toBe(200);
     expect((await f.call({ kind: "settings", ...f.ref })).pin).toBeNull();
     await f.call({ kind: "edit", ...f.config, ...f.ref, name: "Edited", apiKey: undefined });
     expect((await f.send({ target, ...f.ref, model: "alpha" })).status).toBeGreaterThanOrEqual(400);
     expect(f.wire.calls).toHaveLength(2);
-    expect((await f.send({ target, ...f.ref, revision: 2, model: "alpha" })).status).toBe(201);
+    expect((await f.send({ target, ...f.ref, revision: 2, model: "alpha" })).status).toBe(200);
     expect((await f.call({ kind: "settings", ...f.ref, revision: 2 })).pin).toMatchObject({ model_id: "alpha" });
     expect(f.wire.calls).toHaveLength(3);
     expect(f.repo.db.prepare("SELECT model_id FROM ai_model_preferences").all()).toEqual([{ model_id: "official" }]);

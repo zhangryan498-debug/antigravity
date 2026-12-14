@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -207,4 +208,62 @@ describe('batch retirement prerequisite', () => {
     expect(final).toEqual({edit_pending:0});
     expect(await inspect()).toEqual({causes:[]});
   });
+  const startDiscoveryChild = async () => {
+    const script = `
+      const { SqliteRepository } = await import('./dist/db/repository.js');
+      const { privateSettings } = await import('./dist/modules/ai/settings.js');
+      const { db, scope, keys } = JSON.parse(process.env.B8_FIXTURE);
+      const repo = new SqliteRepository(db);
+      const client = { requestCustom() {
+        process.stdout.write('DISCOVERY_STARTED\\n');
+        return new Promise(() => {});
+      }};
+      process.stdin.resume();
+      privateSettings(repo, scope.tenantId, scope.userId, 'PATCH',
+        {configRef:scope.configRef,revision:1}, {configName:'Renamed',reconnect:true}, client, keys)
+        .catch(error => { console.error(error); process.exitCode = 1; process.stdin.destroy(); });
+    `;
+    const child = spawn(process.execPath, ['--import', './test/v2-offline-guard.mjs', '--input-type=module', '-e', script], {
+      cwd: process.cwd(), env: {...process.env, B8_FIXTURE:JSON.stringify({db:join(dir,'fixture.sqlite'),scope,keys})},
+      stdio:['pipe','pipe','pipe'],
+    });
+    let output = '', errors = '';
+    child.stderr.on('data', chunk => { errors += chunk; });
+    const exited = new Promise<{code:number|null; signal:NodeJS.Signals|null}>(resolve =>
+      child.once('exit', (code, signal) => resolve({code,signal})));
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('child discovery timeout: ' + errors)), 10000);
+        child.stdout.on('data', chunk => {
+          output += chunk;
+          if (output.includes('DISCOVERY_STARTED')) { clearTimeout(timer); resolve(); }
+        });
+        child.once('error', error => { clearTimeout(timer); reject(error); });
+        child.once('exit', () => { clearTimeout(timer); reject(new Error('child exited before discovery: ' + errors)); });
+      });
+    } catch (error) { child.stdin.end(); await exited; throw error; }
+    return {child,exited};
+  };
+  it('does not record non-halting edit when discovery owner exited before removal', async () => {
+    await prepareSettingsFixture();
+    const {child,exited} = await startDiscoveryChild();
+    child.stdin.end();
+    expect(await exited).toEqual({code:0,signal:null});
+    await repo.close(); repo = new SqliteRepository(join(dir,'fixture.sqlite'));
+    await repo.removeMembership(scope.tenantId, scope.userId);
+    await repo.close(); repo = new SqliteRepository(join(dir,'fixture.sqlite'));
+    expect(await inspect()).toEqual({causes:['membership_removed']});
+  }, 20000);
+  it('records non-halting edit when removal overlaps live discovery owner', async () => {
+    await prepareSettingsFixture();
+    const {child,exited} = await startDiscoveryChild();
+    try {
+      await repo.close(); repo = new SqliteRepository(join(dir,'fixture.sqlite'));
+      expect(child.exitCode).toBeNull();
+      await repo.removeMembership(scope.tenantId, scope.userId);
+      expect(child.exitCode).toBeNull();
+    } finally { child.stdin.end(); expect(await exited).toEqual({code:0,signal:null}); }
+    await repo.close(); repo = new SqliteRepository(join(dir,'fixture.sqlite'));
+    expect(await inspect()).toEqual({causes:['membership_removed','non_halting_edit']});
+  }, 20000);
 });

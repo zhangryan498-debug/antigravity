@@ -3,7 +3,7 @@ import type { CredentialKeys } from "../modules/shopify/credentials.js";
 import { listingBlockers, reconcileListing } from "../modules/workspace/siteReconciler.js";
 import type { ModelPrice } from "../modules/ai/providers.js";
 import { createHash, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
-import { mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { permitsSiteReferences, legacyRows, authorizeWorkspaceChange, siteProjection, WorkspaceChangeError } from "../modules/workspace/permissions.js";
@@ -1263,8 +1263,61 @@ export interface Repository {
 
 // ===== 1. SQLite Repository =====
 
+// Keep native handles rooted even when an unresolved provider promise has no event-loop handle.
+const liveEditLocks = new Set<DatabaseSync>();
+
 export class SqliteRepository implements Repository {
   readonly driver = "sqlite" as const;
+  private readonly filePath?: string;
+  private readonly editLocks = new Map<string, DatabaseSync>();
+
+  private editLockPath(ref: string) {
+    if (!this.filePath || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(ref))
+      throw new AiSettingsError("VALIDATION_FAILED");
+    return this.filePath + ".edit-" + ref;
+  }
+
+  private releaseEditLock(ref: string) {
+    const lock = this.editLocks.get(ref);
+    if (!lock) return;
+    lock.close();
+    liveEditLocks.delete(lock);
+    this.editLocks.delete(ref);
+    rmSync(this.editLockPath(ref), {force:true});
+  }
+
+  // SQLite releases this separate file's exclusive lock on process death.
+  // Probing it never claims the main database's writer lock during discovery.
+  private editOwnerAlive(ref: string) {
+    const path = this.editLockPath(ref);
+    if (!existsSync(path)) return false;
+    const probe = new DatabaseSync(path);
+    try {
+      probe.exec("BEGIN EXCLUSIVE");
+    } catch (error) {
+      if ((error as {errcode?:number}).errcode === 5) return true; // SQLITE_BUSY
+      throw error;
+    } finally { probe.close(); }
+    rmSync(path, {force:true});
+    return false;
+  }
+
+  // Caller holds BEGIN IMMEDIATE so marker publication and retirement cannot race.
+  private reconcileEditOwners(owner?: {tenantId:string; userId:string}) {
+    if (!this.filePath) return;
+    const markers = this.db.prepare(`SELECT audit_ref,config_ref FROM custom_ai_audit
+      WHERE secondary_cause='pending_edit'` + (owner ? " AND config_ref IN (SELECT config_ref FROM custom_ai_configs WHERE tenant_id=? AND user_id=?)" : ""))
+      .all(...(owner ? [owner.tenantId,owner.userId] : []));
+    for (const marker of markers) {
+      if (!this.editOwnerAlive(String(marker.audit_ref)))
+        this.db.prepare("DELETE FROM custom_ai_audit WHERE audit_ref=? AND secondary_cause='pending_edit'").run(marker.audit_ref);
+    }
+    // Also repair a flag left behind when the expiry sweep already removed its marker.
+    this.db.prepare(`UPDATE custom_ai_configs SET edit_pending=0 WHERE edit_pending=1 AND NOT EXISTS (
+      SELECT 1 FROM custom_ai_audit a WHERE a.config_ref=custom_ai_configs.config_ref AND a.secondary_cause='pending_edit'
+    )` + (owner ? " AND tenant_id=? AND user_id=?" : "")).run(...(owner ? [owner.tenantId,owner.userId] : []));
+  }
+
   readonly db: DatabaseSync;
   async getSiteGenerationDraft(tenantId: string, siteId: string, userId: string) {
     return generationDraft(this.db.prepare(generationTargetSql).get(tenantId,siteId,userId));
@@ -1295,7 +1348,24 @@ export class SqliteRepository implements Repository {
   private readonly testSettlements = new TestSettlements();
 
   async customAi(input: CustomInput, keys?: CredentialKeys) {
-    return this.testSettlements.run(input, keys, op => this.runSiteOperation(input, op));
+    const {action} = input;
+    const fileEdit = this.filePath && (action.kind === "beginEdit" || action.kind === "cancelEdit");
+    if (!fileEdit || !action.editRef) return this.testSettlements.run(input, keys, op => this.runSiteOperation(input, op));
+    const ref = action.editRef;
+    if (action.kind === "beginEdit") {
+      const lock = new DatabaseSync(this.editLockPath(ref));
+      try { lock.exec("BEGIN EXCLUSIVE"); } catch (error) { lock.close(); throw error; }
+      liveEditLocks.add(lock);
+      this.editLocks.set(ref, lock);
+    }
+    try {
+      return await this.testSettlements.run(input, keys, op => this.runSiteOperation(input, op));
+    } catch (error) {
+      if (action.kind === "beginEdit") this.releaseEditLock(ref);
+      throw error;
+    } finally {
+      if (action.kind === "cancelEdit") this.releaseEditLock(ref);
+    }
   }
 
   async siteGrant(input: GrantInput) { return this.runSiteOperation(input,grantOperation(input)); }
@@ -1316,6 +1386,12 @@ export class SqliteRepository implements Repository {
     this.db = new DatabaseSync(dbPath);
     try {
       migrateSqlite(this.db);
+      if (dbPath !== ":memory:") {
+        this.filePath = realpathSync(dbPath);
+        this.db.exec("BEGIN IMMEDIATE");
+        this.reconcileEditOwners();
+        this.db.exec("COMMIT");
+      }
     } catch (error) {
       this.db.close();
       throw error;
@@ -1323,6 +1399,7 @@ export class SqliteRepository implements Repository {
   }
 
   async close(): Promise<void> {
+    for (const ref of this.editLocks.keys()) this.releaseEditLock(ref);
     this.db.close();
   }
 
@@ -1585,6 +1662,7 @@ export class SqliteRepository implements Repository {
   async removeMembership(tenantId: string, userId: string): Promise<void> {
     this.db.exec("BEGIN IMMEDIATE");
     try {
+      this.reconcileEditOwners({tenantId,userId});
       this.db.prepare("DELETE FROM memberships WHERE tenant_id = ? AND user_id = ?").run(tenantId, userId);
       // Expire rather than delete sessions, preserving records for retention.
       const now = new Date().toISOString();

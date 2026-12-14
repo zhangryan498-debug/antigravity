@@ -383,7 +383,24 @@ describe('P6 subject under guards', () => {
   });
 });
 
-// Runtime rows are pinned from app.ts git blob 4613526618aa62b01d178b630c06d2bee9b49644.
+// To admit a reviewed main change, freeze its Git tree and app.ts blob, then
+// measure the guarded listener from that blob separately before adding a row.
+// Reading the checkout bytes works with shallow pull-request merge checkouts.
+const reviewedBaselines = [
+  { commit: '021a2a814d9443b986e2beaa2affa28dc043a710', app: '4613526618aa62b01d178b630c06d2bee9b49644',
+    src: '2f4726d01d1dbe67ac3bfe8c2aeb4c215c92e9a1', predicates: 46, rows: 52,
+    digest: '5d1cbc7c0d4c74c019cb18c1cad2d6836aee6a2732400b481a845c1675337a0e' },
+  { commit: '5f77f39652072033155be68bb3382bf6858ecf1f', app: 'c817f430f008a13af9aa4180a89b7e3e5f94a420',
+    src: 'e073ca7eecb1330cc11815070414c96ebc8d668c', predicates: 47, rows: 53,
+    digest: '95addbf4f6e62b458736709e074b2aa03f8493f5886a7045e0f57757d320cfc3' },
+] as const;
+
+function reviewedSource(files: Record<string, Buffer>) {
+  const blob = gitObject('blob', files['app.ts']).toString('hex');
+  const baseline = reviewedBaselines.find(row => row.app === blob);
+  if (!baseline || baseline.src !== treeHash(files)) throw new Error('Unreviewed protected source tree');
+  return baseline;
+}
 function dispatchInventory(source: string): string[] {
   const ast = ts.createSourceFile('listener.js', `(${source})`, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
   const rows: string[] = [];
@@ -408,19 +425,21 @@ describe('P3 frozen runtime dispatch inventory', () => {
     const listeners = server.listeners('request');
     expect(listeners).toHaveLength(1);
     const source = Function.prototype.toString.call(listeners[0]);
+    const baseline = reviewedSource(diskTree(path.resolve(process.cwd(), 'src')));
     const rows = dispatchInventory(source);
     const digest = (items: string[]) => createHash('sha256').update(JSON.stringify(items)).digest('hex');
-    expect(rows.filter(row => row.startsWith('if:'))).toHaveLength(46);
-    expect(rows).toHaveLength(52);
+    expect(rows.filter(row => row.startsWith('if:'))).toHaveLength(baseline.predicates);
+    expect(rows).toHaveLength(baseline.rows);
     expect(rows.some(row => row.includes('method === "OPTIONS"'))).toBe(true);
     expect(rows.some(row => row.includes('/api/v1/health'))).toBe(true);
     expect(rows.some(row => row.includes('webhookMatch = path.match'))).toBe(true);
     expect(rows.some(row => row.includes('tenantMatch = path.match'))).toBe(true);
-    const baseline = '5d1cbc7c0d4c74c019cb18c1cad2d6836aee6a2732400b481a845c1675337a0e';
-    expect(digest(rows)).toBe(baseline);
+    expect(digest(rows)).toBe(baseline.digest);
+    for (const other of reviewedBaselines.filter(row => row.app !== baseline.app))
+      expect(digest(rows)).not.toBe(other.digest);
     const changed = source.replace('/api/v1/health', '/api/v1/healtH');
     expect(changed).not.toBe(source);
-    expect(digest(dispatchInventory(changed))).not.toBe(baseline);
+    expect(digest(dispatchInventory(changed))).not.toBe(baseline.digest);
   });
 });
 describe('P5 non-CLI copy preservation (partial)', () => {
@@ -534,7 +553,7 @@ describe('P5 guarded route rejection', () => {
   });
 });
 
-// Frozen Git tree IDs at 021a2a814d9443b986e2beaa2affa28dc043a710.
+// Hash text blobs and sorted tree entries with Git's object format.
 function gitObject(kind: string, content: Buffer): Buffer {
   return createHash('sha1').update(Buffer.from(`${kind} ${content.length}\0`)).update(content).digest();
 }
@@ -571,8 +590,9 @@ function diskTree(root: string): Record<string, Buffer> {
 
 describe('P1 and P4 frozen protected trees', () => {
   it('matches source and schema trees and detects synthetic additions, moves and edits', () => {
-    for (const [dir, expected] of [['src', '2f4726d01d1dbe67ac3bfe8c2aeb4c215c92e9a1'], ['sql', 'e31904f8b4b6b0480e0eae91714c859d7de8e9d3']]) {
+    for (const dir of ['src', 'sql']) {
       const files = diskTree(path.resolve(process.cwd(), dir));
+      const expected = dir === 'src' ? reviewedSource(files).src : 'e31904f8b4b6b0480e0eae91714c859d7de8e9d3';
       expect(treeHash(files)).toBe(expected);
       const first = Object.keys(files)[0];
       expect(first).toBeDefined();

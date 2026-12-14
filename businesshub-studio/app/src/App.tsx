@@ -1992,6 +1992,7 @@ const createTask = (input: TaskInput) => {
               key={`${siteActiveId}:${builderEpoch}`}
               state={studio}
               siteId={siteActiveId}
+              activeSiteId={siteActiveId}
               initialPending={builderPending}
               onPendingChange={setBuilderPending}
               mediaVersion={mediaVersion}
@@ -2078,6 +2079,12 @@ const createTask = (input: TaskInput) => {
           {view === "cloud" && (
             <CloudWorkbench
               localState={studio}
+              onLocalDraft={(update) => {
+                const next = update(studioRef.current);
+                if (next === studioRef.current) return false;
+                applyStudio(next);
+                return true;
+              }}
               session={cloudSession}
               onSessionChange={handleCloudSessionChange}
               serverSnapshot={

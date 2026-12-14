@@ -47,6 +47,8 @@ import { Icon } from "./Icon";
 import { formatInlineSuggestionError } from "./p14ErrorCopy";
 import { ProductThumbCell } from "./ProductThumbCell";
 import { createPortal } from "react-dom";
+import { bridgeCopy } from "./domain/cliQuota";
+import { CliForm } from "./CliQuotaDashboard";
 import { GenerationModelField } from "./GenerationModelField";
 import { useGenerationModelSelector } from "./useGenerationModelSelector";
 import { canSubmitFor, submitValue } from "./domain/modelSelectorWiring";
@@ -769,6 +771,15 @@ export function InteractiveStorefrontCanvas({
   );
 }
 
+export function applyInlineCliDraft(form: HTMLFormElement | null, productId: string,
+  target: import("./CliQuotaDashboard").CliItem["target"], text: string) {
+  if (target.kind !== "product" || target.productId !== productId) return false;
+  const el = form?.elements.namedItem(target.field);
+  if (!(el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement)) return false;
+  el.value = text;
+  return true;
+}
+
 export function Catalog({
   state,
   preset,
@@ -896,6 +907,7 @@ export function Catalog({
       `${p.name} ${p.sku}`.toLowerCase().includes(query.toLowerCase()),
   );
   const product = state.products.find((p) => p.id === editing);
+  const inlineCli = inlineModels.snapshot.mode === "cli" && inlineCloud && product && product.status !== "archived";
 
   // O7（R5/D4）：全选仅当前筛选可见行；切换筛选清空选择并提示。
   const visibleIds = list.map((p) => p.id);
@@ -1932,7 +1944,16 @@ export function Catalog({
                   : "本地结构化草稿模板"}
                 ）
               </span>
-              {inlineCloud ? (
+              {inlineCli && cloudSession && product && (
+                <CliForm key={product.id} session={cloudSession} controller={inlineModels.controller}
+                  snapshot={inlineModels.snapshot} items={(["description", "seoTitle"] as const).map(field => ({
+                  label: product.name, target: { kind: "product", productId: product.id, field },
+                }))} editor={() => {
+                  const form = new FormData(editFormRef.current!);
+                  return { name: String(form.get("name") ?? "").trim(), category: String(form.get("category") ?? "").trim() };
+                }} apply={(target, text) => applyInlineCliDraft(editFormRef.current, product.id, target, text)} />
+              )}
+              {!inlineCli && inlineCloud ? (
                 <GenerationModelField
                   id={inlineModelFieldId}
                   kind="inline"
@@ -1940,7 +1961,7 @@ export function Catalog({
                   controller={inlineModels.controller}
                 />
               ) : null}
-              <div className="inline-ai-actions">
+              {!inlineCli && <div className="inline-ai-actions">
                 {(["description", "seoTitle"] as const).map((field) => (
                   <button
                     key={field}
@@ -2041,9 +2062,9 @@ export function Catalog({
                     />
                   </button>
                 ))}
-              </div>
+              </div>}
               {inlineAiBusy && <SkeletonRegion className="inline-ai-pending" />}
-              {!inlineAiBusy && inlineAiPreview && (
+              {!inlineCli && !inlineAiBusy && inlineAiPreview && (
                 <div className="inline-ai-preview" role="region" aria-label="AI 候选草稿预览">
                   <div className="inline-ai-preview-meta">
                     <strong>
@@ -3491,9 +3512,48 @@ function withSiteDraft(state: StudioState, siteId: string, draft: SiteDraft): St
   };
 }
 
+const siteCliFields = ["kicker", "headline", "description", "cta"] as const;
+
+// Check the raw target before any legacy resolver can turn a blank into the default.
+export function siteCliTarget(state: StudioState, session: CloudSession, activeSiteId: string, siteId?: string) {
+  if (!activeSiteId?.trim() || (siteId !== undefined && !siteId.trim())) return null;
+  const id = siteId ?? m2Model.DEFAULT_SITE_ID;
+  if (id !== activeSiteId) return null;
+  const site = m2Model.findSite(state, id);
+  if (!site || site.archived || !cloudSiteCaps(session, state, id)?.canGenerateSiteAi) return null;
+  return site;
+}
+
+export function SiteCliFields({ state, session, activeSiteId, siteId, pending, onDraft }: {
+  state: StudioState;
+  session: CloudSession;
+  activeSiteId: string;
+  siteId?: string;
+  pending?: SiteDraft | null;
+  onDraft: (draft: SiteDraft) => void;
+}) {
+  const owned = () => siteCliTarget(state, session, activeSiteId, siteId);
+  const site = owned();
+  const models = useGenerationModelSelector(session, { open: Boolean(site), reopenKey: site?.id });
+  if (models.snapshot.mode !== "cli") return null;
+  if (!site) return <p role="alert">{bridgeCopy.denied}</p>;
+  return (
+    <CliForm key={site.id} session={session} {...models} siteId={site.id} siteInline
+      items={siteCliFields.map(field => ({ label: site.id, target: { kind: "site", field } }))}
+      ownsSite={id => owned()?.id === id}
+      apply={(target, text) => {
+        const current = owned();
+        if (!current || target.kind !== "site" || !siteCliFields.includes(target.field)) return false;
+        onDraft({ ...(pending ?? current.draft), [target.field]: text });
+        return true;
+      }} />
+  );
+}
+
 export function Builder({
   state,
-  siteId = m2Model.DEFAULT_SITE_ID,
+  siteId: requestedSiteId,
+  activeSiteId,
   initialPending = null,
   onPendingChange,
   mediaVersion = 0,
@@ -3530,6 +3590,7 @@ export function Builder({
   onNavigateProducts?: (preset: { status?: string; query?: string }) => void;
   /** R1#4: the active site Builder edits (default: the legacy state.site). */
   siteId?: string;
+  activeSiteId?: string;
   /** R1#4: unsaved edits kept in App across a remount (e.g. an Overview jump). */
   initialPending?: SiteDraft | null;
   /** R1#4: reports edits against the clean baseline (null when clean). */
@@ -3542,13 +3603,15 @@ export function Builder({
   /** M2-S8b Slice 1c: cloud Save (server PATCH first); resolves false when the answer was dropped. */
   onCloudSave?: (draft: SiteDraft) => Promise<boolean>;
 }) {
+  const siteId = requestedSiteId ?? m2Model.DEFAULT_SITE_ID;
+  const invalidSite = !siteId.trim();
   const readyProducts = state.products.filter((p) => p.status === "ready");
   const pendingProducts = state.products.filter(
     (p) => p.status !== "ready" && p.status !== "archived",
   );
   const staleDraftProducts = findStaleDraftProducts(state);
   // M2-S8 Round 3 item 3: never substitute the default site for a missing cloud sibling.
-  const ownSource = siteBuilderSource(state, siteId);
+  const ownSource = invalidSite ? null : siteBuilderSource(state, siteId);
   const unresolved = Boolean(cloudSession) && !ownSource;
   const source = ownSource ?? state.site;
   // M2-S8b F2: export, snapshots, history, restore and backup target the selected site;
@@ -4071,6 +4134,7 @@ export function Builder({
     if (!onSave(savedSite)) return;
     setDraft(savedSite);
   };
+  if (invalidSite) return <p role="alert">{bridgeCopy.denied}</p>;
   if (unresolved && !cloudDenied) {
     return (
       <section className="card" role="status" data-testid="builder-cloud-unresolved">
@@ -4130,6 +4194,10 @@ export function Builder({
             : "至少选择一件已审核商品后才能保存草稿"}
         </span>
       </div>
+      {cloudSession && canEdit && siteActionsOpen && (
+        <SiteCliFields state={state} session={cloudSession} activeSiteId={activeSiteId ?? siteId}
+          siteId={requestedSiteId} pending={draft} onDraft={setDraft} />
+      )}
       {activeCaps && !canEdit && (
         <div className="restore-backup-banner" role="status" data-testid="builder-read-only">
           <SiteStatusChip badgeKey="tag:readOnly" />
@@ -6523,7 +6591,7 @@ export function SiteWorkspace({
     () => buildSiteDirectoryRows(state, new Date().toISOString(), { cloud: viewKey }),
     [state, viewKey],
   );
-  const activeSite = m2Model.findSite(state, activeSiteId);
+  const activeSite = activeSiteId?.trim() ? m2Model.findSite(state, activeSiteId) : undefined;
   const items = useMemo(
     () => buildAssortmentItems(state, activeSiteId, pendingOrder ?? undefined),
     [state, activeSiteId, pendingOrder],
@@ -7280,6 +7348,11 @@ export function SiteWorkspace({
             {CLOUD_SITE_DENIED_COPY.retry}
           </button>
         </div>
+      )}
+      {cloudSession && !activeSiteId?.trim() && <p role="alert">{bridgeCopy.denied}</p>}
+      {cloudSession && activeSite && !activeSite.archived && !directoryDenied && activeCaps?.canEditSite && (
+        <SiteCliFields state={state} session={cloudSession} activeSiteId={activeSiteId}
+          siteId={activeSite.id} pending={builderPending} onDraft={onReplaceBuilderPending} />
       )}
       {activeSite && !directoryDenied && activeVisible && (
         <SiteAssortmentPanel

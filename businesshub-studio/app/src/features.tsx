@@ -47,8 +47,8 @@ import { Icon } from "./Icon";
 import { formatInlineSuggestionError } from "./p14ErrorCopy";
 import { ProductThumbCell } from "./ProductThumbCell";
 import { createPortal } from "react-dom";
-import { GenerationModelField } from "./GenerationModelField";
-import { useGenerationModelSelector } from "./useGenerationModelSelector";
+import { GenerationModelField, CustomGenerationField, CustomResultWarnings } from "./GenerationModelField";
+import { useGenerationModelSelector, useCustomGeneration } from "./useGenerationModelSelector";
 import { canSubmitFor, submitValue } from "./domain/modelSelectorWiring";
 import {
   productInputSchema,
@@ -815,7 +815,14 @@ export function Catalog({
   });
   const inlineModelFieldId = useId();
   const inlineCloud = Boolean(cloudSession && editing && editing !== "new");
-  const inlineBlocked = inlineCloud && !canSubmitFor(inlineModels.snapshot, "inline");
+  const inlineCli = inlineModels.snapshot.mode === "cli";
+  const customGeneration = useCustomGeneration(
+    inlineCloud && !inlineCli ? cloudSession ?? null : null, "products", editing,
+  );
+  const inlineCustom = inlineCli ? null : customGeneration;
+  const inlineBlocked = inlineCloud && (inlineCustom?.active
+    ? inlineCustom.blocked
+    : !canSubmitFor(inlineModels.snapshot, "inline"));
   const [focusUploadOnOpen, setFocusUploadOnOpen] = useState(false);
   const [error, setError] = useState("");
   const [highlightCount, setHighlightCount] = useState(0);
@@ -992,6 +999,10 @@ export function Catalog({
     useMediaObjectUrls(allVisibleMediaIds, mediaVersion + localMediaTick);
 
   const openEditor = (targetId: string, focusUpload = false) => {
+    inlineAbortRef.current?.abort();
+    inlineAbortRef.current = null;
+    inlineAiBusyRef.current = "";
+    setInlineAiBusy("");
     const existing = state.products.find((p) => p.id === targetId);
     setError("");
     setMediaDraft(normalizeMediaOrder(existing?.media ?? []));
@@ -1014,6 +1025,8 @@ export function Catalog({
   };
 
   const inlineAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => () => inlineAbortRef.current?.abort(), []);
 
   const closeEditor = () => {
     inlineAbortRef.current?.abort();
@@ -1592,6 +1605,7 @@ export function Catalog({
       {editing && (
         <div className="form-modal">
           <form
+            key={editing}
             ref={editFormRef}
             role="dialog"
             aria-modal="true"
@@ -1932,7 +1946,11 @@ export function Catalog({
                   : "本地结构化草稿模板"}
                 ）
               </span>
-              {inlineCloud ? (
+              {inlineCloud && inlineCustom && (
+                <CustomGenerationField id={inlineModelFieldId} custom={inlineCustom}
+                  busy={Boolean(inlineAiBusy)} showSettings={false} />
+              )}
+              {inlineCloud && !inlineCustom?.active ? (
                 <GenerationModelField
                   id={inlineModelFieldId}
                   kind="inline"
@@ -1978,25 +1996,31 @@ export function Catalog({
                         if (cloudSession && editing && editing !== "new") {
                           const session = cloudSession;
                           const productId = editing;
-                          const res = submitValue(
-                            await inlineModels.controller.submit(
-                              (model, routeProvider) =>
-                                generateSuggestion(
-                                  session,
-                                  {
-                                    target: { kind: "product", productId, field },
-                                    draft: { name: curName, category: curCat },
-                                    provider: routeProvider ?? "auto",
-                                    ...model,
-                                    language: "zh-CN",
-                                  },
-                                  "",
-                                  undefined,
-                                  controller.signal,
+                          const res = !inlineCustom?.active
+                            ? submitValue(
+                                await inlineModels.controller.submit(
+                                  (model, routeProvider) =>
+                                    generateSuggestion(
+                                      session,
+                                      {
+                                        target: { kind: "product", productId, field },
+                                        draft: { name: curName, category: curCat },
+                                        provider: routeProvider ?? "auto",
+                                        ...model,
+                                        language: "zh-CN",
+                                      },
+                                      "",
+                                      undefined,
+                                      controller.signal,
+                                    ),
+                                  "inline",
                                 ),
-                              "inline",
-                            ),
-                          );
+                              )
+                            : await inlineCustom.submit({
+                                target: { kind: "product", productId, field },
+                                draft: { name: curName, category: curCat },
+                                language: "zh-CN",
+                              }, () => inlineAbortRef.current === controller, controller);
                           if (res && !controller.signal.aborted) setInlineAiPreview({
                             field,
                             content: res.suggestion.content,
@@ -2021,9 +2045,9 @@ export function Catalog({
                         if (controller.signal.aborted) return;
                         setError(formatInlineSuggestionError(err, field));
                       } finally {
-                        // WS1 P1-4: release this call's synchronous lock (closeEditor does not).
-                        inlineAiBusyRef.current = "";
+                        // A previous editor's completion must not unlock the new request.
                         if (inlineAbortRef.current === controller) {
+                          inlineAiBusyRef.current = "";
                           inlineAbortRef.current = null;
                           setInlineAiBusy("");
                         }
@@ -2042,6 +2066,7 @@ export function Catalog({
                   </button>
                 ))}
               </div>
+              {inlineCustom && <CustomResultWarnings warnings={inlineCustom.state?.warnings} />}
               {inlineAiBusy && <SkeletonRegion className="inline-ai-pending" />}
               {!inlineAiBusy && inlineAiPreview && (
                 <div className="inline-ai-preview" role="region" aria-label="AI 候选草稿预览">

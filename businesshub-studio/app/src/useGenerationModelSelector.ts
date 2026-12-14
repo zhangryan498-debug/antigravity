@@ -102,6 +102,7 @@ import { CUSTOM_ENDPOINT_COPY, connectionError, generationCopy, type DataCategor
 import { customSelection, generationError, resultWarnings, type Choice } from "./domain/modelSelectorCustom";
 
 type GenerationState = {
+  editorKey?: string | null;
   session: CloudSession;
   signal: AbortSignal;
   enabled: boolean | null;
@@ -114,15 +115,15 @@ type GenerationState = {
   warnings?: ReturnType<typeof resultWarnings>;
 };
 
-async function refreshGeneration(previous: GenerationState): Promise<GenerationState> {
-  const client = customSettingsClient(previous.session, previous.signal);
+async function refreshGeneration(previous: GenerationState, signal = previous.signal): Promise<GenerationState> {
+  const client = customSettingsClient(previous.session, signal);
   const { enabled } = await client.policy();
   const configs = enabled ? await client.list(enabled) : [];
   const old = previous.configs.find(row => row.id === previous.selected);
   const fresh = configs.find(row => row.id === previous.selected);
   const changed = old && fresh && old.revision !== fresh.revision;
-  const retired = changed ? previous.retired ?? old.pin ??
-    (previous.choice.model || previous.choice.reasoningEffort ? previous.choice : undefined) : previous.retired;
+  const retired = changed ? previous.retired ??
+    (previous.choice.model || previous.choice.reasoningEffort ? previous.choice : old.pin) : previous.retired;
   let error: string | undefined;
   if (previous.selected && !enabled) error = CUSTOM_ENDPOINT_COPY.optIn.disabledMemberView;
   else if (previous.selected && !fresh) error = generationCopy.revoked;
@@ -130,9 +131,9 @@ async function refreshGeneration(previous: GenerationState): Promise<GenerationS
   return { ...previous, enabled, configs, loading: false, retired, error };
 }
 
-export function useCustomGeneration(session: CloudSession | null, category: DataCategory) {
+export function useCustomGeneration(session: CloudSession | null, category: DataCategory, editorKey?: string | null) {
   const [stored, set] = useState<GenerationState>();
-  const state = stored && session && stored.session.token === session.token &&
+  const state = stored && stored.editorKey === editorKey && session && stored.session.token === session.token &&
     stored.session.tenant.id === session.tenant.id && stored.session.user.id === session.user.id &&
     session.permissions.includes("ai:generate") ? stored : undefined;
   const config = state?.configs.find(row => row.id === state.selected);
@@ -160,11 +161,11 @@ export function useCustomGeneration(session: CloudSession | null, category: Data
       return;
     }
     const controller = new AbortController();
-    void load({ session, signal: controller.signal, enabled: null, configs: [], selected: "", choice: { model: "" }, loading: true });
+    void load({ session, editorKey, signal: controller.signal, enabled: null, configs: [], selected: "", choice: { model: "" }, loading: true });
     return () => controller.abort();
     // A resource refresh recreates session objects without changing custom access.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tenant, user, token, allowed]);
+  }, [tenant, user, token, allowed, editorKey]);
 
   function select(selected: string) {
     if (!state) return;
@@ -173,12 +174,12 @@ export function useCustomGeneration(session: CloudSession | null, category: Data
   function choose(choice: Choice) {
     if (state) set({ ...state, choice, retired: undefined, error: undefined });
   }
-  async function submit(input: Parameters<typeof generateCustomSuggestion>[1], live: () => boolean) {
+  async function submit(input: Parameters<typeof generateCustomSuggestion>[1], live: () => boolean, request?: AbortController) {
     if (!state || !config || !selection?.ok || state.loading || state.signal.aborted) return null;
-    const { signal } = state;
+    const signal = request ? AbortSignal.any([state.signal, request.signal]) : state.signal;
     const pending = { ...state, error: undefined, warnings: undefined };
     try {
-      const next = await refreshGeneration(pending);
+      const next = await refreshGeneration(pending, signal);
       if (!live() || signal.aborted) return null;
       const { configs } = next;
       const fresh = configs.find(row => row.id === config.id);

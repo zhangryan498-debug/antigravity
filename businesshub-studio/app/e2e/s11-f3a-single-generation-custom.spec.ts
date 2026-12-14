@@ -1,0 +1,228 @@
+import { test as base, expect, type Page } from "@playwright/test";
+import { installS11F3aCustomRoutes, type S11F3aCustomOptions } from "./fixtures/s11-f3a-custom";
+
+const test = base.extend<{ guardExternal: void }>({
+  guardExternal: [async ({ page, baseURL }, use) => {
+    const external: string[] = [];
+    const origin = new URL(baseURL!).origin;
+    page.on("request", request => {
+      if (new URL(request.url()).origin !== origin) external.push(request.url());
+    });
+    await page.route("**/*", route =>
+      new URL(route.request().url()).origin === origin ? route.fallback() : route.abort());
+    await use();
+    expect(external).toEqual([]);
+  }, { auto: true }],
+});
+
+const config = (page: Page) => page.getByRole("combobox", { name: "Custom endpoint configuration" });
+const model = (page: Page) => page.getByRole("textbox", { name: "Model ID", exact: true });
+const effort = (page: Page) => page.getByRole("combobox", { name: "Reasoning effort" });
+const inline = (page: Page) => page.getByRole("button", { name: "生成详情描述建议" });
+const cloud = (page: Page) => page.getByRole("button", { name: "生成文案建议" });
+const edit = (page: Page) => page.getByRole("button", { name: "编辑 Noma Linen Shirt" }).click();
+
+async function openCatalog(page: Page) {
+  await page.getByRole("navigation", { name: "主导航" }).getByRole("button", { name: /商品/ }).click();
+  await edit(page);
+}
+
+async function setup(page: Page, options?: S11F3aCustomOptions) {
+  const fixture = await installS11F3aCustomRoutes(page, options);
+  const official = { modelId: "m-a", displayName: "Model A" };
+  await page.route("**/api/v1/tenants/*/ai/models", route => route.fulfill({ json: {
+    provider: "openai", region: "cn-test", eligibleModels: [official],
+    effectiveDefault: { ...official, source: "tenant" }, defaultUnavailable: false,
+    rememberedModel: null, rememberedUnavailable: false,
+  } }));
+  const posts: unknown[] = [];
+  const response = { code: "", usage: "absent", hold: Promise.resolve() };
+  await page.route("**/api/v1/tenants/*/suggestions/generate", async route => {
+    expect(route.request().method()).toBe("POST");
+    const body = route.request().postDataJSON();
+    posts.push(body);
+    await response.hold;
+    const { code, usage } = response;
+    if (code) return route.fulfill({
+      status: code === "PROVIDER_TIMEOUT" ? 504 : 502, json: { error: { code, message: "fixture" } },
+    });
+    return route.fulfill({ json: {
+      suggestion: { generatedBy: "fixture", content: "Offline suggestion" },
+      custom: { identityStatus: "unverified_model_identity", requestedModel: body.model ?? "custom-alpha",
+        returnedModel: "other", usageStatus: usage, spendCalculated: false },
+    } });
+  });
+  await page.goto("/");
+  await page.getByRole("navigation", { name: "主导航" }).getByRole("button", { name: "云端与 AI" }).click();
+  await expect(page.getByTestId("server-health-badge")).toContainText("服务端已就绪 (SQLITE)");
+  await page.getByRole("tab", { name: "注册新商家租户" }).click();
+  await page.getByLabel("邮箱账号").fill(`f3a-${crypto.randomUUID()}@atelier.example`);
+  await page.getByLabel("登录密码（至少 8 位）").fill("Offline!2026");
+  await page.getByLabel("操作人姓名").fill("Fixture Merchant");
+  await page.getByLabel("新商家租户名称").fill("Offline Tenant");
+  await page.getByRole("button", { name: "创建租户并登录" }).click();
+  await expect(page.getByTestId("cloud-revision-badge")).toHaveText("r1");
+  await page.getByRole("button", { name: "同步当前改动到服务端" }).click();
+  await expect(page.getByTestId("cloud-revision-badge")).toHaveText("r2");
+  await page.getByLabel("目标商品").selectOption("p-shirt");
+  await page.getByLabel("商品目标字段").selectOption("description");
+  return { fixture, response, posts };
+}
+
+const target = { kind: "product", productId: "p-shirt", field: "description" };
+const draft = { name: "Edited shirt", category: "Edited category" };
+
+for (const surface of ["cloud", "inline"] as const) {
+  test(`${surface} sends only allowed fields, preserves retries and resets after success`, async ({ page }) => {
+    const { fixture, response, posts } = await setup(page);
+    const generate = surface === "cloud" ? cloud(page) : inline(page);
+    if (surface === "inline") {
+      await openCatalog(page);
+      await page.getByRole("dialog").locator('[name="name"]').fill(draft.name);
+      await page.getByRole("dialog").locator('[name="category"]').fill(draft.category);
+    }
+    await expect(config(page).locator('option[value=""]')).toHaveText("使用租户默认");
+    await config(page).selectOption(fixture.configRef);
+    await page.getByRole("combobox", { name: "Preset models" }).selectOption("custom-beta");
+    await expect(model(page)).toHaveValue("custom-beta");
+    await model(page).fill("outside-list");
+    await effort(page).selectOption("high");
+    const expected = {
+      target, language: "zh-CN", configRef: fixture.configRef, revision: 1,
+      ...(surface === "cloud" ? { tone: "克制、真实、现代独立品牌编辑感" } : { draft }),
+    };
+    const override = { ...expected, model: "outside-list", reasoningEffort: "high" };
+    response.code = "PROVIDER_IDENTITY_INVALID";
+    await generate.click();
+    await expect(page.getByRole("alert").filter({ hasText: "missing or empty model ID" })).toBeVisible();
+    if (surface === "inline") await expect(page.getByRole("button", { name: "Edit settings" })).toHaveCount(0);
+    await expect(model(page)).toHaveValue("outside-list");
+    response.code = "PROVIDER_TIMEOUT";
+    await generate.click();
+    await expect(page.getByRole("alert").filter({ hasText: "processed and billed it" })).toBeVisible();
+    await expect(effort(page)).toHaveValue("high");
+    response.code = "";
+    await generate.click();
+    await expect(page.getByRole("alert").filter({ hasText: "unverified model identity" })).toContainText("outside-list");
+    await expect(page.getByText(/Token counts were not returned by this endpoint/)).toBeVisible();
+    await expect(model(page)).toHaveValue("");
+    await expect(effort(page)).toHaveValue("");
+    if (surface === "inline") await expect(page.getByRole("region", { name: "AI 候选草稿预览" })).toContainText("Offline suggestion");
+    response.usage = "malformed_usage";
+    await generate.click();
+    await expect(page.getByRole("alert").filter({ hasText: "malformed usage" })).toContainText("invalid token counts");
+    expect(posts).toEqual([override, override, override, expected]);
+    await config(page).selectOption("");
+    await expect(page.getByText(/unverified model identity|malformed usage/i)).toHaveCount(0);
+  });
+
+  test(`${surface} blocks a mid-session policy change without sending`, async ({ page }) => {
+    const { fixture, posts } = await setup(page);
+    if (surface === "inline") await openCatalog(page);
+    await config(page).selectOption(fixture.configRef);
+    fixture.setOptIn(false);
+    const generate = surface === "cloud" ? cloud(page) : inline(page);
+    await generate.click();
+    await expect(page.getByText(/Custom endpoints are not enabled for this workspace/).first()).toBeVisible();
+    await expect(generate).toBeDisabled();
+    await config(page).selectOption("");
+    await expect(config(page)).toHaveCount(0);
+    expect(posts).toEqual([]);
+  });
+}
+
+test("disabled workspace hides controls on both surfaces", async ({ page }) => {
+  const { fixture, posts } = await setup(page, { enabled: false });
+  await expect.poll(() => fixture.reads.policy).toBeGreaterThan(0);
+  await expect(config(page)).toHaveCount(0);
+  const reads = fixture.reads.policy;
+  await openCatalog(page);
+  await expect.poll(() => fixture.reads.policy).toBeGreaterThan(reads);
+  await expect(page.locator(".inline-ai-bar fieldset")).toHaveCount(0);
+  await expect(inline(page)).toBeEnabled();
+  expect(posts).toEqual([]);
+});
+
+test("CLI controller shows D4-10 on both surfaces without custom controls", async ({ page }) => {
+  // Inject the real CLI controller at the Vite module boundary for both forms.
+  await page.route(/\/src\/domain\/modelSelectorWiring\.ts(?:\?.*)?$/, async route => {
+    const response = await route.fetch();
+    const body = (await response.text()).replace("new GenerationModelController()", "new GenerationModelController({ cli: true })");
+    await route.fulfill({ response, body });
+  });
+  const { posts } = await setup(page);
+  const notice = page.getByText(/命令行模式不提供模型选择器/);
+  await expect(notice.first()).toBeVisible();
+  await expect(config(page)).toHaveCount(0);
+  await openCatalog(page);
+  await expect(notice).toBeVisible();
+  await expect(page.locator(".inline-ai-bar fieldset")).toHaveCount(0);
+  expect(posts).toEqual([]);
+});
+
+test("inline revalidates the pin, omits unsupported effort, and stops on revocation", async ({ page }) => {
+  const { fixture, posts } = await setup(page, { config: {
+    pin: { model_id: "prior-model", reasoning_effort: "low" },
+  } });
+  await openCatalog(page);
+  await config(page).selectOption(fixture.configRef);
+  await page.getByRole("button", { name: /Return to previous selection/ }).click();
+  await expect(model(page)).toHaveValue("prior-model");
+  await expect(effort(page)).toHaveValue("low");
+  await model(page).fill("newer-choice");
+  fixture.bumpRevision({ pin: null });
+  await inline(page).click();
+  await expect(inline(page)).toBeDisabled();
+  const id = await inline(page).getAttribute("aria-describedby");
+  expect(id).toBeTruthy();
+  await expect(page.locator(`[id="${id}"]`)).toHaveCount(1);
+  expect(posts).toEqual([]);
+  await page.getByRole("button", { name: "Revalidate pin" }).click();
+  await inline(page).click();
+  await expect(model(page)).toHaveValue("");
+  expect(posts).toHaveLength(1);
+  expect(posts[0]).toMatchObject({ revision: 2, model: "newer-choice", reasoningEffort: "low" });
+  fixture.bumpRevision({ supportsReasoningEffort: false, reasoningEffort: null });
+  await inline(page).click();
+  await expect(page.getByRole("button", { name: "Revalidate pin" })).toBeDisabled();
+  await page.getByRole("button", { name: "Choose another" }).click();
+  await expect(effort(page)).toHaveCount(0);
+  await page.getByRole("combobox", { name: "Preset models" }).selectOption("custom-beta");
+  await inline(page).click();
+  await expect(model(page)).toHaveValue("");
+  expect(posts[1]).toMatchObject({ revision: 3, model: "custom-beta" });
+  expect(posts[1]).not.toHaveProperty("reasoningEffort");
+  fixture.revoke();
+  await inline(page).click();
+  await expect(page.getByText(/revoked or deleted/)).toBeVisible();
+  await expect(inline(page)).toBeDisabled();
+  expect(posts).toHaveLength(2);
+});
+
+for (const action of ["close", "switch"] as const) {
+  test(`editor ${action} aborts a pending POST and drops the override`, async ({ page }) => {
+    const { fixture, response, posts } = await setup(page);
+    await openCatalog(page);
+    await config(page).selectOption(fixture.configRef);
+    await model(page).fill("not-saved");
+    let release!: () => void;
+    response.hold = new Promise<void>(resolve => { release = resolve; });
+    const failed = page.waitForEvent("requestfailed", request => request.url().endsWith("/suggestions/generate"));
+    await inline(page).click();
+    await expect.poll(() => posts.length).toBe(1);
+    if (action === "close") {
+      await page.keyboard.press("Escape");
+      await edit(page);
+    } else {
+      // Exercise the editor's target-change path directly while the modal is open.
+      await page.getByRole("button", { name: "编辑 Form 01 Ceramic Set", includeHidden: true }).dispatchEvent("click");
+      await expect(page.getByRole("dialog").locator('[name="name"]')).toHaveValue("Form 01 Ceramic Set");
+    }
+    release();
+    await failed;
+    await expect(config(page)).toHaveValue("");
+    await config(page).selectOption(fixture.configRef);
+    await expect(model(page)).toHaveValue("");
+    await expect(page.locator(".inline-ai-preview, .inline-ai-bar [role=alert]")).toHaveCount(0);
+  });
+}

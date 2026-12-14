@@ -68,8 +68,8 @@ function editSettings() {
   toggle?.focus();
 }
 
-export function CustomGenerationField({ id, custom, busy }: {
-  id: string; custom: ReturnType<typeof useCustomGeneration>; busy: boolean;
+export function CustomGenerationField({ id, custom, busy, showSettings = true }: {
+  id: string; custom: ReturnType<typeof useCustomGeneration>; busy: boolean; showSettings?: boolean;
 }) {
   const { state, config, selection, choose, select, reload, active } = custom;
   if (!state || (state.enabled === false && !active)) return null;
@@ -131,7 +131,7 @@ export function CustomGenerationField({ id, custom, busy }: {
             onClick={() => choose(retired)}>{copy.retired[1]}</button>
           <button type="button" className="button button-secondary" onClick={() => choose({ model: "" })}>{copy.retired[2]}</button>
         </>}
-        {problem && <button type="button" className="button button-secondary" onClick={editSettings}>{copy.recovery[0]}</button>}
+        {problem && showSettings && <button type="button" className="button button-secondary" onClick={editSettings}>{copy.recovery[0]}</button>}
         {active && <button type="button" className="button button-secondary" onClick={() => select("")}>{copy.recovery[2]}</button>}
       </div>
     </fieldset>

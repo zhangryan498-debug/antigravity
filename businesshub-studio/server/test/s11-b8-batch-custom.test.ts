@@ -9,6 +9,8 @@ import { outboundFixture } from "./helpers/outbound-fixture.js";
 import { setupCustomFixture } from "./s11-b8-fixture-custom.test.js";
 
 const scenarios = [
+  ["rename after list","paused",1,1], ["rename at admission","paused",1,1],
+  ["default rename after list","completed",3,3], ["default rename at admission","completed",3,3],
   ["price edit","completed",3,3], ["preset edit","completed",3,3], ["revision re-pin","paused",1,1],
   ["consent pause","paused",1,1], ["revoke","halted",1,1], ["delete","halted",1,1],
   ["rotate commit","halted",1,1], ["recipient key re-entry commit","halted",1,1],
@@ -20,7 +22,14 @@ it.each(scenarios)("enforces %s at the next dispatch", async (scenario,state,sen
   const repo = new SqliteRepository();
   try {
     const f = await setupCustomFixture(repo);
-    const {ref,call} = f;
+    const {call} = f;
+    const ref = {...f.ref};
+    const useDefault = scenario.startsWith("default rename");
+    if (useDefault) {
+      const updated = await call({kind:"edit",...ref,name:"Fixture",baseUrl:"https://gateway.example/v1",
+        protocol:"openai-compatible",defaultModelId:"fixture"});
+      ref.revision = Number(updated.revision);
+    }
     await call({kind:"consent",...ref,category:"site"});
     const context = () => ({state:createDefaultStudioSeed(),target:{kind:"site",field:"headline"} as const});
     const contexts = [context(),context(),context()];
@@ -31,7 +40,16 @@ it.each(scenarios)("enforces %s at the next dispatch", async (scenario,state,sen
     const original = repo.customAi.bind(repo);
     let changed = false;
     const calls = vi.spyOn(repo,"customAi").mockImplementation(async (input,keys) => {
+      const rename = async () => {
+        changed = true;
+        const updated = await original({tenantId:f.tenantId,userId:f.userId,action:{...edit,name:"Renamed"}},f.keys);
+        expect(updated.revision).toBe(ref.revision + 1);
+      };
+      if (!changed && scenario.endsWith("at admission") && input.action.kind === "resolveBatch" && input.action.batch.index === 1)
+        await rename();
       const result = await original(input,keys);
+      if (!changed && scenario.endsWith("after list") && input.action.kind === "list") await rename();
+      if (scenario.includes("rename")) return result;
       if (input.action.kind !== "attempt" || changed) return result;
       changed = true;
       switch (scenario) {
@@ -59,7 +77,7 @@ it.each(scenarios)("enforces %s at the next dispatch", async (scenario,state,sen
       return result;
     });
     const result = await runAcceptedCustomBatch(repo,{tenantId:f.tenantId,userId:f.userId},
-      {...ref,model:"fixture"},contexts,wire.client,f.keys);
+      {...ref,...(!useDefault && {model:"fixture"})},contexts,wire.client,f.keys);
     expect(result.state,JSON.stringify(result)).toBe(state);
     expect(wire.calls).toHaveLength(sends);
     expect(result.completed).toHaveLength(count);
@@ -70,6 +88,12 @@ it.each(scenarios)("enforces %s at the next dispatch", async (scenario,state,sen
       expect(Date.parse(String(row?.expires_at))-Date.now()).toBeCloseTo(90*86400000,-5);
     }
     expect(calls.mock.calls.filter(([{action}]) => action.kind === "pin" || action.kind === "clearPin")).toHaveLength(1);
+    if (scenario.startsWith("rename")) expect(result).toMatchObject({state:"paused",code:"PIN_REVALIDATION_REQUIRED"});
+    if (useDefault) {
+      const revisions = result.completed.map(item =>
+        repo.db.prepare("SELECT revision FROM custom_ai_audit WHERE audit_ref=?").get(item.auditRef)?.revision);
+      expect(revisions).toEqual([ref.revision,ref.revision + 1,ref.revision + 1]);
+    }
     if (scenario === "oversized input") expect(result).toMatchObject({code:"PROVIDER_BODY_TOO_LARGE",statusCode:413});
     if (scenario === "destination denial") expect(result).toMatchObject({code:"OUTBOUND_DESTINATION_DENIED"});
     if (scenario === "membership removal and edit") expect(result).toMatchObject({causes:["membership_removed","non_halting_edit"]});

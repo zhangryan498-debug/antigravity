@@ -63,7 +63,7 @@ export async function runAcceptedCustomGeneration(repo: Repository, actor: { ten
 async function runCustomItem(repo: Repository, actor: { tenantId: string; userId: string },
   selection: unknown, context: Parameters<typeof generateCustomOpenAi>[2], transport: OutboundClient | TestTransport,
   keys?: CredentialKeys, policy?: Parameters<typeof validateCustomConfig>[1],
-  batch?: {ref:string; index:number; previousRevision?:number}) {
+  batch?: {ref:string; index:number; previousRevision?:number; dispatched:boolean}) {
   const parsed = customGenerationSchema.safeParse(selection);
   if (!parsed.success) throw new CustomInputError(422,
     parsed.error.issues.some(issue => issue.path[0] === "model") ? "LLM_MODEL_NOT_ALLOWED" : "VALIDATION_FAILED");
@@ -108,6 +108,7 @@ async function runCustomItem(repo: Repository, actor: { tenantId: string; userId
           model:selected.model,batch:{ref:batch.ref,index:batch.index},previousRevision:batch.previousRevision}},keys);
         if (typeof admitted.token !== "string") throw new AiSettingsError("VALIDATION_FAILED");
         batchToken = admitted.token;
+        batch.dispatched = true;
       }
       return client.requestCustom(request);
     }
@@ -174,30 +175,37 @@ export async function runAcceptedCustomBatch(repo: Repository, actor: TestActor,
   for (const [index,context] of contexts.entries()) {
     const previousRevision = selection.revision;
     const inspect = () => repo.inspectCustomBatchRetirement({...actor,configRef,revision:previousRevision,batchRef,itemIndex:index-1});
-    try {
-      if (index > 0) {
-        const {causes} = await inspect();
-        if (causes.length) return {state:"halted",completed,causes} as const;
-        const {rows} = await repo.customAi({...actor,action:{kind:"list"}});
-        const revision = Array.isArray(rows) && rows.find(r => r.config_ref === configRef)?.revision;
-        if (!revision) throw new AiSettingsError("CONFIG_UNAVAILABLE");
-        if (Number(revision) !== previousRevision) {
-          const settings = await repo.customAi({...actor,action:{kind:"settings",configRef,revision:Number(revision)}});
-          const pin = settings.pin as {model_id:string; reasoning_effort?:"low"|"medium"|"high"} | null;
-          if ((selection.model || selection.reasoningEffort) && !pin) return {state:"paused",completed,code:"PIN_REVALIDATION_REQUIRED"} as const;
-          selection = {configRef,revision:Number(revision),...(pin && {model:pin.model_id,reasoningEffort:pin.reasoning_effort ?? undefined})};
+    const batch = {ref:batchRef,index,previousRevision,dispatched:false};
+    // Re-read retirement and revision once if queued admission lost a race with an edit.
+    for (const retry of [false,true]) {
+      try {
+        if (index > 0) {
+          const {causes} = await inspect();
+          if (causes.length) return {state:"halted",completed,causes} as const;
+          const {rows} = await repo.customAi({...actor,action:{kind:"list"}});
+          const revision = Array.isArray(rows) && rows.find(r => r.config_ref === configRef)?.revision;
+          if (!revision) throw new AiSettingsError("CONFIG_UNAVAILABLE");
+          if (retry && Number(revision) === selection.revision) throw new AiSettingsError("CONFIG_UNAVAILABLE");
+          if (Number(revision) !== selection.revision) {
+            const settings = await repo.customAi({...actor,action:{kind:"settings",configRef,revision:Number(revision)}});
+            const pin = settings.pin as {model_id:string; reasoning_effort?:"low"|"medium"|"high"} | null;
+            if ((selection.model || selection.reasoningEffort) && !pin) return {state:"paused",completed,code:"PIN_REVALIDATION_REQUIRED"} as const;
+            selection = {configRef,revision:Number(revision),...(pin && {model:pin.model_id,reasoningEffort:pin.reasoning_effort ?? undefined})};
+          }
         }
+        const item = await runCustomItem(repo,actor,selection,context,transport,keys,policy,batch);
+        completed.push({output:item.output,auditRef:String(item.auditRef)});
+        break;
+      } catch (error) {
+        if (!(error instanceof AiSettingsError || error instanceof CustomInputError || error instanceof LlmSuggestionError)) throw error;
+        if (index && !retry && !batch.dispatched && error instanceof AiSettingsError && error.code === "CONFIG_UNAVAILABLE") continue;
+        if (index && error instanceof AiSettingsError) {
+          const {causes} = await inspect();
+          if (causes.length) return {state:"halted",completed,causes} as const;
+        }
+        return {state:error.code === "CUSTOM_CONSENT_REQUIRED" ? "paused" : "halted",completed,code:error.code,
+          ...(error instanceof CustomInputError && {statusCode:error.statusCode})} as const;
       }
-      const item = await runCustomItem(repo,actor,selection,context,transport,keys,policy,{ref:batchRef,index,previousRevision});
-      completed.push({output:item.output,auditRef:String(item.auditRef)});
-    } catch (error) {
-      if (!(error instanceof AiSettingsError || error instanceof CustomInputError || error instanceof LlmSuggestionError)) throw error;
-      if (index && error instanceof AiSettingsError) {
-        const {causes} = await inspect();
-        if (causes.length) return {state:"halted",completed,causes} as const;
-      }
-      return {state:error.code === "CUSTOM_CONSENT_REQUIRED" ? "paused" : "halted",completed,code:error.code,
-        ...(error instanceof CustomInputError && {statusCode:error.statusCode})} as const;
     }
   }
   return {state:"completed",completed} as const;

@@ -164,7 +164,8 @@ async function runCustomItem(repo: Repository, actor: { tenantId: string; userId
 /** Execute sequentially so every queued send sees the last committed settings and retirement evidence. */
 export async function runAcceptedCustomBatch(repo: Repository, actor: TestActor, input: unknown,
   contexts: readonly Parameters<typeof generateCustomOpenAi>[2][], transport: OutboundClient | TestTransport,
-  keys?: CredentialKeys, policy?: Parameters<typeof validateCustomConfig>[1]) {
+  keys?: CredentialKeys, policy?: Parameters<typeof validateCustomConfig>[1],
+  persistItem?: (context: Parameters<typeof generateCustomOpenAi>[2], item: Awaited<ReturnType<typeof runCustomItem>>) => Promise<void>) {
   const parsed = customGenerationSchema.safeParse(input);
   if (!parsed.success) throw new CustomInputError(422,
     parsed.error.issues.some(issue => issue.path[0] === "model") ? "LLM_MODEL_NOT_ALLOWED" : "VALIDATION_FAILED");
@@ -194,6 +195,7 @@ export async function runAcceptedCustomBatch(repo: Repository, actor: TestActor,
           }
         }
         const item = await runCustomItem(repo,actor,selection,context,transport,keys,policy,batch);
+        await persistItem?.(context, item);
         completed.push({output:item.output,auditRef:String(item.auditRef)});
         break;
       } catch (error) {
@@ -204,7 +206,7 @@ export async function runAcceptedCustomBatch(repo: Repository, actor: TestActor,
           if (causes.length) return {state:"halted",completed,causes} as const;
         }
         return {state:error.code === "CUSTOM_CONSENT_REQUIRED" ? "paused" : "halted",completed,code:error.code,
-          ...(error instanceof CustomInputError && {statusCode:error.statusCode})} as const;
+          ...(!(error instanceof AiSettingsError) && {statusCode:error.statusCode,retryable:error.retryable})} as const;
       }
     }
   }

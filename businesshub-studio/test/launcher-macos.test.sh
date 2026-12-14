@@ -219,7 +219,7 @@ cleanup_test() {
   # Await release of owned ports (bounded). On timeout WITHHOLD removal.
   i=0; ports_free=0
   while [ "$i" -lt 10 ]; do
-    if port_free 4180 && port_free 4173 && port_free 4199; then ports_free=1; break; fi
+    if port_free 4180 && port_free 4173 && port_free 4181 && port_free 4199; then ports_free=1; break; fi
     sleep 0.2; i=$((i + 1))
   done
   if [ "$ports_free" -ne 1 ]; then
@@ -252,6 +252,10 @@ port_free() {
 make_shims() {
   bin="$1"
   mkdir -p "$bin"
+  for opener in open xdg-open; do
+    printf '#!/bin/sh\nexit 0\n' > "$bin/$opener"
+    chmod +x "$bin/$opener"
+  done
   cat > "$bin/npm" <<EOF
 #!/bin/sh
 echo "NPMARGV: \$*" >> "\$BH_FIX_NPMLOG"
@@ -275,6 +279,8 @@ if [ -n "${BH_FIX_LSOF_CALLS:-}" ]; then echo called >> "$BH_FIX_LSOF_CALLS"; fi
 case "$*" in
   '-nP -iTCP:4180 -sTCP:LISTEN -t') pidfile="$BH_FIX_PID4180" ;;
   '-nP -iTCP:4173 -sTCP:LISTEN -t') pidfile="$BH_FIX_PID4173" ;;
+  '-nP -iTCP:4181 -sTCP:LISTEN -t') pidfile="${BH_FIX_PID4180%/*}/pid4181" ;;
+  '-nP -iTCP@127.0.0.1:4181 -sTCP:LISTEN -t') pidfile="${BH_FIX_PID4180%/*}/worker.shell" ;;
   *) echo 'unexpected lsof arguments' >&2; exit 2 ;;
 esac
 case "${BH_FIX_LSOF_MODE:-normal}" in
@@ -323,6 +329,20 @@ EOF
 make_fixture() {
   root="$1"; with_env="$2"
   mkdir -p "$root/app/node_modules/.bin" "$root/server/dist"
+  mkdir -p "$root/local-worker/dist" "$root/server/node_modules/typescript/bin"
+  printf '%s\n' 'if (process.argv[2] !== "-p" || !process.argv[3].endsWith("tsconfig.build.json")) process.exit(1)' > "$root/server/node_modules/typescript/bin/tsc"
+  cat > "$root/local-worker/dist/httpServer.js" <<'EOF'
+const http = require('node:http');
+const env = process.env;
+if (!/^[A-Za-z0-9_-]{22}$/.test(env.BH_LOCAL_WORKER_ACCOUNT_ID) ||
+    !/^[A-Za-z0-9_-]{43}$/.test(env.BH_LOCAL_WORKER_BOOTSTRAP_CODE)) process.exit(1);
+http.createServer((req, res) => {
+  if (req.url !== '/health' || req.headers.host !== '127.0.0.1:4181' ||
+      req.headers.origin !== 'http://127.0.0.1:4173') res.statusCode = 403;
+  res.end(JSON.stringify({ protocolVersion: 'q13c-r5' }));
+}).listen(4181, '127.0.0.1');
+setTimeout(() => process.exit(1), 60000).unref();
+EOF
   printf '{"name":"fixture-app","version":"0.0.0","private":true}\n' > "$root/app/package.json"
   printf '{"name":"fixture-server","version":"0.0.0","private":true,"scripts":{"build":"node -e \\"\\"","start":"node dist/index.js"}}\n' > "$root/server/package.json"
   cat > "$root/server/dist/index.js" <<'EOF'
@@ -412,6 +432,9 @@ run_launcher() {
     mkdir -p "$root/.realbin"
     cat > "$root/.realbin/node" <<EOF
 #!/bin/sh
+case "\$1" in */local-worker/dist/httpServer.js) echo "\$\$" > "$root/worker.shell" ;;
+  *) [ -z "\${BH_LOCAL_WORKER_ACCOUNT_ID+x}\${BH_LOCAL_WORKER_BOOTSTRAP_CODE+x}\${BH_LOCAL_WORKER_HOLDER_USER_ID+x}" ] || exit 92 ;;
+esac
 if [ -n "\${BH_FIX_NODEARGV:-}" ]; then ( IFS='|'; printf 'NODEARGV: %s\n' "\$*" >> "\$BH_FIX_NODEARGV" ); fi
 exec "$REAL_NODE" "\$@"
 EOF
@@ -588,6 +611,82 @@ echo "== U-17 launcher fixtures against: $LAUNCHER"
 echo "== shell: $SH win=$IS_WIN"
 
 # --- static contracts -------------------------------------------------------
+# Observe only pass/fail inside the worker. Never persist handoff values.
+for holder_case in absent present; do
+  (
+    . "$LAUNCHER"
+    worker_account=AAAAAAAAAAAAAAAAAAAAAA
+    worker_code=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB
+    holder_set=''; worker_holder=''
+    [ "$holder_case" = absent ] || { holder_set=x; worker_holder=fixture-holder; }
+    mkdir -p "$WORK/handoff"
+    cat > "$WORK/handoff/node" <<'SHIM'
+#!/bin/sh
+[ "$#" = 1 ] && [ "${1##*/}" = httpServer.js ] &&
+  [ "${#BH_LOCAL_WORKER_ACCOUNT_ID}" = 22 ] && [ "${#BH_LOCAL_WORKER_BOOTSTRAP_CODE}" = 43 ] || exit 91
+case "$EXPECTED_HOLDER" in
+  absent) [ -z "${BH_LOCAL_WORKER_HOLDER_USER_ID+x}" ] ;;
+  present) [ "$BH_LOCAL_WORKER_HOLDER_USER_ID" = fixture-holder ] ;;
+esac
+SHIM
+    chmod +x "$WORK/handoff/node"
+    export PATH="$WORK/handoff:$PATH" EXPECTED_HOLDER="$holder_case"
+    unset BH_LOCAL_WORKER_ACCOUNT_ID BH_LOCAL_WORKER_BOOTSTRAP_CODE BH_LOCAL_WORKER_HOLDER_USER_ID
+    start_local_worker "$WORK/handoff"
+    [ "$BH_OWN_PIDS" = " $worker_pid" ] && wait "$worker_pid" &&
+      [ -z "${BH_LOCAL_WORKER_ACCOUNT_ID+x}${BH_LOCAL_WORKER_BOOTSTRAP_CODE+x}${BH_LOCAL_WORKER_HOLDER_USER_ID+x}" ] || exit 1
+    own_job_running() { return 0; }
+    show_worker_code > "$WORK/redirected"
+    [ ! -s "$WORK/redirected" ]
+  )
+  check $? "worker handoff: $holder_case holder, owned PID, private environment, empty redirected display"
+done
+# Execute the production HTTP probe with an in-memory transport. Record only
+# public request metadata. A second attempt would be visible in the call count.
+cat > "$WORK/probe.cjs" <<'EOF'
+const http = require('node:http');
+const { EventEmitter } = require('node:events');
+const fs = require('node:fs');
+http.get = (url, options, callback) => {
+  const mode = process.env.PROBE_MODE;
+  fs.appendFileSync(process.env.PROBE_CALLS, [url.href, options.headers.Host, options.headers.Origin].join(' ') + '\n');
+  const res = new EventEmitter();
+  res.setEncoding = () => {};
+  res.statusCode = mode === 'forbidden' ? 403 : mode === 'redirect' ? 302 : 200;
+  const bodies = { stale: '{"protocolVersion":"q13c-r4"}', missing: '{}', malformed: '{',
+    family: '{"protocolVersion":"q13c-r5","hostFamily":"wrong"}' };
+  callback(res);
+  res.emit('data', bodies[mode] || '{"protocolVersion":"q13c-r5"}');
+  res.emit('end');
+  return new EventEmitter();
+};
+EOF
+for address in 127.0.0.1 ::1; do
+  authority=127.0.0.1:4181
+  [ "$address" != ::1 ] || authority='[::1]:4181'
+  for origin in 'http://127.0.0.1:4173' 'http://[::1]:4173'; do
+    for mode in ok stale missing malformed forbidden redirect family foreign exited; do
+      : > "$WORK/probe.calls"
+      (
+        . "$LAUNCHER"
+        export PROBE_MODE="$mode" PROBE_CALLS="$WORK/probe.calls"
+        BH_LOCAL_WORKER_HOST="$address" BH_LOCAL_WORKER_ORIGIN="$origin"
+        configure_worker || exit 99
+        node() { "$REAL_NODE" -r "$WORK/probe.cjs" "$@"; }
+        own_job_running() { [ "$1" = 123 ] && [ "$mode" != exited ]; }
+        lsof() { [ "$*" = "-nP -iTCP@$authority -sTCP:LISTEN -t" ] || return 2
+          if [ "$mode" = foreign ]; then echo 456; else echo 123; fi; }
+        wait_url "http://$worker_authority/health" 2 123 worker
+      )
+      result=$?
+      expected=1; [ "$mode" != ok ] || expected=0
+      request="http://$authority/health $authority $origin"
+      [ "$mode" != exited ] || request=''
+      [ "$result" = "$expected" ] && [ "$(cat "$WORK/probe.calls")" = "$request" ]
+      check $? "worker $address $origin $mode: pinned request and readiness result"
+    done
+  done
+done
 "$SH" -n "$LAUNCHER" 2>/dev/null
 check $? "launcher parses under sh -n"
 if grep -q 'kill $OLD' "$LAUNCHER"; then rc=1; else rc=0; fi
@@ -604,6 +703,7 @@ check $rc "launcher checks ports before config init AND before installing"
 readiness_exit_case() (
   readiness_case="$1"; readiness_root="$2"
   . "${3:-$LAUNCHER}"
+  prepare_worker() { :; }
   find_root() { printf '%s\n' "$readiness_root"; }
   load_node_paths() { :; }
   node_version_ok() { return 0; }
@@ -888,6 +988,8 @@ EOF
   PATH="$RACE_ROOT/bin:$PATH" "$SH" -c '
     . "$1"
     ROOT="$2"; CASE="$3"; LAUNCH_PID=$$
+    # Keep this two-service registration-race fixture focused on its original jobs.
+    prepare_worker() { :; }; show_worker_code() { :; }; supervise_services() { wait; }
     if ! type -P sleep >/dev/null 2>&1; then
       sleep() { read -t "$1" -r _ < /dev/zero || true; }
     fi
@@ -1137,6 +1239,7 @@ mkdir -p "$O2_INT/server"
   . "$1"
   find_root() { echo "$2"; }
   ROOT="$2"
+  prepare_worker() { :; }; show_worker_code() { :; }; supervise_services() { wait; }
   find_root() { printf "%s\n" "$ROOT"; }
   load_node_paths() { :; }; node_version_ok() { return 0; }
   require_ports_free() { return 0; }; init_env_file() { :; }; install_deps() { :; }
@@ -1813,6 +1916,25 @@ done
 )
 check $? "T10: missing shim refuses before launcher or fallback npm executes"
 
+# L1: invalid worker configuration must be refused before setup or services.
+# Setup hooks are inert and record invocation; no network or install occurs.
+L1_REFUSAL="$WORK/l1-invalid-host"
+mkdir -p "$L1_REFUSAL"
+BH_LOCAL_WORKER_HOST=192.0.2.1 "$SH" -c '
+  . "$1"
+  fixture_root="$2"
+  find_root() { printf "%s\n" "$fixture_root"; }
+  load_node_paths() { :; }; node_version_ok() { return 0; }
+  node() { echo v26.0.0; }; npm() { :; }; pause_on_exit() { :; }
+  require_ports_free() { :; }
+  init_env_file() { echo config >> "$fixture_root/setup"; }
+  install_deps() { echo install >> "$fixture_root/setup"; return 91; }
+  main
+' _ "$LAUNCHER" "$L1_REFUSAL" > "$L1_REFUSAL/run.log" 2>&1 < /dev/null
+L1_CODE=$?
+[ "$L1_CODE" -ne 0 ] && [ ! -e "$L1_REFUSAL/setup" ]
+check $? "L1: invalid worker host refused before config and dependencies"
+
 # --- scenario A: ports occupied by foreign (fixture-owned) sentinels ---------
 RA="$WORK/a"
 make_fixture "$RA" no
@@ -1878,6 +2000,7 @@ o1_fixture() {
   printf '#!/bin/sh\nexec "%s" "$@"\n' "$REAL_NODE" > "$O1/.shims/node"
   chmod +x "$O1/.shims/node"
   remove_root "$O1/app/node_modules" || bad "O1: remove fixture app dependencies"
+  remove_root "$O1/server/node_modules" || bad "O1: remove fixture server dependencies"
 }
 o1_assert_refusal() {
   label="$1"; expected="$2"; code="$3"
@@ -1906,7 +2029,7 @@ for O1_MODE in capture-stdout capture-stderr nul multiple; do
     capture-*) [ ! -e "$O1/lsof.calls" ]; check $? "O1 $O1_MODE: lsof never called" ;;
   esac
 done
-for O1_PORT in 4180 4173; do
+for O1_PORT in 4180 4173 4181; do
   for O1_ADDRESS in ipv4-wildcard ipv6-wildcard ipv4-loopback ipv6-only-wildcard; do
     case "$O1_ADDRESS" in
       ipv4-wildcard) O1_HOST=0.0.0.0; O1_ONLY=false ;;

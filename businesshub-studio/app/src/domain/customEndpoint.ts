@@ -454,6 +454,7 @@ export function parseDailyCeiling(raw: string): FieldResult<number | null> {
 export type CredentialStatus = "configured" | "keyless" | "none";
 
 export interface StoredCustomConfig {
+  pin?: { model: string; reasoningEffort?: ReasoningEffort };
   id: string;
   revision?: number;
   inactive?: boolean;
@@ -770,9 +771,12 @@ export function projectMaskedCustomConfig(raw: MaskedConfig, target: ConfigTarge
     const checked = validateModelId(entry, raw.protocol);
     if (checked.ok) presetModels.add(checked.value);
   }
+  const pin = raw.pin as { model_id?: unknown; reasoning_effort?: ReasoningEffort | null } | null;
   const inactive = raw.inactive || isHeldCustomHost(raw.baseUrl);
   if (discovered && !inactive && !presetModels.size) throw { code: "PROVIDER_MODEL_LIST_EMPTY" };
   return {
+    ...(typeof pin?.model_id === "string" && { pin: { model: pin.model_id,
+      ...(pin.reasoning_effort && { reasoningEffort: pin.reasoning_effort }) } }),
     id: raw.configRef, revision: raw.revision, configName: raw.name, protocol: raw.protocol,
     baseUrl: raw.baseUrl, inactive, defaultModelId: raw.defaultModelId,
     credential: raw.hasCredential ? "configured" : isLoopbackBaseUrl(raw.baseUrl) ? "keyless" : "none",
@@ -870,3 +874,74 @@ export function testDisplay(raw: unknown, expected?: string, fallbackModel = "",
     usage: r.usageStatus === "absent" ? c.absent : r.usageStatus === "malformed_usage" ? c.malformed : undefined,
   };
 }
+
+// S11-C1 §§4.3–7.3. Keep generation errors separate from discovery and Test.
+export const generationCopy = {
+  "held": "Generation is unavailable for this configuration while its host is held pending qualification checks. Choose another configuration or wait until the hold clears and model listing succeeds.",
+  "config": "Custom endpoint configuration",
+  "model": [
+    "Model ID",
+    "Pick a preset model or enter any valid model ID. Valid freehand model IDs outside the fetched list run directly."
+  ],
+  "effort": "Reasoning effort",
+  "override": "Overrides entered here apply to this single request only and do not modify your saved configuration or retire its revision.",
+  "summary": "Destination: <endpointOrigin> · Protocol: <protocol> · Model: <modelId> · Pricing: <pricingStatus>",
+  "missing": "Select a preset model or enter a model ID before generating. This configuration has no default model.",
+  "retired": [
+    "Your previously pinned selection belongs to an older revision of this configuration. Revalidate this pin for the current revision, choose a different selection, or cancel.",
+    "Revalidate pin",
+    "Choose another",
+    "Cancel"
+  ],
+  "recovery": [
+    "Edit settings",
+    "Return to previous selection",
+    "Cancel"
+  ],
+  "VALIDATION_FAILED": "Request could not be submitted. Check your selected configuration, model ID, and input fields, then try again.",
+  "staticDenied": "Request blocked. This configuration's destination is not allowed by outbound security policy. Edit the server base URL or cancel.",
+  "LLM_MODEL_NOT_ALLOWED": "The entered model ID is not valid for this protocol. Correct the model ID and try again.",
+  "INVALID_AI_CONTEXT": "Request rejected because workspace or user context cannot be overridden in the URL.",
+  "CONFIG_UNAVAILABLE": "This configuration changed before your request was accepted. Reload the updated configuration, revalidate your selection if prompted, and submit again.",
+  "PERMISSION_DENIED": "You need generation permission in this workspace. Ask a workspace administrator for access.",
+  "CUSTOM_CONSENT_REQUIRED": "Consent is required for <endpointOrigin> before sending data. Review and confirm consent to continue.",
+  "revoked": "This custom configuration is no longer active because it was revoked or deleted. No request was sent. Choose another configuration or create a new one.",
+  "OUTBOUND_DESTINATION_DENIED": "Request blocked before connecting because the endpoint's resolved address is not permitted by outbound security policy. Verify the server base URL or contact your administrator.",
+  "OUTBOUND_NETWORK_ERROR": "Could not reach the custom endpoint server. Verify the server base URL, network availability, and TLS certificate status, then submit again manually.",
+  "OUTBOUND_REDIRECT_DENIED": "Request blocked because the endpoint returned a redirect. Redirects are not followed, and your credential and prompts were not forwarded. Check the exact server base URL.",
+  "OUTBOUND_ENCODING_DENIED": "Request failed because the endpoint returned a compressed response encoding that is not permitted. Configure the endpoint to support uncompressed (identity) responses.",
+  "oversize": "Request was not sent because the payload exceeded the 6 MiB size limit. Shorten the input text and try again.",
+  "PROVIDER_BODY_TOO_LARGE": "Generation failed because the endpoint's response exceeded the 6 MiB size limit and was aborted. No suggestion was saved.",
+  "PROVIDER_TIMEOUT": "The server did not respond in time (timeout). Do not assume this request was free upstream: the provider may still have processed and billed it. Because the outcome is unclear, this attempt is not counted in your spend or usage totals. No suggestion was saved; submit again manually if needed.",
+  "PROVIDER_MODEL_NOT_FOUND": "The endpoint reported that model \"<modelId>\" was not found. Check the exact model ID spelling or choose another model from your preset list.",
+  "PROVIDER_HTTP_ERROR": "The endpoint rejected this request. Check both your server base URL path and the selected model ID \"<modelId>\", then try again.",
+  "auth": "The endpoint denied access to this request. Verify that your saved credential is valid and has permission to call this endpoint and model.",
+  "busy": "The endpoint reported an upstream quota limit or temporary server error. Check your upstream service status or submit again manually later.",
+  "identity": [
+    "unverified model identity",
+    "Warning — unverified model identity: you requested \"<requestedModelId>\", but the endpoint returned \"<returnedModelId>\". This output is allowed, but it is never counted as a verified result. Both model IDs were recorded in restricted audit history.",
+    "Spend was calculated using your entered unit prices."
+  ],
+  "PROVIDER_IDENTITY_INVALID": "Generation failed because the endpoint did not return a valid model identity (missing or empty model ID). No suggestion was saved, and this result cannot be treated as matched or verified.",
+  "OUTPUT_SCHEMA_INVALID": "Generation failed because the endpoint's response did not match the required JSON copy schema or exceeded the <maxChars>-character field limit. No suggestion was saved.",
+  "absent": [
+    "Token counts not returned",
+    "Token counts were not returned by this endpoint. Output was accepted without estimating tokens. Spend was not calculated and was not added to your daily total."
+  ],
+  "malformed_usage": [
+    "malformed usage",
+    "Malformed usage: the endpoint returned invalid token counts (partial, negative, non-integer, or non-numeric). Output was accepted, but cost was not estimated or calculated and was not added to your daily total."
+  ],
+  "notice80": "Daily spend alert (80%): total recorded daily spend has reached <totalSpendUsd> of your <dailyCeilingUsd> daily ceiling. Generation continues without interruption.",
+  "popup80": [
+    "80% of daily spend ceiling reached",
+    "Total recorded daily spend has reached <totalSpendUsd> of the <dailyCeilingUsd> daily ceiling (resets at midnight <workspaceTimezone>). This alert is informational only and does not block generation. Unpriced, absent-token, malformed-usage, and timed-out calls are not included in this total.",
+    "Dismiss"
+  ],
+  "notice100": "Daily spend alert (100%): total recorded daily spend has reached <totalSpendUsd> of your <dailyCeilingUsd> daily ceiling. Alert only — generation is not blocked.",
+  "popup100": [
+    "100% of daily spend ceiling reached (alert only)",
+    "Total recorded daily spend has reached <totalSpendUsd> of the <dailyCeilingUsd> daily ceiling (resets at midnight <workspaceTimezone>). Alert only — generation is not blocked. Unpriced, absent-token, malformed-usage, and timed-out calls are not included in this total.",
+    "Dismiss"
+  ]
+} as const;

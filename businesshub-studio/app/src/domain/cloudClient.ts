@@ -1739,3 +1739,23 @@ export function customSettingsClient(session: CloudSession, signal: AbortSignal,
     },
   };
 }
+
+export async function generateCustomSuggestion(
+  session: CloudSession,
+  input: Omit<Parameters<typeof generateSuggestion>[1], "provider" | "model">,
+  selection: ConfigTarget & { model?: string; reasoningEffort?: import("./customEndpoint").ReasoningEffort },
+  signal: AbortSignal,
+  fetchImpl?: typeof fetch,
+): Promise<{ suggestion: SuggestionRecord; custom: import("./modelSelectorCustom").CustomReceipt }> {
+  const { target, draft, tone, language } = input;
+  const { configRef, revision, model, reasoningEffort } = selection;
+  const cleanTarget = target.kind === "product"
+    ? { kind: target.kind, field: target.field, productId: target.productId }
+    : { kind: target.kind, field: target.field, siteId: target.siteId };
+  signal.throwIfAborted();
+  return requestJson(`/api/v1/tenants/${encodeURIComponent(session.tenant.id)}/suggestions/generate`, {
+    token: session.token, method: "POST", idempotent: true, signal, fetchImpl,
+    body: { target: cleanTarget, draft: draft && { name: draft.name, category: draft.category }, tone, language,
+      configRef, revision, model, reasoningEffort },
+  });
+}

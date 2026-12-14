@@ -3,7 +3,7 @@
 // switch keeps pending and unknown submissions (CF-6); each open form calls
 // `reopen()` when it opens or its target changes, dropping unsubmitted picks
 // and rereading the saved choice from the server.
-import { useEffect, useSyncExternalStore } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import { MODEL_SELECTOR_COPY, type ModelSelectorCopy } from "./ModelSelector";
 import { getAiModels, type CloudSession } from "./domain/cloudClient";
 import { deriveSelectorView, initialSelectorState } from "./domain/modelSelector";
@@ -95,4 +95,107 @@ export function useGenerationModelSelector(
   }, [controller, reopenKey, open]);
 
   return { controller, snapshot };
+}
+
+import { customSettingsClient, generateCustomSuggestion } from "./domain/cloudClient";
+import { connectionError, generationCopy, type DataCategory, type StoredCustomConfig } from "./domain/customEndpoint";
+import { customSelection, generationError, resultWarnings, type Choice } from "./domain/modelSelectorCustom";
+
+type GenerationState = {
+  session: CloudSession;
+  signal: AbortSignal;
+  configs: StoredCustomConfig[];
+  selected: string;
+  choice: Choice;
+  retired?: Choice;
+  loading: boolean;
+  error?: string;
+  warnings?: ReturnType<typeof resultWarnings>;
+};
+
+export function useCustomGeneration(session: CloudSession | null, category: DataCategory) {
+  const [stored, set] = useState<GenerationState>();
+  const state = stored && session && stored.session.token === session.token &&
+    stored.session.tenant.id === session.tenant.id && stored.session.user.id === session.user.id &&
+    session.permissions.includes("ai:generate") ? stored : undefined;
+  const config = state?.configs.find(row => row.id === state.selected);
+  const selection = state && config && customSelection(config, category, state.choice, !!state.retired);
+
+  async function load(previous: GenerationState) {
+    const { signal } = previous;
+    if (signal.aborted) return;
+    set({ ...previous, loading: true });
+    try {
+      const client = customSettingsClient(previous.session, signal);
+      const policy = await client.policy();
+      const configs = await client.list(policy.enabled);
+      if (signal.aborted) return;
+      const old = previous.configs.find(row => row.id === previous.selected);
+      const fresh = configs.find(row => row.id === previous.selected);
+      const changed = old && fresh && old.revision !== fresh.revision;
+      const retired = changed ? previous.retired ?? old.pin ??
+        (previous.choice.model || previous.choice.reasoningEffort ? previous.choice : undefined) : previous.retired;
+      set({ ...previous, configs, loading: false, retired, choice: changed ? { model: "" } : previous.choice,
+        error: previous.selected && !fresh ? generationCopy.revoked : changed && !retired ? generationCopy.CONFIG_UNAVAILABLE : undefined });
+    } catch (error) {
+      if (!signal.aborted) set({ ...previous, loading: false, error: connectionError(error) });
+    }
+  }
+
+  const tenant = session?.tenant.id;
+  const user = session?.user.id;
+  const token = session?.token;
+  const allowed = session?.permissions.includes("ai:generate");
+  useEffect(() => {
+    if (!session || !allowed) {
+      set(undefined);
+      return;
+    }
+    const controller = new AbortController();
+    void load({ session, signal: controller.signal, configs: [], selected: "", choice: { model: "" }, loading: true });
+    return () => controller.abort();
+    // A resource refresh recreates session objects without changing custom access.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tenant, user, token, allowed]);
+
+  function select(selected: string) {
+    if (!state) return;
+    set({ ...state, selected, choice: { model: "" }, retired: undefined, error: undefined });
+  }
+  function choose(choice: Choice) {
+    if (state) set({ ...state, choice, retired: undefined, error: undefined });
+  }
+  async function submit(input: Parameters<typeof generateCustomSuggestion>[1], live: () => boolean) {
+    if (!state || !config || !selection?.ok || state.loading || state.signal.aborted) return null;
+    const { signal } = state;
+    const client = customSettingsClient(state.session, signal);
+    const reset = { ...state, choice: { model: "" }, error: undefined, warnings: undefined };
+    try {
+      const configs = await client.list((await client.policy()).enabled);
+      if (!live() || signal.aborted) return null;
+      const fresh = configs.find(row => row.id === config.id);
+      if (!fresh || fresh.revision !== config.revision) {
+        await load(state);
+        return null;
+      }
+      const checked = customSelection(fresh, input.target.kind === "product" ? "products" : "site", state.choice);
+      if (!checked.ok) {
+        set({ ...state, configs, error: checked.error });
+        return null;
+      }
+      set(reset);
+      const result = await generateCustomSuggestion(state.session, input, checked.body, signal);
+      if (!live() || signal.aborted) return null;
+      const pin = checked.body.model || checked.body.reasoningEffort
+        ? { model: checked.model, reasoningEffort: checked.body.reasoningEffort ?? fresh.reasoningEffort } : undefined;
+      set({ ...reset, configs: configs.map(row => row.id === fresh.id ? { ...fresh, pin } : row),
+        warnings: resultWarnings(result.custom) });
+      return result;
+    } catch (error) {
+      if (!signal.aborted && live()) set({ ...reset, error: generationError(error, config, selection.model, input.target) });
+      return null;
+    }
+  }
+  return { state, config, select, choose, selection, submit, reload: () => state && void load(state),
+    active: !!state?.selected, blocked: state?.loading || !selection?.ok };
 }

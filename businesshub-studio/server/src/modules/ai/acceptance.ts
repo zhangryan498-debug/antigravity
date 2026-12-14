@@ -132,8 +132,7 @@ export class CustomTestAction {
 
   private key(actor: TestActor, ref: string) { return JSON.stringify([actor.tenantId, actor.userId, ref]); }
 
-  private prune() {
-    const now = this.now();
+  private prune(now: number) {
     for (const [key, bucket] of this.buckets) {
       bucket.sent = bucket.sent.filter(time => time > now - hourMs);
       if (bucket.last && bucket.last.expires <= now) delete bucket.last;
@@ -142,10 +141,20 @@ export class CustomTestAction {
   }
 
   async lastResult(actor: TestActor, configRef: string, revision: number) {
+    return (await this.lastResultWithExpiry(actor, configRef, revision)).lastResult;
+  }
+
+  async lastResultWithExpiry(actor: TestActor, configRef: string, revision: number) {
     await this.repo.customAi({ ...actor, action: { kind: "settings", configRef, revision } });
-    this.prune();
+    const now = this.now();
+    this.prune(now);
     const last = this.buckets.get(this.key(actor, configRef))?.last;
-    return last?.revision === revision ? last.result : null;
+    if (!last || last.revision !== revision) return { lastResult: null, expiresAt: null, expiresInMs: null };
+    return {
+      lastResult: last.result,
+      expiresAt: new Date(last.expires).toISOString(),
+      expiresInMs: Math.max(0, last.expires - now),
+    };
   }
 
   async run(actor: TestActor, input: unknown, keys?: CredentialKeys, policy?: Parameters<typeof validateCustomConfig>[1]) {
@@ -154,7 +163,7 @@ export class CustomTestAction {
     const { configRef, revision } = request.data;
     const settings = await this.repo.customAi({ ...actor, action: { kind: "settings", configRef, revision } });
     await qualifyCustomAction(String(settings.baseUrl), "test");
-    this.prune();
+    this.prune(this.now());
     const key = this.key(actor, configRef);
     const bucket: TestBucket = this.buckets.get(key) ?? { busy: false, sent: [] };
     if (bucket.busy || bucket.sent.length >= 10) throw new CustomInputError(429, "TEST_RATE_LIMITED", true);

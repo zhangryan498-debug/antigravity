@@ -355,6 +355,39 @@ describe("worker ingress", () => {
     w.bridge.invalidate();
   });
 
+  it("suppresses an admitted refusal when the pairing ends before HTTP delivery", async () => {
+    const w = worker();
+    const token = await w.pair();
+    const operate = w.bridge.operate;
+    vi.spyOn(w.bridge, "operate").mockImplementation(async (...args) => {
+      try { return await operate(...args); }
+      finally { w.close(); }
+    });
+    expect(await w.post("/invoke", invoke, token)).toMatchObject({ status: 499,
+      body: { requestId: invoke.requestId, op: "invoke", cli: "codex", error: { code: "CLI_CANCELLED" } } });
+  });
+
+  it("keeps the launcher handoff and session fields outside child inputs", async () => {
+    let inputs: unknown;
+    const dispatch = fixtureAdapter(() => ({ executable: "fixture-only", args: ["structured"] }), {
+      start(binary, argv, options, emit) {
+        inputs = { binary, argv, ...options };
+        emit("stdout", Buffer.from('{"suggestion":{"content":"draft"}}'));
+        return { finished: Promise.resolve("ok"), terminateTree: vi.fn() };
+      },
+    });
+    const w = worker({ BH_LOCAL_WORKER_HOLDER_USER_ID: "user" },
+      { catalog: cliCatalog.map(entry => ({ ...entry, nativeInvokeSupported: true })), dispatch });
+    try {
+      for (const key of ["ACCOUNT_ID", "HOLDER_USER_ID", "BOOTSTRAP_CODE"])
+        vi.stubEnv("BH_LOCAL_WORKER_" + key, "private-fixture-" + key);
+      const token = await w.pair();
+      expect((await w.post("/invoke", invoke, token)).status).toBe(200);
+      expect(inputs).toEqual({ binary: "fixture-only", argv: ["structured"], shell: false, windowsHide: true,
+        env: {}, stdin: JSON.stringify(invoke.prompt) });
+    } finally { w.close(); vi.unstubAllEnvs(); }
+  });
+
   it("denies missing authority and enforces invoke permission and target", async () => {
     expect(() => composeWorker({})).toThrow("INVALID_REQUEST");
     const w = worker();
@@ -412,6 +445,46 @@ describe("worker ingress", () => {
     expect((await w.post("/invoke", invoke, token)).status).toBe(400);
     expect((await w.post("/read-quota", quota, token)).status).toBe(200);
     expect((await w.post("/pair/revoke", {}, token)).status).toBe(200);
+  });
+
+  it.each(["abort", "disconnect", "complete", "expire"])("settles a streaming protected body on %s", async mode => {
+    const w = worker({ BH_BRIDGE_PAIRING_TOKEN_TTL_MS: "300000" });
+    const time = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(time);
+    const dispatch = vi.spyOn(w.bridge, "operate");
+    const parse = vi.spyOn(JSON, "parse");
+    try {
+      const token = await w.pair();
+      const url = "/read-quota";
+      const io = exchange({ url, rawHeaders: [...headers, ...json, ...w.contextHeader(url), "X-BusinessHub-Bridge-Token", token] });
+      io.request._read = () => {};
+      const prior = ["data", "end", "error", "aborted"].map(event => io.request.listenerCount(event));
+      let done = false;
+      const handling = w.handle(io.request, io.response).then(() => { done = true; });
+      const body = JSON.stringify(quota);
+      io.request.push(body.slice(0, 1));
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(done).toBe(false);
+      if (mode === "abort") io.request.emit("aborted");
+      else if (mode === "disconnect") io.disconnect();
+      else {
+        if (mode === "expire") clock.mockReturnValue(time + 300000);
+        io.request.push(body.slice(1));
+        io.request.complete = true;
+        io.request.push(null);
+      }
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(done).toBe(true);
+      await handling;
+      expect(["data", "end", "error", "aborted"].map(event => io.request.listenerCount(event))).toEqual(prior);
+      expect(dispatch).toHaveBeenCalledTimes(mode === "complete" ? 1 : 0);
+      if (mode === "disconnect") expect(io.output).toBe("");
+      else expect(io.response.statusCode).toBe(mode === "abort" ? 499 : mode === "expire" ? 401 : 200);
+      if (mode === "abort" || mode === "disconnect") {
+        expect(parse.mock.calls.filter(([text]) => text === "{" || text === body)).toHaveLength(0);
+        expect((await w.post(url, quota, token)).status).toBe(200);
+      }
+    } finally { parse.mockRestore(); dispatch.mockRestore(); clock.mockRestore(); w.close(); }
   });
 
   it.each(["/invoke", "/read-quota", "/pair/revoke"])("rechecks the token after reading %s", async url => {
@@ -489,7 +562,7 @@ describe("worker startup and operation limits", () => {
     }
   });
 
-  it.each(["abort", "disconnect", "revoke"])("isolates two owned calls on %s and waits for stop", async mode => {
+  it.each(["abort", "disconnect", "revoke", "revoker disconnect", "stop deadline", "expire in flight"])("isolates two owned calls on %s and waits for stop", async mode => {
     const children: Array<{ finish: () => void; terminateTree: ReturnType<typeof vi.fn> }> = [];
     let bothStarted!: () => void;
     const started = new Promise<void>(resolve => { bothStarted = resolve; });
@@ -515,7 +588,41 @@ describe("worker startup and operation limits", () => {
     await started;
     expect((await w.post("/pair/revoke", { extra: true }, token)).status).toBe(400);
     expect(children.map(c => c.terminateTree.mock.calls.length)).toEqual([0, 0]);
-    if (mode === "revoke") {
+    if (mode === "expire in flight") {
+      const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 43200000);
+      try {
+        children[0].finish();
+        await calls[0];
+        expect(children[1].terminateTree).toHaveBeenCalledOnce();
+        children[1].finish();
+        await calls[1];
+        expect(io.map(x => x.response.statusCode)).toEqual([499, 499]);
+      } finally { clock.mockRestore(); }
+    } else if (mode === "revoker disconnect" || mode === "stop deadline") {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        const url = "/pair/revoke";
+        const revoker = exchange({ url, rawHeaders: [...headers, ...json, ...w.contextHeader(url), "X-BusinessHub-Bridge-Token", token], chunks: ["{}"] });
+        let settled = false;
+        const handling = w.handle(revoker.request, revoker.response).then(() => { settled = true; });
+        await new Promise<void>(resolve => setImmediate(resolve));
+        expect(w.bridge.health().paired).toBe(false);
+        expect(children.map(c => c.terminateTree.mock.calls.length)).toEqual([1, 1]);
+        if (mode === "revoker disconnect") revoker.disconnect();
+        await vi.advanceTimersByTimeAsync(999);
+        expect(settled).toBe(false);
+        expect(revoker.output).toBe("");
+        if (mode === "stop deadline") {
+          await vi.advanceTimersByTimeAsync(1);
+          expect(settled).toBe(true);
+          expect(revoker.response.statusCode).toBe(502);
+        }
+        for (const child of children) child.finish();
+        await Promise.all([...calls, handling]);
+        expect(io.map(x => x.response.statusCode)).toEqual([499, 499]);
+        if (mode === "revoker disconnect") expect(revoker.output).toBe("");
+      } finally { vi.useRealTimers(); }
+    } else if (mode === "revoke") {
       let acknowledged = false;
       const stop = w.post("/pair/revoke", {}, token).then(reply => { acknowledged = true; return reply; });
       await new Promise<void>(resolve => setImmediate(resolve));
@@ -533,10 +640,16 @@ describe("worker startup and operation limits", () => {
       else io[0].disconnect();
       await new Promise<void>(resolve => setImmediate(resolve));
       expect(children.map(c => c.terminateTree.mock.calls.length)).toEqual([1, 0]);
+      expect((await w.post("/invoke", { ...invoke, requestId: "while-stopping" }, token)).status).toBe(429);
       for (const child of children) child.finish();
       await Promise.all(calls);
       if (mode === "abort") expect(io[0].response.statusCode).toBe(499);
       expect(io[1].response.statusCode).toBe(200);
+      const next = w.post("/invoke", { ...invoke, requestId: "after-stop" }, token);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(children).toHaveLength(3);
+      children[2].finish();
+      expect((await next).status).toBe(200);
       expect((await w.post("/read-quota", quota, token)).status).toBe(200);
     }
     w.close();
@@ -604,6 +717,41 @@ describe("standalone session context wire contract", () => {
     expect(sameSessionContext(base, invoke)).toBe(true);
     expect(sameSessionContext(base, { ...base, permissions: ["ai:generate"] })).toBe(false);
     expect(sameSessionContext(base, { ...base, activeSiteId: "site", sitePermissions: [] })).toBe(false);
+  });
+  it("enforces header byte limits before authority checks", () => {
+    const prefix = '{"holder":"';
+    const suffix = '"}';
+    const full = prefix + "x".repeat(3072 - prefix.length - suffix.length) + suffix;
+    expect(raw(full)).toHaveLength(4096);
+    expect(() => decodeSessionContext(raw(full), "/read-quota")).toThrow("ACCESS_DENIED");
+    expect(() => decodeSessionContext(raw(full) + "A", "/read-quota")).toThrow("INVALID_REQUEST");
+    expect(() => decodeSessionContext(raw(full.replace("x", "xx")), "/read-quota")).toThrow("INVALID_REQUEST");
+  });
+  it("returns the specified ingress denial before body read on protected routes", async () => {
+    const w = worker();
+    const token = await w.pair();
+    for (const url of ["/invoke", "/read-quota", "/pair/revoke"]) {
+      const [name, encoded] = w.contextHeader(url);
+      const ctx = JSON.parse(Buffer.from(encoded, "base64url").toString());
+      const without = (key: string) => Object.fromEntries(Object.entries(ctx).filter(([k]) => k !== key));
+      const cases: Array<[string[], number]> = [
+        [[], 400], [[name, encoded, name, encoded], 400],
+        [[name, raw("\uFEFF" + JSON.stringify(ctx))], 400],
+        [[name, raw(JSON.stringify(without("localAccountId")))], 400],
+        [[name, raw(JSON.stringify({ ...ctx, userId: "x".repeat(257) }))], 400],
+        [[name, raw(JSON.stringify({ ...ctx, holder: false }))], 403],
+        [[name, raw(JSON.stringify({ ...ctx, activeSiteId: " " }))], 403],
+        [[name, raw(JSON.stringify(without("activeSiteId")))], 403],
+      ];
+      if (url === "/invoke") cases.push([[name, raw(JSON.stringify(without("targetOwned")))], 403],
+        [[name, raw(JSON.stringify({ ...ctx, targetOwned: false }))], 403]);
+      for (const [context, status] of cases) {
+        expect(await w.run({ url, rawHeaders: [...headers, "X-BusinessHub-Bridge-Token", token, ...context] }))
+          .toMatchObject({ status, read: false });
+        expect(w.bridge.health().paired).toBe(true);
+      }
+    }
+    w.close();
   });
   it("rejects duplicate keys, alternate order, invalid UTF-8 and malformed identifiers", () => {
     for (const input of [raw(JSON.stringify(base).replace('{"sessionEpoch":', '{"sessionEpoch":"x","sessionEpoch":')),

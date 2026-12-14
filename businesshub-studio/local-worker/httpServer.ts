@@ -45,15 +45,33 @@ function header(req: IncomingMessage, name: string): string | undefined {
   return result;
 }
 
-async function readJson(req: IncomingMessage, cap: number) {
+async function readJson(req: IncomingMessage, cap: number, signal: AbortSignal) {
   const chunks: Buffer[] = [];
   let bytes = 0;
-  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
-    const buffer = Buffer.from(chunk);
-    bytes += buffer.length;
-    if (bytes > cap) reject(413);
-    chunks.push(buffer);
-  }
+  await new Promise<void>((resolve, fail) => {
+    function cleanup() {
+      req.off("data", onData);
+      req.off("end", onEnd);
+      req.off("error", onError);
+      signal.removeEventListener("abort", onAbort);
+    }
+    function onEnd() { cleanup(); resolve(); }
+    function onError(error: Error) { cleanup(); fail(error); }
+    function onAbort() { onError(new BridgeFault("CLI_CANCELLED", 499)); }
+    function onData(chunk: Buffer) {
+      bytes += chunk.length;
+      if (bytes > cap) {
+        req.pause();
+        onError(new BridgeFault("BRIDGE_BODY_TOO_LARGE", 413));
+      } else chunks.push(chunk);
+    }
+    if (signal.aborted || req.aborted || req.socket.destroyed) return onAbort();
+    req.once("end", onEnd);
+    req.once("error", onError);
+    signal.addEventListener("abort", onAbort, { once: true });
+    req.on("data", onData);
+  });
+  if (signal.aborted) throw new BridgeFault("CLI_CANCELLED", 499);
   try { return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks))) as unknown; }
   catch { return reject(400); }
 }
@@ -70,7 +88,7 @@ export function createHandler(config: ReturnType<typeof startupConfig>, bridge: 
     socket.once("close", cancel);
     res.setHeader("Cache-Control", "no-store");
     const send = (status: number, value: unknown) => {
-      if (res.destroyed || res.writableEnded) return;
+      if (socket.destroyed || res.destroyed || res.writableEnded) return;
       res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
       res.end(JSON.stringify(value));
     };
@@ -112,7 +130,7 @@ export function createHandler(config: ReturnType<typeof startupConfig>, bridge: 
       try { ctx = decodeSessionContext(header(req, allowedLower[2]), path as ContextRoute); }
       catch (err) { return reject(err instanceof Error && err.message === "ACCESS_DENIED" ? 403 : 400); }
       if (!/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(header(req, "content-type") ?? "")) reject(415);
-      const body = await readJson(req, config.limits.maxRequestBodyBytes);
+      const body = await readJson(req, config.limits.maxRequestBodyBytes, cancellation.signal);
       if (path !== "/pair") bridge.verifyToken(token);
       if (cancellation.signal.aborted) throw new BridgeFault("CLI_CANCELLED", 499);
       if (path === "/pair") {
@@ -126,7 +144,14 @@ export function createHandler(config: ReturnType<typeof startupConfig>, bridge: 
       }
       if (body === null || typeof body !== "object" || !("op" in body)
           || body.op !== (path === "/invoke" ? "invoke" : "readQuota")) reject(400);
-      const reply = await bridge.operate(token, ctx, config.origin, body, cancellation.signal);
+      let reply;
+      try {
+        reply = await bridge.operate(token, ctx, config.origin, body, cancellation.signal);
+      } catch (err) {
+        if (err instanceof BridgeFault && err.correlation)
+          bridge.verifyDelivery(token, ctx, config.origin, body as Request, cancellation.signal);
+        throw err;
+      }
       bridge.verifyDelivery(token, ctx, config.origin, body as Request, cancellation.signal);
       return send(reply.ok ? 200 : failureHttpStatus[reply.error.code], reply);
     } catch (err) {

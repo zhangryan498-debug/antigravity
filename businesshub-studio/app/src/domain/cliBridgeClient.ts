@@ -35,6 +35,7 @@ import {
 } from "../../../local-worker/cliCatalog";
 import type { CloudSession, SuggestionTarget } from "./cloudClient";
 import { resolveSiteId } from "./model";
+import { cliSelectionError } from "./modelSelectorCli";
 import { quotaAllowed } from "./cliQuota";
 
 export type LiveSession = {
@@ -78,6 +79,7 @@ type Options =
       host?: never;
       port?: never;
     };
+type ResetReason = "expired" | "cleared" | "denied";
 type Binding = PairSuccess & {
   frozenSnapshot: SessionContext;
   limits: Limits;
@@ -203,7 +205,7 @@ export function createBridge(
   let generation = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const calls = new Set<AbortController>();
-  const resets = new Set<() => void>();
+  const resets = new Set<(reason: ResetReason) => void>();
   async function send(call: Call): Promise<ResponseData> {
     try {
       return await exchange(call);
@@ -237,9 +239,9 @@ export function createBridge(
       new AbortController().signal,
       b.token,
     );
-    return status === 200 && closed(body, ["ok"]) && body.ok === true;
+    return status === 200 && closed(body, ["ok"]) && body.ok === true ? true : status;
   }
-  function clear(notify = true) {
+  function clear(notify = true, reason: ResetReason = "cleared") {
     const old = bound;
     const turn = ++generation;
     pending = null;
@@ -250,18 +252,19 @@ export function createBridge(
     calls.clear();
     old?.seen.clear();
     const ack = old && notify ? revoke(old) : Promise.resolve(false);
-    for (const reset of resets) reset();
-    return ack.then((ok) => ({ acknowledged: ok && turn === generation }));
+    for (const reset of resets) reset(reason);
+    return ack.then(result => ({
+      acknowledged: result === true && turn === generation,
+      ...(turn === generation && (result === 401 || result === 403) ? { status: result } : {}),
+    }));
   }
-  // Call synchronously from every session, account, permission or mode change.
-  function sync() {
+  function invalidation() {
     const live = current();
     const snapshot = bound?.frozenSnapshot ?? pending;
     if (!snapshot) return;
     const next = project(live);
     if (bound && now() >= Date.parse(bound.expiresAt)) {
-      void clear(false);
-      return;
+      return "expired";
     }
     if (
       (pending && pendingAccount !== live?.localAccountId) ||
@@ -276,10 +279,22 @@ export function createBridge(
           : next,
       )
     )
-      void clear();
+      return "cleared";
+  }
+  // Call synchronously from every session, account, permission or mode change.
+  function sync() {
+    const reason = invalidation();
+    if (reason) void clear(reason !== "expired", reason);
   }
   function state() {
     sync();
+    return pairedState();
+  }
+  // Rendering may hide invalid readings, but must never initiate network work.
+  function peek() {
+    return invalidation() ? null : pairedState();
+  }
+  function pairedState() {
     if (!bound) return null;
     const { holder, limits, frozenSnapshot } = bound;
     return {
@@ -303,7 +318,7 @@ export function createBridge(
       body.protocolVersion !== BRIDGE_PROTOCOL_VERSION ||
       body.hostFamily !== (options.host === "::1" ? "ipv6" : "ipv4")
     ) {
-      void clear(false);
+      void clear(false, status === 403 ? "denied" : "cleared");
       return null;
     }
     return parseLimits(body.limits);
@@ -316,6 +331,7 @@ export function createBridge(
       headers: {},
       signal: new AbortController().signal,
     });
+    if (turn === generation && status === 403) void clear(false, "denied");
     return generation === turn &&
       status === 200 &&
       closed(body, ["ok", "entries"]) &&
@@ -431,19 +447,10 @@ export function createBridge(
     const entry = entries.find((e) => e.cli === r.cli);
     if (!entry) return fail({ code: "CLI_UNSUPPORTED" });
     if (r.op === "invoke") {
+      const code = cliSelectionError(entry, r);
+      if (code) return fail({ code });
       if (!entry.nativeInvokeSupported)
         return fail({ code: "CLI_NATIVE_OUTPUT_UNSUPPORTED" });
-      if (r.model !== undefined && !entry.models.includes(r.model))
-        return fail({ code: "LLM_MODEL_NOT_ALLOWED" });
-      const efforts =
-        r.model === undefined
-          ? entry.defaultEfforts
-          : (entry.perModelEfforts[r.model] ?? []);
-      if (
-        r.reasoningEffort !== undefined &&
-        !efforts.includes(r.reasoningEffort)
-      )
-        return fail({ code: "CLI_REASONING_EFFORT_NOT_ALLOWED" });
     }
     const controller = new AbortController();
     const abort = () => controller.abort();
@@ -497,7 +504,8 @@ export function createBridge(
         !allowed(b, current(), r, siteId)
       )
         return unavailable("unknown");
-      if (result.status === 401) void clear(false);
+      if (result.status === 401) void clear(false, "expired");
+      if (result.status === 403 && !invoke) void clear(false, "denied");
       const reply = result.body;
       if (!validReply(reply, r, limits)) return ingress(result);
       if (!reply.ok)
@@ -529,9 +537,10 @@ export function createBridge(
     health,
     catalog,
     state,
+    peek,
     sync,
     disconnect: () => clear(),
-    onReset(fn: () => void) {
+    onReset(fn: (reason: ResetReason) => void) {
       resets.add(fn);
       return () => {
         resets.delete(fn);

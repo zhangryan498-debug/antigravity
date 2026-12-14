@@ -109,7 +109,7 @@ type Source = {
     signal: AbortSignal,
   ) => Promise<QuotaReply | BridgeError>;
 };
-type Card = { submissionBlocked: false } & (
+export type QuotaCard = { submissionBlocked: false } & (
   | {
       status: "unavailable";
       badge: string;
@@ -130,7 +130,7 @@ type Card = { submissionBlocked: false } & (
       helper?: string;
     }
 );
-const unavailable = (detail: string, error?: BridgeError): Card => ({
+const unavailable = (detail: string, error?: BridgeError): QuotaCard => ({
   status: "unavailable",
   badge: quotaCopy.unavailable,
   copy: quotaCopy.unavailableText,
@@ -138,7 +138,7 @@ const unavailable = (detail: string, error?: BridgeError): Card => ({
   submissionBlocked: false,
   ...(error ? { error } : {}),
 });
-function display(cli: CliId, reply: QuotaReply | BridgeError): Card {
+function display(cli: CliId, reply: QuotaReply | BridgeError): QuotaCard {
   const name = cliCatalog.find((e) => e.cli === cli)!.displayName;
   const render = (text: string) => text.replace("<cliName>", name);
   if (!reply.ok) {
@@ -182,7 +182,7 @@ function display(cli: CliId, reply: QuotaReply | BridgeError): Card {
 }
 
 export function createQuota(source: Source, changed: () => void = () => {}) {
-  const cards = new Map<CliId, Card>();
+  const cards = new Map<CliId, QuotaCard>();
   const latest = new Map<CliId, AbortController>();
   const running = new Set<CliId>();
   type Job = {
@@ -200,7 +200,7 @@ export function createQuota(source: Source, changed: () => void = () => {}) {
     changed();
   }
   const unsubscribe = source.onReset(reset);
-  function card(cli: CliId): Card {
+  function card(cli: CliId): QuotaCard {
     const state = source.state();
     if (!state) return unavailable(bridgeCopy.unpaired);
     if (!state.visible)

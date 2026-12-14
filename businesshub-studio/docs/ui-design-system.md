@@ -572,3 +572,82 @@ z.tooltip    = 500
 - [ ] M2 全部状态徽标（生命周期、`§2d` 收录态、`MANUAL_HOLD`、`RELIST_REQUIRED`、`Q6 = A` 原因码与 `OQ-8 = B` 选品标记）仅引用 `app/src/styles.css` 既有 token，同时具备 `Icon.tsx` 图标与中文标签，且对比度 `>= 4.5:1`。
 - [ ] 390px 窄屏下站点目录、切换器、选品列表、商户数据源与对账、站点清单导出与单站成员权限面板零横向溢出，多字状态徽标正常折行不遮挡操作按钮。
 - [ ] 桌面端命中区 `>= 32px`（图标）/ `>= 36px`（文本按钮），窄屏/粗指针 `>= 44×44px`；单站选品排序与标记、全部确认弹窗焦点锁定与顶层 `Esc` 关闭均支持纯键盘操作并遵守 `prefers-reduced-motion`。
+
+---
+
+## 9. Sweep #11 自定义端点与官方订阅 CLI 设计契约（增量）
+
+> **权威细则**：本节为 v1.0 设计系统在 `origin/main` 基线（`04687a5845192e9d4ff454d78c62818c1cfd790f`）上的增量扩展，**不修改**既有第 1–8 节契约；完整逐字文案表、错误码、披露条款与 `J-Q4` 中性约束以 `businesshub-studio/docs/copy/sweep11-custom-endpoint.md`（blob `3933cdd9`）为准，覆盖已合入的 `S11-F2`（私有自定义端点设置、出站同意与受限主机态）与 `S11-F5`（本地官方订阅 CLI 桥接控制与配额看板）。
+
+### 9.1 规范 UI 术语、语言保真与 `J-Q4` 中性规则
+
+- **语言保真与跨模式隔离（零串扰）**：
+  - `docs/copy/sweep11-custom-endpoint.md`（§§2–15，`S11-C1` 及 Addendum 1–3）对 Sweep #11 新增界面统一锁定英文逐字文案；本节规范说明采用中文，所有界面标签、徽标、披露语与报错文案**必须逐字引用英文规范文案**，禁止擅自意译或改写。
+  - 所有非 CLI 模式（`A1 r2 §A`）**原样保留**已签核的 `D4-06A` 中文提示（`所选模型 {model} 不在当前租户、服务商与区域的已授权列表中；请从列表中改选可用模型后重试。`），严禁将自定义端点术语混入 CLI 提示或改写既有 `D4` 文案。
+- **`S11-F2` 私有自定义端点规范术语（`CustomEndpointSettings` / `DefaultModelSettings`）**：
+  - 面板与开关：`Private custom endpoints`、`Allow members to configure private custom endpoints`（`tenant:manage` 租户开启项）、`Use tenant default`、`Use <ownerName>'s default`、`Private configuration (<ownerName>)`。
+  - 凭据与保存：`API credential`（只写密文输入）、`Saved. Models listed; generation not yet tested.`（`Q07(c)` 逐字保存态）、`Saved locally. No endpoint request was sent, and your active revision was not changed.`、`Reload the latest configuration`（`Q08(d)` 回读失败专用刷新按钮）、`Daily spend alert ceiling (USD)`。
+  - 受限主机与同意门控：`Inactive (held host)`、`Confirm outbound data sharing for this endpoint`、`Confirm and continue`、`unverified model identity`。
+- **`S11-F5` 官方订阅 CLI 桥接与配额规范术语（`CliQuotaDashboard` / `GenerationModelField`）**：
+  - 配额看板：`CLI quota status`、`Visible to the account holder and to workspace owners and administrators.`、`Refresh quota`、`Refreshing quota status...`、`Refresh all 9`、`Status unavailable`、`0% remaining`。
+  - 本地配对与单次调用控制：`Pair local CLI worker`、`One-time pairing code`、`Pair local worker`、`Local worker paired`、`Disconnect local worker`、`CLI model (this invocation only)`、`Reasoning effort (this invocation only)`、`Local CLI data disclosure`、`Local preview (unsaved)`、`CLI default model`、`Model identity missing`、`Model identity mismatch`、`Verified model`。
+- **`J-Q4` 中性文案与零回显红线**：
+  1. **禁止供应商/套餐/档位营销词**：严禁出现 `Pro`、`Plus`、`Max`、`Team`、`Enterprise`、`Tier`、`Plan`、`套餐` 等订阅档位名称或促销夸张修饰语。
+  2. **禁止上游计费类型臆测**：面对 `401`/`403`/`429` 或配额耗尽，不得推断“余额不足/欠费/预付费耗尽”，仅陈述客观访问或窗口状态。
+  3. **零凭据与零敏感回显**：严禁在正文、错误横幅、审计表或退役凭据表中回显 API 密钥、Bearer 令牌或一次性配对码。
+  4. **零原始上游正文与零虚构账单**：严禁回显上游原始 HTTP 响应体、Test 原始回复文本或 CLI `stdout`/`stderr`；用户手填单价严禁标注为官方已校验账单；CLI/自定义失败严禁承诺自动回退云端或后台静默重试。
+
+### 9.2 `S11-F2` 与 `S11-F5` 状态徽标 WS1 Token 映射与非颜色识别规则
+
+- **零原始十六进制色值**：Sweep #11 新增与演进样式**仅允许引用** `app/src/styles.css`（`04687a58`）既有 `:root` CSS 变量，禁止写入任何未 token 化的原始十六进制色值或 `rgb`/`rgba` 常量；后续样式收敛应优先复用 `--space-1` 至 `--space-4`、`--radius-md`、`--radius-lg`、`--radius-pill` 与 `--text-sm` 替代残余像素字面量。
+- **高对比度前景规则（WCAG AA `>= 4.5:1`）**：状态文字、表单校验错误与告警说明优先使用深阶前景变量（`var(--teal-ink)`、`var(--amber-ink)`、`var(--red-ink)`、`var(--blue-ink)`、`var(--ink-600)`、`var(--ink-700)`、`var(--ink-900)`），避免在浅底上仅用中亮阶告警色（如 `.status-warning` 既有的 `var(--amber)`）承载小号关键文案。
+- **非颜色双编码规则（文案 + ARIA + 图标）**：
+  - 任何状态徽标、受限主机提示、配额不可用/耗尽态或错误横幅**严禁仅靠颜色表达语义**，必须同时提供清晰可见的规范文案与语义化 ARIA（非阻断状态与刷新进度用 `role="status"`；阻断报错、权限拒绝与模型身份告警用 `role="alert"`；凭据吊销确认用 `role="alertdialog"`；表单校验配合 `aria-invalid` 与 `aria-describedby`；异步按钮配合 `aria-busy`；受限禁用按钮配合 `disabled` 与 `aria-describedby`）。
+  - 依据第 8.2 节规范，徽标与告警条建议搭配 `app/src/Icon.tsx` 既有 `12×12` 装饰性线框图标（`aria-hidden="true"`）构成“图标 + 文本 + 语义色彩”三重识别；`04687a58` 现状中 Sweep #11 组件尚未接入 `Icon.tsx` 图标且存在少量 ARIA/芯片标记缺口，已作为下游非阻断整改项记入只读对账审计 `s11-ui-design-copy-parity-audit.md`。
+
+| 所属面 | 状态 / 元素 | 规范展示文案（逐字） | 现网 / 目标语义类与 WS1 `:root` Token（`app/src/styles.css@04687a58`） | 非颜色识别与 ARIA 契约（含建议 `Icon.tsx` 图标） |
+|---|---|---|---|---|
+| `S11-F2` | 私有端点配置卡片与设置面板 | `Private custom endpoints` / `Private configuration (<ownerName>)` | `.card`（`var(--surface)` / `var(--line)` / `var(--radius-lg)`）+ `.custom-endpoints__card`（`1px solid var(--blue-border)` / 目标圆角 `var(--radius-md)`） | 卡片标题 + 归属说明文本；面板 `<fieldset>` 联动 `disabled`、`aria-busy`、`aria-labelledby` |
+| `S11-F2` | 辅助说明与字段提示 | `Q07(c)` 接入披露、单价说明、路径提示 | `.custom-endpoints__helper`（`var(--ink-placeholder)` / `var(--text-sm)`）、`.field-hint`（`var(--ink-600)`；基线 `var(--ink-500)`） | 清晰纯文本辅助说明；表单字段以 `aria-describedby` 关联 |
+| `S11-F2` | 校验错误、加载失败与凭据拒绝 | `copy.errors.*`、`connectionCopy.discovery.*`、`PERMISSION_DENIED` | `.custom-endpoints__error` / `.field-error`（`var(--red-ink)`；目标徽标底/边 `var(--red-soft)` / `var(--red-border)`） | `role="alert"` + `aria-invalid="true"` + 错误原因与刷新按钮；建议图标 `alert` |
+| `S11-F2` | 凭据重填提醒、模型身份告警与 Test 警示 | `Q08(a)` 重填提醒、`unverified model identity` | `.custom-endpoints__notice`（`var(--amber-ink)`；目标徽标底/边 `var(--amber-soft)` / `var(--amber-border)`） | `role="status"`（重填/提醒）或 `role="alert"`（身份告警）+ 显式警示文案；建议图标 `alert` |
+| `S11-F2` | 受限主机离线保存与禁用态 | `Inactive (held host)` | 目标 `.status-chip` 告警阶（`var(--amber-ink)` / `var(--amber-soft)` / `1px solid var(--amber-border)` / `var(--radius-pill)`） | 粗体状态标签 + 跳过说明 + Test 按钮 `disabled`；下游需补 `role="status"`、`aria-describedby` 与图标 `pause` |
+| `S11-F2` | 租户默认只读与不可用默认提示（宿主） | `D4-07B`（只读）、`D4-01C`（默认不可用） | `.status-chip.status-neutral`（`var(--ink-600)` / `var(--ink-100)` / `var(--radius-pill)`）、`.status-warning`（现网 `var(--amber)` / `var(--amber-soft)`，目标深阶 `var(--amber-ink)`） | 可见中文状态文案 + `role="status"`；下游需为只读徽标补 `role="status"` 与图标 `help`/`alert` |
+| `S11-F5` | 本地 CLI 配额看板与指标卡片 | `CLI quota status` / 指标键值表 | `.cli-quota`、`.cli-quota-cards`（`var(--space-4)`、`var(--space-3)`）、`.cli-quota dl`（`var(--space-1)`、`tabular-nums`）、`.cli-quota dt`（`var(--ink-600)` / 目标 `var(--text-sm)`）、`.cli-quota dd`（`var(--space-2)`） | 语义化 `<dl>/<dt>/<dd>` 配对，数字等宽对齐，支持窄屏 `auto-fit` 折行与 `overflow-wrap: anywhere` |
+| `S11-F5` | 本地工作站已配对与已验证模型态 | `Local worker paired` / `Verified model` | 目标 `.status-chip` 成功阶（`var(--teal-ink)` / `var(--teal-soft)` / `1px solid var(--teal-border)` / `var(--radius-pill)`） | `role="status"` + 显式已配对/已验证标签；建议图标 `check` |
+| `S11-F5` | 配额不可用与未配对态（非阻断） | `Status unavailable` | 目标 `.status-chip.status-neutral`（`var(--ink-600)` / `var(--ink-100)` / `1px solid var(--line-strong)` / `var(--radius-pill)`） | `role="status"` + “不阻断提交”与手动刷新指引；建议图标 `circle` |
+| `S11-F5` | 窗口配额 0% 耗尽态（非阻断） | `0% remaining` | 目标 `.status-chip` 告警阶（`var(--amber-ink)` / `var(--amber-soft)` / `1px solid var(--amber-border)` / `var(--radius-pill)`） | `role="status"` + “不阻断提交”与手动刷新指引；建议图标 `clock` |
+| `S11-F5` | 本地未保存预览与单次模型/推理控制 | `Local preview (unsaved)` / `CLI model (this invocation only)` | 按钮复用 `.button-primary`（`var(--on-accent)` / `var(--indigo)` / hover `var(--indigo-deep)` / `var(--shadow-xs)` / `var(--radius-md)` / `var(--dur-fast)` / `var(--ease-standard)` / `var(--ease)`）与 `.button-secondary`（`var(--ink-700)` / `var(--surface)` / `var(--line-strong)` / hover `var(--ink-900)` / `var(--surface-soft)` / `var(--line-control)`） | 表单控件具备 `<label>`、`aria-invalid`、`aria-describedby` 与 `min-height: 44px`；未保存预览下游建议补 `.status-chip`、`role="status"` 与图标 `pen` |
+| `S11-F5` | 配额刷新中与全量 9 项刷新进度 | `Refreshing quota status...` / `Refresh all 9` | 文本态 `role="status"` + 目标信息阶徽标（`var(--blue-ink)` / `var(--blue-soft)` / `1px solid var(--blue-border)`） | `role="status"` 实时播报进度与部分失败汇总；刷新按钮下游建议补 `aria-busy` 与图标 `repeat` |
+| `S11-F5` | 模型身份缺失/不匹配、权限拒绝与本地调用失败 | `Model identity missing` / `Model identity mismatch` / `bridgeCopy.denied` | `.field-error`（`var(--red-ink)`）或告警阶（`var(--amber-ink)` / `var(--amber-soft)` / `var(--amber-border)`） | `role="alert"` + 明确未改动草稿说明与下一步操作；建议图标 `alert` |
+
+### 9.3 交互反馈、披露门控与非阻断运行规范
+
+- **仅接入时展示凭据披露（`Q07(c)`）与回读失败不回滚（`Q08(d)`）**：
+  - 连接设置披露文案仅在首次接入或重填凭据/重连时展示，明确凭据静态加密、严格绑定当前配置/协议/Base URL 且拉取模型列表不发送店铺数据；修改 `baseUrl` 或 `protocol` 时即时展示 `Q08(a)` 行内重填提醒。
+  - 实时 `S-2` 保存成功必须逐字展示 `Saved. Models listed; generation not yet tested.`；仅改本地单价/预设时确认未发出外部请求且未改激活修订；服务端已提交但后续脱敏回读失败时，严禁谎称回滚，必须展示独立 `Reload the latest configuration` 按钮。
+- **显式 Test 确认与无密钥本地回环披露（`S-10` B.2 第 5 项、`Q17(b)`）**：
+  - Test 必须经可展开确认区（`aria-expanded`）显式触发，逐字告知将使用用户密钥向 `<endpointOrigin>` 发送一条短虚构消息、不发送任何店铺数据且可能产生约 200 tokens 计费；启用无密钥本地回环时在其下方另起一行展示 `Q17(b)` 无密钥说明；Test 结果仅展示结构化通过/告警/过期态，不回显原始响应正文。
+- **按目标端点确认的出站数据披露与同意门控（`10b(ii)`、`Q09(a)`）**：
+  - 使用原生 `<details>`/`<summary>` 列出允许出站的 `buildSafePrompts(ctx)` 字段范围与明确排除项，配合显式勾选框与禁用守卫（`disabled={!approved}`）控制 `Confirm and continue`；当目标 origin 或出站数据类别变更时要求重新同意，未变更时复用既有同意。
+- **受限主机（Held-Host）阻断态（`Q05(a)(i)`、`Q05(b)(i)`、`OQ-9a(ii)`）**：
+  - 主机处于资格核查暂停期时，允许离线保存为 `Inactive (held host)` 并跳过实时模型拉取（零出站请求），禁用 Test 按钮（`disabled={held}`）并阻断生成调用，同时展示原因与替代路径说明。
+- **非阻断式 CLI 配额看板、手动刷新与本地预览（`Q14(d)`、`OQ-C1`/`C2`/`C6`、`D1`、`3c`）**：
+  - `Status unavailable`、未配对工作站引导与 `0% remaining` **均属纯状态提示，严禁阻断 CLI 生成提交**；不支持自动轮询轰炸，由用户手动点击 `Refresh quota` 或 `Refresh all 9`，刷新期间通过 `role="status"` 播报 `Refreshing quota status...`、完成计数与部分失败摘要。
+  - `CLI model (this invocation only)` 与 `Reasoning effort (this invocation only)` 仅作用于当次请求，不写入默认偏好；超出静态审核列表的模型拒绝在 `role="alert"` 中给出允许列表引导且不覆盖非 CLI `D4-06A`。
+  - `D1` 本地预览默认保持 `Local preview (unsaved)`，仅在用户显式点击应用后写入本地草稿；`3c` 本地批量支持随时取消并准确汇报已完成/未开始数量，不静默回退云端。
+- **触控与窄屏适配**：保持 `.cli-controls select` / `.cli-quota input` 最小命中高度 `44px`、长标识 `overflow-wrap: anywhere`、`auto-fit` 响应式配额卡片栅格，以及价格/审计/退役凭据表格的 `.custom-endpoints__scroll` 容器级横向滚动（禁止整页横向溢出）。
+
+### 9.4 下游待合入范围边界（`S11-F3a` R2 与 `S11-F3b`）
+
+- 以下能力在 `origin/main`（`04687a58`）上**尚未合入前端 UI**，明确列为下游待实现切片；本设计系统**严禁**提前虚构未实现的 CSS Token、组件类名或状态徽标：
+  1. **`S11-F3a` R2（每日消费预警 80% / 100% 确认弹窗与应用内通知 UI）**：当前 `04687a58` 仅包含设置页中的 `Daily spend alert ceiling (USD)` 数值配置项（`CustomEndpointSettings.tsx:439-463`），尚未实现 `80%`/`100%` 预警确认弹窗、确认回执态与通知横幅。
+  2. **`S11-F3b`（私有自定义端点批量生成暂停 / 同意门控 / 固定修订重校验 / 终止 UI）**：当前 `04687a58` 已合入的批量 UI 仅涵盖 `S11-F5` 本地 CLI `3c` 批量（`CliQuotaDashboard.tsx:271-395`）与 `M2` 官方/既有批量（`cloudFeatures.tsx:1344-1381`），尚未实现私有自定义端点专属批量暂停、重同意、Pin 重校验与终止界面。
+  3. **自定义端点运行期生成接线（`S11-F3a` / `S11-F3b` 宿主接线）**：`CloudWorkbench`（`cloudFeatures.tsx`）与 `Catalog`/`Builder`/`SiteWorkspace`（`features.tsx`）中的自定义端点选择器、运行期同意门控、受限主机阻断提示、`L198-199` 重新同意/复用提示以及 `DefaultModelSettings.tsx:201` 的 `allowLoopback` 显式透传，均随下游切片补齐。
+
+### 9.5 Sweep #11 增量验收补充项
+
+- [ ] Sweep #11 全部可见文案与 `docs/copy/sweep11-custom-endpoint.md` 保持逐字一致，`J-Q4` 营销词/计费臆测/凭据回显/原始正文回显检查零违例，非 CLI `D4-06A` 中文提示保持未改动。
+- [ ] Sweep #11 新增与改动样式仅引用 `app/src/styles.css` 既有 `:root` 变量，零原始十六进制色值与未 token 化色值；文本与状态对比度满足 WCAG AA `>= 4.5:1`。
+- [ ] 受限主机态、配额 `Status unavailable` / `0% remaining`、刷新中与错误/警告态均具备非颜色可见文案与规范 ARIA（`role="status"`/`role="alert"`/`aria-invalid`/`aria-describedby`/`aria-busy`），且 `Status unavailable` 与 `0% remaining` 不阻断 CLI 提交。
+- [ ] 未对下游待实现切片（`S11-F3a` R2 预警确认 UI、`S11-F3b` 自定义批量 UI）编造未落地 Token、状态或组件契约。

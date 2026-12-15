@@ -240,7 +240,7 @@ describe("custom product batches", () => {
     { id: "second", status: "draft", description: " ", seoTitle: "" },
   ];
   const progress: BatchProgress = { state: "paused", targets: batchTargets(products), workspaceRevision: 1,
-    tone: "short", choice, items: [item], createdCount: 1, pause: "pin", reviewedRevision: ref.revision };
+    tone: "short", choice, items: [item], createdCount: 1, pause: "pin", reviewedRevision: ref.revision, reviewedRecipient: config };
   const base = { createdCount: 1, skippedCount: 0, suggestions: [item] };
   it("posts only the strict allowlist with an idempotency key and preserves receipts", async () => {
     const extras = { apiKey: "discard", provider: "mock", baseUrl: "discard", userId: "discard", items: [] };
@@ -297,13 +297,13 @@ describe("custom product batches", () => {
     };
     vi.stubGlobal("fetch", fetcher);
     try {
-      const result = await resumeCustomBatch(session, config, progress, signal, () => true, publish);
+      const result = await resumeCustomBatch(session, config, progress, true, signal, () => true, publish);
       expect(result).toMatchObject({ state: "completed", createdCount: 3 });
       expect(result?.items[0]).toBe(item);
       expect(calls).toEqual(progress.targets.slice(1));
       expect(publish).toHaveBeenCalledTimes(2);
       calls.length = 0;
-      await resumeCustomBatch(session, config, progress, signal, () => calls.length === 0, publish);
+      await resumeCustomBatch(session, config, progress, true, signal, () => calls.length === 0, publish);
       expect(calls).toEqual([progress.targets[1]]);
       expect(publish).toHaveBeenCalledTimes(2);
     } finally {
@@ -328,10 +328,10 @@ describe("custom product batches", () => {
     };
     vi.stubGlobal("fetch", fetcher);
     try {
-      const start = { ...progress, pause };
-      await resumeCustomBatch(session, { ...config, revision: 4 }, start, signal, () => true, vi.fn());
+      const start = { ...progress, pause, renewConsent: pause === "consent" };
+      await resumeCustomBatch(session, { ...config, revision: 4 }, start, true, signal, () => true, vi.fn());
       expect(calls).toEqual([]);
-      const result = await resumeCustomBatch(session, config, start, signal, () => true, vi.fn());
+      const result = await resumeCustomBatch(session, config, start, true, signal, () => true, vi.fn());
       expect(calls).toEqual(pause === "pin" ? ["description"] : ["consent", "description"]);
       expect(result).toMatchObject({ state: "halted", items: [item], message: expect.stringContaining("processed and billed") });
     } finally {

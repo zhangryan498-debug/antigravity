@@ -31,7 +31,8 @@ const queue = (page: Page) => page.getByTestId("suggestion-queue");
 const common = { language: "zh-CN", tone: "克制、真实、现代独立品牌编辑感" };
 const fields = ["description", "seoTitle"];
 const override = { model: "custom-beta", reasoningEffort: "high" };
-const initial = { ...common, fields, maxProducts: 10, configRef, revision: 1, ...override };
+const defaults = { ...common, fields, maxProducts: 10, configRef, revision: 1 };
+const initial = { ...defaults, ...override };
 
 function suggestion(tenantId: string, field: string) {
   const first = field === "description";
@@ -53,18 +54,18 @@ interface Outcome {
   code?: string;
   causes?: readonly string[];
   admin?: boolean;
-  adopt?: boolean;
+  edit?: "adopt" | "pin" | "consent" | "combined";
 }
 
-async function setup(page: Page, { status = 200, code, causes, admin, adopt }: Outcome = {}) {
-  const consent = code === "CUSTOM_CONSENT_REQUIRED";
-  const paused = consent || code === "PIN_REVALIDATION_REQUIRED";
+async function setup(page: Page, { status = 200, code, causes, admin, edit }: Outcome = {}) {
+  const changeRecipient = edit === "consent" || edit === "combined";
   const detail = {
     configRef, revision: 1, name: "Private fixture", protocol: "openai-compatible",
-    baseUrl: consent ? "http://127.0.0.1:8000/v1" : "https://models.example.com/v1",
-    hasCredential: !consent, inactive: false, consentCategories: ["products"],
+    baseUrl: changeRecipient ? "http://127.0.0.1:8000/v1" : "https://models.example.com/v1",
+    hasCredential: !changeRecipient, inactive: false, consentCategories: ["products"],
     defaultModelId: "custom-alpha", supportsReasoningEffort: true, reasoningEffort: "medium",
-    presetModels: ["custom-alpha", "custom-beta"], prices: [], pin: null,
+    presetModels: ["custom-alpha", "custom-beta"], prices: [],
+    pin: null as null | { model_id: string; reasoning_effort: string },
   };
   const api = "**/api/v1/tenants/*/";
   if (admin) {
@@ -141,13 +142,33 @@ async function setup(page: Page, { status = 200, code, causes, admin, adopt }: O
       saved.push(item);
       return route.fulfill({ json: { suggestion: item, custom: item.custom } });
     }
-    if (paused || adopt) detail.revision = 2;
-    if (consent) {
-      detail.baseUrl = "http://127.0.0.1:9000/v1";
-      detail.consentCategories = [];
-    }
-    const items = fields.slice(0, code ? 1 : 2).map(field => suggestion(tenantId, field));
+    const items = [suggestion(tenantId, fields[0])];
     saved.splice(0, saved.length, ...items);
+    if (edit) {
+      if (body.model || body.reasoningEffort) {
+        detail.pin = { model_id: body.model ?? detail.defaultModelId, reasoning_effort: body.reasoningEffort };
+      }
+      detail.revision++;
+      detail.pin = null;
+      if (changeRecipient) {
+        detail.baseUrl = "http://127.0.0.1:9000/v1";
+        detail.consentCategories = [];
+        detail.presetModels = [];
+      } else detail.name = "Updated fixture";
+      // Match server admission order after the first saved item and a non-retiring edit.
+      if ((body.model || body.reasoningEffort) && !detail.pin) {
+        status = 409;
+        code = "PIN_REVALIDATION_REQUIRED";
+      } else if (!detail.consentCategories.includes("products")) {
+        status = 403;
+        code = "CUSTOM_CONSENT_REQUIRED";
+      }
+    }
+    const paused = code === "CUSTOM_CONSENT_REQUIRED" || code === "PIN_REVALIDATION_REQUIRED";
+    if (!code) {
+      items.push(suggestion(tenantId, fields[1]));
+      saved.push(items[1]);
+    }
     return route.fulfill({ status, json: {
       state: paused ? "paused" : code ? "halted" : "completed",
       createdCount: items.length, skippedCount: 0, causes,
@@ -175,20 +196,100 @@ async function setup(page: Page, { status = 200, code, causes, admin, adopt }: O
 
   if (admin) expect(await page.evaluate(() => JSON.parse(sessionStorage.getItem("businesshub-cloud-session:v1")!).role)).toBe("admin");
   await config(page).selectOption(configRef);
-  await page.getByRole("combobox", { name: "Preset models" }).selectOption(override.model);
-  await page.getByRole("combobox", { name: "Reasoning effort" }).selectOption(override.reasoningEffort);
+  if (edit !== "adopt" && edit !== "consent") {
+    await page.getByRole("combobox", { name: "Preset models" }).selectOption(override.model);
+    await page.getByRole("combobox", { name: "Reasoning effort" }).selectOption(override.reasoningEffort);
+  }
   return { detail, sends, events, spend };
 }
 
+const marker = /custom-alerts|daily spend|spend[-_:]?alert|alert[-_:]?(ack|claim|delivery)|custom-beta|models\.example|\btotal\b|totalUsdMicros|8123456|11567890|\d{4}-\d\d-\d\d.{0,32}(in-app|modal|80|100)/i;
+
+function hasMarker(value: string) {
+  // Ignore complete timestamp values, including those inside JSON stored as a string.
+  const content = value.replace(/(?:^|\\?")\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)(?=\\?"|$)/g, "");
+  return content.includes(configRef) || marker.test(content);
+}
+
+async function readStorage(page: Page) {
+  return page.evaluate(async () => {
+    function read<T>(request: IDBRequest<T>) {
+      return new Promise<T>((resolve, reject) => {
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+    }
+    const databases: unknown[] = [];
+    for (const { name } of await indexedDB.databases()) {
+      const db = await read(indexedDB.open(name!));
+      try {
+        databases.push(name);
+        for (const storeName of db.objectStoreNames) {
+          const store = db.transaction(storeName).objectStore(storeName);
+          databases.push(storeName, ...await Promise.all([read(store.getAllKeys()), read(store.getAll())]));
+        }
+      } finally {
+        db.close();
+      }
+    }
+    const entries: string[] = [];
+    for (const name of await caches.keys()) {
+      const cache = await caches.open(name);
+      entries.push(name);
+      for (const request of await cache.keys()) entries.push(request.url);
+      for (const response of await cache.matchAll()) entries.push(await response.text());
+    }
+    return {
+      local: JSON.stringify(localStorage), session: JSON.stringify(sessionStorage), cookie: document.cookie,
+      databases: JSON.stringify(databases), entries: JSON.stringify(entries),
+    };
+  });
+}
+
 async function checkStorage(page: Page) {
-  const surfaces = await page.evaluate(async () => [
-    localStorage, sessionStorage, await indexedDB.databases(), document.cookie, await caches.keys(),
-  ].map(value => JSON.stringify(value)));
-  for (const stored of surfaces) {
-    expect(stored.includes(configRef)).toBe(false);
-    expect(stored).not.toMatch(/custom-alerts|daily spend|spend[-_:]?alert|alert[-_:]?(ack|claim|delivery)|custom-beta|models\.example|totalUsdMicros|8123456|11567890|2026-12-1[45](?!T\d\d:).{0,12}(in-app|modal|80|100)/i);
+  for (const [surface, stored] of Object.entries(await readStorage(page))) {
+    expect(hasMarker(stored), surface).toBe(false);
   }
 }
+
+test("storage scan distinguishes complete timestamps from markers and reads stored contents", async ({ page }) => {
+  const timestamp = "2026-12-15T15:18:40.804Z";
+  for (const clean of [timestamp, JSON.stringify({ createdAt: timestamp }), JSON.stringify(JSON.stringify({ timestamp }))]) {
+    expect(hasMarker(clean)).toBe(false);
+  }
+  for (const value of ["2026-12-14/80", "2026-12-14T10:00/80", timestamp + "/100",
+    "2026-12-14:modal", "2026-12-14:in-app", "alert-ack", "total", "totalUsdMicros"]) {
+    expect(hasMarker(value), value).toBe(true);
+  }
+  await page.route("**/storage-test", route => route.fulfill({ contentType: "text/html", body: "<p>Storage</p>" }));
+  await page.goto("/storage-test");
+  await checkStorage(page);
+  await page.evaluate(async () => {
+    await new Promise<void>((resolve, reject) => {
+      const open = indexedDB.open("fixture");
+      open.onupgradeneeded = () => open.result.createObjectStore("rows");
+      open.onerror = () => reject(open.error);
+      open.onsuccess = () => {
+        const db = open.result;
+        const tx = db.transaction("rows", "readwrite");
+        tx.onabort = () => reject(tx.error);
+        tx.oncomplete = () => { db.close(); resolve(); };
+        tx.objectStore("rows").put({ nested: "2026-12-14T10:00/80" }, "alert-ack");
+      };
+    });
+    const cache = await caches.open("fixture");
+    await cache.put("/2026-12-14:modal", new Response("totalUsdMicros"));
+  });
+  const { databases, entries } = await readStorage(page);
+  for (const [content, key, payload] of [
+    [databases, "alert-ack", "2026-12-14T10:00/80"], [entries, "2026-12-14:modal", "totalUsdMicros"],
+  ]) {
+    expect(content).toContain(key);
+    expect(content).toContain(payload);
+    expect(hasMarker(content.replace(key, ""))).toBe(true);
+    expect(hasMarker(content.replace(payload, ""))).toBe(true);
+  }
+});
 
 async function completed(page: Page) {
   await expect(batch(page)).toBeEnabled();
@@ -202,51 +303,63 @@ async function completed(page: Page) {
 }
 
 test("same-recipient edit retains consent, per-field receipts and strict custom selection", async ({ page }) => {
-  const { sends } = await setup(page, { adopt: true });
+  const { sends } = await setup(page, { edit: "adopt" });
   await batch(page).click();
   await completed(page);
   await expect(result(page)).toContainText("your existing consent");
-  expect(sends).toStrictEqual([initial]);
+  expect(sends).toStrictEqual([defaults]);
   await config(page).selectOption("");
   await batch(page).click();
   await expect.poll(() => sends.length).toBe(2);
   expect(sends[1]).toStrictEqual({ ...common, fields, provider: "openai" });
 });
 
-const needsConsent = { status: 403, code: "CUSTOM_CONSENT_REQUIRED" };
-for (const mode of ["consent", "pin", "invalid", "drift"]) {
+for (const mode of ["consent", "pin", "combined", "invalid", "drift", "recipient", "workspace"] as const) {
   test("pause and review remaining fields — " + mode, async ({ page }) => {
-    const pin = mode === "pin";
-    const { sends, detail } = await setup(page, pin ?
-      { status: 409, code: "PIN_REVALIDATION_REQUIRED" } : needsConsent);
+    const pin = mode !== "consent";
+    const first = pin ? initial : defaults;
+    const { sends, detail } = await setup(page, { edit: !pin ? "consent" : mode === "pin" ? "pin" : "combined" });
+    const response = page.waitForResponse(res => res.url().endsWith("/suggestions/batch-generate"));
     await batch(page).click();
+    const pause = await response;
+    expect(pause.status()).toBe(pin ? 409 : 403);
+    expect((await pause.json()).error.code).toBe(pin ? "PIN_REVALIDATION_REQUIRED" : "CUSTOM_CONSENT_REQUIRED");
+    expect(detail.pin).toBeNull();
     const region = result(page);
     await expect(region).toContainText("Completed items (1)");
     await expect(queue(page)).toContainText("Saved description");
     await expect(batch(page)).toBeDisabled();
     await expect(config(page)).toBeDisabled();
-    await expect(region).toContainText("custom-beta high");
+    await expect(region).toContainText(pin ? "custom-beta high" : "custom-alpha");
+    await expect(region).toContainText("r2");
     const resume = region.getByRole("button", { name: pin ? "Revalidate and resume" : "Review consent and resume" });
-    if (!pin) {
+    if (mode !== "pin") {
+      expect(detail.consentCategories).toEqual([]);
       await expect(region).toContainText("http://127.0.0.1:9000");
       await expect(resume).toBeDisabled();
-      if (mode === "invalid") await page.setViewportSize({ width: 390, height: 844 });
+      if (mode === "combined") await page.setViewportSize({ width: 390, height: 844 });
       await expect.poll(() => region.evaluate(el => {
         const right = el.getBoundingClientRect().right;
-        return Array.from(el.querySelectorAll("input, label, button, p, strong"))
+        return right <= window.innerWidth + 1 && Array.from(el.querySelectorAll("input, label, button, p, strong"))
           .every(child => child.getBoundingClientRect().right <= right + 1);
       })).toBe(true);
       const approval = region.getByRole("checkbox");
-      if (mode === "drift") await approval.press("Space");
-      else await approval.check();
+      await expect(approval).not.toBeChecked();
+      await approval.press("Space");
       await expect(approval).toBeChecked();
-    }
+    } else await expect(region.getByRole("checkbox")).toHaveCount(0);
     await expect(resume).toBeEnabled();
-    expect(sends).toStrictEqual([initial]);
+    expect(sends).toStrictEqual([first]);
     if (mode === "invalid") detail.supportsReasoningEffort = false;
     if (mode === "drift") detail.revision++;
-    await resume.click();
-    if (mode === "invalid" || mode === "drift") {
+    if (mode === "recipient") detail.baseUrl = "http://127.0.0.1:9001/v1";
+    if (mode === "workspace") await page.route("**/api/v1/tenants/*/workspace", async route => {
+      const response = await route.fetch();
+      const workspace = await response.json();
+      await route.fulfill({ response, json: { ...workspace, revision: workspace.revision + 1 } });
+    });
+    await resume.press("Enter");
+    if (["invalid", "drift", "recipient", "workspace"].includes(mode)) {
       await expect(region).toContainText(generationCopy.CONFIG_UNAVAILABLE);
       await expect(resume).toHaveCount(0);
       await region.getByRole("button", { name: "Cancel remaining items" }).click();
@@ -254,12 +367,12 @@ for (const mode of ["consent", "pin", "invalid", "drift"]) {
       await config(page).selectOption("");
       await expect(batch(page)).toBeEnabled();
       await expect(queue(page)).toContainText("Saved description");
-      expect(sends).toStrictEqual([initial]);
+      expect(sends).toStrictEqual([first]);
       return;
     }
     await completed(page);
-    expect(sends).toStrictEqual([initial, ...(pin ? [] : [{ category: "products" }]), {
-      ...common, ...override, configRef, revision: 2,
+    expect(sends).toStrictEqual([first, ...(mode === "pin" ? [] : [{ category: "products" }]), {
+      ...common, ...(pin ? override : {}), configRef, revision: 2,
       target: { kind: "product", productId: "p-shirt", field: "seoTitle" },
     }]);
   });
@@ -334,7 +447,6 @@ for (const role of ["owner", "admin"]) {
     await verifyAlert(page, 80, "$8.123456");
     await completed(page);
     expect(events).toEqual(["read", "2026-12-14/80", "2026-12-14/100", "read", "read", "2026-12-15/80"]);
-    const defaults = { ...common, fields, maxProducts: 10, configRef, revision: 1 };
     expect(sends).toStrictEqual([initial, defaults, defaults]);
   });
 }

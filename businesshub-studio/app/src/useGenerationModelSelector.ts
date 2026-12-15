@@ -215,8 +215,8 @@ export function useCustomGeneration(session: CloudSession | null, category: Data
   }
   const paused = state?.batch?.state === "paused";
   const batchSelection = state && config && customSelection(config, "products", state.choice, !!state.retired);
-  async function submitBatch(tone: string, live: () => boolean, resume = false) {
-    if (!state || !config || state.loading || paused !== resume || (!resume && !batchSelection?.ok)) return;
+  async function submitBatch(tone: string, live: () => boolean, resume?: { productsApproved: boolean }) {
+    if (!state || !config || state.loading || paused !== !!resume || (!resume && !batchSelection?.ok)) return;
     const { signal, session } = state;
     const valid = () => live() && !signal.aborted;
     if (!valid()) return;
@@ -240,7 +240,7 @@ export function useCustomGeneration(session: CloudSession | null, category: Data
           set({ ...next, batch: { ...previous, reviewedRevision: undefined }, error: generationCopy.CONFIG_UNAVAILABLE });
           return;
         }
-        const result = await resumeCustomBatch(session, fresh, previous, signal, valid,
+        const result = await resumeCustomBatch(session, fresh, previous, resume.productsApproved, signal, valid,
           partial => set({ ...next, batch: partial }));
         if (!valid() || !result) return;
         batch = result;
@@ -274,10 +274,16 @@ export function useCustomGeneration(session: CloudSession | null, category: Data
           next = { ...next, error: undefined, batch: { ...batch, message: fillTemplate(batchCopy.adopted,
             { endpointOrigin: new URL(updated.baseUrl).origin }) } };
         }
-        if (updated && batch.pause && (batch.pause === "consent" ||
-            (updated.baseUrl === fresh.baseUrl && updated.protocol === fresh.protocol))) {
-          const candidate = { ...batch, reviewedRevision: updated.revision };
-          if (canResumeConfig(updated, candidate)) {
+        if (updated && batch.pause && updated.revision && updated.revision > (fresh.revision ?? 0)) {
+          const { id, baseUrl, protocol, credential } = updated;
+          const changed = baseUrl !== fresh.baseUrl || protocol !== fresh.protocol;
+          // A keyless recipient edit clears both approvals. The server reports the pin first.
+          const keylessEdit = changed && credential === "keyless" && fresh.credential === "keyless";
+          const renewConsent = batch.pause === "consent" ||
+            (keylessEdit && !updated.consentCategories?.includes("products"));
+          const candidate = { ...batch, reviewedRevision: updated.revision, renewConsent,
+            reviewedRecipient: { id, baseUrl, protocol, credential } };
+          if ((!changed || (keylessEdit && renewConsent)) && canResumeConfig(updated, candidate)) {
             batch = candidate;
             next = { ...next, batch, retired: undefined, error: undefined };
           }

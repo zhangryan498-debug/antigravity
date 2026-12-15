@@ -303,7 +303,7 @@ export function CliModelControls({ selection }: { selection: CliSelection }) {
 }
 
 export function CustomBatchResult({ custom, busy, resume }: {
-  custom: ReturnType<typeof useCustomGeneration>; busy: boolean; resume: () => void;
+  custom: ReturnType<typeof useCustomGeneration>; busy: boolean; resume: (decision: { productsApproved: boolean }) => void;
 }) {
   const { state, config, cancelBatch } = custom;
   const batch = state?.batch;
@@ -312,7 +312,7 @@ export function CustomBatchResult({ custom, busy, resume }: {
   const prompt = batch.pause && batchCopy[batch.pause];
   const remaining = remainingTargets(batch);
   const endpointOrigin = config && new URL(config.baseUrl).origin;
-  const needsConsent = batch.pause === "consent";
+  const needsConsent = batch.renewConsent;
   const canResume = config && canResumeConfig(config, batch);
   return <section style={{ minWidth: 0, overflowWrap: "anywhere" }} aria-label="批量生成结果">
     {batch.message && <p className={batch.state === "halted" ? "cloud-error-banner" : "m2-notice"} role={batch.state === "halted" ? "alert" : "status"}>{batch.message}</p>}
@@ -321,7 +321,7 @@ export function CustomBatchResult({ custom, busy, resume }: {
       {canResume && endpointOrigin ? <>
         <p>{fillTemplate(prompt[1], { completedCount: String(batch.createdCount),
           remainingCount: String(remaining.length), endpointOrigin })}</p>
-        <p>{config.configName} · {endpointOrigin} · {batch.choice.model || config.defaultModelId} {batch.choice.reasoningEffort}</p>
+        <p>{config.configName} · r{batch.reviewedRevision} · {endpointOrigin} · {batch.choice.model || config.defaultModelId} {batch.choice.reasoningEffort}</p>
         <p>继续后将逐条提交剩余字段，已完成的字段不会重复提交。</p>
         {needsConsent && <>
           <strong>{connectionCopy.disclosure}</strong>
@@ -334,7 +334,7 @@ export function CustomBatchResult({ custom, busy, resume }: {
             onChange={event => setConfirmed(event.target.checked)} />{fillTemplate(connectionCopy.approve, { endpointOrigin })}</label>
         </>}
         <button type="button" className="button button-primary" disabled={busy || (needsConsent && !confirmed)}
-          onClick={resume}>{prompt[2]}</button>
+          onClick={() => resume({ productsApproved: confirmed })}>{prompt[2]}</button>
       </> : <p role="alert">{copy.CONFIG_UNAVAILABLE}</p>}
       <button type="button" className="button button-secondary" disabled={busy} onClick={cancelBatch}>{prompt[3]}</button>
     </div>}

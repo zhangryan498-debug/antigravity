@@ -132,6 +132,8 @@ export type BatchProgress = {
   message?: string;
   pause?: "consent" | "pin";
   reviewedRevision?: number;
+  reviewedRecipient?: Pick<StoredCustomConfig, "id" | "baseUrl" | "protocol" | "credential">;
+  renewConsent?: boolean;
 };
 
 export function batchTargets(products: readonly { id: string; status: string; description: string; seoTitle: string }[]): ProductTarget[] {
@@ -155,8 +157,11 @@ export function canResumeBatch(batch: BatchProgress, workspaceRevision: number, 
 export function canResumeConfig(config: StoredCustomConfig, batch: BatchProgress) {
   if (batch.state !== "paused" || !batch.pause || config.inactive || config.revision !== batch.reviewedRevision ||
       !remainingTargets(batch).length || (batch.choice.reasoningEffort && !config.supportsReasoningEffort)) return false;
-  // Only a consent pause can supply the missing approval. Validate the selection before writing it.
-  return customSelection(batch.pause === "consent" ? { ...config, consentCategories: ["products"] } : config,
+  const recipient = batch.reviewedRecipient;
+  if (!recipient || recipient.id !== config.id || recipient.baseUrl !== config.baseUrl ||
+      recipient.protocol !== config.protocol || recipient.credential !== config.credential) return false;
+  // Validate the proposed choice before allowing a consent write.
+  return customSelection(batch.renewConsent ? { ...config, consentCategories: ["products"] } : config,
     "products", batch.choice).ok;
 }
 
@@ -178,12 +183,13 @@ export function haltMessage(error: unknown, causes: string[], progress: BatchPro
 
 // Batch admission has no cursor. Reposting would bill completed fields again.
 export async function resumeCustomBatch(session: CloudSession, config: StoredCustomConfig, progress: BatchProgress,
-  signal: AbortSignal, live: () => boolean, publish: (next: BatchProgress) => void) {
+  productsApproved: boolean, signal: AbortSignal, live: () => boolean, publish: (next: BatchProgress) => void) {
   if (!live() || signal.aborted || !canResumeConfig(config, progress)) return;
   const targets = remainingTargets(progress);
   let current = progress;
   try {
-    if (progress.pause === "consent") {
+    if (progress.renewConsent) {
+      if (!productsApproved) return;
       const consentCategories = await customSettingsClient(session, signal).consent(config, "products");
       config = { ...config, consentCategories };
     }

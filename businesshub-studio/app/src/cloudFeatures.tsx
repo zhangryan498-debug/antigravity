@@ -1348,7 +1348,7 @@ export function CloudWorkbench({
     }
   };
 
-  const handleBatchGenerateMissing = async (resume = false) => {
+  const handleBatchGenerateMissing = async (resume?: { productsApproved: boolean }) => {
     if (!session || models.snapshot.mode === "cli") return;
     const busyLock = claimBusy("batch-ai");
     if (!busyLock) return;
@@ -2916,7 +2916,7 @@ export function CloudWorkbench({
 
             {custom && <CustomResultWarnings warnings={custom.state?.warnings} />}
             {custom?.state?.batch && <CustomBatchResult key={custom.state.generation} custom={custom}
-              busy={Boolean(busy)} resume={() => void handleBatchGenerateMissing(true)} />}
+              busy={Boolean(busy)} resume={decision => void handleBatchGenerateMissing(decision)} />}
             {/* 建议审核列表 */}
             <div
               className="suggestion-queue"

@@ -4,6 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { mock } from "node:test";
 import { AiRequestBudget, runValidatedSuggestionGeneration } from "../server/dist/modules/ai/providers.js";
 import { generateCustomOpenAi, discoverCustomModels } from "../server/dist/modules/ai/custom.js";
@@ -33,6 +34,18 @@ export async function stallGeneration(script, generate) {
   script.delayMs = 3000;
   try { return await generate(); }
   finally { deadline.mock.restore(); delete script.delayMs; }
+}
+
+export async function stallTest(script, send) {
+  const original = OutboundClient.prototype.timedSend;
+  const deadlines = [];
+  const hook = mock.method(OutboundClient.prototype, "timedSend", function(url, input, ms, custom) {
+    deadlines.push(ms);
+    return original.call(this, url, input, custom && ms === 15000 ? 500 : ms, custom);
+  });
+  script.delayMs = 3000;
+  try { await send(); return deadlines; }
+  finally { hook.mock.restore(); delete script.delayMs; }
 }
 
 export function observeDebits() {
@@ -90,7 +103,8 @@ function reply(script, protocol, model, test) {
   const usage = script.usage === "absent" ? undefined : {[input]: 10, [output]: values[script.usage ?? "normal"]};
   const identity = {equal: model, mismatch: "other", missing: undefined, empty: "", whitespace: "   "};
   const id = identity[script.identity ?? "equal"];
-  const text = test ? (script.invalidTest ? "not JSON" : '{"ok":true}')
+  const text = test ? (script.invalidTest === "ok_field_mismatch" ? JSON.stringify({ok: false, detail: script.canary})
+    : script.invalidTest ? script.canary ?? "not JSON" : '{"ok":true}')
     : JSON.stringify({content: "Offline suggestion", rationale: "Offline fixture"});
   if (gemini) return {modelVersion: id, usageMetadata: usage, candidates: [{content: {parts: [{text}]}}]};
   if (anthropic) return {model: id, usage, content: [{type: "text", text}]};
@@ -129,6 +143,16 @@ function wire(script, counts, calls) {
         reasoningEffort: body.reasoning_effort ?? body.output_config?.effort ?? body.thinking?.effort
           ?? body.generationConfig?.thinkingConfig?.thinkingLevel,
         maxTokens: body.max_tokens ?? body.generationConfig?.maxOutputTokens});
+      if (test) {
+        calls.at(-1).syntheticOnly = isDeepStrictEqual(body, {
+          model, messages: [{role: "user", content: 'Reply with {"ok":true}.'}], max_tokens: 16,
+        });
+        calls.at(-1).authHeaders = ["authorization", "x-api-key", "x-goog-api-key"].filter(k => k in req.headers).length;
+        if (script.gate) {
+          script.gate.enter();
+          await script.gate.release;
+        }
+      }
       if (script.disconnect) return req.socket.destroy();
       const payload = discovery ? listResponse(script, gemini) : reply(script, protocol, model, test);
       const data = discovery && script.list === "non-json" ? "not JSON" : JSON.stringify(payload);
@@ -180,7 +204,11 @@ export async function startCustomStack(createVite, accounting = false) {
     const transport = {
       allowCustomLoopback: true,
       lookup: async name => isFixture(name) ? [{address: "93.184.216.34", family: 4}] : deny(),
-      httpRequest: deny,
+      httpRequest(options, receive) {
+        if (options.hostname !== host || options.port !== stubPort || options.headers.Host !== host + ":" + stubPort) return deny();
+        counts.sends++;
+        return request(options, receive);
+      },
       httpsRequest(options, receive) {
         if (options.hostname !== "93.184.216.34" || !isFixture(options.headers.Host) || options.port !== 443) return deny();
         counts.sends++;
@@ -213,7 +241,7 @@ export async function startCustomStack(createVite, accounting = false) {
     async function start() {
       repo = new SqliteRepository(join(dir, "custom.sqlite"));
       api = createBusinessHubServer({repo, ...startup, corsOrigin: origin, appEnv: "development",
-        outboundClient: client, customTestTransport: transport, fetchImpl: accounting ? fetchImpl : deny,
+        outboundClient: client, customTestTransport: transport, customTestNow: () => script.now ?? Date.now(), fetchImpl: accounting ? fetchImpl : deny,
         providerConfig: {allowMockFallback: false, openaiApiKey: accounting ? apiKey : "", ...(accounting && {openaiBaseUrl: legacyBase, openaiModel: modelId}), anthropicApiKey: "", geminiApiKey: ""}});
       apiPort = await listen(api, apiPort);
     }

@@ -1,7 +1,10 @@
 // A1r2 F2-S2: model selector block for a generation form. Renders nothing in
 // legacy mode (the form keeps its provider dropdown), the Copy-1 mode rows
-// (D4-10 CLI, D4-07A forbidden, D4-08 first-load failure) without a selector,
+// (D4-10 legacy CLI, D4-07A forbidden, D4-08 first-load failure) without a selector,
 // and otherwise the read-only provider plus the D4 selector.
+import { useId, useSyncExternalStore } from "react";
+import { quotaCopy } from "./domain/cliQuota";
+import type { CliSelection } from "./domain/modelSelector";
 import { ModelSelector } from "./ModelSelector";
 import { D4_SELECTOR_COPY } from "./useGenerationModelSelector";
 import {
@@ -24,13 +27,16 @@ export type GenerationModelFieldProps = {
   kind: FormKind;
   snapshot: WiringSnapshot;
   controller: GenerationModelController;
+  cliSelection?: CliSelection;
 };
 
-export function GenerationModelField({ id, kind, snapshot, controller }: GenerationModelFieldProps) {
+export function GenerationModelField({ id, kind, snapshot, controller, cliSelection }: GenerationModelFieldProps) {
   if (snapshot.mode === "legacy") return null;
   return (
     <div id={id} className="generation-model-field" style={{ gridColumn: "1 / -1" }}>
-      {snapshot.mode === "cli" ? <p role="status">{D4["D4-10"]}</p> : null}
+      {snapshot.mode === "cli" && (cliSelection
+        ? <CliModelControls selection={cliSelection} />
+        : <p role="status">{D4["D4-10"]}</p>)}
       {snapshot.mode === "forbidden" ? <p role="alert">{D4["D4-07A"]}</p> : null}
       {snapshot.mode === "failed" ? (
         <>
@@ -52,15 +58,15 @@ export function GenerationModelField({ id, kind, snapshot, controller }: Generat
   );
 }
 
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { useCustomGeneration } from "./useGenerationModelSelector";
 import { D4_SETTINGS_UI_COPY } from "./domain/defaultModelSettings";
 import {
   generationCopy as copy, connectionCopy, CUSTOM_ENDPOINT_COPY, REASONING_EFFORTS,
   fillTemplate, pricingStatus, pricingCopy, type ReasoningEffort,
 } from "./domain/customEndpoint";
-import { canReadSpendAlerts, customSettingsClient, type CloudSession } from "./domain/cloudClient";
-import { type resultWarnings, spendNotice } from "./domain/modelSelectorCustom";
+import { CloudApiError, canReadSpendAlerts, customSettingsClient, type CloudSession } from "./domain/cloudClient";
+import { type resultWarnings, deliverSpendAlerts, type SpendNotice } from "./domain/modelSelectorCustom";
 
 function editSettings() {
   const heading = Array.from(document.querySelectorAll("h2")).find(h => h.textContent === D4_SETTINGS_UI_COPY.heading);
@@ -152,56 +158,146 @@ export function CustomResultWarnings({ warnings }: { warnings?: ReturnType<typeo
   )) ?? null;
 }
 
-// Shared by the workbench and Catalog for this page session only.
-const seenSpendAlerts = new Set<string>();
-type SpendMessage = NonNullable<ReturnType<typeof spendNotice>>;
-
 function SpendAlerts({ session, generation }: { session: CloudSession; generation?: number }) {
-  const [display, setDisplay] = useState<{ day: string; messages: SpendMessage[] }>();
-  useEffect(() => {
-    const controller = new AbortController();
-    const { signal } = controller;
-    void customSettingsClient(session, signal).alerts().then(summary => {
-      if (signal.aborted) return;
-      const { localDay, alerts } = summary;
-      if (!summary.enabled || !localDay || !alerts.length || !summary.timezone || !summary.ceilingMicros) {
-        setDisplay(undefined);
-        return;
-      }
-      const messages: SpendMessage[] = [];
-      for (const { threshold, totalUsdMicros } of alerts) {
-        for (const channel of ["in-app", "modal"] as const) {
-          const notice = spendNotice(session, summary, {
-            route: { tenantId: session.tenant.id, userId: session.user.id, localDay, threshold, channel },
-            display: { totalSpendUsd: totalUsdMicros / 1e6 },
-          }, seenSpendAlerts);
-          if (notice) messages.push(notice);
+  const [display, setDisplay] = useState<{ notice: SpendNotice; dismiss: () => void }>();
+  const refresh = useRef<() => void>(() => {});
+  useLayoutEffect(() => {
+    let controller: AbortController | undefined;
+    let timer: number | undefined;
+    function reset() {
+      controller?.abort();
+      window.clearInterval(timer);
+      setDisplay(undefined);
+      refresh.current = () => {};
+    }
+    function start() {
+      reset();
+      if (document.visibilityState === "hidden" || !canReadSpendAlerts(session)) return;
+      controller = new AbortController();
+      const { signal } = controller;
+      const ready = () => !signal.aborted && document.visibilityState !== "hidden" && canReadSpendAlerts(session);
+      const client = customSettingsClient(session, signal);
+      const present = (notice: SpendNotice) => new Promise<void>(resolve => {
+        const dismiss = () => {
+          signal.removeEventListener("abort", dismiss);
+          if (!signal.aborted) setDisplay(undefined);
+          resolve();
+        };
+        signal.addEventListener("abort", dismiss, { once: true });
+        setDisplay({ notice, dismiss });
+      });
+      let running = false;
+      let queued = false;
+      async function refreshAlerts() {
+        if (running) {
+          queued = true;
+          return;
+        }
+        running = true;
+        try {
+          do {
+            queued = false;
+            await deliverSpendAlerts(client, ready, present, current => {
+              window.clearInterval(timer);
+              timer = window.setInterval(() => {
+                if (!signal.aborted && !current()) start();
+              }, 1000);
+            });
+          } while (queued && ready());
+        } catch (error) {
+          // An uncertain claim is never presented or automatically retried.
+          if (!signal.aborted && error instanceof CloudApiError && [401, 403].includes(error.statusCode)) reset();
+        } finally {
+          running = false;
         }
       }
-      setDisplay(previous => ({
-        day: localDay,
-        messages: previous?.day === localDay ? [...previous.messages, ...messages] : messages,
-      }));
-    }).catch(() => { /* Advisory reads never change generation state. */ });
-    return () => controller.abort();
-  }, [session, generation]);
-  if (!display?.messages.length) return null;
+      refresh.current = refreshAlerts;
+      void refreshAlerts();
+    }
+    document.addEventListener("visibilitychange", start);
+    start();
+    return () => {
+      document.removeEventListener("visibilitychange", start);
+      reset();
+    };
+  }, [session]);
+  useEffect(() => {
+    if (generation) refresh.current();
+  }, [generation]);
+  if (!display) return null;
+  const { notice, dismiss } = display;
   return <div style={{ gridColumn: "1 / -1", minWidth: 0, overflowWrap: "anywhere" }}>
-    {display.messages.map(message => (
-      <CustomSpendNotice key={display.day + message.message} notice={message} />
-    ))}
+    <p role="status">{notice.notification}</p>
+    <dialog open aria-label={notice.title} style={{ position: "static", width: "auto", maxWidth: "100%",
+      boxSizing: "border-box", background: "var(--surface-soft)", color: "inherit", border: "1px solid var(--line-strong)",
+      borderRadius: "var(--radius-lg)" }}>
+      <strong>{notice.title}</strong>
+      <p>{notice.message}</p>
+      <button type="button" className="button button-secondary" onClick={dismiss}>{notice.dismiss}</button>
+    </dialog>
   </div>;
 }
 
-export function CustomSpendNotice({ notice }: { notice: NonNullable<ReturnType<typeof spendNotice>> }) {
-  const [dismissed, dismiss] = useState(false);
-  if (!notice.title) return <p role="status">{notice.message}</p>;
-  if (dismissed) return null;
-  return <dialog open aria-label={notice.title} style={{ position: "static", width: "auto", maxWidth: "100%",
-    boxSizing: "border-box", background: "var(--surface-soft)", color: "inherit", border: "1px solid var(--line-strong)",
-    borderRadius: "var(--radius-lg)" }}>
-    <strong>{notice.title}</strong>
-    <p>{notice.message}</p>
-    <button type="button" className="button button-secondary" onClick={() => dismiss(true)}>{notice.dismiss}</button>
-  </dialog>;
+export function modelRejectionMessage(name: string, model?: string) {
+  const modelId = model?.replace(/\p{Cc}/gu, "").trim().slice(0, 128) ?? "";
+  return `Model "${modelId}" is not on the reviewed static model list for ${name}. Choose an allowed model from the list, or leave the model unset to use ${name}'s default model.`;
+}
+
+export function CliModelControls({ selection }: { selection: CliSelection }) {
+  const id = useId();
+  const { entry, model, reasoningEffort, allowed, efforts, error, rejectedModel } = useSyncExternalStore(
+    selection.subscribe, selection.getSnapshot, selection.getSnapshot,
+  );
+  const name = entry.displayName;
+  const invalidModel = error === "LLM_MODEL_NOT_ALLOWED";
+  const invalidEffort = error === "CLI_REASONING_EFFORT_NOT_ALLOWED";
+  const hint = !allowed.length
+    ? `Reasoning effort is fixed by ${name} for the current model selection and cannot be overridden here.`
+    : efforts.some(item => !allowed.includes(item))
+      ? "Disabled reasoning-effort options are not supported for this CLI and model selection."
+      : null;
+  return (
+    <div className="form-grid cli-controls">
+      <div className="form-field">
+        <label htmlFor={id + "-model"}>CLI model (this invocation only)</label>
+        <select id={id + "-model"} value={model ?? ""} aria-invalid={invalidModel}
+          aria-describedby={id + "-model-help"} autoComplete="off"
+          onChange={event => selection.selectModel(event.target.value || undefined)}>
+          <option value="">{quotaCopy.defaultModel}</option>
+          {entry.models.map(item => <option key={item} value={item}>{item}</option>)}
+        </select>
+        <div id={id + "-model-help"} className="field-hint">
+          Applies to this request only and is not saved as a preference. Only models from this CLI's reviewed static list can be selected.
+          {invalidModel ? (
+            <p role="alert" className="field-error">{modelRejectionMessage(name, rejectedModel)}</p>
+          ) : (
+            <p role="status">{model === undefined
+              ? `When no model is specified, ${name} uses its default model.`
+              : `Selected model "${model}" will be invoked directly on ${name} for this request.`}</p>
+          )}
+        </div>
+      </div>
+      <div className="form-field">
+        <label htmlFor={id + "-effort"}>Reasoning effort (this invocation only)</label>
+        <select id={id + "-effort"} value={reasoningEffort ?? ""} disabled={!allowed.length}
+          aria-describedby={id + "-effort-help"} aria-invalid={invalidEffort} autoComplete="off"
+          onChange={event => selection.selectEffort(event.target.value || undefined)}>
+          <option value="">Use CLI default reasoning effort</option>
+          {efforts.map(item => <option key={item} value={item} disabled={!allowed.includes(item)}>{item}</option>)}
+        </select>
+        <div id={id + "-effort-help"} className="field-hint">
+          Applies to this request only using this CLI's reviewed static reasoning-effort options.
+          {hint && <p>{hint}</p>}
+          {invalidEffort && (
+            <p role="alert" className="field-error">{`The selected reasoning effort is not allowed for ${name} with this model selection. Choose an enabled option or leave reasoning effort unset to use the CLI default.`}</p>
+          )}
+        </div>
+      </div>
+      {error && (
+        <button type="button" className="button button-secondary" onClick={() => invalidModel ? selection.reset() : selection.selectEffort()}>
+          {invalidModel ? quotaCopy.defaultModel : "Use CLI default reasoning effort"}
+        </button>
+      )}
+    </div>
+  );
 }

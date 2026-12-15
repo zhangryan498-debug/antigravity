@@ -52,6 +52,7 @@ import {
   type SuggestionRecord,
   type SuggestionTarget,
 } from "./domain/cloudClient";
+import { CliForm, type CliItem } from "./CliQuotaDashboard";
 import { GenerationModelField, CustomGenerationField, CustomResultWarnings } from "./GenerationModelField";
 import { useGenerationModelSelector, useCustomGeneration } from "./useGenerationModelSelector";
 import { canSubmitFor, submitValue } from "./domain/modelSelectorWiring";
@@ -73,7 +74,7 @@ import {
   type RoleRequestState,
   type SiteMemberBinding,
 } from "./domain/memberForm";
-import { DEFAULT_SITE_ID, dateLabel, money, type StudioState } from "./domain/model";
+import { DEFAULT_SITE_ID, isSiteArchived, dateLabel, money, type StudioState } from "./domain/model";
 import { WorkspaceRejectedError } from "./domain/serverWorkspace";
 import {
   cloudRequestGuard,
@@ -642,8 +643,22 @@ export function SiteRoleGrantsPanel({
   );
 }
 
+export function applyCliDraft(state: StudioState, target: CliItem["target"], text: string, siteId?: string): StudioState {
+  if (target.kind === "product") {
+    const product = state.products.find(p => p.id === target.productId && p.status !== "archived");
+    if (!product) return state;
+    return { ...state, products: state.products.map(p => p === product ? { ...p, [target.field]: text } : p) };
+  }
+  if (!siteId?.trim() || isSiteArchived(state, siteId)) return state;
+  if (siteId === DEFAULT_SITE_ID) return { ...state, site: { ...state.site, [target.field]: text } };
+  const site = state.sites?.find(s => s.id === siteId);
+  if (!site) return state;
+  return { ...state, sites: state.sites?.map(s => s === site ? { ...s, draft: { ...s.draft, [target.field]: text } } : s) };
+}
+
 export function CloudWorkbench({
   localState,
+  onLocalDraft,
   session,
   onSessionChange,
   onApplyServerState,
@@ -655,6 +670,7 @@ export function CloudWorkbench({
   onSiteRevoked,
 }: {
   localState: StudioState;
+  onLocalDraft?: (update: (state: StudioState) => StudioState) => boolean;
   session: CloudSession | null;
   onSessionChange: (next: CloudSession | null) => void;
   /** U-01 round 2: last server workspace (syncComparableJson), owned by App. */
@@ -1188,7 +1204,8 @@ export function CloudWorkbench({
   const models = useGenerationModelSelector(session);
   const modelFieldId = useId();
   const cli = models.snapshot.mode === "cli";
-  const customGeneration = useCustomGeneration(cli ? null : session, targetScope === "product" ? "products" : "site");
+  const cloudReady = models.snapshot.mode === "legacy" || models.snapshot.mode === "a1";
+  const customGeneration = useCustomGeneration(cloudReady ? session : null, targetScope === "product" ? "products" : "site");
   const custom = cli ? null : customGeneration;
   const singleBlocked = custom?.active ? custom.blocked : !canSubmitFor(models.snapshot, "single");
   const batchBlocked = custom?.active || !canSubmitFor(models.snapshot, "batch");
@@ -1251,9 +1268,18 @@ export function CloudWorkbench({
     });
   };
 
+  const productItem = (p: typeof activeProducts[number], field: typeof productField): CliItem => ({
+    label: p.name, target: { kind: "product", productId: p.id, field },
+    draft: { name: p.name, category: p.category },
+  });
+  const cliProduct = activeProducts.find(p => p.id === selectedProductId);
+  const cliItems: CliItem[] = targetScope === "site"
+    ? canGenerateSelectedSiteAi ? [{ label: selectedAiSiteId, target: { kind: "site", field: siteField } }] : []
+    : cliProduct ? [productItem(cliProduct, productField)] : [];
+
   const handleGenerateSuggestion = (e: FormEvent) => {
     e.preventDefault();
-    if (targetScope === "site" && !canGenerateSelectedSiteAi) return;
+    if (models.snapshot.mode === "cli" || (targetScope === "site" && !canGenerateSelectedSiteAi)) return;
     const target: SuggestionTarget =
       targetScope === "product"
         ? {
@@ -1322,7 +1348,7 @@ export function CloudWorkbench({
   };
 
   const handleBatchGenerateMissing = async () => {
-    if (!session) return;
+    if (!session || models.snapshot.mode === "cli") return;
     const busyLock = claimBusy("batch-ai");
     if (!busyLock) return;
     setErrorBanner("");
@@ -2791,7 +2817,15 @@ export function CloudWorkbench({
               )}
 
               {custom && <CustomGenerationField id={modelFieldId} custom={custom} busy={Boolean(busy)} />}
-              {custom?.active ? null : models.snapshot.mode === "legacy" ? (
+              {models.snapshot.mode === "cli" && session ? (
+                <CliForm key={targetScope === "site" ? "site:" + selectedAiSiteId : "products"} session={session}
+                  controller={models.controller} snapshot={models.snapshot}
+                  apply={(target, text) => onLocalDraft?.(state => applyCliDraft(state, target, text, selectedAiSiteId)) ?? false}
+                  siteId={targetScope === "site" ? selectedAiSiteId : undefined}
+                  items={cliItems} tone={tone} batch={targetScope === "product" ? missingCopyProducts.flatMap(p =>
+                    (["description", "seoTitle"] as const).filter(field => !p[field].trim()).map(field => productItem(p, field))
+                  ) : undefined} />
+              ) : custom?.active ? null : models.snapshot.mode === "legacy" ? (
               <label>
                 <span>选择大模型接口</span>
                 <select
@@ -2833,7 +2867,7 @@ export function CloudWorkbench({
                 <span>{factInfo.value}</span>
               </div>
 
-              <div
+              {models.snapshot.mode !== "cli" && <div
                 className="cloud-form-actions"
                 style={{ gridColumn: "1 / -1" }}
               >
@@ -2861,7 +2895,7 @@ export function CloudWorkbench({
                 >
                   <BusyLabel busy={busy === "batch-ai"} idle={`一键批量补齐缺内容商品建议（当前缺文案 ${missingCopyProducts.length} 件）`} active="正在批量生成…" />
                 </button>
-              </div>
+              </div>}
             </form>
 
             {custom && <CustomResultWarnings warnings={custom.state?.warnings} />}

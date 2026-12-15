@@ -281,6 +281,7 @@ async function requestJson<T>(
     ifMatchRevision?: number;
     /** M2-S6b: resolve `{ text, data }` with the exact response bytes. */
     readText?: boolean;
+    require200?: boolean;
   } = {},
 ): Promise<T> {
   const fetcher = options.fetchImpl ?? fetch;
@@ -345,7 +346,7 @@ async function requestJson<T>(
     return { text, data } as T;
   }
 
-  if (!res.ok) {
+  if (!res.ok || (options.require200 && res.status !== 200)) {
     const errObj =
       data && typeof data === "object" && "error" in data
         ? (data as {
@@ -1634,6 +1635,16 @@ export function canReadSpendAlerts(session: CloudSession) {
   return (session.role === "owner" || session.role === "admin") && session.permissions.includes("tenant:manage");
 }
 
+const spendAlertItem = z.strictObject({
+  localDay: z.iso.date(),
+  threshold: z.union([z.literal(80), z.literal(100)]),
+  totalUsdMicros: z.number().nonnegative(),
+});
+const spendAckSchema = z.discriminatedUnion("claimed", [
+  z.strictObject({ claimed: z.literal(true), alert: spendAlertItem }),
+  z.strictObject({ claimed: z.literal(false), alert: z.null() }),
+]);
+
 const spendAlertsSchema = z.strictObject({
   enabled: z.boolean(),
   ceilingMicros: z.int().positive().nullable(),
@@ -1646,13 +1657,9 @@ const spendAlertsSchema = z.strictObject({
     }
   }).nullable(),
   localDay: z.iso.date().nullable(),
-  alerts: z.array(z.strictObject({
-    localDay: z.iso.date(),
-    threshold: z.union([z.literal(80), z.literal(100)]),
-    totalUsdMicros: z.number().nonnegative(),
-  })).max(2),
+  alerts: z.array(spendAlertItem).max(2),
 }).refine(({ alerts, localDay }) => alerts.every((row, i) =>
-  row.localDay === localDay && (!i || alerts[i - 1].threshold < row.threshold)));
+  row.localDay === localDay && (!i || alerts[i - 1].threshold !== row.threshold)));
 
 export interface CustomPolicy { enabled: boolean; timezone: string | null; ceilingMicros: number | null }
 interface CustomAuditRecord {
@@ -1672,10 +1679,13 @@ export function customSettingsClient(session: CloudSession, signal: AbortSignal,
   async function request<T>(path: string, method = "GET", body?: unknown) {
     signal.throwIfAborted();
     const allowed = path === "policy" ? manage || (method === "GET" && generate)
-      : path === "alerts" ? canReadSpendAlerts(session)
+      : path === "alerts" || path === "alerts/ack" ? canReadSpendAlerts(session)
       : path === "audit" ? manage : generate;
     if (!allowed) throw new CloudApiError({ code: "PERMISSION_DENIED", statusCode: 403, message: connectionCopy.denied });
-    return requestJson<T>(root + path, { token: session.token, method, body, signal, fetchImpl });
+    const alertRequest = path === "alerts" || path === "alerts/ack";
+    return requestJson<T>(root + path, { token: session.token, method, body, fetchImpl,
+      signal: path === "alerts/ack" ? AbortSignal.any([signal, AbortSignal.timeout(15000)]) : signal,
+      require200: alertRequest });
   }
   function path({ configRef, revision }: ConfigTarget) {
     if (!/^[a-f0-9]{32}$/.test(configRef) || !Number.isSafeInteger(revision) || revision < 1) {
@@ -1746,6 +1756,13 @@ export function customSettingsClient(session: CloudSession, signal: AbortSignal,
   return {
     list, save,
     alerts: async () => spendAlertsSchema.parse(await request("alerts")),
+    async ackAlert(localDay: string, threshold: 80 | 100) {
+      const result = spendAckSchema.parse(await request("alerts/ack", "POST", { localDay, threshold }));
+      if (result.claimed && (result.alert.localDay !== localDay || result.alert.threshold !== threshold)) {
+        throw new Error("Mismatched spend alert");
+      }
+      return result;
+    },
     policy: () => request<CustomPolicy>("policy"),
     updatePolicy: (value: CustomPolicy) => request<CustomPolicy>("policy", "PUT", value),
     audit: async () => (await request<{ rows: CustomAuditRecord[] }>("audit")).rows,

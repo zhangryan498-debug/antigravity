@@ -1,7 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { customSettingsClient, generateCustomSuggestion, type CloudSession } from "./cloudClient";
 import { generationCopy as copy, projectMaskedCustomConfig, type MaskedConfig } from "./customEndpoint";
-import { customSelection, generationError, resultWarnings, spendNotice } from "./modelSelectorCustom";
+import { customSelection, generationError, resultWarnings, deliverSpendAlerts, type SpendNotice } from "./modelSelectorCustom";
 
 const target = { kind: "product", field: "seoTitle", productId: "item" } as const;
 const ref = { configRef: "a".repeat(32), revision: 3 };
@@ -117,27 +117,87 @@ describe("workspace threshold delivery", () => {
     { ...summary, alerts: [{ ...item, model: "private" }] },
     { ...summary, alerts: [{ ...item, totalUsdMicros: -1 }] },
     { ...summary, alerts: [{ ...item, localDay: "2026-12-13" }] },
-    { ...summary, alerts: [{ ...item, threshold: 100 }, item] },
+    { ...summary, alerts: [{ ...item, threshold: 80 }, item] },
   ])("rejects inconsistent or private summary data %#", async payload => {
     const client = customSettingsClient(session, new AbortController().signal, async () => Response.json(payload));
     await expect(client.alerts()).rejects.toThrow();
   });
-  it.each(["owner", "admin"] as const)("deduplicates each channel, local day and threshold for %s", role => {
-    const seen = new Set<string>();
-    for (const threshold of [80, 100] as const) for (const channel of ["in-app", "modal"] as const) {
-      for (const localDay of ["2026-12-13", "2026-12-14"]) {
-        const route = { tenantId: "team", userId: "user", localDay, threshold, channel };
-        const display = { totalSpendUsd: 11, configRef: config.id, model: "private details" };
-        const deliver = (actor: CloudSession) => spendNotice(actor, policy, { route, display }, seen);
-        expect(deliver({ ...session, role: "editor" })).toBeUndefined();
-        expect(deliver({ ...session, user: { ...session.user, id: "other" } })).toBeUndefined();
-        const notice = deliver({ ...session, role });
-        expect(notice?.message).toContain("$11.00");
-        expect(notice?.title ?? notice?.message).toContain(threshold + "%");
-        expect(JSON.stringify(notice)).not.toMatch(/private details|aaaaaaa/);
-        expect(deliver({ ...session, role })).toBeUndefined();
-      }
-    }
-    expect(seen.size).toBe(8);
+  const day = new Date().toISOString().slice(0, 10);
+  const low = { ...item, localDay: day };
+  const high = { ...low, threshold: 100 };
+  const both = { ...summary, localDay: day, alerts: [high, low] };
+  const duplicate = { claimed: false, alert: null };
+  const win = { claimed: true, alert: { ...low, totalUsdMicros: 11000000 } };
+
+  function run(fetcher: typeof fetch, ready = () => true, present = vi.fn<(notice: SpendNotice) => Promise<void>>(async () => {})) {
+    const client = customSettingsClient(session, new AbortController().signal, fetcher);
+    const done = deliverSpendAlerts(client, ready, present, () => {});
+    return { done, present };
+  }
+
+  it("claims 80 first, waits for dismissal and uses only the winning POST total", async () => {
+    const calls: unknown[] = [];
+    let dismiss!: () => void;
+    const gate = new Promise<void>(resolve => { dismiss = resolve; });
+    const { done, present } = run(async (url, init) => {
+      if (!init?.body) return Response.json(both);
+      calls.push([String(url), init.method, JSON.parse(String(init.body))]);
+      return Response.json(calls.length === 1 ? win : { claimed: true, alert: high });
+    }, () => true, vi.fn<(notice: SpendNotice) => Promise<void>>(() => gate));
+    await vi.waitFor(() => expect(present).toHaveBeenCalledOnce());
+    const path = "/api/v1/tenants/team/ai/custom-alerts/ack";
+    expect(calls).toEqual([[path, "POST", { localDay: day, threshold: 80 }]]);
+    expect(present.mock.calls[0][0]).toMatchObject({
+      notification: expect.stringContaining("$11.00"), message: expect.stringContaining("$11.00"),
+      title: expect.stringContaining("80%"),
+    });
+    dismiss();
+    await done;
+    expect(calls).toHaveLength(2);
+    expect(calls[1]).toEqual([path, "POST", { localDay: day, threshold: 100 }]);
+    expect(present.mock.calls[1][0].title).toContain("100%");
+  });
+
+  it("ignores duplicates without displaying the GET total", async () => {
+    const fetcher = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => Response.json(init?.body ? duplicate : both));
+    const { done, present } = run(fetcher);
+    await done;
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    expect(present).not.toHaveBeenCalled();
+  });
+
+  it("reconciles one conflict only, dropping the old queue", async () => {
+    const calls: string[] = [];
+    const { done, present } = run(async (_url, init) => {
+      calls.push(init?.body ? String(JSON.parse(String(init.body)).threshold) : "GET");
+      return init?.body ? Response.json({ error: { code: "ALERT_NOT_ACTIVE" } }, { status: 409 })
+        : Response.json(calls.length === 1 ? both : { ...both, alerts: [high] });
+    });
+    await done;
+    expect(calls).toEqual(["GET", "80", "GET", "100"]);
+    expect(present).not.toHaveBeenCalled();
+  });
+
+  it.each([401, 403, 503, 422, 201])("stops on HTTP %i even with a winner body", async status => {
+    let count = 0;
+    const { done, present } = run(async () => ++count === 1 ? Response.json(both) : Response.json(win, { status }));
+    await expect(done).rejects.toMatchObject({ statusCode: status });
+    expect(count).toBe(2);
+    expect(present).not.toHaveBeenCalled();
+  });
+
+  it.each([duplicate, win].map(result => ({ ...result, extra: true })))(
+    "rejects extra fields %#", async payload => {
+      const { done, present } = run(async (_, init) => Response.json(init?.body ? payload : both));
+      await expect(done).rejects.toThrow();
+      expect(present).not.toHaveBeenCalled();
+    });
+
+  it.each([0, 1, 2])("discards hidden or changed views after %i requests", async limit => {
+    let calls = 0;
+    const { done, present } = run(async () => Response.json(++calls === 1 ? both : win), () => calls < limit);
+    await done;
+    expect(calls).toBe(limit);
+    expect(present).not.toHaveBeenCalled();
   });
 });

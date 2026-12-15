@@ -2,7 +2,7 @@ import {
   generationCopy as copy, fillTemplate, isHeldCustomHost, validateModelId, REASONING_EFFORTS,
   type ReasoningEffort, type StoredCustomConfig, type DataCategory,
 } from "./customEndpoint";
-import { canReadSpendAlerts, type CloudSession, type CustomPolicy, type SuggestionTarget } from "./cloudClient";
+import { CloudApiError, type customSettingsClient, type SuggestionTarget } from "./cloudClient";
 
 export type Choice = { model: string; reasoningEffort?: ReasoningEffort };
 export type CustomReceipt = {
@@ -73,24 +73,48 @@ export function resultWarnings(receipt: CustomReceipt) {
   return warnings;
 }
 
-// Mirrors dispatchCustomSpendAlerts. No workspace totals are exposed by GET custom-policy.
-export type SpendDelivery = {
-  route: { tenantId: string; userId: string; localDay: string; threshold: 80 | 100; channel: "in-app" | "modal" };
-  display: { totalSpendUsd: number };
+export type SpendNotice = {
+  title: string;
+  message: string;
+  notification: string;
+  dismiss: string;
 };
 
-export function spendNotice(session: CloudSession, policy: CustomPolicy, { route, display }: SpendDelivery, seen: Set<string>) {
-  const { tenantId, userId, localDay, threshold, channel } = route;
-  if (!policy.enabled || !canReadSpendAlerts(session) ||
-      session.tenant.id !== tenantId || session.user.id !== userId || !policy.timezone || !policy.ceilingMicros ||
-      ![80, 100].includes(threshold) || !Number.isFinite(display.totalSpendUsd) || display.totalSpendUsd < 0) return;
-  const key = JSON.stringify([tenantId, userId, localDay, threshold, channel]);
-  if (seen.has(key)) return;
-  seen.add(key);
-  const usd = (n: number) => "$" + n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 6 });
-  const values = { totalSpendUsd: usd(display.totalSpendUsd), dailyCeilingUsd: usd(policy.ceilingMicros / 1e6),
-    workspaceTimezone: policy.timezone };
-  const [title, body, dismiss] = threshold === 80 ? copy.popup80 : copy.popup100;
-  return channel === "modal" ? { title, message: fillTemplate(body, values), dismiss }
-    : { message: fillTemplate(threshold === 80 ? copy.notice80 : copy.notice100, values) };
+export async function deliverSpendAlerts(
+  client: Pick<ReturnType<typeof customSettingsClient>, "alerts" | "ackAlert">,
+  ready: () => boolean,
+  present: (notice: SpendNotice) => Promise<void>,
+  observeDay: (current: () => boolean) => void,
+) {
+  const usd = (micros: number) => "$" + (micros / 1e6).toLocaleString("en-US", {
+    minimumFractionDigits: 2, maximumFractionDigits: 6,
+  });
+  for (let attempt = 0; attempt < 2 && ready(); attempt++) {
+    const { enabled, localDay, timezone, ceilingMicros, alerts } = await client.alerts();
+    if (!ready() || !enabled || !localDay || !timezone || !ceilingMicros) return;
+    const clock = new Intl.DateTimeFormat("en-CA", {
+      timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit",
+    });
+    const current = () => clock.format(new Date()) === localDay;
+    if (!current()) return;
+    observeDay(current);
+    try {
+      for (const { threshold } of alerts.sort((a, b) => a.threshold - b.threshold)) {
+        if (!ready() || !current()) return;
+        const result = await client.ackAlert(localDay, threshold);
+        if (!ready() || !current()) return;
+        if (!result.claimed) continue;
+        const values = {
+          totalSpendUsd: usd(result.alert.totalUsdMicros), dailyCeilingUsd: usd(ceilingMicros),
+          workspaceTimezone: timezone,
+        };
+        const [title, body, dismiss] = threshold === 80 ? copy.popup80 : copy.popup100;
+        await present({ title, dismiss, message: fillTemplate(body, values),
+          notification: fillTemplate(threshold === 80 ? copy.notice80 : copy.notice100, values) });
+      }
+      return;
+    } catch (error) {
+      if (!(error instanceof CloudApiError && error.statusCode === 409 && error.code === "ALERT_NOT_ACTIVE")) throw error;
+    }
+  }
 }

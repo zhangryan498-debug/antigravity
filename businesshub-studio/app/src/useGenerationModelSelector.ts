@@ -3,7 +3,8 @@
 // switch keeps pending and unknown submissions (CF-6); each open form calls
 // `reopen()` when it opens or its target changes, dropping unsubmitted picks
 // and rereading the saved choice from the server.
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { createBridge, type LiveSession } from "./domain/cliBridgeClient";
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { MODEL_SELECTOR_COPY, type ModelSelectorCopy } from "./ModelSelector";
 import { getAiModels, type CloudSession } from "./domain/cloudClient";
 import { deriveSelectorView, initialSelectorState } from "./domain/modelSelector";
@@ -213,4 +214,30 @@ export function useCustomGeneration(session: CloudSession | null, category: Data
   }
   return { state, config, select, choose, selection, submit, reload: () => state && void load(state),
     active: !!state?.selected, blocked: state?.loading || !selection?.ok };
+}
+
+// A form owns its pairing. A token replacement starts a new epoch even for the same user.
+export function useCliBridge(session: CloudSession, snapshot: WiringSnapshot, siteId: string | undefined,
+  owns: LiveSession["owns"]) {
+  const live = useRef<LiveSession | null>(null);
+  const [bridge] = useState(() => createBridge(() => live.current));
+  const running = useRef<AbortController | null>(null);
+  const token = session.token;
+  useLayoutEffect(() => {
+    return () => {
+      live.current = null;
+      const active = running.current;
+      running.current = null;
+      active?.abort();
+      void bridge.disconnect();
+    };
+  }, [bridge, token, snapshot.mode, siteId, session.user.id, session.tenant.id]);
+  useLayoutEffect(() => {
+    live.current = {
+      session, sessionEpoch: live.current?.sessionEpoch ?? crypto.randomUUID(),
+      activeMode: snapshot.mode, activeSiteId: siteId, owns,
+    };
+    bridge.sync();
+  });
+  return { bridge, running, live };
 }

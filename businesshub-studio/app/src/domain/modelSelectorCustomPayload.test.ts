@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { generateCustomSuggestion, type CloudSession } from "./cloudClient";
+import { customSettingsClient, generateCustomSuggestion, type CloudSession } from "./cloudClient";
 import type { StoredCustomConfig } from "./customEndpoint";
 import { customSelection } from "./modelSelectorCustom";
 
@@ -72,5 +72,27 @@ describe("S11-F3a custom single-generation payload", () => {
       target: { kind: "site", field: "headline" }, language: "en",
       configRef, revision: 3, model: "one-off", reasoningEffort: "medium",
     }]);
+  });
+});
+
+describe("spend alert acknowledgement boundary", () => {
+  const actor = { tenant: { id: "team" }, role: "admin", permissions: ["tenant:manage"] } as CloudSession;
+  const localDay = "2026-12-15";
+  const alert = { localDay, threshold: 80, totalUsdMicros: 9000000 };
+  it.each([
+    { claimed: true, alert: { ...alert, threshold: 100 } },
+    { claimed: true, alert: { ...alert, localDay: "2026-12-14" } },
+    { claimed: true, alert: { ...alert, totalUsdMicros: -1 } },
+    { claimed: true, alert: { ...alert, user: "private" } },
+    { claimed: false, alert }, { claimed: true, alert: null },
+  ])("rejects malformed or mismatched winner %#", async payload => {
+    const client = customSettingsClient(actor, new AbortController().signal, async () => Response.json(payload));
+    await expect(client.ackAlert(localDay, 80)).rejects.toThrow();
+  });
+
+  it("denies acknowledgement to non-managers before transport", async () => {
+    const client = customSettingsClient({ ...actor, role: "editor" }, new AbortController().signal,
+      async () => { throw Error("unexpected transport"); });
+    await expect(client.ackAlert(localDay, 80)).rejects.toMatchObject({ statusCode: 403 });
   });
 });

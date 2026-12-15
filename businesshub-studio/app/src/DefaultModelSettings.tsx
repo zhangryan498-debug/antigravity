@@ -3,6 +3,7 @@
 // radio group, so it never collides with the D4 generation selector's
 // listbox locators on the same page.
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { Icon } from "./Icon";
 import { CustomEndpointSettings } from "./CustomEndpointSettings";
 import type { CloudSession } from "./domain/cloudClient";
 import {
@@ -40,12 +41,12 @@ export function DefaultModelSettingsView({
   // D4-07B is shown once: as the alert when it is the save outcome, otherwise as the notice chip.
   const showReadOnlyChip = view.readOnly && view.kind !== "loading" && view.message !== d4.readOnly;
   return (
-    <div className="default-model-settings" data-state={view.kind} style={{ display: "grid", gap: 12 }}>
-      <dl style={{ display: "grid", gridTemplateColumns: "max-content 1fr", gap: "4px 12px", margin: 0 }}>
+    <div className="default-model-settings" data-state={view.kind}>
+      <dl className="default-model-settings__details">
         <dt>{copy.provider}</dt>
-        <dd data-testid="api-settings-provider" style={{ margin: 0 }}>{view.provider ?? "—"}</dd>
+        <dd data-testid="api-settings-provider">{view.provider ?? "—"}</dd>
         <dt>{copy.region}</dt>
-        <dd data-testid="api-settings-region" style={{ margin: 0 }}>{view.region ?? "—"}</dd>
+        <dd data-testid="api-settings-region">{view.region ?? "—"}</dd>
       </dl>
       {view.kind === "loading" && <p role="status">{copy.loading}</p>}
       {view.kind === "load-failed" && (
@@ -54,16 +55,16 @@ export function DefaultModelSettingsView({
           <button type="button" onClick={onRetry}>{copy.retry}</button>
         </div>
       )}
-      {showReadOnlyChip && <p className="status-chip status-neutral">{d4.readOnly}</p>}
+      {showReadOnlyChip && <p role="status" className="status-chip status-neutral"><Icon name="help" size={14} />{d4.readOnly}</p>}
       {view.showList && (
-        <fieldset disabled={view.readOnly || view.saving} aria-describedby={helpId} style={{ border: 0, padding: 0, margin: 0 }}>
+        <fieldset disabled={view.readOnly || view.saving} aria-describedby={helpId} className="default-model-settings__choices">
           <legend>{d4.label}</legend>
           <p id={helpId}>{d4.help}</p>
           {view.empty ? (
             <p>{copy.empty}</p>
           ) : (
             view.options.map((m) => (
-              <label key={m.modelId} style={{ display: "flex", gap: 8, alignItems: "center" }}>
+              <label key={m.modelId} className="default-model-settings__option">
                 <input
                   type="radio"
                   name={`${id}-model`}
@@ -77,7 +78,9 @@ export function DefaultModelSettingsView({
           )}
         </fieldset>
       )}
-      {view.showList && view.unavailableDefault && <p role="status" className="status-warning">{view.unavailableDefault}</p>}
+      {view.showList && view.unavailableDefault && (
+        <p role="status" className="status-chip status-warning"><Icon name="alert" size={14} />{view.unavailableDefault}</p>
+      )}
       {view.showList && !view.readOnly && !view.empty && (
         <div>
           <button type="button" onClick={onSave} disabled={!view.canSave} aria-busy={view.saving || undefined}>
@@ -187,14 +190,14 @@ export function ApiSettingsSection({
     [],
   );
   return (
-    <section className="card" aria-labelledby={`${id}-heading`} style={{ padding: 20, marginTop: 20 }}>
+    <section className="card api-settings" aria-labelledby={`${id}-heading`}>
       <div className="card-heading">
         <h2 id={`${id}-heading`}>{copy.heading}</h2>
         <button type="button" aria-expanded={open} aria-controls={`${id}-body`} onClick={toggle}>
           {open ? copy.collapse : copy.expand}
         </button>
       </div>
-      <div id={`${id}-body`} hidden={!open} style={{ marginTop: 12 }}>
+      <div id={`${id}-body`} hidden={!open} className="api-settings__body">
         {settingsBodyMounted(open, saving, contextKey) && (
           <DefaultModelSettings key={contextKey} session={session} client={client} onSaveTracking={onSaveTracking} />
         )}

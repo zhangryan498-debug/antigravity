@@ -2,8 +2,8 @@ import { AiSettingsError, openCustomCredential, sealCustomCredential } from "../
 import type { CredentialKeys } from "../modules/shopify/credentials.js";
 import { listingBlockers, reconcileListing } from "../modules/workspace/siteReconciler.js";
 import type { ModelPrice } from "../modules/ai/providers.js";
-import { createHash, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
-import { mkdirSync, readFileSync } from "node:fs";
+import { createHash, randomBytes, randomUUID, scryptSync, timingSafeEqual } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { permitsSiteReferences, legacyRows, authorizeWorkspaceChange, siteProjection, WorkspaceChangeError } from "../modules/workspace/permissions.js";
@@ -12,6 +12,9 @@ import pg from "pg";
 import { migrateSqlite } from "./migrations.js";
 import {
   createDefaultStudioSeed,
+  customSpendAlertAckActionSchema,
+  customSpendAlertAckResponseSchema,
+  customSpendAlertItemSchema,
   hasPermission,
   memberPasswordSchema,
   stateSchema,
@@ -749,7 +752,7 @@ function* registryOperation(input: Omit<RegistryInput,"action"> & {action: Regis
   return result;
 }
 
-function applySqliteOperation(db: DatabaseSync, operation: Generator<Statement,Row,Row[]>) {
+function applySqliteOperation<T extends Row>(db: DatabaseSync, operation: Generator<Statement,T,Row[]>) {
   let step = operation.next();
   while (!step.done) {
     const [sql,...params] = step.value;
@@ -758,7 +761,7 @@ function applySqliteOperation(db: DatabaseSync, operation: Generator<Statement,R
   return step.value;
 }
 
-async function applyPostgresOperation(client: pg.PoolClient, operation: Generator<Statement,Row,Row[]>) {
+async function applyPostgresOperation<T extends Row>(client: pg.PoolClient, operation: Generator<Statement,T,Row[]>) {
   let step = operation.next();
   while (!step.done) {
     const [sql,...params] = step.value;
@@ -776,21 +779,26 @@ type CustomAction =
   | { kind: "failedDiscovery"; configRef?: string; revision?: number; protocol: string; origin: string; errorCode: string }
   | { kind: "alerts" }
   | { kind: "alertsSummary" }
+  | { kind: "ackAlert"; localDay: string; threshold: 80 | 100 }
   | { kind: "list" }
   | { kind: "create" | "edit"; name: string; protocol: string; baseUrl: string; apiKey?: string | null;
       defaultModelId?: string | null; supportsReasoningEffort?: boolean; reasoningEffort?: "low" | "medium" | "high" | null;
       presetModels?: string[]; configRef?: string; revision?: number }
   | { kind: "resolve"; configRef: string; revision: number; testModel?: string }
+  | { kind: "resolveBatch"; configRef: string; revision: number; model: string; batch: {ref:string; index:number}; previousRevision?: number }
+  | { kind: "releaseBatch"; token: string }
   | { kind: "releaseTest"; token: string }
-  | { kind: "revoke" | "settings" | "beginEdit" | "cancelEdit"; configRef: string; revision: number }
+  | { kind: "revoke" | "settings"; configRef: string; revision: number }
+  | { kind: "beginEdit" | "cancelEdit"; editRef?: string; configRef: string; revision: number }
   | { kind: "price"; configRef: string; revision: number; model: string; input: number | null; output: number | null }
   | { kind: "pin"; configRef: string; revision: number; model: string; effort: "low" | "medium" | "high" | null }
   | { kind: "clearPin"; configRef: string; revision: number }
   | { kind: "consent"; configRef: string; revision: number; category: string }
   | { kind: "attempt"; configRef: string; revision: number; requested: string; returned?: string | null;
-      token?: string; failedCheck?: "json_parse" | "ok_field_mismatch" | null;
+      token?: string; batchToken?: string; failedCheck?: "json_parse" | "ok_field_mismatch" | null;
       status?: "succeeded" | "failed"; errorCode?: string | null;
       inputTokens: number | null; outputTokens: number | null; batch?: { ref: string; index: number } };
+
 
 type CustomInput = { tenantId: string; userId: string; action: CustomAction };
 
@@ -802,6 +810,46 @@ function customPriceUnits(price: number): bigint {
   return BigInt(whole + fraction) * 10n ** BigInt(324 + Number(exponent) - fraction.length);
 }
 
+type BatchScope = {tenantId:string; userId:string; configRef:string; revision:number; batchRef:string; itemIndex:number};
+
+// The random attempt ID binds the opaque reference to its scope after membership removal.
+function batchAuditRef(scope: BatchScope, attemptId: string) {
+  return createHash("sha256").update(JSON.stringify([attemptId, scope.tenantId, scope.userId,
+    scope.configRef, scope.revision, scope.batchRef, scope.itemIndex])).digest("hex").slice(0, 32);
+}
+
+function* inspectBatchRetirement(scope: BatchScope): Generator<Statement,{causes:string[]},Row[]> {
+  const now = new Date().toISOString();
+  const [entry] = yield [`SELECT a.audit_ref,r.attempt_id FROM custom_ai_batch_entries b
+    JOIN custom_ai_audit a ON a.audit_ref=b.audit_ref
+    JOIN custom_ai_attempt_refs r ON r.audit_ref=a.audit_ref
+    WHERE b.batch_ref=? AND b.item_index=? AND a.tenant_id=? AND a.config_ref=? AND a.revision=? AND a.expires_at>?`,
+    scope.batchRef,scope.itemIndex,scope.tenantId,scope.configRef,scope.revision,now];
+  if (!entry || entry.audit_ref !== batchAuditRef(scope, String(entry.attempt_id)))
+    throw new AiSettingsError("CONFIG_UNAVAILABLE");
+  const events = yield [`SELECT retirement_cause,secondary_cause,expires_at FROM custom_ai_audit
+    WHERE tenant_id=? AND config_ref=? AND revision>=? AND retirement_cause IS NOT NULL ORDER BY revision,audit_ref`,
+    scope.tenantId,scope.configRef,scope.revision];
+  const causes = new Set<string>();
+  for (const event of events) {
+    if (String(event.expires_at) <= now) throw new AiSettingsError("CONFIG_UNAVAILABLE");
+    causes.add(String(event.retirement_cause));
+    if (event.secondary_cause) causes.add(String(event.secondary_cause));
+  }
+  if (!causes.size) {
+    const [config] = yield ["SELECT revision FROM custom_ai_configs WHERE tenant_id=? AND user_id=? AND config_ref=?",
+      scope.tenantId,scope.userId,scope.configRef];
+    if (!config) throw new AiSettingsError("CONFIG_UNAVAILABLE");
+  }
+  return {causes:[...causes]};
+}
+
+function* refreshEditMarker(tenantId: string, configRef: string, now: Date): Generator<Statement,void,Row[]> {
+  yield [`UPDATE custom_ai_configs SET edit_pending=CASE WHEN EXISTS (
+    SELECT 1 FROM custom_ai_audit WHERE tenant_id=? AND config_ref=? AND secondary_cause='pending_edit' AND expires_at>?
+  ) THEN 1 ELSE 0 END WHERE config_ref=?`,tenantId,configRef,now.toISOString(),configRef];
+}
+
 function* customOperation({ tenantId, userId, action }: CustomInput, keys?: CredentialKeys): Generator<Statement, Row, Row[]> {
   const now = new Date();
   const expires = new Date(now.getTime() + 90 * 86400000).toISOString();
@@ -809,7 +857,7 @@ function* customOperation({ tenantId, userId, action }: CustomInput, keys?: Cred
     WHERE tenant_id=? AND user_id=? AND memberships.status='active' AND tenants.status='active'`,tenantId,userId];
   const manager = actor && hasPermission(actor.role as Role, "tenant:manage");
   const canUse = actor && (hasPermission(actor.role as Role, "ai:generate") || (action.kind === "readPolicy" && manager));
-  if (!actor || ((action.kind === "policy" || action.kind === "audit" || action.kind === "alerts" || action.kind === "alertsSummary") ? !manager : !canUse)) {
+  if (!actor || ((action.kind === "policy" || action.kind === "audit" || action.kind === "alerts" || action.kind === "alertsSummary" || action.kind === "ackAlert") ? !manager : !canUse)) {
     throw new AiSettingsError("PERMISSION_DENIED");
   }
   if (action.kind === "alerts") {
@@ -827,7 +875,7 @@ function* customOperation({ tenantId, userId, action }: CustomInput, keys?: Cred
         THEN t.reason ELSE NULL END AS failed_check
       FROM custom_ai_audit a LEFT JOIN custom_ai_attempt_refs r ON r.audit_ref=a.audit_ref
       LEFT JOIN ai_attempts t ON t.id=r.attempt_id AND t.tenant_id=a.tenant_id
-      WHERE a.tenant_id=? AND a.expires_at>? ORDER BY a.audit_ref`, tenantId,now.toISOString()];
+      WHERE a.tenant_id=? AND a.expires_at>? AND (a.secondary_cause IS NULL OR a.secondary_cause<>'pending_edit') AND (a.retirement_cause IS NULL OR a.retirement_cause<>'credential_replaced') ORDER BY a.audit_ref`, tenantId,now.toISOString()];
     for (const row of rows) if (row.failed_check == null) delete row.failed_check;
     return { rows };
   }
@@ -841,29 +889,77 @@ function* customOperation({ tenantId, userId, action }: CustomInput, keys?: Cred
     yield [`INSERT INTO custom_ai_workspace VALUES (?,?,?,?) ON CONFLICT (tenant_id) DO UPDATE SET
       enabled=excluded.enabled,ceiling_usd_micros=excluded.ceiling_usd_micros,timezone=excluded.timezone`,
       tenantId, Number(action.enabled),action.ceilingMicros,action.timezone];
+    if (!action.enabled) {
+      yield ["DELETE FROM custom_ai_audit WHERE tenant_id=? AND secondary_cause='pending_edit'",tenantId];
+      yield ["UPDATE custom_ai_configs SET edit_pending=0 WHERE tenant_id=? AND edit_pending=1",tenantId];
+    }
     return {};
   }
+  if (action.kind === "ackAlert" && !customSpendAlertAckActionSchema.safeParse(action).success) {
+    throw new AiSettingsError("VALIDATION_FAILED");
+  }
   const [policy] = yield ["SELECT * FROM custom_ai_workspace WHERE tenant_id=?",tenantId];
-  if (action.kind === "alertsSummary") {
-    if (!policy) return { enabled: false, ceilingMicros: null, timezone: null, localDay: null, alerts: [] };
-    const timezone = String(policy.timezone);
+  if (action.kind === "alertsSummary" || action.kind === "ackAlert") {
+    if (!policy) {
+      if (action.kind === "ackAlert") throw new AiSettingsError("ALERT_NOT_ACTIVE");
+      return { enabled: false, ceilingMicros: null, timezone: null, localDay: null, alerts: [] };
+    }
+    const timezone = policy.timezone;
+    const enabled = policy.enabled === 1;
+    const ceilingMicros = policy.ceiling_usd_micros === null ? null : Number(policy.ceiling_usd_micros);
+    if (typeof timezone !== "string" || !timezone || (!enabled && policy.enabled !== 0) ||
+        (ceilingMicros !== null && (!Number.isSafeInteger(ceilingMicros) || ceilingMicros <= 0))) {
+      throw new AiSettingsError("ALERTS_UNAVAILABLE");
+    }
     const localDay = new Intl.DateTimeFormat("en-CA", {
       timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit",
     }).format(now);
-    const enabled = Number(policy.enabled) === 1;
-    const ceilingMicros = policy.ceiling_usd_micros == null ? null : Number(policy.ceiling_usd_micros);
     const summary = { enabled, ceilingMicros, timezone, localDay };
-    if (!enabled || ceilingMicros === null) return { ...summary, alerts: [] };
-    const rows = yield [`SELECT threshold FROM custom_ai_threshold_alerts
-      WHERE tenant_id=? AND local_day=? AND threshold IN (80,100) ORDER BY threshold`, tenantId, localDay];
-    if (!rows.length) return { ...summary, alerts: [] };
-    const spend = yield ["SELECT spend_units FROM custom_ai_daily_spend WHERE tenant_id=? AND local_day=?", tenantId, localDay];
-    const totalUnits = spend.reduce((sum, row) => sum + BigInt(String(row.spend_units)), 0n);
-    const ceilingUnits = customPriceUnits(ceilingMicros);
-    const alerts = rows.map(row => Number(row.threshold))
-      .filter(threshold => totalUnits * 100n >= ceilingUnits * BigInt(threshold))
-      .map(threshold => ({ localDay, threshold, totalUsdMicros: Number(`${totalUnits}e-324`) }));
-    return { ...summary, alerts };
+    if (action.kind === "ackAlert") {
+      if (action.localDay !== localDay) throw new AiSettingsError("ALERT_NOT_ACTIVE");
+      const existing = yield [`SELECT threshold FROM custom_ai_alert_acks
+        WHERE tenant_id=? AND user_id=? AND local_day=? AND threshold=?`, tenantId, userId, localDay, action.threshold];
+      if (existing.length === 1 && existing[0].threshold === action.threshold) {
+        return customSpendAlertAckResponseSchema.parse({ claimed: false, alert: null });
+      }
+      if (existing.length) throw new AiSettingsError("ALERTS_UNAVAILABLE");
+    }
+    const alerts = [];
+    if (enabled && ceilingMicros !== null) {
+      const rows = yield [`SELECT a.threshold FROM custom_ai_threshold_alerts a
+        WHERE a.tenant_id = ? AND a.local_day = ? AND a.threshold IN (80, 100)
+          AND NOT EXISTS (
+            SELECT 1 FROM custom_ai_alert_acks k
+            WHERE k.tenant_id = a.tenant_id AND k.user_id = ?
+              AND k.local_day = a.local_day AND k.threshold = a.threshold
+          )
+        ORDER BY a.threshold`, tenantId, localDay, userId];
+      if (rows.length) {
+        const spend = yield ["SELECT spend_units FROM custom_ai_daily_spend WHERE tenant_id=? AND local_day=?", tenantId, localDay];
+        const totalUnits = spend.reduce((sum, row) => {
+          if (typeof row.spend_units !== "string" || !/^\d+$/.test(row.spend_units)) throw new AiSettingsError("ALERTS_UNAVAILABLE");
+          return sum + BigInt(row.spend_units);
+        }, 0n);
+        const ceilingUnits = customPriceUnits(ceilingMicros);
+        for (const { threshold } of rows) {
+          if (threshold !== 80 && threshold !== 100) throw new AiSettingsError("ALERTS_UNAVAILABLE");
+          if (totalUnits * 100n >= ceilingUnits * BigInt(threshold)) {
+            alerts.push(customSpendAlertItemSchema.parse({ localDay, threshold, totalUsdMicros: Number(`${totalUnits}e-324`) }));
+          }
+        }
+      }
+    }
+    if (action.kind === "alertsSummary") return { ...summary, alerts };
+    const alert = alerts.find(item => item.threshold === action.threshold);
+    if (!alert) throw new AiSettingsError("ALERT_NOT_ACTIVE");
+    const inserted = yield [`INSERT INTO custom_ai_alert_acks
+      (tenant_id, user_id, local_day, threshold, acknowledged_at)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT (tenant_id, user_id, local_day, threshold) DO NOTHING
+      RETURNING threshold`, tenantId, userId, localDay, action.threshold, now.toISOString()];
+    if (inserted.length === 0) return customSpendAlertAckResponseSchema.parse({ claimed: false, alert: null });
+    if (inserted.length !== 1 || inserted[0].threshold !== action.threshold) throw new AiSettingsError("ALERTS_UNAVAILABLE");
+    return customSpendAlertAckResponseSchema.parse({ claimed: true, alert });
   }
   if (action.kind === "readPolicy") {
     return { enabled: Boolean(policy?.enabled),
@@ -887,10 +983,18 @@ function* customOperation({ tenantId, userId, action }: CustomInput, keys?: Cred
     yield ["INSERT INTO custom_ai_attempt_refs (attempt_id,audit_ref) VALUES (?,?)",attemptId,auditRef];
     return {};
   }
-  if (action.kind === "releaseTest") throw new AiSettingsError("VALIDATION_FAILED");
+  if (action.kind === "releaseTest" || action.kind === "releaseBatch") throw new AiSettingsError("VALIDATION_FAILED");
   const configRef = action.kind === "create" ? randomBytes(16).toString("hex") : action.configRef;
   if (!configRef) throw new AiSettingsError("CONFIG_UNAVAILABLE");
   const [config] = yield ["SELECT * FROM custom_ai_configs WHERE tenant_id=? AND user_id=? AND config_ref=?",tenantId,userId,configRef];
+  // A concurrent settings save may advance the revision while discovery is in flight.
+  // Release only this request's marker, under the original owner and revision.
+  if (config && action.kind === "cancelEdit" && action.editRef) {
+    yield [`DELETE FROM custom_ai_audit WHERE audit_ref=? AND tenant_id=? AND config_ref=?
+      AND revision=? AND secondary_cause='pending_edit'`,action.editRef,tenantId,configRef,action.revision];
+    yield* refreshEditMarker(tenantId,configRef,now);
+    return {};
+  }
   if (action.kind !== "create" && (!config || Number(config.revision) !== action.revision)) throw new AiSettingsError("CONFIG_UNAVAILABLE");
   const revision = Number(config?.revision ?? 0);
   const context = { tenantId,userId,configRef,revision,baseUrl:String(config?.base_url),protocol:String(config?.protocol) };
@@ -902,6 +1006,7 @@ function* customOperation({ tenantId, userId, action }: CustomInput, keys?: Cred
     if (!isLoopback && (url.protocol === "http:" || keyless)) throw new AiSettingsError("VALIDATION_FAILED");
     if (!["http:","https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash ||
         !["openai-compatible","anthropic-messages","gemini-generate-content"].includes(action.protocol) || !action.name.trim()) throw new AiSettingsError("VALIDATION_FAILED");
+    if (config?.edit_pending) yield* refreshEditMarker(tenantId,configRef,now);
     const recipientChanged = config && (action.baseUrl !== context.baseUrl || action.protocol !== context.protocol);
     const model = action.defaultModelId === undefined ? config?.default_model_id ?? null : action.defaultModelId;
     const supports = action.supportsReasoningEffort ?? Boolean(config?.supports_reasoning_effort);
@@ -910,7 +1015,7 @@ function* customOperation({ tenantId, userId, action }: CustomInput, keys?: Cred
     const presets = action.presetModels === undefined && !recipientChanged ? String(config?.preset_models_json ?? "[]") : JSON.stringify(action.presetModels ?? []);
     if (config && !recipientChanged && action.apiKey === undefined && action.name === config.name &&
         model === config.default_model_id && supports === Boolean(config.supports_reasoning_effort) && effort === config.reasoning_effort) {
-      yield ["UPDATE custom_ai_configs SET preset_models_json=?, edit_pending=0 WHERE config_ref=?",presets,configRef];
+      yield ["UPDATE custom_ai_configs SET preset_models_json=? WHERE config_ref=?",presets,configRef];
       return { configRef, revision };
     }
     let candidate = action.apiKey;
@@ -920,12 +1025,16 @@ function* customOperation({ tenantId, userId, action }: CustomInput, keys?: Cred
     }
     const encrypted = candidate === null ? null : sealCustomCredential({...context, revision:revision+1, baseUrl:action.baseUrl, protocol:action.protocol},candidate,keys);
     if (config) {
+      if (action.apiKey !== undefined && (candidate !== null || config.encrypted_credential !== null)) {
+        yield [`INSERT INTO custom_ai_audit (audit_ref,tenant_id,config_ref,revision,endpoint_origin,retirement_cause,expires_at)
+          VALUES (?,?,?,?,'','credential_replaced',?)`,randomBytes(16).toString("hex"),tenantId,configRef,revision,expires];
+      }
       yield ["DELETE FROM custom_ai_pins WHERE config_ref=?",configRef];
       if (recipientChanged) {
         yield ["DELETE FROM custom_ai_consents WHERE config_ref=?",configRef];
         yield ["DELETE FROM custom_ai_prices WHERE config_ref=?",configRef];
       }
-      yield [`UPDATE custom_ai_configs SET name=?, revision=?, protocol=?, base_url=?, endpoint_origin=?, encrypted_credential=?, edit_pending=0 WHERE config_ref=?`,
+      yield [`UPDATE custom_ai_configs SET name=?, revision=?, protocol=?, base_url=?, endpoint_origin=?, encrypted_credential=? WHERE config_ref=?`,
         action.name,revision+1,action.protocol,action.baseUrl,url.origin,encrypted,configRef];
     } else {
       yield ["INSERT INTO custom_ai_configs (config_ref,tenant_id,user_id,name,revision,protocol,base_url,endpoint_origin,encrypted_credential) VALUES (?,?,?,?,?,?,?,?,?)",configRef,tenantId,userId,action.name,1,action.protocol,action.baseUrl,url.origin,encrypted];
@@ -935,7 +1044,12 @@ function* customOperation({ tenantId, userId, action }: CustomInput, keys?: Cred
     return { configRef, revision: revision + 1 };
   }
   if (action.kind === "beginEdit" || action.kind === "cancelEdit") {
-    yield ["UPDATE custom_ai_configs SET edit_pending=? WHERE config_ref=?", Number(action.kind === "beginEdit"),configRef];
+    if (action.kind === "beginEdit" && action.editRef) {
+      yield [`INSERT INTO custom_ai_audit (audit_ref,tenant_id,config_ref,revision,endpoint_origin,secondary_cause,expires_at)
+        VALUES (?,?,?,?,'','pending_edit',?)`,action.editRef,tenantId,configRef,revision,expires];
+    }
+    if (action.kind === "cancelEdit") yield* refreshEditMarker(tenantId,configRef,now);
+    else yield ["UPDATE custom_ai_configs SET edit_pending=1 WHERE config_ref=?",configRef];
     return {};
   }
   if (action.kind === "settings") {
@@ -948,13 +1062,24 @@ function* customOperation({ tenantId, userId, action }: CustomInput, keys?: Cred
       prices:prices.map(p => ({model:p.model_id,inputUsdPerMillion:p.input_usd_per_million,outputUsdPerMillion:p.output_usd_per_million})),
       consentCategories:consents.map(c => c.category) };
   }
-  if (action.kind === "resolve") {
+  if (action.kind === "resolve" || action.kind === "resolveBatch") {
     let snapshot: AttemptSnapshot | undefined;
-    if ("testModel" in action) {
-      if (typeof action.testModel !== "string" || !action.testModel || action.testModel.length > 256) throw new AiSettingsError("VALIDATION_FAILED");
-      const [price] = yield ["SELECT input_usd_per_million,output_usd_per_million FROM custom_ai_prices WHERE config_ref=? AND model_id=?",configRef,action.testModel];
+    if (action.kind === "resolveBatch") {
+      const {ref,index} = action.batch;
+      if (!/^[a-f0-9]{32}$/.test(ref) || !Number.isSafeInteger(index) || index < 0)
+        throw new AiSettingsError("VALIDATION_FAILED");
+      if (index > 0) {
+        const prior = yield* inspectBatchRetirement({tenantId,userId,configRef,revision:action.previousRevision ?? 0,
+          batchRef:ref,itemIndex:index-1});
+        if (prior.causes.length) throw new AiSettingsError("CONFIG_UNAVAILABLE");
+      }
+    }
+    if (action.kind === "resolveBatch" || "testModel" in action) {
+      const model = action.kind === "resolveBatch" ? action.model : action.testModel;
+      if (typeof model !== "string" || !model || model.length > 256) throw new AiSettingsError("VALIDATION_FAILED");
+      const [price] = yield ["SELECT input_usd_per_million,output_usd_per_million FROM custom_ai_prices WHERE config_ref=? AND model_id=?",configRef,model];
       snapshot = { tenantId,userId,configRef,revision,protocol:context.protocol,endpointOrigin:String(config.endpoint_origin),
-        requested:action.testModel,price,timezone:String(policy.timezone),ceilingMicros:policy.ceiling_usd_micros };
+        requested:model,price,timezone:String(policy.timezone),ceilingMicros:policy.ceiling_usd_micros };
     }
     return { ...context, ...(snapshot && {snapshot}), apiKey: config.encrypted_credential === null ? null : openCustomCredential(context,String(config.encrypted_credential),keys) };
   }
@@ -1003,8 +1128,9 @@ function* recordAttempt(snapshot: AttemptSnapshot, action: Extract<CustomAction,
     ? !test || action.status !== "failed" || (action.failedCheck !== "json_parse" && action.failedCheck !== "ok_field_mismatch")
     : action.failedCheck != null) throw new AiSettingsError("VALIDATION_FAILED");
   if (requested.length > 256 || (!test && (action.returned?.length ?? 0) > 256) || (action.batch && !/^[a-f0-9]{32}$/.test(action.batch.ref))) throw new AiSettingsError("VALIDATION_FAILED");
-  const auditRef = randomBytes(16).toString("hex");
   const attemptId = randomBytes(16).toString("hex");
+  const auditRef = action.batch ? batchAuditRef({tenantId,userId,configRef,revision,
+    batchRef:action.batch.ref,itemIndex:action.batch.index}, attemptId) : randomBytes(16).toString("hex");
   const status = action.returned?.trim() && requested !== action.returned ? "unverified model identity" : null;
   yield [`INSERT INTO custom_ai_audit (audit_ref,tenant_id,config_ref,revision,endpoint_origin,requested_id,returned_id,identity_status,expires_at)
     VALUES (?,?,?,?,?,?,?,?,?)`,auditRef,tenantId,configRef,revision,endpointOrigin,requested,action.returned ?? null,status,expires];
@@ -1065,7 +1191,41 @@ class TestSettlements {
   }
 }
 
+class CustomSettlements extends TestSettlements {
+  private readonly batches = new Map<string, {snapshot:AttemptSnapshot; ref:string; index:number}>();
+
+  override async run(input: CustomInput, keys: CredentialKeys | undefined,
+    transact: (operation: Generator<Statement,Row,Row[]>) => Promise<Row>): Promise<Row> {
+    const { action } = input;
+    if (action.kind === "resolveBatch") {
+      const {snapshot,...config} = await transact(customOperation(input,keys));
+      const token = randomBytes(32).toString("hex");
+      this.batches.set(token,{snapshot:snapshot as AttemptSnapshot,...action.batch});
+      return {...config,token};
+    }
+    if (action.kind === "releaseBatch" || (action.kind === "attempt" && action.batchToken !== undefined)) {
+      const token = action.kind === "releaseBatch" ? action.token : action.batchToken!;
+      const entry = this.batches.get(token);
+      if (!entry || entry.snapshot.userId !== input.userId || entry.snapshot.tenantId !== input.tenantId)
+        throw new AiSettingsError("VALIDATION_FAILED");
+      if (action.kind === "attempt" && (action.configRef !== entry.snapshot.configRef ||
+        action.revision !== entry.snapshot.revision || action.requested !== entry.snapshot.requested ||
+        action.batch?.ref !== entry.ref || action.batch?.index !== entry.index)) throw new AiSettingsError("VALIDATION_FAILED");
+      this.batches.delete(token);
+      if (action.kind === "releaseBatch") return {};
+      try {
+        return await transact(recordAttempt(entry.snapshot,action,false,new Date()));
+      } catch (error) {
+        this.batches.set(token,entry);
+        throw error;
+      }
+    }
+    return super.run(input,keys,transact);
+  }
+}
+
 export interface Repository {
+  inspectCustomBatchRetirement(scope: BatchScope): Promise<{causes:string[]}>;
   customAi(input: CustomInput, keys?: CredentialKeys): Promise<Row>;
   getSiteGenerationDraft(tenantId: string, siteId: string, userId: string): Promise<StudioState["site"] | undefined>;
   listSiteRoles(tenantId: string,userId: string): Promise<SiteRoleView[]>;
@@ -1220,8 +1380,70 @@ export interface Repository {
 
 // ===== 1. SQLite Repository =====
 
+// Keep native handles rooted even when an unresolved provider promise has no event-loop handle.
+const liveEditLocks = new Set<DatabaseSync>();
+
 export class SqliteRepository implements Repository {
   readonly driver = "sqlite" as const;
+  private readonly filePath?: string;
+  private readonly editLocks = new Map<string, DatabaseSync>();
+
+  private readonly implicitEdits = new Map<string,string>();
+
+  private editLockPath(ref: string) {
+    if (!this.filePath || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(ref))
+      throw new AiSettingsError("VALIDATION_FAILED");
+    return this.filePath + ".edit-" + ref;
+  }
+
+  private acquireEditLock(ref: string) {
+    const lock = new DatabaseSync(this.editLockPath(ref));
+    try { lock.exec("BEGIN EXCLUSIVE"); } catch (error) { lock.close(); throw error; }
+    liveEditLocks.add(lock);
+    this.editLocks.set(ref, lock);
+  }
+
+  private releaseEditLock(ref: string) {
+    const lock = this.editLocks.get(ref);
+    if (!lock) return;
+    lock.close();
+    liveEditLocks.delete(lock);
+    this.editLocks.delete(ref);
+    rmSync(this.editLockPath(ref), {force:true});
+  }
+
+  // SQLite releases this separate file's exclusive lock on process death.
+  // Probing it never claims the main database's writer lock during discovery.
+  private editOwnerAlive(ref: string) {
+    const path = this.editLockPath(ref);
+    if (!existsSync(path)) return false;
+    const probe = new DatabaseSync(path);
+    try {
+      probe.exec("BEGIN EXCLUSIVE");
+    } catch (error) {
+      if ((error as {errcode?:number}).errcode === 5) return true; // SQLITE_BUSY
+      throw error;
+    } finally { probe.close(); }
+    rmSync(path, {force:true});
+    return false;
+  }
+
+  // Caller holds BEGIN IMMEDIATE so marker publication and retirement cannot race.
+  private reconcileEditOwners(owner?: {tenantId:string; userId:string}) {
+    if (!this.filePath) return;
+    const markers = this.db.prepare(`SELECT audit_ref,config_ref FROM custom_ai_audit
+      WHERE secondary_cause='pending_edit'` + (owner ? " AND config_ref IN (SELECT config_ref FROM custom_ai_configs WHERE tenant_id=? AND user_id=?)" : ""))
+      .all(...(owner ? [owner.tenantId,owner.userId] : []));
+    for (const marker of markers) {
+      if (!this.editOwnerAlive(String(marker.audit_ref)))
+        this.db.prepare("DELETE FROM custom_ai_audit WHERE audit_ref=? AND secondary_cause='pending_edit'").run(marker.audit_ref);
+    }
+    // Also repair a flag left behind when the expiry sweep already removed its marker.
+    this.db.prepare(`UPDATE custom_ai_configs SET edit_pending=0 WHERE edit_pending=1 AND NOT EXISTS (
+      SELECT 1 FROM custom_ai_audit a WHERE a.config_ref=custom_ai_configs.config_ref AND a.secondary_cause='pending_edit'
+    )` + (owner ? " AND tenant_id=? AND user_id=?" : "")).run(...(owner ? [owner.tenantId,owner.userId] : []));
+  }
+
   readonly db: DatabaseSync;
   async getSiteGenerationDraft(tenantId: string, siteId: string, userId: string) {
     return generationDraft(this.db.prepare(generationTargetSql).get(tenantId,siteId,userId));
@@ -1245,16 +1467,75 @@ export class SqliteRepository implements Repository {
     if (["list","detail","manifest"].includes(input.action.kind)) await this.runSiteOperation(input,registryOperation({...input,action:{kind:"initialize"}}));
     return this.runSiteOperation(input,registryOperation(input)); }
 
-  private readonly testSettlements = new TestSettlements();
+  async inspectCustomBatchRetirement(scope: BatchScope) {
+    return this.runSiteOperation(scope, inspectBatchRetirement(scope));
+  }
+
+  private readonly testSettlements = new CustomSettlements();
 
   async customAi(input: CustomInput, keys?: CredentialKeys) {
     if (input.action.kind === "alertsSummary") return this.runSiteOperation(input, customOperation(input), true);
-    return this.testSettlements.run(input, keys, op => this.runSiteOperation(input, op));
+    if (input.action.kind === "ackAlert") return this.runSiteOperation(input, customOperation(input), false);
+    const {action} = input;
+    if (this.filePath && (action.kind === "edit" ||
+      ((action.kind === "beginEdit" || action.kind === "cancelEdit") && action.editRef === undefined))) {
+      // The legacy API exposes one pending edit per owner/config revision on this connection.
+      const scope = JSON.stringify([input.tenantId,input.userId,action.configRef,action.revision]);
+      const active = this.implicitEdits.get(scope);
+      if (action.kind === "beginEdit") {
+        const ref = randomUUID();
+        this.acquireEditLock(ref);
+        try {
+          const begin: CustomInput = {...input,action:{...action,editRef:ref}};
+          function* mark(): Generator<Statement,Row,Row[]> {
+            if (active) yield ["DELETE FROM custom_ai_audit WHERE audit_ref=? AND secondary_cause='pending_edit'",active];
+            return yield* customOperation(begin,keys);
+          }
+          const result = this.applyTransaction(mark());
+          this.implicitEdits.set(scope, ref);
+          if (active) this.releaseEditLock(active);
+          return result;
+        } catch (error) {
+          this.releaseEditLock(ref);
+          throw error;
+        }
+      }
+      if (active && (action.kind === "edit" || action.kind === "cancelEdit") && action.configRef && action.revision !== undefined) {
+        const cancel: CustomInput = {...input,action:{kind:"cancelEdit",configRef:action.configRef,revision:action.revision,editRef:active}};
+        // A rejected commit rolls back the marker removal along with the settings change.
+        function* settle(): Generator<Statement,Row,Row[]> {
+          const result = yield* customOperation(cancel,keys);
+          return action.kind === "edit" ? yield* customOperation(input,keys) : result;
+        }
+        const result = this.applyTransaction(settle());
+        this.implicitEdits.delete(scope);
+        this.releaseEditLock(active);
+        return result;
+      }
+    }
+    const fileEdit = this.filePath && (action.kind === "beginEdit" || action.kind === "cancelEdit");
+    if (!fileEdit || !action.editRef) return this.testSettlements.run(input, keys, op => this.runSiteOperation(input, op));
+    const ref = action.editRef;
+    if (action.kind === "beginEdit") {
+      this.acquireEditLock(ref);
+    }
+    try {
+      return await this.testSettlements.run(input, keys, op => this.runSiteOperation(input, op));
+    } catch (error) {
+      if (action.kind === "beginEdit") this.releaseEditLock(ref);
+      throw error;
+    } finally {
+      if (action.kind === "cancelEdit") this.releaseEditLock(ref);
+    }
   }
 
   async siteGrant(input: GrantInput) { return this.runSiteOperation(input,grantOperation(input)); }
 
-  private async runSiteOperation(input: {tenantId:string}, operation: Generator<Statement,Row,Row[]>, snapshotRead = false) {
+  private async runSiteOperation<T extends Row>(input: {tenantId:string}, operation: Generator<Statement,T,Row[]>, snapshotRead = false) {
+    return this.applyTransaction(operation, snapshotRead);
+  }
+
+  private applyTransaction<T extends Row>(operation: Generator<Statement,T,Row[]>, snapshotRead = false) {
     this.db.exec(snapshotRead ? "BEGIN" : "BEGIN IMMEDIATE");
     try {
       const result = applySqliteOperation(this.db,operation);
@@ -1270,6 +1551,12 @@ export class SqliteRepository implements Repository {
     this.db = new DatabaseSync(dbPath);
     try {
       migrateSqlite(this.db);
+      if (dbPath !== ":memory:") {
+        this.filePath = realpathSync(dbPath);
+        this.db.exec("BEGIN IMMEDIATE");
+        this.reconcileEditOwners();
+        this.db.exec("COMMIT");
+      }
     } catch (error) {
       this.db.close();
       throw error;
@@ -1277,6 +1564,19 @@ export class SqliteRepository implements Repository {
   }
 
   async close(): Promise<void> {
+    if (this.implicitEdits.size) {
+      const refs = this.implicitEdits.values();
+      function* abandon(): Generator<Statement,Row,Row[]> {
+        for (const ref of refs) {
+          const [marker] = yield ["DELETE FROM custom_ai_audit WHERE audit_ref=? AND secondary_cause='pending_edit' RETURNING tenant_id,config_ref",ref];
+          if (marker) yield* refreshEditMarker(String(marker.tenant_id),String(marker.config_ref),new Date());
+        }
+        return {};
+      }
+      this.applyTransaction(abandon());
+      this.implicitEdits.clear();
+    }
+    for (const ref of this.editLocks.keys()) this.releaseEditLock(ref);
     this.db.close();
   }
 
@@ -1539,6 +1839,7 @@ export class SqliteRepository implements Repository {
   async removeMembership(tenantId: string, userId: string): Promise<void> {
     this.db.exec("BEGIN IMMEDIATE");
     try {
+      this.reconcileEditOwners({tenantId,userId});
       this.db.prepare("DELETE FROM memberships WHERE tenant_id = ? AND user_id = ?").run(tenantId, userId);
       // Expire rather than delete sessions, preserving records for retention.
       const now = new Date().toISOString();
@@ -2362,16 +2663,21 @@ export class PostgresRepository implements Repository {
     if (["list","detail","manifest"].includes(input.action.kind)) await this.runSiteOperation(input,registryOperation({...input,action:{kind:"initialize"}}));
     return this.runSiteOperation(input,registryOperation(input),input.action.kind === "manifest",input.action.kind === "listingSource" ? input.actorId : undefined); }
 
-  private readonly testSettlements = new TestSettlements();
+  async inspectCustomBatchRetirement(scope: BatchScope) {
+    return this.runSiteOperation(scope, inspectBatchRetirement(scope), true);
+  }
+
+  private readonly testSettlements = new CustomSettlements();
 
   async customAi(input: CustomInput, keys?: CredentialKeys) {
     if (input.action.kind === "alertsSummary") return this.runSiteOperation(input, customOperation(input), true);
+    if (input.action.kind === "ackAlert") return this.runSiteOperation(input, customOperation(input), false, input.userId);
     return this.testSettlements.run(input, keys, op => this.runSiteOperation(input, op, false, input.userId));
   }
 
   async siteGrant(input: GrantInput) { return this.runSiteOperation(input,grantOperation(input)); }
 
-  private async runSiteOperation(input: {tenantId:string}, operation: Generator<Statement,Row,Row[]>, snapshotRead = false, sourceActor?: string, lockWorkspace = false) {
+  private async runSiteOperation<T extends Row>(input: {tenantId:string}, operation: Generator<Statement,T,Row[]>, snapshotRead = false, sourceActor?: string, lockWorkspace = false) {
     const client = await this.pool.connect();
     try {
       await client.query(snapshotRead ? "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" : "BEGIN");

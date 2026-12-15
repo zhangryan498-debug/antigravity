@@ -24,3 +24,8 @@ Rules: no tokens, secrets or .env content anywhere in this vault (credentials ar
 | 06-Operations | [[team-roster-and-review-chain]], [[operating-rules-addendum-2026-12-11]], [[kb-gap-audit-2026-12-11]], [audit-2026-12-10-tools-prompts-constraints](../../docs/operations/audit-2026-12-10-tools-prompts-constraints.md) |
 | 07-Reviews-and-PRs | [[pr-register-addendum-2026-12-11]] |
 | 99-Archive | [[archive]] |
+
+## Added & linked pages (2026-12-14)
+| Folder | Added / newly linked pages |
+|---|---|
+| 07-Reviews-and-PRs | [[pr-register-addendum-2026-12-14]] |

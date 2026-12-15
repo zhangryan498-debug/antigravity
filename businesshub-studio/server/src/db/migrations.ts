@@ -18,6 +18,7 @@ export const sqliteMigrations: readonly SqliteMigration[] = [
   { version: 6, name: 'multi-site-and-site-roles', sql: readFileSync(new URL('../../sql/migrations/sqlite/006-multi-site-and-site-roles.sql', import.meta.url), 'utf8') },
   { version: 7, name: 'site-listing-and-assortment', sql: readFileSync(new URL('../../sql/migrations/sqlite/007-site-listing-and-assortment.sql', import.meta.url), 'utf8') },
   { version: 8, name: 'custom-ai-configs', sql: readFileSync(new URL('../../sql/migrations/sqlite/008-custom-ai-configs.sql', import.meta.url), 'utf8') },
+  { version: 9, name: 'custom-ai-alert-acks', sql: readFileSync(new URL('../../sql/migrations/sqlite/009-custom-ai-alert-acks.sql', import.meta.url), 'utf8') },
 ];
 
 function checksum(migration: SqliteMigration) {

@@ -18,6 +18,7 @@ import { ApiSettingsSection } from "../DefaultModelSettings";
 import type { CloudSession } from "./cloudClient";
 import {
   CUSTOM_ENDPOINT_COPY as copy,
+  connectionCopy as live,
   draftFromConfig,
   emptyDraft,
   isKeylessEligible,
@@ -62,6 +63,26 @@ const saved: StoredCustomConfig = {
   ],
   credential: "configured",
 };
+
+it("links each disabled Test to its own held status and leaves active Test undescribed", () => {
+  const config = { ...saved, revision: 1, inactive: true };
+  const html = decode(render({ initialState: { optedIn: true, configs: [
+    config, { ...config, id: "c2" }, { ...config, id: "c3", inactive: false },
+  ] } }));
+  const banners = [...html.matchAll(/<div role="status" id="([^"]+)">(<strong[^>]*>.*?)<\/div>/g)];
+  expect(new Set(banners.map(m => m[1])).size).toBe(2);
+  const buttons = html.match(/<button[^>]*aria-expanded="false"[^>]*>[^<]*<\/button>/g)?.filter(b => b.endsWith(live.test + "</button>"));
+  expect(buttons).toHaveLength(3);
+  banners.forEach(([, id, content], i) => {
+    expect(content).toMatch(/<strong class="status-chip [^"]+"><svg[^>]+aria-hidden="true"/);
+    expect(content).toContain(live.inactive);
+    expect(content).toContain(live.holdHelp);
+    expect(content).toContain(live.blocked);
+    expect(buttons?.[i]).toContain("disabled");
+    expect(buttons?.[i]).toContain('aria-describedby="' + id + '"');
+  });
+  expect(buttons?.[2]).not.toMatch(/disabled|aria-describedby/);
+});
 
 function editing(state: Partial<CustomEndpointPanelState["editing"] & object> = {}): Partial<CustomEndpointPanelState> {
   return { optedIn: true, editing: { draft: emptyDraft(), errors: {}, submitted: false, ...state } };

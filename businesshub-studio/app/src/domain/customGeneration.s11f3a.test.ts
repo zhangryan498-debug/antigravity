@@ -165,21 +165,19 @@ afterEach(() => {
 
 describe("S11-F3a Slice 1 R2: custom generation behavioral & SSR regression suite", () => {
   it("(a) cli mode in CloudWorkbench suppresses CustomGenerationField, warnings, and custom policy/config loading while keeping D4-10 visible and single/batch unblocked", async () => {
-    const FS_MODULE = "node:fs";
-    const fs = (await import(/* @vite-ignore */ FS_MODULE)) as {
-      readFileSync(path: URL, encoding: "utf8"): string;
-    };
+    const fs = await loadFs();
     const cloudFeaturesSource = fs.readFileSync(new URL("../cloudFeatures.tsx", import.meta.url), "utf8");
     // Source wiring guard: verify CloudWorkbench actually gates custom generation on cli mode
     // and never routes UI, blocking, or submit through ungated customGeneration.
     expect(cloudFeaturesSource).toMatch(/const cli = models\.snapshot\.mode === "cli";/);
-    expect(cloudFeaturesSource).toMatch(/const customGeneration = useCustomGeneration\(\s*cli \? null : session\b/);
+    expect(cloudFeaturesSource).toContain('const cloudReady = models.snapshot.mode === "legacy" || models.snapshot.mode === "a1";');
+    expect(cloudFeaturesSource).toContain("const customGeneration = useCustomGeneration(cloudReady ? session : null,");
     expect(cloudFeaturesSource).toMatch(/const custom = cli \? null : customGeneration;/);
     expect(cloudFeaturesSource).toMatch(/const singleBlocked = custom\?\.active \? custom\.blocked : !canSubmitFor\(models\.snapshot, "single"\);/);
     expect(cloudFeaturesSource).toMatch(/const batchBlocked = custom\?\.active \|\| !canSubmitFor\(models\.snapshot, "batch"\);/);
     expect(cloudFeaturesSource).toMatch(/const res = custom\?\.active\s*\?\s*await custom\.submit\(/);
     expect(cloudFeaturesSource).toMatch(/\{custom\s*&&\s*<CustomGenerationField\b[^>]*custom=\{custom\}/);
-    expect(cloudFeaturesSource).toMatch(/\{custom\?\.active \? null : models\.snapshot\.mode === "legacy" \?/);
+    expect(cloudFeaturesSource).toMatch(/\) : custom\?\.active \? null : models\.snapshot\.mode === "legacy" \?/);
     expect(cloudFeaturesSource).toMatch(/<GenerationModelField\b[^>]*snapshot=\{models\.snapshot\}/);
     expect(cloudFeaturesSource).toMatch(/\{custom\s*&&\s*<CustomResultWarnings\s+warnings=\{custom\.state\?\.warnings\}/);
     expect(cloudFeaturesSource.match(/\bcustomGeneration\b/g)).toHaveLength(2);
@@ -458,4 +456,25 @@ describe("S11-F3a Slice 1 R2: custom generation behavioral & SSR regression suit
     expect(custom.state?.warnings).toBeUndefined();
     expect(renderWarnings(custom)).toBe("");
   });
+});
+
+async function loadFs() {
+  const FS_MODULE = "node:fs";
+  const fs = (await import(/* @vite-ignore */ FS_MODULE)) as {
+    readFileSync(path: URL, encoding: "utf8"): string;
+  };
+  return fs;
+}
+
+it("keeps alert delivery volatile and scoped to the visible manager view", async () => {
+  const fs = await loadFs();
+  const source = (file: string) => fs.readFileSync(new URL(file, import.meta.url), "utf8");
+  const field = source("../GenerationModelField.tsx");
+  expect(field).toContain("state.enabled && canReadSpendAlerts(state.session)");
+  expect(field).toContain('document.addEventListener("visibilitychange", start)');
+  expect(field).toContain('document.visibilityState !== "hidden"');
+  expect(field).toContain("controller?.abort()");
+  expect(field).toContain("setDisplay(undefined)");
+  expect(field + source("./modelSelectorCustom.ts") + source("./cloudClient.ts").split("function canReadSpendAlerts")[1])
+    .not.toMatch(/localStorage|sessionStorage|indexedDB|document\.cookie|caches\.|serviceWorker|BroadcastChannel|seenSpendAlerts/);
 });

@@ -295,7 +295,8 @@ describe("S11-F5 Slice 2a: CliQuotaDashboard, QuotaReading, and refreshSummary",
 
     const pairedHtml = renderToStaticMarkup(createElement(CliQuotaDashboard, { bridge }));
     expect(pairedHtml).not.toContain(secretCode);
-    expect(pairedHtml).toContain(bridgeCopy.paired);
+    expect(pairedHtml).toMatch(/<strong role="status" class="status-chip status-success"><svg[^>]*aria-hidden="true"/);
+    expect(pairedHtml).toContain("</svg>" + bridgeCopy.paired);
     expect(pairedHtml).toContain(bridgeCopy.disconnect);
 
     const disc = await bridge.disconnect();
@@ -347,6 +348,27 @@ describe("S11-F5 Slice 2a: CliQuotaDashboard, QuotaReading, and refreshSummary",
     expect(refreshButtons.length).toBeGreaterThanOrEqual(9);
 
     expect(await bridge.disconnect()).toEqual({ acknowledged: true });
+  });
+
+  it("marks only pending refresh actions busy and clears them after completion", async () => {
+    const { bridge } = makeBridgeFixture({ holder: true });
+    await bridge.pair({ value: "pair-code" });
+    const dashboard = mount(CliQuotaDashboard, { bridge });
+    const child = find(dashboard, el => el.props.bridge === bridge, "quota cards");
+    const cards = mount(child.type as (p: { bridge: typeof bridge }) => ReactNode, { bridge });
+    const busy = () => nodes(cards).filter(el => el.type === "button" && el.props["aria-busy"]).map(el => el.props.children);
+    expect(busy()).toEqual([]);
+    click(buttonIn(cards, quotaCopy.refresh));
+    cards.flush();
+    expect(busy()).toEqual([quotaCopy.refresh]);
+    await cards.settle();
+    expect(busy()).toEqual([]);
+    click(buttonIn(cards, bridgeCopy.refreshAll));
+    cards.flush();
+    expect(busy()).toEqual([bridgeCopy.refreshAll, ...cliCatalog.map(() => quotaCopy.refresh)]);
+    await cards.settle();
+    expect(busy()).toEqual([]);
+    await bridge.disconnect();
   });
 
   it("distinguishes established state.visible=false Row 59 denial from neutral transport ACCESS_DENIED Row 57", async () => {
@@ -954,6 +976,11 @@ vi.mock("react", async (importOriginal) => {
   return {
     ...real,
     useState: route("useState"),
+    useReducer: (reducer: () => number, initial: number, ...args: unknown[]) => {
+      if (!hk.st.active) return table.useReducer(reducer, initial, ...args);
+      const [state, set] = hk.useState(initial);
+      return [state, () => { if (typeof set === "function") set(reducer); }];
+    },
     useEffect: route("useEffect"),
     useLayoutEffect: (...args: unknown[]) => hk.st.active ? own.useEffect(...args) : table.useLayoutEffect(...args),
     useRef: route("useRef"),
@@ -1409,6 +1436,8 @@ describe("S11-F5 controller-owned local generation", () => {
     click(buttonIn(form, "生成建议 · headline"));
     await form.settle();
     const card = preview();
+    expect(card.html()).toMatch(/<strong role="status" class="status-chip status-neutral"><svg[^>]*aria-hidden="true"/);
+    expect(card.html()).toContain("</svg>" + COPY[20]);
     change(find(card, el => el.type === "textarea", "text"), "updated");
     card.flush();
     click(buttonIn(card, COPY[23]));

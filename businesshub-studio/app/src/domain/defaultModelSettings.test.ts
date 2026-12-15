@@ -121,6 +121,8 @@ describe("F1-S1 states (8)", () => {
     const m = html(s);
     expect(deriveSettingsView(s).kind).toBe("read-only");
     expect(occurrences(m, d4.readOnly)).toBe(1);
+    expect(m).toMatch(/<p role="status" class="status-chip status-neutral"><svg[^>]*aria-hidden="true"/);
+    expect(m).toContain("</svg>" + d4.readOnly);
     expect(m).toMatch(/<fieldset[^>]*disabled/);
     expect(m).not.toContain(copy.save);
     expect(pickModel(s, "m-b")).toBe(s);
@@ -168,7 +170,8 @@ describe("F1-S1 states (8)", () => {
     const s = loaded(payload({ effectiveDefault: null, defaultUnavailable: true }));
     const m = html(s);
     expect(deriveSettingsView(s)).toMatchObject({ kind: "unavailable-default", selected: null });
-    expect(m).toContain(d4.unavailableDefault(d4.unknownModel));
+    expect(m).toContain("</svg>" + d4.unavailableDefault(d4.unknownModel));
+    expect(m).toMatch(/<p role="status" class="status-chip status-warning"><svg[^>]*aria-hidden="true"/);
     expect(m).not.toContain('checked=""');
   });
 
@@ -466,6 +469,21 @@ describe("F1-S1 mounting", () => {
     readModels: vi.fn(),
     saveDefault: vi.fn(),
   };
+  it("keeps settings layout in the stylesheet and uses the shared dimensions", async () => {
+    const name = "node:fs";
+    const styles: string = (await import(name)).readFileSync(new URL("../styles.css", import.meta.url), "utf8");
+    expect(styles).toMatch(/\.default-model-settings \.status-warning[^{}]*\{[^}]*color: var\(--amber-ink\)/);
+    const m = renderToStaticMarkup(createElement(ApiSettingsSection, { session: session(["tenant:manage", "ai:generate"]), defaultOpen: true }));
+    expect(m).not.toContain("style=");
+    expect(m).toContain('class="card api-settings"');
+    expect(m).toContain('class="custom-endpoints__controls"');
+    expect(styles).toMatch(/\.api-settings \{[^}]*padding: var\(--space-5\)/);
+    expect(styles).toMatch(/\.default-model-settings \{[^}]*gap: var\(--space-3\)/);
+    expect(styles).toMatch(/\.custom-endpoints \{[^}]*gap: var\(--space-4\); margin-top: var\(--space-5\)/);
+    expect(styles).toMatch(/\.custom-endpoints__card \{[^}]*padding: var\(--space-3\)[^}]*border-radius: var\(--radius-md\)/);
+    expect(styles).toMatch(/\.cli-quota dt \{[^}]*font-size: var\(--text-sm\)/);
+  });
+
   it("the collapsed section renders no list and calls nothing", () => {
     const m = renderToStaticMarkup(createElement(ApiSettingsSection, { session: session(["tenant:manage"]), client }));
     expect(m).toContain(copy.heading);

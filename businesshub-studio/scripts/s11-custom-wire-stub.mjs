@@ -113,6 +113,7 @@ function reply(script, protocol, model, test) {
 
 function wire(script, counts, calls) {
   const credentials = new Map();
+  let firstFingerprint;
   return createServer(async (req, res) => {
     if (req.socket.remoteAddress !== host || (!isFixture(req.headers.host) && req.headers.host !== host + ":" + req.socket.localPort)) {
       counts.nonLoopbackRejected++;
@@ -135,10 +136,11 @@ function wire(script, counts, calls) {
       const test = (body.messages?.[0]?.content ?? body.contents?.[0]?.parts?.[0]?.text) === 'Reply with {"ok":true}.';
       const header = req.headers[anthropic ? "x-api-key" : gemini ? "x-goog-api-key" : "authorization"];
       const fingerprint = header && createHash("sha256").update(header).digest("hex");
+      firstFingerprint ??= fingerprint;
       if (discovery && fingerprint) credentials.set(protocol, fingerprint);
       const authenticated = !!fingerprint;
       const sameCredential = authenticated && credentials.get(protocol) === fingerprint;
-      calls.push({protocol, action: discovery ? "list" : test ? "test" : "generate", authenticated, sameCredential, model,
+      calls.push({protocol, action: discovery ? "list" : test ? "test" : "generate", authenticated, sameCredential, model, matchesFirst: authenticated && fingerprint === firstFingerprint,
         hostname: req.headers.host, route: req.headers["x-fixture-route"] ?? "custom",
         reasoningEffort: body.reasoning_effort ?? body.output_config?.effort ?? body.thinking?.effort
           ?? body.generationConfig?.thinkingConfig?.thinkingLevel,
@@ -152,6 +154,10 @@ function wire(script, counts, calls) {
           script.gate.enter();
           await script.gate.release;
         }
+      }
+      if (discovery && script.discoveryGate) {
+        script.discoveryGate.enter();
+        await script.discoveryGate.release;
       }
       if (script.disconnect) return req.socket.destroy();
       const payload = discovery ? listResponse(script, gemini) : reply(script, protocol, model, test);
@@ -203,7 +209,7 @@ export async function startCustomStack(createVite, accounting = false) {
     const origin = "http://" + host + ":" + uiPort;
     const transport = {
       allowCustomLoopback: true,
-      lookup: async name => isFixture(name) ? [{address: "93.184.216.34", family: 4}] : deny(),
+      lookup: async name => isFixture(name) ? [{address: script.denyDestination ? host : "93.184.216.34", family: 4}] : deny(),
       httpRequest(options, receive) {
         if (options.hostname !== host || options.port !== stubPort || options.headers.Host !== host + ":" + stubPort) return deny();
         counts.sends++;

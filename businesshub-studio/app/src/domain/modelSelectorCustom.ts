@@ -95,11 +95,12 @@ export async function deliverSpendAlerts(
     const clock = new Intl.DateTimeFormat("en-CA", {
       timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit",
     });
-    const current = () => clock.format(new Date()) === localDay;
-    if (!current()) return;
+    // The server owns the claim day. The client clock only detects rollover.
+    const observedClientDay = clock.format(new Date());
+    const current = () => clock.format(new Date()) === observedClientDay;
     observeDay(current);
     try {
-      for (const { threshold } of alerts.sort((a, b) => a.threshold - b.threshold)) {
+      for (const { threshold } of [...alerts].sort((a, b) => a.threshold - b.threshold)) {
         if (!ready() || !current()) return;
         const result = await client.ackAlert(localDay, threshold);
         if (!ready() || !current()) return;

@@ -812,7 +812,7 @@ export function CloudWorkbench({
     } catch (err) {
       setHealth(null);
       setHealthError(
-        err instanceof Error ? err.message : "暂未检测到双轨服务端连接",
+        err instanceof Error && err.message ? err.message : "暂未检测到双轨服务端连接",
       );
     }
   };
@@ -1204,7 +1204,8 @@ export function CloudWorkbench({
   const models = useGenerationModelSelector(session);
   const modelFieldId = useId();
   const cli = models.snapshot.mode === "cli";
-  const cloudReady = models.snapshot.mode === "legacy" || models.snapshot.mode === "a1";
+  const cloudReady = !healthError && health?.ok !== false &&
+    (models.snapshot.mode === "legacy" || models.snapshot.mode === "a1");
   const customGeneration = useCustomGeneration(cloudReady ? session : null, targetScope === "product" ? "products" : "site");
   const custom = cli ? null : customGeneration;
   const singleBlocked = custom?.active ? custom.blocked : !canSubmitFor(models.snapshot, "single");

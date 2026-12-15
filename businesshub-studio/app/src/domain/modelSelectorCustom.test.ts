@@ -158,6 +158,31 @@ describe("workspace threshold delivery", () => {
     expect(present.mock.calls[1][0].title).toContain("100%");
   });
 
+  it("claims the server day despite skew and drops the pending queue at client midnight", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date("2026-12-13T23:59:59Z"));
+      const calls: unknown[] = [];
+      const client = customSettingsClient(session, new AbortController().signal, async (_, init) => {
+        if (!init?.body) return Response.json({ ...summary, alerts: [{ ...item, threshold: 100 }, item] });
+        calls.push(JSON.parse(String(init.body)));
+        return Response.json({ claimed: true, alert: item });
+      });
+      let current!: () => boolean;
+      const present = vi.fn(async (notice: SpendNotice) => {
+        expect(notice.title).toContain("80%");
+        expect(current()).toBe(true);
+        vi.setSystemTime(new Date("2026-12-14T00:00:00Z"));
+        expect(current()).toBe(false);
+      });
+      await deliverSpendAlerts(client, () => true, present, check => { current = check; });
+      expect(calls).toEqual([{ localDay, threshold: 80 }]);
+      expect(present).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("ignores duplicates without displaying the GET total", async () => {
     const fetcher = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => Response.json(init?.body ? duplicate : both));
     const { done, present } = run(fetcher);

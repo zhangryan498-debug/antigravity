@@ -170,7 +170,7 @@ describe("S11-F3a Slice 1 R2: custom generation behavioral & SSR regression suit
     // Source wiring guard: verify CloudWorkbench actually gates custom generation on cli mode
     // and never routes UI, blocking, or submit through ungated customGeneration.
     expect(cloudFeaturesSource).toMatch(/const cli = models\.snapshot\.mode === "cli";/);
-    expect(cloudFeaturesSource).toContain('const cloudReady = models.snapshot.mode === "legacy" || models.snapshot.mode === "a1";');
+    expect(cloudFeaturesSource).toMatch(/const cloudReady = !healthError && health\?\.ok !== false &&\s*\(models\.snapshot\.mode === "legacy" \|\| models\.snapshot\.mode === "a1"\);/);
     expect(cloudFeaturesSource).toContain("const customGeneration = useCustomGeneration(cloudReady ? session : null,");
     expect(cloudFeaturesSource).toMatch(/const custom = cli \? null : customGeneration;/);
     expect(cloudFeaturesSource).toMatch(/const singleBlocked = custom\?\.active \? custom\.blocked : !canSubmitFor\(models\.snapshot, "single"\);/);

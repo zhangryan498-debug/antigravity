@@ -405,6 +405,9 @@ const reviewedBaselines = [
   { commit: 'b0f004e4eb3cc754f07e31f13a8909aa602417cf', app: 'd25593ae34eeea40e7358be63b8b653303fd4641',
     src: '200c38551e264be4a7fc4975286204f70ed303fb', sql: '53350c77c068838c2d57b9dd9bf558eda2f09c81', expectsPin: true,
     predicates: 50, rows: 56, digest: 'fdbf6fd28761b25b75138629f3e14579cffab77b9120de461703ac982eebf20f' },
+  { commit: 'e0b08fe924b3b050fda2ed47f66eb0ce77457f7d', app: 'd25593ae34eeea40e7358be63b8b653303fd4641',
+    src: 'c60145ddf4518d24760b6d514d58ebc658b9aad6', sql: '53350c77c068838c2d57b9dd9bf558eda2f09c81', expectsPin: true,
+    predicates: 50, rows: 56, digest: 'fdbf6fd28761b25b75138629f3e14579cffab77b9120de461703ac982eebf20f' },
 ] as const;
 
 function resolvePair(app: string, src: string, rows: readonly (typeof reviewedBaselines[number])[] = reviewedBaselines) {
@@ -499,8 +502,11 @@ describe('P5 guarded custom acceptance', () => {
     const actions = customAi.mock.calls.map(([call]) => call.action.kind);
     const expectedActions = actionOrder(baseline);
     expect(actions).toEqual(expectedActions);
-    if (baseline.commit === 'b0f004e4eb3cc754f07e31f13a8909aa602417cf')
+    if (baseline.commit === 'b0f004e4eb3cc754f07e31f13a8909aa602417cf' ||
+        baseline.commit === 'e0b08fe924b3b050fda2ed47f66eb0ce77457f7d') {
+      expect(baseline.expectsPin).toBe(true);
       expect(actions).not.toEqual(actionOrder({ ...baseline, expectsPin: false }));
+    }
     expect(customAi.mock.calls[0][0]).toMatchObject({ ...actor, action: { kind: 'settings', configRef: 'cfg_1', revision: 1 } });
     if (expectsPin) {
       expect(customAi.mock.calls[2][0]).toEqual({ ...actor, action: { kind: 'pin', ...selection, effort: null } });

@@ -68,6 +68,23 @@ export function authorizeWorkspaceChange(role: Role, current: StudioState, next:
   if (deniedAreas.length) {
     throw new WorkspaceChangeError(403, "PERMISSION_DENIED", "当前角色不能执行这些工作区变更", deniedAreas);
   }
+
+  // A stored stale assignment can survive once per occurrence, including legacy ID collisions.
+  const staleAssignments = new Map<string, number>();
+  for (const { id, linkedProductId } of current.tasks) {
+    if (linkedProductId === undefined || newProducts.has(linkedProductId)) continue;
+    const key = JSON.stringify([id, linkedProductId]);
+    staleAssignments.set(key, (staleAssignments.get(key) ?? 0) + 1);
+  }
+  for (const { id, linkedProductId } of next.tasks) {
+    if (linkedProductId === undefined || newProducts.has(linkedProductId)) continue;
+    const key = JSON.stringify([id, linkedProductId]);
+    const remaining = staleAssignments.get(key) ?? 0;
+    if (remaining === 0) {
+      throw new WorkspaceChangeError(422, "VALIDATION_FAILED", "Task product must belong to this workspace");
+    }
+    staleAssignments.set(key, remaining - 1);
+  }
 }
 
 const sitePermissions: Record<Exclude<Role, "owner" | "admin">, readonly Permission[]> = {

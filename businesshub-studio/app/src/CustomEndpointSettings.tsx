@@ -1,3 +1,4 @@
+import { Icon } from "./Icon";
 import { useEffect, useId, useRef, useState } from "react";
 import { customSettingsClient, type CustomPolicy, type CloudSession } from "./domain/cloudClient";
 import {
@@ -356,7 +357,7 @@ export function CustomEndpointSettings({
       {error && <div role="alert">{error} <button type="button" onClick={() => setReload(n => n + 1)}>{live.reload}</button></div>}
       {receipt.map(line => <p key={line} role="status">{line}</p>)}
       <fieldset disabled={busy || !ready} aria-busy={busy} aria-labelledby={headingId}
-        style={{ minWidth: 0, border: 0, padding: 0, margin: 0, overflowWrap: "anywhere" }}>
+        className="custom-endpoints__controls">
       {access === "manage" && (
         <div className="custom-endpoints__field">
           <label>
@@ -541,6 +542,7 @@ function ConnectionActions({ session, config, run, onConsent }: {
   onConsent: (categories: string[]) => void;
 }) {
   const listId = useId();
+  const heldId = listId + "-held";
   const [category, setCategory] = useState<DataCategory | null>(null);
   const [approved, setApproved] = useState(false);
   const [testing, setTesting] = useState(false);
@@ -625,8 +627,15 @@ function ConnectionActions({ session, config, run, onConsent }: {
 
   return (
     <div className="custom-endpoints__field">
-      {held && <div><strong>{live.inactive}</strong><p>{live.holdHelp}</p><p>{live.blocked}</p></div>}
-      <button type="button" disabled={held} aria-expanded={testing} onClick={() => setTesting(true)}>{live.test}</button>
+      {held && (
+        <div role="status" id={heldId}>
+          <strong className="status-chip status-neutral"><Icon name="pause" size={14} />{live.inactive}</strong>
+          <p>{live.holdHelp}</p>
+          <p>{live.blocked}</p>
+        </div>
+      )}
+      <button type="button" disabled={held} aria-describedby={held ? heldId : undefined}
+        aria-expanded={testing} onClick={() => setTesting(true)}>{live.test}</button>
       {testing && !held && (
         <fieldset className="custom-endpoints__field">
           <legend>{live.test}</legend>
@@ -654,7 +663,7 @@ function ConnectionActions({ session, config, run, onConsent }: {
       <details>
         <summary>{live.disclosure}</summary>
         {(["products", "site"] as const).map(kind => (
-          <label key={kind} style={{ display: "block" }}>
+          <label key={kind} className="custom-endpoints__category">
             <input type="checkbox" disabled={consent.includes(kind)} checked={consent.includes(kind) || category === kind}
               onChange={e => { setApproved(false); setCategory(e.target.checked ? kind : null); }} /> {live[kind]}
           </label>

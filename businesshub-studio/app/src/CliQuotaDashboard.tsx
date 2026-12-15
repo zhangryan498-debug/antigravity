@@ -5,6 +5,7 @@ import { createBridge, type BridgeError } from "./domain/cliBridgeClient";
 import { createCliSelection } from "./domain/modelSelector";
 import { useCliBridge } from "./useGenerationModelSelector";
 import { canSubmitFor, type GenerationModelController, type WiringSnapshot } from "./domain/modelSelectorWiring";
+import { Icon } from "./Icon";
 import { GenerationModelField, modelRejectionMessage } from "./GenerationModelField";
 import { useEffect, useId, useReducer, useRef, useState } from "react";
 import { cliCatalog } from "../../local-worker/cliCatalog";
@@ -98,6 +99,7 @@ function QuotaCards({ bridge }: { bridge: Bridge }) {
     <>
       <div className="cloud-form-actions">
         <button type="button" className="button button-primary" disabled={!quota || pending > 0}
+          aria-busy={all && pending > 0}
           onClick={() => { setAll(true); void quota?.refreshAll(); }}>
           {bridgeCopy.refreshAll}
         </button>
@@ -108,6 +110,7 @@ function QuotaCards({ bridge }: { bridge: Bridge }) {
           <article className="card" key={cli} aria-labelledby={id + cli}>
             <h3 id={id + cli}>{quotaCopy.cli} · {displayName}</h3>
             <button type="button" className="button button-secondary" aria-describedby={id + cli}
+              aria-busy={card?.status === "loading"}
               disabled={!quota || card?.status === "loading" || (all && pending > 0)}
               onClick={() => { setAll(false); void quota?.refresh(cli); }}>
               {quotaCopy.refresh}
@@ -182,7 +185,7 @@ export function CliQuotaDashboard({ bridge, target }: { bridge: Bridge; target?:
       {state ? (
         <>
           <div className="cloud-form-actions">
-            <strong role="status">{bridgeCopy.paired}</strong>
+            <strong role="status" className="status-chip status-success"><Icon name="check" size={14} />{bridgeCopy.paired}</strong>
             <button type="button" ref={disconnect} className="button button-secondary" disabled={busy}
               onClick={() => { restoreFocus.current = true; void unpair(); }}>
               {bridgeCopy.disconnect}
@@ -292,7 +295,7 @@ export function CliPreview({ preview, apply, discard, confirm }: {
       <h4 id={id}>{item.label} · {item.target.field}</h4>
       <Identity {...preview} />
       {applied ? <p role="status">Applied to your local draft. Use the normal workspace save action to persist this change.</p> : <>
-        <strong>Local preview (unsaved)</strong>
+        <strong role="status" className="status-chip status-neutral"><Icon name="pen" size={14} />Local preview (unsaved)</strong>
         {result.suggestion.rationale && <>
           <h5>Rationale (read-only)</h5>
           <p>{result.suggestion.rationale}</p>

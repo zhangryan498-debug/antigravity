@@ -678,7 +678,7 @@ describe("S11-F3b custom batch recovery", () => {
       createdCount, suggestions: createdCount ? [first] : [] }, {}, { model: "override" }, { ...initial, defaultModelId: null });
     expect(custom.state?.choice.model).toBe(createdCount ? "" : "override");
     expect(custom.state?.generation).toBe(1);
-    expect(resultHtml(custom)).toMatch(/role="alert">Batch halted.*processed and billed/);
+    expect(resultHtml(custom)).toMatch(/role="alert"><svg[^>]*aria-hidden="true"[^>]*>.*?<\/svg>Batch halted.*processed and billed/);
   });
 
   it("reports simultaneous membership removal and edit without disclosing item details", async () => {

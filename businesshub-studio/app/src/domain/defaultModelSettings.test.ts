@@ -1,4 +1,5 @@
 import { createElement } from "react";
+import { Icon } from "../Icon";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiSettingsSection, DefaultModelSettings, DefaultModelSettingsView } from "../DefaultModelSettings";
@@ -348,7 +349,7 @@ describe("F1-S1 save 403 never leaves pre-revocation data visible", () => {
     expect(radioValues(m)).toEqual([]);
     expect(cell(m, "api-settings-provider")).toBe("—");
     expect(cell(m, "api-settings-region")).toBe("—");
-    expect(m).toContain(`<p role="alert">${d4.readOnly}</p>`);
+    expect(m).toContain(`<p role="alert">${renderToStaticMarkup(createElement(Icon, { name: "alert", size: 14 }))}${d4.readOnly}</p>`);
     expect(occurrences(m, d4.readOnly)).toBe(1);
   });
 
@@ -372,7 +373,7 @@ describe("F1-S1 save 403 never leaves pre-revocation data visible", () => {
     expect(m).toMatch(/<input(?=[^>]*value="C")(?=[^>]*checked="")[^>]*>/);
     expect(cell(m, "api-settings-region")).toBe("west");
     expect(m).toMatch(/<fieldset[^>]*disabled/);
-    expect(m).toContain(`<p role="alert">${d4.readOnly}</p>`);
+    expect(m).toContain(`<p role="alert">${renderToStaticMarkup(createElement(Icon, { name: "alert", size: 14 }))}${d4.readOnly}</p>`);
     expect(m).not.toContain(copy.save);
   });
 

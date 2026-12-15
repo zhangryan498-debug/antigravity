@@ -48,10 +48,10 @@ export function DefaultModelSettingsView({
         <dt>{copy.region}</dt>
         <dd data-testid="api-settings-region">{view.region ?? "—"}</dd>
       </dl>
-      {view.kind === "loading" && <p role="status">{copy.loading}</p>}
+      {view.kind === "loading" && <p role="status"><Icon name="clock" size={14} />{copy.loading}</p>}
       {view.kind === "load-failed" && (
         <div>
-          <p role="alert">{d4.loadFailed}</p>
+          <p role="alert"><Icon name="alert" size={14} />{d4.loadFailed}</p>
           <button type="button" onClick={onRetry}>{copy.retry}</button>
         </div>
       )}
@@ -88,8 +88,8 @@ export function DefaultModelSettingsView({
           </button>
         </div>
       )}
-      {view.kind === "saved" && <p role="status">{copy.saved}</p>}
-      {view.message && <p role="alert">{view.message}</p>}
+      {view.kind === "saved" && <p role="status"><Icon name="check" size={14} />{copy.saved}</p>}
+      {view.message && <p role="alert"><Icon name="alert" size={14} />{view.message}</p>}
     </div>
   );
 }

@@ -100,7 +100,7 @@ export function useGenerationModelSelector(
 
 import { batchGenerateCustomSuggestions, fetchWorkspace, canReadSpendAlerts, customSettingsClient, generateCustomSuggestion } from "./domain/cloudClient";
 import { batchCopy, fillTemplate, CUSTOM_ENDPOINT_COPY, connectionError, generationCopy, type DataCategory, type StoredCustomConfig } from "./domain/customEndpoint";
-import { canResumeBatch, batchTargets, remainingTargets, resumeCustomBatch, haltMessage, type BatchProgress, customSelection, generationError, resultWarnings, type Choice } from "./domain/modelSelectorCustom";
+import { canResumeBatch, canResumeConfig, batchTargets, resumeCustomBatch, haltMessage, type BatchProgress, customSelection, generationError, resultWarnings, type Choice } from "./domain/modelSelectorCustom";
 
 type GenerationState = {
   editorKey?: string | null;
@@ -236,8 +236,8 @@ export function useCustomGeneration(session: CloudSession | null, category: Data
       const previous = state.batch;
       let batch: BatchProgress;
       if (resume && previous) {
-        if (!canResumeBatch(previous, workspace.revision, fresh.revision)) {
-          set({ ...next, error: generationCopy.CONFIG_UNAVAILABLE });
+        if (!canResumeBatch(previous, workspace.revision, fresh.revision) || !canResumeConfig(fresh, previous)) {
+          set({ ...next, batch: { ...previous, reviewedRevision: undefined }, error: generationCopy.CONFIG_UNAVAILABLE });
           return;
         }
         const result = await resumeCustomBatch(session, fresh, previous, signal, valid,
@@ -262,7 +262,8 @@ export function useCustomGeneration(session: CloudSession | null, category: Data
           batch.pause = result.error?.code === "PIN_REVALIDATION_REQUIRED" ? "pin" : "consent";
         }
       }
-      next = { ...next, generation, batch, warnings: undefined, choice: { model: "" }, retired: undefined };
+      next = { ...next, generation, batch, warnings: undefined, retired: undefined,
+        choice: batch.createdCount > 0 || batch.state === "completed" ? { model: "" } : state.choice };
       set(next);
       if (batch.state !== "halted") {
         next = await refreshGeneration(next);
@@ -273,10 +274,13 @@ export function useCustomGeneration(session: CloudSession | null, category: Data
           next = { ...next, error: undefined, batch: { ...batch, message: fillTemplate(batchCopy.adopted,
             { endpointOrigin: new URL(updated.baseUrl).origin }) } };
         }
-        if (updated && updated.baseUrl === fresh.baseUrl && updated.protocol === fresh.protocol &&
-            batch.pause && remainingTargets(batch).length) {
-          batch = { ...batch, reviewedRevision: updated.revision };
-          next = { ...next, batch, retired: undefined, error: undefined };
+        if (updated && batch.pause && (batch.pause === "consent" ||
+            (updated.baseUrl === fresh.baseUrl && updated.protocol === fresh.protocol))) {
+          const candidate = { ...batch, reviewedRevision: updated.revision };
+          if (canResumeConfig(updated, candidate)) {
+            batch = candidate;
+            next = { ...next, batch, retired: undefined, error: undefined };
+          }
         }
         set(next);
       }

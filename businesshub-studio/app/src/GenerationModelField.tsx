@@ -66,7 +66,7 @@ import {
   fillTemplate, pricingStatus, pricingCopy, type ReasoningEffort,
 } from "./domain/customEndpoint";
 import { CloudApiError, canReadSpendAlerts, customSettingsClient, type CloudSession } from "./domain/cloudClient";
-import { resultWarnings, remainingTargets, deliverSpendAlerts, type SpendNotice } from "./domain/modelSelectorCustom";
+import { canResumeConfig, resultWarnings, remainingTargets, deliverSpendAlerts, type SpendNotice } from "./domain/modelSelectorCustom";
 
 function editSettings() {
   const heading = Array.from(document.querySelectorAll("h2")).find(h => h.textContent === D4_SETTINGS_UI_COPY.heading);
@@ -313,8 +313,7 @@ export function CustomBatchResult({ custom, busy, resume }: {
   const remaining = remainingTargets(batch);
   const endpointOrigin = config && new URL(config.baseUrl).origin;
   const needsConsent = batch.pause === "consent";
-  const canResume = config && !config.inactive && config.revision === batch.reviewedRevision &&
-    remaining.length > 0 && (!batch.choice.reasoningEffort || config.supportsReasoningEffort);
+  const canResume = config && canResumeConfig(config, batch);
   return <section style={{ minWidth: 0, overflowWrap: "anywhere" }} aria-label="批量生成结果">
     {batch.message && <p className={batch.state === "halted" ? "cloud-error-banner" : "m2-notice"} role={batch.state === "halted" ? "alert" : "status"}>{batch.message}</p>}
     {prompt && <div className="m2-notice">

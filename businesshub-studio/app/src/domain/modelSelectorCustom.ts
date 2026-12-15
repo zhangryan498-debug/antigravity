@@ -152,6 +152,14 @@ export function canResumeBatch(batch: BatchProgress, workspaceRevision: number, 
     revision !== undefined && batch.reviewedRevision === revision && remainingTargets(batch).length > 0;
 }
 
+export function canResumeConfig(config: StoredCustomConfig, batch: BatchProgress) {
+  if (batch.state !== "paused" || !batch.pause || config.inactive || config.revision !== batch.reviewedRevision ||
+      !remainingTargets(batch).length || (batch.choice.reasoningEffort && !config.supportsReasoningEffort)) return false;
+  // Only a consent pause can supply the missing approval. Validate the selection before writing it.
+  return customSelection(batch.pause === "consent" ? { ...config, consentCategories: ["products"] } : config,
+    "products", batch.choice).ok;
+}
+
 export function haltMessage(error: unknown, causes: string[], progress: BatchProgress, config: StoredCustomConfig) {
   const e = error as { code?: string; statusCode?: number };
   const target = progress.targets[progress.createdCount];
@@ -171,9 +179,8 @@ export function haltMessage(error: unknown, causes: string[], progress: BatchPro
 // Batch admission has no cursor. Reposting would bill completed fields again.
 export async function resumeCustomBatch(session: CloudSession, config: StoredCustomConfig, progress: BatchProgress,
   signal: AbortSignal, live: () => boolean, publish: (next: BatchProgress) => void) {
+  if (!live() || signal.aborted || !canResumeConfig(config, progress)) return;
   const targets = remainingTargets(progress);
-  if (progress.state !== "paused" || !targets.length || !progress.pause ||
-      progress.reviewedRevision !== config.revision || !live() || signal.aborted) return;
   let current = progress;
   try {
     if (progress.pause === "consent") {
@@ -181,9 +188,7 @@ export async function resumeCustomBatch(session: CloudSession, config: StoredCus
       config = { ...config, consentCategories };
     }
     const checked = customSelection(config, "products", progress.choice);
-    if (!checked.ok || (progress.choice.reasoningEffort && !config.supportsReasoningEffort)) {
-      throw new Error(copy.VALIDATION_FAILED);
-    }
+    if (!checked.ok) throw new Error(copy.VALIDATION_FAILED);
     for (const target of targets) {
       if (!live() || signal.aborted) return;
       const { suggestion, custom } = await generateCustomSuggestion(session,

@@ -316,7 +316,7 @@ export function CustomBatchResult({ custom, busy, resume }: {
   const canResume = config && canResumeConfig(config, batch);
   return <section style={{ minWidth: 0, overflowWrap: "anywhere" }} aria-label="批量生成结果">
     {batch.message && <p className={batch.state === "halted" ? "cloud-error-banner" : "m2-notice"} role={batch.state === "halted" ? "alert" : "status"}>{batch.message}</p>}
-    {prompt && <div className="m2-notice">
+    {prompt && <div className="m2-notice" style={{ flexDirection: "column" }}>
       <strong role="alert">{prompt[0]}</strong>
       {canResume && endpointOrigin ? <>
         <p>{fillTemplate(prompt[1], { completedCount: String(batch.createdCount),
@@ -330,7 +330,7 @@ export function CustomBatchResult({ custom, busy, resume }: {
           <p>{connectionCopy.excluded}</p>
           <p>{connectionCopy.boundary}</p>
           <p>{fillTemplate(connectionCopy.summary, { endpointOrigin, protocol: config.protocol })}</p>
-          <label><input type="checkbox" checked={confirmed} disabled={busy}
+          <label><input type="checkbox" style={{ width: "auto" }} checked={confirmed} disabled={busy}
             onChange={event => setConfirmed(event.target.checked)} />{fillTemplate(connectionCopy.approve, { endpointOrigin })}</label>
         </>}
         <button type="button" className="button button-primary" disabled={busy || (needsConsent && !confirmed)}

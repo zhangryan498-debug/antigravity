@@ -98,9 +98,9 @@ export function useGenerationModelSelector(
   return { controller, snapshot };
 }
 
-import { canReadSpendAlerts, customSettingsClient, generateCustomSuggestion } from "./domain/cloudClient";
-import { CUSTOM_ENDPOINT_COPY, connectionError, generationCopy, type DataCategory, type StoredCustomConfig } from "./domain/customEndpoint";
-import { customSelection, generationError, resultWarnings, type Choice } from "./domain/modelSelectorCustom";
+import { batchGenerateCustomSuggestions, fetchWorkspace, canReadSpendAlerts, customSettingsClient, generateCustomSuggestion } from "./domain/cloudClient";
+import { batchCopy, fillTemplate, CUSTOM_ENDPOINT_COPY, connectionError, generationCopy, type DataCategory, type StoredCustomConfig } from "./domain/customEndpoint";
+import { canResumeBatch, batchTargets, remainingTargets, resumeCustomBatch, haltMessage, type BatchProgress, customSelection, generationError, resultWarnings, type Choice } from "./domain/modelSelectorCustom";
 
 type GenerationState = {
   editorKey?: string | null;
@@ -114,6 +114,7 @@ type GenerationState = {
   loading: boolean;
   error?: string;
   generation?: number;
+  batch?: BatchProgress;
   warnings?: ReturnType<typeof resultWarnings>;
 };
 
@@ -176,15 +177,15 @@ export function useCustomGeneration(session: CloudSession | null, category: Data
 
   function select(selected: string) {
     if (!state) return;
-    set({ ...state, selected, choice: { model: "" }, retired: undefined, error: undefined, warnings: undefined });
+    set({ ...state, batch: undefined, selected, choice: { model: "" }, retired: undefined, error: undefined, warnings: undefined });
   }
   function choose(choice: Choice) {
     if (state) set({ ...state, choice, retired: undefined, error: undefined });
   }
   async function submit(input: Parameters<typeof generateCustomSuggestion>[1], live: () => boolean, request?: AbortController) {
-    if (!state || !config || !selection?.ok || state.loading || state.signal.aborted) return null;
+    if (!state || !config || paused || !selection?.ok || state.loading || state.signal.aborted) return null;
     const signal = request ? AbortSignal.any([state.signal, request.signal]) : state.signal;
-    const pending = { ...state, error: undefined, warnings: undefined };
+    const pending = { ...state, batch: undefined, error: undefined, warnings: undefined };
     try {
       const next = await refreshGeneration(pending, signal);
       if (!live() || signal.aborted) return null;
@@ -212,8 +213,86 @@ export function useCustomGeneration(session: CloudSession | null, category: Data
       return null;
     }
   }
-  return { state, config, select, choose, selection, submit, reload: () => state && void load(state),
-    active: !!state?.selected, blocked: state?.loading || !selection?.ok };
+  const paused = state?.batch?.state === "paused";
+  const batchSelection = state && config && customSelection(config, "products", state.choice, !!state.retired);
+  async function submitBatch(tone: string, live: () => boolean, resume = false) {
+    if (!state || !config || state.loading || paused !== resume || (!resume && !batchSelection?.ok)) return;
+    const { signal, session } = state;
+    const valid = () => live() && !signal.aborted;
+    if (!valid()) return;
+    let next = state;
+    try {
+      next = await refreshGeneration(state);
+      if (!valid()) return;
+      const fresh = next.configs.find(row => row.id === config.id);
+      if (!fresh || fresh.revision !== config.revision) {
+        set(next);
+        return;
+      }
+      const workspace = await fetchWorkspace(session);
+      if (!valid()) return;
+      const targets = batchTargets(workspace.state.products);
+      const generation = (state.generation ?? 0) + 1;
+      const previous = state.batch;
+      let batch: BatchProgress;
+      if (resume && previous) {
+        if (!canResumeBatch(previous, workspace.revision, fresh.revision)) {
+          set({ ...next, error: generationCopy.CONFIG_UNAVAILABLE });
+          return;
+        }
+        const result = await resumeCustomBatch(session, fresh, previous, signal, valid,
+          partial => set({ ...next, batch: partial }));
+        if (!valid() || !result) return;
+        batch = result;
+      } else {
+        const checked = customSelection(fresh, "products", state.choice, !!next.retired);
+        if (!checked.ok) {
+          set({ ...next, error: checked.error });
+          return;
+        }
+        const result = await batchGenerateCustomSuggestions(session, {
+          fields: ["description", "seoTitle"], maxProducts: 10, tone, language: "zh-CN",
+        }, checked.body, signal);
+        if (!valid()) return;
+        batch = { state: result.state, targets, workspaceRevision: workspace.revision, tone,
+          choice: state.choice, items: result.suggestions ?? [], createdCount: result.createdCount };
+        if (result.state === "halted") {
+          batch.message = haltMessage({ ...result.error, statusCode: result.statusCode }, result.causes ?? [], batch, fresh);
+        } else if (result.state === "paused") {
+          batch.pause = result.error?.code === "PIN_REVALIDATION_REQUIRED" ? "pin" : "consent";
+        }
+      }
+      next = { ...next, generation, batch, warnings: undefined, choice: { model: "" }, retired: undefined };
+      set(next);
+      if (batch.state !== "halted") {
+        next = await refreshGeneration(next);
+        if (!valid()) return;
+        const updated = next.configs.find(row => row.id === fresh.id);
+        if (updated && batch.state === "completed" && batch.createdCount > 1 && fresh.revision !== updated.revision &&
+            updated.baseUrl === fresh.baseUrl && updated.protocol === fresh.protocol && updated.consentCategories?.includes("products")) {
+          next = { ...next, error: undefined, batch: { ...batch, message: fillTemplate(batchCopy.adopted,
+            { endpointOrigin: new URL(updated.baseUrl).origin }) } };
+        }
+        if (updated && updated.baseUrl === fresh.baseUrl && updated.protocol === fresh.protocol &&
+            batch.pause && remainingTargets(batch).length) {
+          batch = { ...batch, reviewedRevision: updated.revision };
+          next = { ...next, batch, retired: undefined, error: undefined };
+        }
+        set(next);
+      }
+      return batch;
+    } catch (error) {
+      if (valid()) set({ ...next, error: generationError(error, config, state.choice.model,
+        { kind: "product", productId: "", field: "description" }) });
+      return next.batch !== state.batch ? next.batch : undefined;
+    }
+  }
+  function cancelBatch() {
+    if (state && paused) set({ ...state, batch: undefined, error: undefined });
+  }
+  return { state, config, select, choose, selection, submit, submitBatch, cancelBatch, paused,
+    batchBlocked: paused || state?.loading || !batchSelection?.ok, reload: () => state && void load(state),
+    active: !!state?.selected, blocked: paused || state?.loading || !selection?.ok };
 }
 
 // A form owns its pairing. A token replacement starts a new epoch even for the same user.

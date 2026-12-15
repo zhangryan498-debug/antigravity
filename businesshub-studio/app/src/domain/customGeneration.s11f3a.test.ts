@@ -174,7 +174,7 @@ describe("S11-F3a Slice 1 R2: custom generation behavioral & SSR regression suit
     expect(cloudFeaturesSource).toContain("const customGeneration = useCustomGeneration(cloudReady ? session : null,");
     expect(cloudFeaturesSource).toMatch(/const custom = cli \? null : customGeneration;/);
     expect(cloudFeaturesSource).toMatch(/const singleBlocked = custom\?\.active \? custom\.blocked : !canSubmitFor\(models\.snapshot, "single"\);/);
-    expect(cloudFeaturesSource).toMatch(/const batchBlocked = custom\?\.active \|\| !canSubmitFor\(models\.snapshot, "batch"\);/);
+    expect(cloudFeaturesSource).toMatch(/const batchBlocked = custom\?\.active \? custom\.batchBlocked : !canSubmitFor\(models\.snapshot, "batch"\);/);
     expect(cloudFeaturesSource).toMatch(/const res = custom\?\.active\s*\?\s*await custom\.submit\(/);
     expect(cloudFeaturesSource).toMatch(/\{custom\s*&&\s*<CustomGenerationField\b[^>]*custom=\{custom\}/);
     expect(cloudFeaturesSource).toMatch(/\) : custom\?\.active \? null : models\.snapshot\.mode === "legacy" \?/);

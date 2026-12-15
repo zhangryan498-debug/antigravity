@@ -53,7 +53,7 @@ import {
   type SuggestionTarget,
 } from "./domain/cloudClient";
 import { CliForm, type CliItem } from "./CliQuotaDashboard";
-import { GenerationModelField, CustomGenerationField, CustomResultWarnings } from "./GenerationModelField";
+import { GenerationModelField, CustomGenerationField, CustomResultWarnings, CustomBatchResult } from "./GenerationModelField";
 import { useGenerationModelSelector, useCustomGeneration } from "./useGenerationModelSelector";
 import { canSubmitFor, submitValue } from "./domain/modelSelectorWiring";
 import {
@@ -1209,7 +1209,7 @@ export function CloudWorkbench({
   const customGeneration = useCustomGeneration(cloudReady ? session : null, targetScope === "product" ? "products" : "site");
   const custom = cli ? null : customGeneration;
   const singleBlocked = custom?.active ? custom.blocked : !canSubmitFor(models.snapshot, "single");
-  const batchBlocked = custom?.active || !canSubmitFor(models.snapshot, "batch");
+  const batchBlocked = custom?.active ? custom.batchBlocked : !canSubmitFor(models.snapshot, "batch");
 
   // M2-S8 (A1 L158, Q1 = A): site AI targets one visible site.
   const visibleSites = session ? listVisibleCloudSites(session, localState) : [];
@@ -1348,13 +1348,28 @@ export function CloudWorkbench({
     }
   };
 
-  const handleBatchGenerateMissing = async () => {
+  const handleBatchGenerateMissing = async (resume = false) => {
     if (!session || models.snapshot.mode === "cli") return;
     const busyLock = claimBusy("batch-ai");
     if (!busyLock) return;
     setErrorBanner("");
     const ticket = beginRequest();
     try {
+      if (custom?.active) {
+        const batch = await custom.submitBatch(tone, () => isLive(ticket), resume);
+        if (!batch || !isLive(ticket)) return;
+        if (batch.items.length) {
+          const ids = new Set(batch.items.map(item => item.id));
+          setSuggestions(old => [...batch.items, ...old.filter(item => !ids.has(item.id))]);
+        }
+        if (batch.state === "completed") {
+          await refreshTenantResources(session);
+          ensureLive(ticket);
+          onToast(batch.createdCount ? `已批量生成 ${batch.createdCount} 条候选文案建议，请在下方队列逐条审核采纳`
+            : "当前云端工作区所有活跃商品均已具备描述与 SEO 标题");
+        }
+        return;
+      }
       const res = submitValue(
         await models.controller.submit(
           (model, routeProvider) =>
@@ -2900,6 +2915,8 @@ export function CloudWorkbench({
             </form>
 
             {custom && <CustomResultWarnings warnings={custom.state?.warnings} />}
+            {custom?.state?.batch && <CustomBatchResult key={custom.state.generation} custom={custom}
+              busy={Boolean(busy)} resume={() => void handleBatchGenerateMissing(true)} />}
             {/* 建议审核列表 */}
             <div
               className="suggestion-queue"

@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
-import { customSettingsClient, generateCustomSuggestion, type CloudSession } from "./cloudClient";
+import { batchGenerateCustomSuggestions, customSettingsClient, generateCustomSuggestion, type CloudSession } from "./cloudClient";
 import { generationCopy as copy, projectMaskedCustomConfig, type MaskedConfig } from "./customEndpoint";
-import { customSelection, generationError, resultWarnings, deliverSpendAlerts, type SpendNotice } from "./modelSelectorCustom";
+import { canResumeBatch, batchTargets, haltMessage, remainingTargets, resumeCustomBatch, type BatchProgress, customSelection, generationError, resultWarnings, deliverSpendAlerts, type SpendNotice } from "./modelSelectorCustom";
 
 const target = { kind: "product", field: "seoTitle", productId: "item" } as const;
 const ref = { configRef: "a".repeat(32), revision: 3 };
@@ -224,5 +224,118 @@ describe("workspace threshold delivery", () => {
     await done;
     expect(calls).toBe(limit);
     expect(present).not.toHaveBeenCalled();
+  });
+});
+
+describe("custom product batches", () => {
+  const signal = new AbortController().signal;
+  const custom = { identityStatus: "unverified_model_identity", requestedModel: "one", returnedModel: "two",
+    usageStatus: "returned", usageReturned: true, inputTokens: 20, outputTokens: 2, costUsd: 0.005, spendCalculated: true } as const;
+  const item = { id: "first", tenantId: "team", target, generatedBy: "custom", createdBy: "user", createdAt: "now",
+    content: "title", reviewStatus: "pending", promptVersion: "v1", source: "llm_suggestion", custom,
+    cost: { inputTokens: 20, outputTokens: 2, estimatedUsdMicros: 5000 } } as const;
+  const products = [
+    { id: "archived", status: "archived", description: "", seoTitle: "" },
+    { id: "item", status: "draft", description: "done", seoTitle: "" },
+    { id: "second", status: "draft", description: " ", seoTitle: "" },
+  ];
+  const progress: BatchProgress = { state: "paused", targets: batchTargets(products), workspaceRevision: 1,
+    tone: "short", choice, items: [item], createdCount: 1, pause: "pin", reviewedRevision: ref.revision };
+  const base = { createdCount: 1, skippedCount: 0, suggestions: [item] };
+  it("posts only the strict allowlist with an idempotency key and preserves receipts", async () => {
+    const extras = { apiKey: "discard", provider: "mock", baseUrl: "discard", userId: "discard", items: [] };
+    const input = { ...extras, tone: "short", fields: [target.field], language: "en", maxProducts: 10 };
+    const result = await batchGenerateCustomSuggestions(session, input, { ...extras, ...ref, ...choice }, signal,
+      async (path, init) => {
+        expect(path).toBe("/api/v1/tenants/team/suggestions/batch-generate");
+        expect(init?.method).toBe("POST");
+        expect(new Headers(init?.headers).get("Idempotency-Key")).toBeTruthy();
+        expect(JSON.parse(String(init?.body))).toEqual({ ...ref, ...choice,
+          fields: ["seoTitle"], language: "en", tone: "short", maxProducts: 10 });
+        return Response.json({ state: "completed", ...base });
+      });
+    expect(result.suggestions).toEqual([item]);
+    expect(resultWarnings(result.suggestions![0].custom)[0].message).toContain("Spend was calculated");
+  });
+  it.each([
+    [409, "PIN_REVALIDATION_REQUIRED", "paused", [], ""],
+    [403, "CUSTOM_CONSENT_REQUIRED", "paused", [], ""],
+    [409, "CONFIG_UNAVAILABLE", "halted", ["revoked"], "revoked"],
+    [409, "CONFIG_UNAVAILABLE", "halted", ["credential_replaced"], "replaced"],
+    [403, "PERMISSION_DENIED", "halted", ["membership_removed"], "retired"],
+    [403, "PERMISSION_DENIED", "halted", ["membership_removed", "non_halting_edit"], "both causes recorded"],
+    [422, "OUTBOUND_DESTINATION_DENIED", "halted", [], "outbound security policy"],
+    [413, "PROVIDER_BODY_TOO_LARGE", "halted", [], "6 MiB"],
+    [502, "PROVIDER_IDENTITY_INVALID", "halted", [], copy.PROVIDER_IDENTITY_INVALID],
+    [502, "PROVIDER_HTTP_ERROR", "halted", [], "item failed"],
+    [504, "PROVIDER_TIMEOUT", "halted", [], "processed and billed"],
+  ] as [number, string, string, string[], string][])("preserves %s %s outcomes %#", async (status, code, state, causes, notice) => {
+    const suggestions = causes.includes("membership_removed") ? undefined : [item];
+    const error = { code, message: code, retryable: status === 504 };
+    const result = await batchGenerateCustomSuggestions(session, {}, ref, signal,
+      async () => Response.json({ ...base, state, error, causes, suggestions }, { status }));
+    expect(result).toMatchObject({ statusCode: status, state, error, causes, createdCount: 1 });
+    expect(result.suggestions).toEqual(suggestions);
+    if (notice) expect(haltMessage({ ...result.error, statusCode: result.statusCode }, causes, progress, config)).toContain(notice);
+  });
+  it("retains ordinary API failures and rejects malformed partial responses", async () => {
+    await expect(batchGenerateCustomSuggestions(session, {}, ref, signal, async () =>
+      Response.json({ error: { code: "AI_CIRCUIT_OPEN" } }, { status: 429 }))).rejects.toMatchObject({ code: "AI_CIRCUIT_OPEN" });
+    await expect(batchGenerateCustomSuggestions(session, {}, ref, signal, async () =>
+      Response.json({ ...base, state: "completed", createdCount: 2 }))).rejects.toThrow();
+  });
+  it("requires the same workspace and reviewed revision, then sends each remaining target once", async () => {
+    expect(canResumeBatch(progress, 2, 3)).toBe(false);
+    expect(canResumeBatch(progress, 1, 4)).toBe(false);
+    expect(canResumeBatch(progress, 1, 3)).toBe(true);
+    const calls: unknown[] = [];
+    const publish = vi.fn();
+    const fetcher: typeof fetch = async (_, init) => {
+      const { target } = JSON.parse(String(init?.body));
+      calls.push(target);
+      return Response.json({ suggestion: { ...item, id: String(calls.length), target }, custom });
+    };
+    vi.stubGlobal("fetch", fetcher);
+    try {
+      const result = await resumeCustomBatch(session, config, progress, signal, () => true, publish);
+      expect(result).toMatchObject({ state: "completed", createdCount: 3 });
+      expect(result?.items[0]).toBe(item);
+      expect(calls).toEqual(progress.targets.slice(1));
+      expect(publish).toHaveBeenCalledTimes(2);
+      calls.length = 0;
+      await resumeCustomBatch(session, config, progress, signal, () => calls.length === 0, publish);
+      expect(calls).toEqual([progress.targets[1]]);
+      expect(publish).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+  it.each(["pin", "consent"] as const)("resumes %s only for outstanding fields and stops at first failure", async pause => {
+    expect(remainingTargets(progress).map(t => t.field)).toEqual(["description", "seoTitle"]);
+    expect(remainingTargets({ ...progress, targets: progress.targets.slice(1) })).toEqual([]);
+    const calls: string[] = [];
+    const fetcher: typeof fetch = async (url, options) => {
+      const body = JSON.parse(String(options?.body));
+      if (String(url).endsWith("/consent")) {
+        calls.push("consent");
+        expect(String(url)).toBe("/api/v1/tenants/team/ai/custom-configs/" + ref.configRef + "/3/consent");
+        expect(body).toEqual({ category: "products" });
+        return Response.json({ consentCategories: ["products"] });
+      }
+      calls.push(body.target.field);
+      expect(body).toMatchObject({ ...ref, model: "free/model", reasoningEffort: "high", target: { productId: "second" } });
+      return Response.json({ error: { code: "PROVIDER_TIMEOUT" } }, { status: 504 });
+    };
+    vi.stubGlobal("fetch", fetcher);
+    try {
+      const start = { ...progress, pause };
+      await resumeCustomBatch(session, { ...config, revision: 4 }, start, signal, () => true, vi.fn());
+      expect(calls).toEqual([]);
+      const result = await resumeCustomBatch(session, config, start, signal, () => true, vi.fn());
+      expect(calls).toEqual(pause === "pin" ? ["description"] : ["consent", "description"]);
+      expect(result).toMatchObject({ state: "halted", items: [item], message: expect.stringContaining("processed and billed") });
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

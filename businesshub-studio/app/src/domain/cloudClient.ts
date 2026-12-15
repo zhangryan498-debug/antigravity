@@ -282,6 +282,7 @@ async function requestJson<T>(
     /** M2-S6b: resolve `{ text, data }` with the exact response bytes. */
     readText?: boolean;
     require200?: boolean;
+    parseBatch?: (data: unknown, status: number) => T | undefined;
   } = {},
 ): Promise<T> {
   const fetcher = options.fetchImpl ?? fetch;
@@ -341,6 +342,10 @@ async function requestJson<T>(
     }
   } catch {
     data = null;
+  }
+  if (options.parseBatch) {
+    const batch = options.parseBatch(data, res.status);
+    if (batch) return batch;
   }
   if (options.readText && res.ok) {
     return { text, data } as T;
@@ -1801,5 +1806,60 @@ export async function generateCustomSuggestion(
     token: session.token, method: "POST", idempotent: true, signal, fetchImpl,
     body: { target: cleanTarget, draft: draft && { name: draft.name, category: draft.category }, tone, language,
       configRef, revision, model, reasoningEffort },
+  });
+}
+
+const batchReceipt = z.object({
+  identityStatus: z.enum(["verified", "unverified_model_identity"]),
+  requestedModel: z.string().optional(), returnedModel: z.string().optional(), identityNotice: z.string().optional(),
+  usageStatus: z.enum(["returned", "absent", "malformed_usage"]),
+  usageReturned: z.boolean().optional(), usageNotice: z.string().optional(),
+  inputTokens: z.number().optional(), outputTokens: z.number().optional(),
+  spendCalculated: z.boolean(), costUsd: z.number().optional(),
+});
+const batchItem = z.object({
+  id: z.string(), tenantId: z.string(), generatedBy: z.literal("custom"),
+  target: z.object({ kind: z.literal("product"), productId: z.string(), field: z.enum(["description", "seoTitle"]) }),
+  content: z.string(), rationale: z.string().optional(), createdBy: z.string(), createdAt: z.string(),
+  source: z.literal("llm_suggestion"), promptVersion: z.string(), reviewStatus: z.literal("pending"),
+  cost: z.object({ inputTokens: z.number(), outputTokens: z.number(), estimatedUsdMicros: z.number() }),
+  custom: batchReceipt,
+});
+const batchResponse = z.object({
+  state: z.enum(["completed", "paused", "halted"]),
+  createdCount: z.int().nonnegative(), skippedCount: z.int().nonnegative(),
+  suggestions: z.array(batchItem).optional(), causes: z.array(z.string()).optional(),
+  error: z.object({ code: z.string(), message: z.string(), retryable: z.boolean() }).optional(),
+});
+export type CustomBatch = z.infer<typeof batchResponse> & { statusCode: number };
+
+export async function batchGenerateCustomSuggestions(
+  session: CloudSession,
+  input: Omit<Parameters<typeof batchGenerateSuggestions>[1], "provider" | "model">,
+  selection: Parameters<typeof generateCustomSuggestion>[2],
+  signal: AbortSignal,
+  fetchImpl?: typeof fetch,
+): Promise<CustomBatch> {
+  const { fields, maxProducts, tone, language } = input;
+  const { configRef, revision, model, reasoningEffort } = selection;
+  signal.throwIfAborted();
+  return requestJson<CustomBatch>(`/api/v1/tenants/${encodeURIComponent(session.tenant.id)}/suggestions/batch-generate`, {
+    token: session.token, method: "POST", idempotent: true, signal, fetchImpl,
+    body: { fields, maxProducts, tone, language, configRef, revision, model, reasoningEffort },
+    parseBatch(data, statusCode) {
+      const ok = statusCode >= 200 && statusCode < 300;
+      if (!ok && !(data && typeof data === "object" && "state" in data)) return;
+      const result = batchResponse.parse(data);
+      const removed = result.causes?.includes("membership_removed");
+      if (ok !== (result.state === "completed") || !ok && !result.error ||
+          (removed ? result.suggestions !== undefined || statusCode !== 403 || result.state !== "halted"
+            : result.suggestions?.length !== result.createdCount) ||
+          result.suggestions?.some(item => item.tenantId !== session.tenant.id) ||
+          (result.state === "paused" && !(statusCode === 409 && result.error?.code === "PIN_REVALIDATION_REQUIRED" ||
+            statusCode === 403 && result.error?.code === "CUSTOM_CONSENT_REQUIRED"))) {
+        throw new Error("Invalid custom batch response");
+      }
+      return { ...result, statusCode };
+    },
   });
 }

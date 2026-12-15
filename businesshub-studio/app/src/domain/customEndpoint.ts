@@ -945,3 +945,25 @@ export const generationCopy = {
     "Dismiss"
   ]
 } as const;
+
+export const batchCopy = {
+  "adopted": "Configuration updated. Remaining queued items will run with the updated settings; your existing consent for <endpointOrigin> still applies.",
+  "consent": [
+    "Batch paused — consent required",
+    "Your configuration changed while items were queued. Completed items (<completedCount>) were saved. Review and confirm outbound data consent for <endpointOrigin> to resume the remaining <remainingCount> queued items, or cancel them.",
+    "Review consent and resume",
+    "Cancel remaining items"
+  ],
+  "pin": [
+    "Batch paused — revalidate selection",
+    "Your configuration revision changed while items were queued. Completed items (<completedCount>) were saved. Revalidate your pinned selection against the new revision to resume the remaining <remainingCount> queued items, or cancel them.",
+    "Revalidate and resume",
+    "Cancel remaining items"
+  ],
+  "credential": "Batch halted immediately because the configuration's credential was revoked, deleted, or replaced. No further items were sent; <completedCount> already-completed suggestions were kept.",
+  "removed": "Batch halted immediately because workspace membership was removed and this private configuration was retired. No further items were sent; <completedCount> already-completed suggestions were kept.",
+  "both": "Batch halted immediately because workspace membership was removed while a configuration edit was in progress (both causes recorded). No further items were sent; <completedCount> already-completed suggestions were kept.",
+  "denied": "Batch halted immediately because the endpoint destination was denied by outbound security policy. No further items were sent; <completedCount> already-completed suggestions were kept.",
+  "oversize": "Batch halted immediately because item \"<itemLabel>\" exceeded the 6 MiB request size limit (not sent). No subsequent items were sent; <completedCount> already-completed suggestions were kept.",
+  "failed": "Batch halted after an item failed (<mappedErrorSummary>). No further items were sent; <completedCount> already-completed suggestions were kept."
+} as const;

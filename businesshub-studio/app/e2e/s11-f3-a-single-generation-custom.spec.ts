@@ -1,9 +1,16 @@
 import { test as base, expect, type Page, type Route } from "@playwright/test";
-// S11-F3a Slice 2: Reusable offline Playwright route fixture for Slice 1
-// custom policy, alerts and config reads. Specs independently mock auth, official
-// `/ai/models`, generation POSTs, and external-request guards.
+import { generationCopy, fillTemplate } from "../src/domain/customEndpoint";
 
-
+interface Spend {
+  micros: number;
+  day?: string;
+  postMicros?: number;
+  claimed?: Set<string>;
+  holdGet?: Promise<void>;
+  holdPost?: Promise<void>;
+  getFailure?: 503 | "timeout";
+  postFailure?: 401 | 403 | 409 | 503 | "timeout";
+}
 
 type CustomProtocol =
   | "openai-compatible"
@@ -38,7 +45,7 @@ interface CustomMaskedConfig {
 interface S11F3aCustomOptions {
   enabled?: boolean;
   role?: "admin" | "editor";
-  spend?: { micros: number; day?: string; fail?: boolean; hold?: Promise<void> };
+  spend?: Spend;
   configRef?: string;
   revision?: number;
   config?: Partial<Omit<CustomMaskedConfig, "configRef" | "revision">>;
@@ -46,6 +53,7 @@ interface S11F3aCustomOptions {
 
 interface S11F3aCustomReads {
   alerts: number;
+  acks: number[];
   policy: number;
   list: number;
   detail: number;
@@ -120,6 +128,7 @@ async function installS11F3aCustomRoutes(
 
   const reads: S11F3aCustomReads = {
     alerts: 0,
+    acks: [],
     policy: 0,
     list: 0,
     detail: 0,
@@ -176,20 +185,53 @@ async function installS11F3aCustomRoutes(
   };
 
   const alertsPattern = "**/api/v1/tenants/*/ai/custom-alerts**";
+  const spend = options.spend ?? { micros: 0 };
+  const claimed = spend.claimed ??= new Set<string>();
   const handleAlerts = async (route: Route) => {
-    reads.alerts++;
     const request = route.request();
-    if (request.method() !== "GET" || !request.url().endsWith("/ai/custom-alerts")) {
-      throw Error("Expected a query-free GET for spend alerts");
+    const url = new URL(request.url());
+    const post = request.method() === "POST";
+    const { tenant, user, token } = await page.evaluate(() =>
+      JSON.parse(sessionStorage.getItem("businesshub-cloud-session:v1")!));
+    expect(request.headers().authorization === "Bearer " + token).toBe(true);
+    expect(request.method()).toBe(post ? "POST" : "GET");
+    expect(url.pathname + url.search).toBe('/api/v1/tenants/' + tenant.id + '/ai/custom-alerts' + (post ? "/ack" : ""));
+    const reply = (status: number, json: unknown) => route.fulfill({
+      status, json, headers: { "Cache-Control": "private, no-store" },
+    });
+    const localDay = spend.day ?? "2026-12-14";
+    const key = (threshold: number) => [tenant.id, user.id, localDay, threshold].join(":");
+    const eligible = (threshold: number) => enabled && spend.micros >= threshold * 100000;
+    let threshold = 0;
+    if (post) {
+      expect(request.headers()["content-type"]).toMatch(/^application\/json(?:;\s*charset=utf-8)?$/i);
+      const body = request.postDataJSON();
+      threshold = body.threshold;
+      expect([80, 100]).toContain(threshold);
+      expect(body).toStrictEqual({ localDay, threshold });
+      reads.acks.push(threshold);
+      await spend.holdPost;
+    } else {
+      reads.alerts++;
+      await spend.holdGet;
     }
-    const spend = options.spend;
-    await spend?.hold;
-    if (spend?.fail) return route.fulfill(errorFulfill(503, "UNAVAILABLE", "Private fixture error"));
-    const localDay = spend?.day ?? "2026-12-14";
-    const totalUsdMicros = spend?.micros ?? 0;
-    const alerts = [80, 100].filter(n => totalUsdMicros >= n * 100000)
-      .map(threshold => ({ threshold, localDay, totalUsdMicros }));
-    return route.fulfill(jsonFulfill(200, { enabled, timezone: "UTC", ceilingMicros: 10000000, localDay, alerts }));
+    const failure = post ? spend.postFailure : spend.getFailure;
+    if (failure === "timeout") return route.abort("timedout");
+    if (failure) {
+      const code = { 401: "UNAUTHORIZED", 403: "PERMISSION_DENIED", 409: "ALERT_NOT_ACTIVE", 503: "UNAVAILABLE" }[failure];
+      if (failure === 409) spend.micros = 0; // Reconciliation sees the withdrawn events.
+      return reply(failure, { error: { code, message: code } });
+    }
+    if (!post) {
+      const alerts = [80, 100].filter(n => eligible(n) && !claimed.has(key(n)))
+        .map(threshold => ({ threshold, localDay, totalUsdMicros: spend.micros }));
+      return reply(200, { enabled, timezone: "UTC", ceilingMicros: 10000000, localDay, alerts });
+    }
+    // No await between the duplicate check and the simulated commit across pages.
+    if (claimed.has(key(threshold))) return reply(200, { claimed: false, alert: null });
+    expect(eligible(threshold)).toBe(true);
+    claimed.add(key(threshold));
+    return reply(200, { claimed: true, alert: { localDay, threshold, totalUsdMicros: spend.postMicros ?? spend.micros } });
   };
   await page.route(alertsPattern, handleAlerts);
   await page.route(POLICY_PATTERN, handlePolicy);
@@ -234,20 +276,40 @@ async function installS11F3aCustomRoutes(
   };
 }
 
-import { generationCopy, fillTemplate } from "../src/domain/customEndpoint";
+async function guardExternal(page: Page, baseURL: string) {
+  const external: string[] = [];
+  const origin = new URL(baseURL).origin;
+  const watch = (tab: Page) => tab.on("request", request => {
+    if (new URL(request.url()).origin !== origin) external.push(request.url());
+  });
+  watch(page);
+  page.context().on("page", watch);
+  await page.context().route(url => url.origin !== origin, route => route.abort());
+  return external;
+}
 
 const test = base.extend<{ guardExternal: void }>({
   guardExternal: [async ({ page, baseURL }, use) => {
-    const external: string[] = [];
-    const origin = new URL(baseURL!).origin;
-    page.on("request", request => {
-      if (new URL(request.url()).origin !== origin) external.push(request.url());
-    });
-    await page.route("**/*", route =>
-      new URL(route.request().url()).origin === origin ? route.fallback() : route.abort());
+    const external = await guardExternal(page, baseURL!);
     await use();
     expect(external).toEqual([]);
   }, { auto: true }],
+});
+
+const cloudNav = (page: Page) => page.getByRole("navigation", { name: "主导航" }).getByRole("button", { name: "云端与 AI" });
+
+test.describe.configure({ mode: "parallel" });
+
+test.beforeAll(async ({ browser, baseURL }) => {
+  const page = await browser.newPage({ baseURL });
+  try {
+    const external = await guardExternal(page, baseURL!);
+    await page.goto("/", { waitUntil: "domcontentloaded" });
+    await expect(cloudNav(page)).toBeEnabled();
+    expect(external).toEqual([]);
+  } finally {
+    await page.close();
+  }
 });
 
 const config = (page: Page) => page.getByRole("combobox", { name: "Custom endpoint configuration" });
@@ -297,8 +359,10 @@ async function setup(page: Page, options?: S11F3aCustomOptions) {
         returnedModel: "other", usageStatus: usage, spendCalculated: false },
     } });
   });
-  await page.goto("/");
-  await page.getByRole("navigation", { name: "主导航" }).getByRole("button", { name: "云端与 AI" }).click();
+  const responsePage = await page.goto("/", { waitUntil: "domcontentloaded" });
+  expect(responsePage?.ok()).toBe(true);
+  await expect(cloudNav(page)).toBeEnabled();
+  await cloudNav(page).click();
   await expect(page.getByTestId("server-health-badge")).toContainText("服务端已就绪 (SQLITE)");
   await page.getByRole("tab", { name: "注册新商家租户" }).click();
   await page.getByLabel("邮箱账号").fill(`f3a-${crypto.randomUUID()}@atelier.example`);
@@ -389,20 +453,20 @@ test("disabled workspace hides controls on both surfaces", async ({ page }) => {
   expect(fixture.reads.alerts).toBe(0);
 });
 
-test("CLI controller shows D4-10 on both surfaces without custom controls", async ({ page }) => {
+test("CLI controller shows local controls on both surfaces without custom controls", async ({ page }) => {
   // Inject the real CLI controller at the Vite module boundary for both forms.
   await page.route(/\/src\/domain\/modelSelectorWiring\.ts(?:\?.*)?$/, async route => {
     const response = await route.fetch();
     const body = (await response.text()).replace("new GenerationModelController()", "new GenerationModelController({ cli: true })");
     await route.fulfill({ response, body });
   });
-  const { posts } = await setup(page);
-  const notice = page.getByText(/命令行模式不提供模型选择器/);
-  await expect(notice.first()).toBeVisible();
-  await expect(config(page)).toHaveCount(0);
-  await openCatalog(page);
-  await expect(notice).toBeVisible();
-  await expect(page.locator(".inline-ai-bar fieldset")).toHaveCount(0);
+  const { fixture, posts } = await setup(page);
+  for (const surface of ["cloud", "inline"]) {
+    if (surface === "inline") await openCatalog(page);
+    await expect(page.getByLabel("CLI model (this invocation only)")).toBeVisible();
+    await expect(config(page)).toHaveCount(0);
+    expect(fixture.reads).toEqual({ policy: 0, list: 0, detail: 0, alerts: 0, acks: [] });
+  }
   expect(posts).toEqual([]);
 });
 
@@ -480,6 +544,8 @@ async function verifyAlert(page: Page, threshold: 80 | 100, totalSpendUsd: strin
   const values = { totalSpendUsd, dailyCeilingUsd: "$10.00", workspaceTimezone: "UTC" };
   const [title, body, dismiss] = threshold === 80 ? generationCopy.popup80 : generationCopy.popup100;
   const notice = threshold === 80 ? generationCopy.notice80 : generationCopy.notice100;
+  await expect(spendStatus(page)).toHaveCount(1);
+  await expect(spendDialog(page)).toHaveCount(1);
   await expect(spendStatus(page).filter({ hasText: threshold + "%" })).toHaveText(fillTemplate(notice, values));
   const popup = page.getByRole("dialog", { name: title, exact: true });
   await expect(popup).toBeVisible();
@@ -506,14 +572,14 @@ for (const role of ["owner", "admin"] as const) {
     spend.micros = 10500000;
     await inline(page).click();
     await verifyAlert(page, 100, "$10.50");
-    await expect(spendStatus(page)).toHaveCount(1);
+    await noAlerts(page);
     spend.day = "2026-12-15";
     spend.micros = 8000000;
     await inline(page).click();
     await verifyAlert(page, 80, "$8.00");
     expect(posts).toHaveLength(2);
-    const stored = await page.evaluate(async () => JSON.stringify([localStorage, sessionStorage, await indexedDB.databases()]));
-    expect(stored).not.toMatch(/custom-alerts|Daily spend alert|daily spend ceiling reached|2026-12-1[45].{1,12}(in-app|modal)|8123456/);
+    expect(fixture.reads.acks).toEqual([80, 100, 80]);
+    await checkStorage(page);
   });
 }
 
@@ -526,35 +592,176 @@ test("editor makes no alert reads and sees no spend on either surface", async ({
     await generate.click();
     await expect(page.getByText(/Token counts were not returned by this endpoint/).first()).toBeVisible();
     expect(fixture.reads.alerts).toBe(0);
+    expect(fixture.reads.acks).toEqual([]);
     await expect(spendDialog(page)).toHaveCount(0);
     await expect(spendStatus(page)).toHaveCount(0);
   }
 });
 
-test("failed alert reads leave generation and generation errors intact", async ({ page }) => {
-  const { fixture, posts, response } = await setup(page, { spend: { micros: 10000000, fail: true } });
-  await config(page).selectOption(fixture.configRef);
-  const before = fixture.reads.alerts;
-  await cloud(page).click();
-  await expect.poll(() => fixture.reads.alerts).toBeGreaterThan(before);
-  response.code = "PROVIDER_TIMEOUT";
-  await cloud(page).click();
-  await expect(page.getByRole("alert").filter({ hasText: "processed and billed it" })).toBeVisible();
-  await expect(page.getByText("Private fixture error")).toHaveCount(0);
+async function noAlerts(page: Page) {
+  await expect(spendStatus(page)).toHaveCount(0);
   await expect(spendDialog(page)).toHaveCount(0);
-  expect(posts).toHaveLength(2);
-});
+}
 
-test("logout aborts the pending spend read and discards its response", async ({ page }) => {
+async function checkStorage(page: Page) {
+  const stored = await page.evaluate(async () => JSON.stringify([
+    localStorage, sessionStorage, await indexedDB.databases(), document.cookie, await caches.keys(),
+  ]));
+  expect(stored).not.toMatch(/custom-alerts|daily spend|spend[-_:]?alert|alert[-_:]?(ack|claim|delivery)|2026-12-1[45].{1,12}(in-app|modal|80|100)|8123456|9234567|11567890/i);
+}
+
+function barrier() {
   let release!: () => void;
   const hold = new Promise<void>(resolve => { release = resolve; });
-  const { fixture } = await setup(page, { spend: { micros: 10000000, hold } });
-  await expect.poll(() => fixture.reads.alerts).toBeGreaterThan(0);
-  const aborted = page.waitForEvent("requestfailed", r => r.url().endsWith("/ai/custom-alerts"));
-  await page.getByRole("button", { name: "断开云端会话" }).click();
-  await aborted;
-  release();
-  await expect(config(page)).toHaveCount(0);
-  await expect(spendDialog(page)).toHaveCount(0);
-  await expect(spendStatus(page)).toHaveCount(0);
+  return { hold, release };
+}
+
+async function reopen(page: Page) {
+  await page.reload({ waitUntil: "domcontentloaded" });
+  const read = page.waitForResponse(r => r.url().endsWith("/ai/custom-alerts"));
+  await cloudNav(page).click();
+  expect((await (await read).json()).alerts).toEqual([]);
+  await expect(config(page)).toBeVisible();
+  await noAlerts(page);
+  await checkStorage(page);
+}
+
+test("two visible owner tabs race for the same claim, only the winner presents and neither repeats on reload", async ({ page }) => {
+  const spend: Spend = { micros: 0 };
+  const { fixture } = await setup(page, { spend });
+  const opened = page.waitForEvent("popup");
+  await page.evaluate(() => { window.open("about:blank"); });
+  const second = await opened; // The opener's authenticated sessionStorage is cloned by the browser.
+  const other = await installS11F3aCustomRoutes(second, { spend });
+  await second.goto("/", { waitUntil: "domcontentloaded" });
+  const tabs = [page, second];
+  for (const tab of tabs) expect(await tab.evaluate(() => document.visibilityState)).toBe("visible");
+  const gate = barrier();
+  spend.holdPost = gate.hold;
+  spend.micros = 8123456;
+  spend.postMicros = 9234567;
+  const responses = tabs.map(tab => tab.waitForResponse(r => r.url().endsWith("/custom-alerts/ack")));
+  await Promise.all(tabs.map(openCatalog));
+  await expect.poll(() => [fixture.reads.acks, other.reads.acks]).toEqual([[80], [80]]);
+  gate.release();
+  const results = await Promise.all(responses.map(async response => (await response).json()));
+  const winner = results.findIndex(result => result.claimed);
+  expect(winner).toBeGreaterThanOrEqual(0);
+  expect(results[1 - winner]).toEqual({ claimed: false, alert: null });
+  await noAlerts(tabs[1 - winner]);
+  await verifyAlert(tabs[winner], 80, "$9.234567");
+  for (const tab of tabs) {
+    await noAlerts(tab);
+    await checkStorage(tab);
+    await reopen(tab);
+  }
+  expect([fixture.reads.acks, other.reads.acks]).toEqual([[80], [80]]);
 });
+
+test("owner and admin in one tenant independently claim 80 then 100 once, dismissal advances only to the next threshold", async ({ page }) => {
+  const spend: Spend = { micros: 0, postMicros: 11567890 };
+  const { fixture } = await setup(page, { spend });
+  spend.micros = 10500000;
+  await openCatalog(page);
+  for (const prior of [[], [80, 100]]) {
+    if (prior.length) {
+      const distinct = await page.evaluate(async () => {
+        const key = "businesshub-cloud-session:v1";
+        const owner = JSON.parse(sessionStorage.getItem(key)!);
+        const account = { email: crypto.randomUUID() + "@atelier.example", password: "Offline!2026" };
+        const member = await fetch("/api/v1/tenants/" + owner.tenant.id + "/memberships", {
+          method: "POST", headers: { Authorization: "Bearer " + owner.token, "Content-Type": "application/json" },
+          body: JSON.stringify({ ...account, role: "admin" }),
+        });
+        if (!member.ok) throw Error("Could not create offline admin");
+        const response = await fetch("/api/v1/auth/login", {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(account),
+        });
+        const admin = await response.json();
+        sessionStorage.setItem(key, JSON.stringify(admin));
+        return admin.role === "admin" && admin.user.id !== owner.user.id && admin.tenant.id === owner.tenant.id;
+      });
+      expect(distinct).toBe(true);
+      await page.reload({ waitUntil: "domcontentloaded" });
+      await cloudNav(page).click();
+    }
+    await expect(spendDialog(page)).toBeVisible();
+    expect(fixture.reads.acks).toEqual([...prior, 80]);
+    await verifyAlert(page, 80, "$11.56789");
+    await verifyAlert(page, 100, "$11.56789");
+    await noAlerts(page);
+    await reopen(page);
+    expect(fixture.reads.acks).toEqual([...prior, 80, 100]);
+  }
+});
+
+for (const phase of ["get", "post"] as const) {
+  for (const failure of [503, "timeout"] as const) {
+    test(phase + " " + failure + " leaves generation and generation errors intact", async ({ page }) => {
+      const spend: Spend = { micros: 10000000, [phase + "Failure"]: failure };
+      const { fixture, posts, response } = await setup(page, { spend });
+      await config(page).selectOption(fixture.configRef);
+      const attempts = () => phase === "get" ? fixture.reads.alerts : fixture.reads.acks.length;
+      await expect.poll(attempts).toBeGreaterThan(0);
+      const before = attempts();
+      await cloud(page).click();
+      await expect(page.getByText(/Token counts were not returned by this endpoint/).first()).toBeVisible();
+      await expect.poll(attempts).toBeGreaterThan(before);
+      await noAlerts(page);
+      response.code = "PROVIDER_TIMEOUT";
+      await cloud(page).click();
+      await expect(page.getByRole("alert").filter({ hasText: "processed and billed it" })).toBeVisible();
+      await noAlerts(page);
+      expect(posts).toHaveLength(2);
+    });
+  }
+
+  for (const change of ["logout", "switch", "hidden"]) {
+    test(change + " aborts pending alert " + phase + " without late display", async ({ page }) => {
+      const gate = barrier();
+      const spend: Spend = { micros: 10000000, [phase === "get" ? "holdGet" : "holdPost"]: gate.hold };
+      const { fixture } = await setup(page, { spend });
+      await expect.poll(() => phase === "get" ? fixture.reads.alerts : fixture.reads.acks.length).toBeGreaterThan(0);
+      const aborted = page.waitForEvent("requestfailed", r =>
+        r.url().endsWith(phase === "get" ? "/custom-alerts" : "/custom-alerts/ack"));
+      try {
+        if (change === "logout") {
+          await page.getByRole("button", { name: "断开云端会话" }).click();
+          await expect(config(page)).toHaveCount(0);
+        } else if (change === "switch") {
+          await page.getByRole("navigation", { name: "主导航" }).getByRole("button", { name: /商品/ }).click();
+          await expect(config(page)).toHaveCount(0);
+        } else {
+          await page.evaluate(() => {
+            Object.defineProperty(document, "visibilityState", { value: "hidden" });
+            document.dispatchEvent(new Event("visibilitychange"));
+          });
+        }
+        await aborted;
+      } finally {
+        gate.release();
+      }
+      await noAlerts(page);
+      expect(fixture.reads.acks).toEqual(phase === "get" ? [] : [80]);
+    });
+  }
+}
+
+for (const status of [401, 403, 409] as const) {
+  test("claim " + status + " drops queued 100 and reconciles only for conflict", async ({ page }) => {
+    const spend: Spend = { micros: 0, postFailure: status };
+    const { fixture } = await setup(page, { spend });
+    await config(page).selectOption(fixture.configRef);
+    const before = fixture.reads.alerts;
+    spend.micros = 10500000;
+    const done = page.waitForResponse(r => status === 409
+      ? r.url().endsWith("/custom-alerts") && fixture.reads.acks.length > 0
+      : r.url().endsWith("/custom-alerts/ack") && r.status() === status);
+    await cloud(page).click();
+    await (await done).finished();
+    await expect(page.getByText(/Token counts were not returned by this endpoint/).first()).toBeVisible();
+    await noAlerts(page);
+    expect(fixture.reads.acks).toEqual([80]);
+    expect(fixture.reads.alerts - before).toBe(status === 409 ? 2 : 1);
+  });
+}

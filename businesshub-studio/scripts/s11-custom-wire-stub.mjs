@@ -3,6 +3,11 @@ import { createHash, randomBytes } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { mock } from "node:test";
+import { AiRequestBudget, runValidatedSuggestionGeneration } from "../server/dist/modules/ai/providers.js";
+import { generateCustomOpenAi, discoverCustomModels } from "../server/dist/modules/ai/custom.js";
+import { createDefaultStudioSeed } from "../server/dist/contracts.js";
 import { once } from "node:events";
 import { createBusinessHubServer } from "../server/dist/app.js";
 import { SqliteRepository } from "../server/dist/db/repository.js";
@@ -12,6 +17,31 @@ import { readAiStartupConfig } from "../server/dist/startup-config.js";
 const host = "127.0.0.1";
 const fixture = "custom.example";
 const baseUrl = "https://" + fixture;
+
+const isFixture = name => name === fixture || /^gateway-\d+\.example$/.test(name);
+const modelId = "catalog-fixture";
+const price = {provider: "openai", region: "global", modelId, inputUsdMicrosPerMillionTokens: 2000000,
+  outputUsdMicrosPerMillionTokens: 7000000, evidence: {kind: "synthetic", reference: "Offline accounting fixture"}};
+const legacyBase = "https://legacy.example";
+
+// Accelerate only the generation deadline. Keep the real abort and persistence paths.
+export async function stallGeneration(script, generate) {
+  const original = OutboundClient.prototype.timedSend;
+  const deadline = mock.method(OutboundClient.prototype, "timedSend", function(url, input, ms, custom) {
+    return original.call(this, url, input, custom && ms === 25000 ? 250 : ms, custom);
+  });
+  script.delayMs = 3000;
+  try { return await generate(); }
+  finally { deadline.mock.restore(); delete script.delayMs; }
+}
+
+export function observeDebits() {
+  const methods = ["reserve", "consume"].map(key => mock.method(AiRequestBudget.prototype, key));
+  return () => methods.reduce((sum, method) => {
+    method.mock.restore();
+    return sum + method.mock.callCount();
+  }, 0);
+}
 
 async function listen(server, port = 0) {
   server.listen(port, host);
@@ -70,7 +100,7 @@ function reply(script, protocol, model, test) {
 function wire(script, counts, calls) {
   const credentials = new Map();
   return createServer(async (req, res) => {
-    if (req.socket.remoteAddress !== host || req.headers.host !== fixture) {
+    if (req.socket.remoteAddress !== host || (!isFixture(req.headers.host) && req.headers.host !== host + ":" + req.socket.localPort)) {
       counts.nonLoopbackRejected++;
       return res.writeHead(403).end();
     }
@@ -94,7 +124,12 @@ function wire(script, counts, calls) {
       if (discovery && fingerprint) credentials.set(protocol, fingerprint);
       const authenticated = !!fingerprint;
       const sameCredential = authenticated && credentials.get(protocol) === fingerprint;
-      calls.push({protocol, action: discovery ? "list" : test ? "test" : "generate", authenticated, sameCredential, model});
+      calls.push({protocol, action: discovery ? "list" : test ? "test" : "generate", authenticated, sameCredential, model,
+        hostname: req.headers.host, route: req.headers["x-fixture-route"] ?? "custom",
+        reasoningEffort: body.reasoning_effort ?? body.output_config?.effort ?? body.thinking?.effort
+          ?? body.generationConfig?.thinkingConfig?.thinkingLevel,
+        maxTokens: body.max_tokens ?? body.generationConfig?.maxOutputTokens});
+      if (script.disconnect) return req.socket.destroy();
       const payload = discovery ? listResponse(script, gemini) : reply(script, protocol, model, test);
       const data = discovery && script.list === "non-json" ? "not JSON" : JSON.stringify(payload);
       const status = script.status ?? 200;
@@ -109,14 +144,17 @@ function wire(script, counts, calls) {
 }
 
 // Save validation requires HTTPS even in development. Resolve only the reserved
-// fixture name in memory. The sole actual socket destination is the local stub.
-export async function startCustomStack(createVite) {
+// fixture names in memory. The sole actual socket destination is the local stub.
+export async function startCustomStack(createVite, accounting = false) {
   const counts = {browserExternal: 0, realHostAttempts: 0, nonLoopbackRejected: 0, sends: 0};
   const calls = [];
   const script = {};
   const stub = wire(script, counts, calls);
   const dir = await mkdtemp(join(tmpdir(), "s11-f4-"));
-  const startup = readAiStartupConfig({AI_CREDENTIAL_KEYS: JSON.stringify({"1": randomBytes(32).toString("hex")})}, []);
+  const catalog = accounting ? [{provider: "openai", region: "global", models: [{modelId, displayName: modelId, price}]}] : [];
+  const startup = readAiStartupConfig({...(accounting && {OPENAI_MODEL: modelId}),
+    AI_CREDENTIAL_KEYS: JSON.stringify({"1": randomBytes(32).toString("hex")})}, catalog);
+  const officialBase = startup.aiConfiguredRoutes.find(route => route.provider === "openai").baseUrl;
   let repo, api, vite, apiPort;
   const ui = createServer((req, res) => vite.middlewares(req, res));
   const deny = () => { counts.realHostAttempts++; throw Error("Outside offline fixture"); };
@@ -141,26 +179,50 @@ export async function startCustomStack(createVite) {
     const origin = "http://" + host + ":" + uiPort;
     const transport = {
       allowCustomLoopback: true,
-      lookup: async name => name === fixture ? [{address: "93.184.216.34", family: 4}] : deny(),
+      lookup: async name => isFixture(name) ? [{address: "93.184.216.34", family: 4}] : deny(),
       httpRequest: deny,
       httpsRequest(options, receive) {
-        if (options.hostname !== "93.184.216.34" || options.headers.Host !== fixture || options.port !== 443) return deny();
+        if (options.hostname !== "93.184.216.34" || !isFixture(options.headers.Host) || options.port !== 443) return deny();
         counts.sends++;
         return request({...options, protocol: "http:", hostname: host, port: stubPort}, receive);
       },
     };
+    const client = new OutboundClient(transport);
+    async function fetchImpl(url, init) {
+      const route = url === officialBase + "/chat/completions" ? "official"
+        : url === legacyBase + "/chat/completions" ? "legacy" : deny();
+      counts.sends++;
+      return fetch("http://" + host + ":" + stubPort + "/chat/completions", {...init, redirect: "error",
+        headers: {...init.headers, "x-fixture-route": route}});
+    }
+    // Exercise the same four server entry points as B6, with sockets instead of mocked responses.
+    const state = createDefaultStudioSeed();
+    const target = {kind: "site", field: "headline"};
+    const apiKey = randomBytes(24).toString("hex");
+    function round(bucket) {
+      const config = {configName: "fixture", apiKey, presetModels: [], baseUrl: "https://gateway-" + bucket + ".example"};
+      const generate = route => runValidatedSuggestionGeneration("openai", target, state,
+        {...route, openaiApiKey: apiKey, openaiModel: modelId}, {tenantId: "tenant-" + bucket, fetchImpl});
+      return Promise.allSettled([
+        discoverCustomModels(config, client),
+        generateCustomOpenAi(config, {configRef: "fixture", revision: 1, model: "alpha"}, {target, state}, client),
+        generate({modelRegion: "global", modelPrice: price}),
+        generate({openaiBaseUrl: legacyBase}),
+      ]);
+    }
     async function start() {
       repo = new SqliteRepository(join(dir, "custom.sqlite"));
       api = createBusinessHubServer({repo, ...startup, corsOrigin: origin, appEnv: "development",
-        outboundClient: new OutboundClient(transport), customTestTransport: transport, fetchImpl: deny,
-        providerConfig: {allowMockFallback: false, openaiApiKey: "", anthropicApiKey: "", geminiApiKey: ""}});
+        outboundClient: client, customTestTransport: transport, fetchImpl: accounting ? fetchImpl : deny,
+        providerConfig: {allowMockFallback: false, openaiApiKey: accounting ? apiKey : "", ...(accounting && {openaiBaseUrl: legacyBase, openaiModel: modelId}), anthropicApiKey: "", geminiApiKey: ""}});
       apiPort = await listen(api, apiPort);
     }
     await start();
     const local = "http://" + host + ":" + apiPort;
-    vite = await createVite({mode: "m1-test", cacheDir: join(dir, "vite"), server: {middlewareMode: true, hmr: false,
+    vite = await createVite({root: fileURLToPath(new URL("../app", import.meta.url)), mode: "m1-test", cacheDir: join(dir, "vite"), server: {middlewareMode: true, hmr: false,
       proxy: {"/api": {target: local, changeOrigin: true}}}});
-    return {origin, local, baseUrl, counts, calls, script, ports: [stubPort, uiPort, apiPort],
+    return {origin, local, baseUrl, counts, calls, script, round, modelId,
+      custom: (actor, action) => repo.customAi({...actor, action}, startup.aiCredentialKeys), ports: [stubPort, uiPort, apiPort],
       get repo() { return repo; }, async restart() { await stop(); await start(); }, shutdown};
   } catch (error) {
     await shutdown();

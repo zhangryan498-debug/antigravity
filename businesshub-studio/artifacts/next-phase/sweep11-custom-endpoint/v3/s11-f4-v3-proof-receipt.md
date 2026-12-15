@@ -2,7 +2,14 @@
 
 Sweep 11, Amendment B1, b1-converged-r5.md line 326. Local verification on 2026-12-15.
 Branch `sweep11/s11-f4-offline-wire-e2e` started at origin/main `9b0347c9a7465f7aa48e4344791e2cfa104c1017`.
-The tested revision was `fa05af5d1b2e412184a2f406405bde0a8b85b6a0`. Slice 6 adds only this receipt.
+R2 tested revision: `7cabe379c72178a19a89b7bfb0a1fb1b4bf83aa3` on Windows with Node 26.13.1. The following commit changes only this receipt.
+
+| Revision | Commit | Change |
+| --- | --- | --- |
+| Slice 6 | `80684bfbd2bb69b9c9db8ac1bdec15685de33191` | Original receipt. Node 22 CI run 49640855521 failed six checks in groups 3 and 4 because SQLite serialization was unavailable. |
+| R2 | `7cabe379c72178a19a89b7bfb0a1fb1b4bf83aa3` | Checkpoint SQLite and scan the required database and optional WAL and SHM files. Verify a stored configRef in group 3 and tenantId in group 4 before testing for absent canaries. |
+
+A separate local probe disabled serialization on the SQLite instance. The helper rejected an empty needle, found a stored value and rejected an absent value. The full local suites used the standard runtime. Hosted Node 22 verification remains pending.
 
 ## Verification boundary
 
@@ -31,7 +38,7 @@ The results below describe the local runs. They do not establish hosted CI or re
 | --- | ---: | --- |
 | `npm --prefix businesshub-studio/app run lint -- --max-warnings 0` | 0 | No lint warnings |
 | `npm --prefix businesshub-studio/app run typecheck` | 0 | TypeScript passed |
-| `npm --prefix businesshub-studio/app run build:check` | 0 | Build passed with a bundle size warning (820.78 kB minified JavaScript) |
+| `npm --prefix businesshub-studio/app run build:check` | 0 | Build passed with Zod annotation warnings and a bundle size warning (820.78 kB minified JavaScript) |
 | `npm --prefix businesshub-studio/app run check:rules` | 0 | Rule checks passed |
 | `npm --prefix businesshub-studio/server test -- test/s11-b10-cli-boundary.test.ts` | 0 | Vitest passed 25/25 in one file |
 
@@ -46,7 +53,7 @@ npx playwright test --config=playwright.check.config.ts a1r2-v3 a1r2-f1-default-
 | Run | Exit | Passed | Failed | Skipped | Duration |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | F4, one worker twice | 0 | 48 | 0 | 0 | 1.6 min |
-| F4, default two workers | 0 | 24 | 0 | 0 | 33.2 s |
+| F4, default two workers | 0 | 24 | 0 | 0 | 29.3 s |
 | Nine regressions together, default two workers | 0 | 133 | 0 | 0 | 1.5 min |
 
 ### F4 offline counters
@@ -83,7 +90,7 @@ The regression run emitted the following a1r2-v3 measurements. These counters co
 
 The scanner was extracted byte-for-byte from `9b0347c9:businesshub-studio/server/test/v1-scan-evidence.mjs`.
 Scanner SHA-256 `6314D718F633BCB04384AA466AD63E32F5B099C8EC454F2F6F081A9E0FB2FBEF`.
-The scan covered this saved receipt in the v3 directory. The temporary scanner was removed.
+The scan covered this saved receipt in the v3 directory. Node ran the pinned scanner from standard input without creating a temporary file.
 
 ```text
 UTF-8 BOM=False CR=0 CTRL=0 EndLF=True URL=0

@@ -2,8 +2,8 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CloudSession, CustomPolicy, SuggestionTarget } from "./cloudClient";
-import { CUSTOM_ENDPOINT_COPY, type DataCategory, type StoredCustomConfig } from "./customEndpoint";
-import type { CustomReceipt } from "./modelSelectorCustom";
+import { batchCopy, connectionCopy, fillTemplate, generationCopy, CUSTOM_ENDPOINT_COPY, type DataCategory, type StoredCustomConfig } from "./customEndpoint";
+import { canResumeConfig, resumeCustomBatch, type Choice, type CustomReceipt } from "./modelSelectorCustom";
 import {
   D4,
   GenerationModelController,
@@ -53,6 +53,9 @@ const apiMock = vi.hoisted(() => ({
   policy: vi.fn<() => Promise<CustomPolicy>>(),
   list: vi.fn<(enabled: boolean) => Promise<StoredCustomConfig[]>>(),
   generateCustomSuggestion: vi.fn(),
+  fetchWorkspace: vi.fn(),
+  batchGenerateCustomSuggestions: vi.fn(),
+  request: vi.fn<typeof fetch>(),
 }));
 
 vi.mock("react", async (importOriginal) => ({
@@ -61,17 +64,23 @@ vi.mock("react", async (importOriginal) => ({
   useEffect: harness.useEffect,
 }));
 
-vi.mock("./cloudClient", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("./cloudClient")>()),
-  customSettingsClient: vi.fn(() => ({
-    policy: apiMock.policy,
-    list: apiMock.list,
-  })),
-  generateCustomSuggestion: apiMock.generateCustomSuggestion,
-}));
+vi.mock("./cloudClient", async (importOriginal) => {
+  const client = await importOriginal<typeof import("./cloudClient")>();
+  return {
+    ...client,
+    customSettingsClient: vi.fn((session: CloudSession, signal: AbortSignal) => ({
+      policy: apiMock.policy,
+      list: apiMock.list,
+      consent: client.customSettingsClient(session, signal, apiMock.request).consent,
+    })),
+    generateCustomSuggestion: apiMock.generateCustomSuggestion,
+    fetchWorkspace: apiMock.fetchWorkspace,
+    batchGenerateCustomSuggestions: apiMock.batchGenerateCustomSuggestions,
+  };
+});
 
 const { useCustomGeneration } = await import("../useGenerationModelSelector");
-const { CustomGenerationField, CustomResultWarnings, GenerationModelField } = await import("../GenerationModelField");
+const { CustomBatchResult, CustomGenerationField, CustomResultWarnings, GenerationModelField } = await import("../GenerationModelField");
 
 function renderHook(session: CloudSession | null, category: DataCategory = "products") {
   harness.state.cursor = 0;
@@ -156,6 +165,9 @@ beforeEach(() => {
   apiMock.policy.mockReset();
   apiMock.list.mockReset();
   apiMock.generateCustomSuggestion.mockReset();
+  apiMock.fetchWorkspace.mockReset();
+  apiMock.batchGenerateCustomSuggestions.mockReset();
+  apiMock.request.mockReset();
 });
 
 afterEach(() => {
@@ -174,7 +186,7 @@ describe("S11-F3a Slice 1 R2: custom generation behavioral & SSR regression suit
     expect(cloudFeaturesSource).toContain("const customGeneration = useCustomGeneration(cloudReady ? session : null,");
     expect(cloudFeaturesSource).toMatch(/const custom = cli \? null : customGeneration;/);
     expect(cloudFeaturesSource).toMatch(/const singleBlocked = custom\?\.active \? custom\.blocked : !canSubmitFor\(models\.snapshot, "single"\);/);
-    expect(cloudFeaturesSource).toMatch(/const batchBlocked = custom\?\.active \|\| !canSubmitFor\(models\.snapshot, "batch"\);/);
+    expect(cloudFeaturesSource).toMatch(/const batchBlocked = custom\?\.active \? custom\.batchBlocked : !canSubmitFor\(models\.snapshot, "batch"\);/);
     expect(cloudFeaturesSource).toMatch(/const res = custom\?\.active\s*\?\s*await custom\.submit\(/);
     expect(cloudFeaturesSource).toMatch(/\{custom\s*&&\s*<CustomGenerationField\b[^>]*custom=\{custom\}/);
     expect(cloudFeaturesSource).toMatch(/\) : custom\?\.active \? null : models\.snapshot\.mode === "legacy" \?/);
@@ -477,4 +489,201 @@ it("keeps alert delivery volatile and scoped to the visible manager view", async
   expect(field).toContain("setDisplay(undefined)");
   expect(field + source("./modelSelectorCustom.ts") + source("./cloudClient.ts").split("function canReadSpendAlerts")[1])
     .not.toMatch(/localStorage|sessionStorage|indexedDB|document\.cookie|caches\.|serviceWorker|BroadcastChannel|seenSpendAlerts/);
+});
+
+describe("S11-F3b custom batch recovery", () => {
+  const session = makeSession();
+  const live = () => true;
+  const initial = makeConfig({ credential: "keyless", baseUrl: "http://127.0.0.1:8000/v1" });
+  const changed = { baseUrl: "http://127.0.0.1:9000", protocol: "gemini-generate-content", consentCategories: [] } satisfies Partial<StoredCustomConfig>;
+  const products = [
+    { id: "prod-1", status: "draft", description: "done", seoTitle: "" },
+    { id: "prod-2", status: "draft", description: "", seoTitle: "" },
+  ];
+  const first = { id: "first", target: productTarget, custom: unverifiedReceipt };
+  const second = { id: "second", target: { kind: "product", productId: "prod-2", field: "description" },
+    custom: { identityStatus: "verified", usageStatus: "malformed_usage", spendCalculated: false } };
+  const pin = { state: "paused", error: { code: "PIN_REVALIDATION_REQUIRED" }, statusCode: 409 };
+  const consent = { state: "paused", error: { code: "CUSTOM_CONSENT_REQUIRED" }, statusCode: 403 };
+
+  async function start(result: object, update: Partial<StoredCustomConfig> = {},
+    choice: Choice = { model: "override" }, config = initial) {
+    apiMock.policy.mockResolvedValue(policy(true));
+    apiMock.list.mockResolvedValueOnce([config]).mockResolvedValueOnce([config])
+      .mockResolvedValue([{ ...config, revision: 2, ...update }]);
+    apiMock.fetchWorkspace.mockResolvedValue({ revision: 1, state: { products } });
+    apiMock.batchGenerateCustomSuggestions.mockResolvedValue({ createdCount: 1, suggestions: [first], ...result });
+    apiMock.generateCustomSuggestion.mockImplementation(async (_, { target }) => ({
+      suggestion: { id: target.field, target }, custom: unverifiedReceipt,
+    }));
+    apiMock.request.mockImplementation(async () => Response.json({ consentCategories: ["products"] }));
+    renderHook(session);
+    await settle();
+    renderHook(session).select(config.id);
+    renderHook(session).choose(choice);
+    await renderHook(session).submitBatch("warm", live);
+    return renderHook(session);
+  }
+
+  function resultHtml(custom: ReturnType<typeof renderHook>) {
+    // The hook occupies the first state slot. Keep the checkbox stable across SSR renders.
+    harness.state.cursor = 1;
+    return renderToStaticMarkup(createElement(CustomBatchResult, { custom, busy: false, resume: vi.fn() }));
+  }
+
+  it("reviews the new keyless recipient and sends consent before just the remaining fields", async () => {
+    const custom = await start(consent, changed, { model: "" });
+    expect(custom.state?.batch).toMatchObject({ pause: "consent", reviewedRevision: 2 });
+    const html = resultHtml(custom);
+    const endpointOrigin = new URL(changed.baseUrl).origin;
+    for (const text of [connectionCopy.disclosure, connectionCopy.products, connectionCopy.site, connectionCopy.excluded,
+      connectionCopy.boundary, fillTemplate(connectionCopy.summary, { endpointOrigin, protocol: changed.protocol }),
+      fillTemplate(connectionCopy.approve, { endpointOrigin }), batchCopy.consent[0],
+      fillTemplate(batchCopy.consent[1], { endpointOrigin, completedCount: "1", remainingCount: "2" })]) {
+      expect(html).toContain(text.replaceAll("'", "&#x27;"));
+    }
+    expect(html).not.toContain("127.0.0.1:8000");
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*>Review consent and resume/);
+    expect(apiMock.request).not.toHaveBeenCalled();
+    expect(html).toMatch(/<input type="checkbox"(?![^>]*checked)/);
+    harness.state.values[1] = true;
+    const confirmed = resultHtml(custom);
+    expect(confirmed).toMatch(/<input type="checkbox"[^>]*checked=""/);
+    expect(confirmed).toMatch(/<button(?![^>]*disabled)[^>]*>Review consent and resume/);
+    const result = await custom.submitBatch("warm", live, { productsApproved: true });
+    expect(result).toMatchObject({ state: "completed", createdCount: 3 });
+    expect(apiMock.request).toHaveBeenCalledExactlyOnceWith(
+      "/api/v1/tenants/tenant-1/ai/custom-configs/" + initial.id + "/2/consent",
+      expect.objectContaining({ method: "POST", body: JSON.stringify({ category: "products" }) }));
+    expect(apiMock.request).toHaveBeenCalledBefore(apiMock.generateCustomSuggestion);
+    expect(apiMock.generateCustomSuggestion.mock.calls.map(([, input]) => input.target)).toEqual([
+      second.target, { ...second.target, field: "seoTitle" },
+    ]);
+    expect(apiMock.batchGenerateCustomSuggestions).toHaveBeenCalledTimes(1);
+  });
+
+  it("revalidates the pin on the same recipient without a consent write", async () => {
+    const custom = await start(pin);
+    expect(resultHtml(custom)).toContain(batchCopy.pin[2]);
+    expect(await custom.submitBatch("warm", live, { productsApproved: false })).toMatchObject({ state: "completed", createdCount: 3 });
+    expect(apiMock.generateCustomSuggestion).toHaveBeenCalledTimes(2);
+    expect(apiMock.generateCustomSuggestion.mock.calls[0][2]).toMatchObject({ model: "override", revision: 2 });
+    expect(renderHook(session).state?.generation).toBe(2);
+    expect(apiMock.request).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [consent, { defaultModelId: null, consentCategories: [] }, { model: "", reasoningEffort: "high" }],
+    [consent, changed, { model: "org/model" }],
+    [pin, changed, { model: "org/model" }],
+    [pin, { consentCategories: ["site"] }, { model: "override" }],
+    [consent, { supportsReasoningEffort: false }, { model: "override", reasoningEffort: "high" }],
+  ] as [typeof pin, Partial<StoredCustomConfig>, Choice][])("blocks invalid revision %# even with a stale review", async (pause, update, choice) => {
+    const custom = await start(pause, update, choice);
+    const batch = custom.state!.batch!;
+    expect(batch.reviewedRevision).toBeUndefined();
+    const reviewed = { ...batch, reviewedRevision: 2, reviewedRecipient: custom.config, renewConsent: pause === consent || update === changed };
+    expect(canResumeConfig(custom.config!, reviewed)).toBe(false);
+    const html = resultHtml({ ...custom, state: { ...custom.state!, batch: reviewed } });
+    expect(html).toContain(generationCopy.CONFIG_UNAVAILABLE);
+    expect(html).not.toContain(batchCopy[batch.pause!][2]);
+    expect(html).toContain("Cancel remaining items");
+    await resumeCustomBatch(session, custom.config!, reviewed, true, custom.state!.signal, live, vi.fn());
+    expect(apiMock.request).not.toHaveBeenCalled();
+    expect(apiMock.generateCustomSuggestion).not.toHaveBeenCalled();
+  });
+
+  it("requires fresh products approval alongside 409 revalidation and sends only the suffix", async () => {
+    const choice = { model: "override", reasoningEffort: "high" } as const;
+    const custom = await start(pin, { ...changed, pin: undefined }, choice, { ...initial, pin: choice });
+    expect(custom.state?.batch).toMatchObject({ pause: "pin", reviewedRevision: 2, renewConsent: true });
+    expect(custom.config?.pin).toBeUndefined();
+    const html = resultHtml(custom);
+    expect(html).toContain(connectionCopy.products);
+    expect(html).toContain("override high");
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*>Revalidate and resume/);
+    await custom.submitBatch("warm", live, { productsApproved: false });
+    expect(apiMock.request).not.toHaveBeenCalled();
+    expect(apiMock.generateCustomSuggestion).not.toHaveBeenCalled();
+    const result = await custom.submitBatch("warm", live, { productsApproved: true });
+    expect(result).toMatchObject({ state: "completed", createdCount: 3 });
+    expect(apiMock.request).toHaveBeenCalledExactlyOnceWith(
+      "/api/v1/tenants/tenant-1/ai/custom-configs/" + initial.id + "/2/consent",
+      expect.objectContaining({ method: "POST", body: JSON.stringify({ category: "products" }) }));
+    expect(apiMock.request).toHaveBeenCalledBefore(apiMock.generateCustomSuggestion);
+    expect(apiMock.batchGenerateCustomSuggestions).toHaveBeenCalledTimes(1);
+    expect(apiMock.generateCustomSuggestion.mock.calls.map(([, input, selection]) => [input.target, selection]))
+      .toEqual([second.target, { ...second.target, field: "seoTitle" }].map(target =>
+        [target, { ...choice, revision: 2, configRef: initial.id }]));
+  });
+
+  it.each([{ baseUrl: initial.baseUrl }, { protocol: initial.protocol }, { supportsReasoningEffort: false },
+    { revision: 3 }, { credential: "configured" }] as Partial<StoredCustomConfig>[])(
+    "blocks changed review %# before consent or generation", async drift => {
+      const custom = await start(pin, changed, { model: "override", reasoningEffort: "high" });
+      expect(custom.state?.batch?.reviewedRevision).toBe(2);
+      apiMock.list.mockResolvedValue([{ ...custom.config!, ...drift }]);
+      await custom.submitBatch("warm", live, { productsApproved: true });
+      expect(apiMock.request).not.toHaveBeenCalled();
+      expect(apiMock.generateCustomSuggestion).not.toHaveBeenCalled();
+    });
+
+  it("blocks both writes when the workspace changes before combined approval", async () => {
+    const custom = await start(pin, changed);
+    expect(custom.state?.batch?.renewConsent).toBe(true);
+    apiMock.fetchWorkspace.mockResolvedValue({ revision: 2, state: { products } });
+    await custom.submitBatch("warm", live, { productsApproved: true });
+    expect(renderHook(session).state?.batch?.reviewedRevision).toBeUndefined();
+    expect(apiMock.request).not.toHaveBeenCalled();
+    expect(apiMock.generateCustomSuggestion).not.toHaveBeenCalled();
+  });
+
+  it("does not carry a pin across a recipient change", async () => {
+    const custom = await start(pin, { baseUrl: changed.baseUrl });
+    expect(custom.state?.batch?.reviewedRevision).toBeUndefined();
+    expect(resultHtml(custom)).toContain(generationCopy.CONFIG_UNAVAILABLE);
+  });
+
+  it("withdraws resume on workspace drift and unlocks the fieldset on cancel", async () => {
+    const custom = await start(pin);
+    expect(custom).toMatchObject({ paused: true, blocked: true, batchBlocked: true });
+    expect(renderField(custom)).toMatch(/<fieldset[^>]*disabled/);
+    apiMock.fetchWorkspace.mockResolvedValue({ revision: 2, state: { products } });
+    await custom.submitBatch("warm", live, { productsApproved: false });
+    const stale = renderHook(session);
+    expect(stale.state?.batch?.reviewedRevision).toBeUndefined();
+    expect(stale.state?.error).toBe(generationCopy.CONFIG_UNAVAILABLE);
+    expect(resultHtml(stale)).toContain(generationCopy.CONFIG_UNAVAILABLE);
+    expect(resultHtml(stale)).not.toContain(batchCopy.pin[2]);
+    expect(apiMock.generateCustomSuggestion).not.toHaveBeenCalled();
+    stale.cancelBatch();
+    const cancelled = renderHook(session);
+    expect(cancelled.state?.batch).toBeUndefined();
+    expect(cancelled).toMatchObject({ paused: false, blocked: false, batchBlocked: false });
+    expect(renderField(cancelled)).not.toMatch(/<fieldset[^>]*disabled/);
+  });
+
+  it("renders adopted settings and per-item identity and usage warnings", async () => {
+    const custom = await start({ state: "completed", createdCount: 2, suggestions: [first, second] }, { pin: undefined }, { model: "" });
+    const html = resultHtml(custom);
+    expect(html).toContain(fillTemplate(batchCopy.adopted, { endpointOrigin: new URL(initial.baseUrl).origin }));
+    expect(html).toContain(generationCopy.identity[0]);
+    expect(html).toContain(generationCopy.absent[1]);
+    expect(html).toContain(generationCopy.malformed_usage[1]);
+    expect(html.match(/role="alert"/g)).toHaveLength(3);
+  });
+
+  it.each([0, 1])("keeps an unused override on timeout with %i saved items", async createdCount => {
+    const custom = await start({ state: "halted", statusCode: 504, error: { code: "PROVIDER_TIMEOUT" },
+      createdCount, suggestions: createdCount ? [first] : [] }, {}, { model: "override" }, { ...initial, defaultModelId: null });
+    expect(custom.state?.choice.model).toBe(createdCount ? "" : "override");
+    expect(custom.state?.generation).toBe(1);
+    expect(resultHtml(custom)).toMatch(/role="alert">Batch halted.*processed and billed/);
+  });
+
+  it("reports simultaneous membership removal and edit without disclosing item details", async () => {
+    const custom = await start({ state: "halted", causes: ["membership_removed", "non_halting_edit"], suggestions: undefined });
+    expect(resultHtml(custom)).toContain("both causes recorded");
+    expect(resultHtml(custom)).not.toContain("prod-1");
+  });
 });

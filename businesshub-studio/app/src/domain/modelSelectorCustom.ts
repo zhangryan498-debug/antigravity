@@ -1,8 +1,8 @@
 import {
-  generationCopy as copy, fillTemplate, isHeldCustomHost, validateModelId, REASONING_EFFORTS,
+  batchCopy, generationCopy as copy, fillTemplate, isHeldCustomHost, validateModelId, REASONING_EFFORTS,
   type ReasoningEffort, type StoredCustomConfig, type DataCategory,
 } from "./customEndpoint";
-import { CloudApiError, type customSettingsClient, type SuggestionTarget } from "./cloudClient";
+import { CloudApiError, customSettingsClient, generateCustomSuggestion, type CustomBatch, type CloudSession, type SuggestionRecord, type SuggestionTarget } from "./cloudClient";
 
 export type Choice = { model: string; reasoningEffort?: ReasoningEffort };
 export type CustomReceipt = {
@@ -117,5 +117,96 @@ export async function deliverSpendAlerts(
     } catch (error) {
       if (!(error instanceof CloudApiError && error.statusCode === 409 && error.code === "ALERT_NOT_ACTIVE")) throw error;
     }
+  }
+}
+
+type ProductTarget = Extract<SuggestionTarget, { kind: "product" }>;
+export type BatchProgress = {
+  state: CustomBatch["state"];
+  targets: ProductTarget[];
+  workspaceRevision: number;
+  tone: string;
+  choice: Choice;
+  items: (SuggestionRecord & { custom: CustomReceipt })[];
+  createdCount: number;
+  message?: string;
+  pause?: "consent" | "pin";
+  reviewedRevision?: number;
+  reviewedRecipient?: Pick<StoredCustomConfig, "id" | "baseUrl" | "protocol" | "credential">;
+  renewConsent?: boolean;
+};
+
+export function batchTargets(products: readonly { id: string; status: string; description: string; seoTitle: string }[]): ProductTarget[] {
+  return products.filter(p => p.status !== "archived" && (!p.description.trim() || !p.seoTitle.trim()))
+    .slice(0, 10).flatMap(p => (["description", "seoTitle"] as const)
+      .filter(field => !p[field].trim()).map(field => ({ kind: "product" as const, productId: p.id, field })));
+}
+
+export function remainingTargets(batch: BatchProgress) {
+  if (batch.items.length !== batch.createdCount || batch.items.some(({ target }, index) =>
+    target.kind !== "product" || batch.targets[index]?.productId !== target.productId ||
+    batch.targets[index]?.field !== target.field)) return [];
+  return batch.targets.slice(batch.createdCount);
+}
+
+export function canResumeBatch(batch: BatchProgress, workspaceRevision: number, revision: number | undefined) {
+  return batch.state === "paused" && batch.workspaceRevision === workspaceRevision &&
+    revision !== undefined && batch.reviewedRevision === revision && remainingTargets(batch).length > 0;
+}
+
+export function canResumeConfig(config: StoredCustomConfig, batch: BatchProgress) {
+  if (batch.state !== "paused" || !batch.pause || config.inactive || config.revision !== batch.reviewedRevision ||
+      !remainingTargets(batch).length || (batch.choice.reasoningEffort && !config.supportsReasoningEffort)) return false;
+  const recipient = batch.reviewedRecipient;
+  if (!recipient || recipient.id !== config.id || recipient.baseUrl !== config.baseUrl ||
+      recipient.protocol !== config.protocol || recipient.credential !== config.credential) return false;
+  // Validate the proposed choice before allowing a consent write.
+  return customSelection(batch.renewConsent ? { ...config, consentCategories: ["products"] } : config,
+    "products", batch.choice).ok;
+}
+
+export function haltMessage(error: unknown, causes: string[], progress: BatchProgress, config: StoredCustomConfig) {
+  const e = error as { code?: string; statusCode?: number };
+  const target = progress.targets[progress.createdCount];
+  const removed = causes.includes("membership_removed");
+  const template = removed ? (causes.includes("non_halting_edit") ? batchCopy.both : batchCopy.removed)
+    : causes.includes("revoked") || causes.includes("credential_replaced") ? batchCopy.credential
+    : e?.code === "OUTBOUND_DESTINATION_DENIED" ? batchCopy.denied
+    : e?.code === "PROVIDER_BODY_TOO_LARGE" && e.statusCode === 413 ? batchCopy.oversize : batchCopy.failed;
+  return fillTemplate(template, {
+    completedCount: String(progress.createdCount),
+    itemLabel: target ? target.productId + " · " + target.field : String(progress.createdCount + 1),
+    mappedErrorSummary: generationError(error, config, progress.choice.model || config.defaultModelId || "",
+      target ?? { kind: "product", productId: "", field: "description" }),
+  });
+}
+
+// Batch admission has no cursor. Reposting would bill completed fields again.
+export async function resumeCustomBatch(session: CloudSession, config: StoredCustomConfig, progress: BatchProgress,
+  productsApproved: boolean, signal: AbortSignal, live: () => boolean, publish: (next: BatchProgress) => void) {
+  if (!live() || signal.aborted || !canResumeConfig(config, progress)) return;
+  const targets = remainingTargets(progress);
+  let current = progress;
+  try {
+    if (progress.renewConsent) {
+      if (!productsApproved) return;
+      const consentCategories = await customSettingsClient(session, signal).consent(config, "products");
+      config = { ...config, consentCategories };
+    }
+    const checked = customSelection(config, "products", progress.choice);
+    if (!checked.ok) throw new Error(copy.VALIDATION_FAILED);
+    for (const target of targets) {
+      if (!live() || signal.aborted) return;
+      const { suggestion, custom } = await generateCustomSuggestion(session,
+        { target, tone: progress.tone, language: "zh-CN" }, checked.body, signal);
+      if (!live() || signal.aborted) return;
+      current = { ...current, items: [...current.items, { ...suggestion, custom }],
+        createdCount: current.createdCount + 1, pause: undefined, message: undefined };
+      publish(current);
+    }
+    return { ...current, state: "completed" as const };
+  } catch (error) {
+    if (!live() || signal.aborted) return;
+    return { ...current, state: "halted" as const, pause: undefined, message: haltMessage(error, [], current, config) };
   }
 }

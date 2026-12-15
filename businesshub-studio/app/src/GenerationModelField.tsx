@@ -62,11 +62,11 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { useCustomGeneration } from "./useGenerationModelSelector";
 import { D4_SETTINGS_UI_COPY } from "./domain/defaultModelSettings";
 import {
-  generationCopy as copy, connectionCopy, CUSTOM_ENDPOINT_COPY, REASONING_EFFORTS,
+  batchCopy, generationCopy as copy, connectionCopy, CUSTOM_ENDPOINT_COPY, REASONING_EFFORTS,
   fillTemplate, pricingStatus, pricingCopy, type ReasoningEffort,
 } from "./domain/customEndpoint";
 import { CloudApiError, canReadSpendAlerts, customSettingsClient, type CloudSession } from "./domain/cloudClient";
-import { type resultWarnings, deliverSpendAlerts, type SpendNotice } from "./domain/modelSelectorCustom";
+import { canResumeConfig, resultWarnings, remainingTargets, deliverSpendAlerts, type SpendNotice } from "./domain/modelSelectorCustom";
 
 function editSettings() {
   const heading = Array.from(document.querySelectorAll("h2")).find(h => h.textContent === D4_SETTINGS_UI_COPY.heading);
@@ -90,7 +90,7 @@ export function CustomGenerationField({ id, custom, busy, showSettings = true }:
       <SpendAlerts session={state.session} generation={state.generation} />
     )}
     <fieldset className="generation-model-field" style={{ gridColumn: "1 / -1", minWidth: 0, overflowWrap: "anywhere" }}
-      disabled={busy || loading} aria-busy={loading}>
+      disabled={busy || loading || custom.paused} aria-busy={loading}>
       <legend>{copy.config}</legend>
       {configs.length > 0 || active ? (
         <select aria-label={copy.config} value={state.selected} onChange={e => select(e.target.value)}>
@@ -300,4 +300,49 @@ export function CliModelControls({ selection }: { selection: CliSelection }) {
       )}
     </div>
   );
+}
+
+export function CustomBatchResult({ custom, busy, resume }: {
+  custom: ReturnType<typeof useCustomGeneration>; busy: boolean; resume: (decision: { productsApproved: boolean }) => void;
+}) {
+  const { state, config, cancelBatch } = custom;
+  const batch = state?.batch;
+  const [confirmed, setConfirmed] = useState(false);
+  if (!batch) return null;
+  const prompt = batch.pause && batchCopy[batch.pause];
+  const remaining = remainingTargets(batch);
+  const endpointOrigin = config && new URL(config.baseUrl).origin;
+  const needsConsent = batch.renewConsent;
+  const canResume = config && canResumeConfig(config, batch);
+  return <section style={{ minWidth: 0, overflowWrap: "anywhere" }} aria-label="批量生成结果">
+    {batch.message && <p className={batch.state === "halted" ? "cloud-error-banner" : "m2-notice"} role={batch.state === "halted" ? "alert" : "status"}>{batch.message}</p>}
+    {prompt && <div className="m2-notice" style={{ flexDirection: "column" }}>
+      <strong role="alert">{prompt[0]}</strong>
+      {canResume && endpointOrigin ? <>
+        <p>{fillTemplate(prompt[1], { completedCount: String(batch.createdCount),
+          remainingCount: String(remaining.length), endpointOrigin })}</p>
+        <p>{config.configName} · r{batch.reviewedRevision} · {endpointOrigin} · {batch.choice.model || config.defaultModelId} {batch.choice.reasoningEffort}</p>
+        <p>继续后将逐条提交剩余字段，已完成的字段不会重复提交。</p>
+        {needsConsent && <>
+          <strong>{connectionCopy.disclosure}</strong>
+          <p>{connectionCopy.products}</p>
+          <p>{connectionCopy.site}</p>
+          <p>{connectionCopy.excluded}</p>
+          <p>{connectionCopy.boundary}</p>
+          <p>{fillTemplate(connectionCopy.summary, { endpointOrigin, protocol: config.protocol })}</p>
+          <label><input type="checkbox" style={{ width: "auto" }} checked={confirmed} disabled={busy}
+            onChange={event => setConfirmed(event.target.checked)} />{fillTemplate(connectionCopy.approve, { endpointOrigin })}</label>
+        </>}
+        <button type="button" className="button button-primary" disabled={busy || (needsConsent && !confirmed)}
+          onClick={() => resume({ productsApproved: confirmed })}>{prompt[2]}</button>
+      </> : <p role="alert">{copy.CONFIG_UNAVAILABLE}</p>}
+      <button type="button" className="button button-secondary" disabled={busy} onClick={cancelBatch}>{prompt[3]}</button>
+    </div>}
+    {batch.items.map(({ id, target, custom: receipt }) => <div key={id}>
+      <strong>{target.kind === "product" && target.productId} · {target.field}</strong>
+      {receipt.usageStatus === "returned" && <span> · 输入 {receipt.inputTokens} · 输出 {receipt.outputTokens}</span>}
+      {receipt.spendCalculated && <span> · USD {receipt.costUsd}</span>}
+      <CustomResultWarnings warnings={resultWarnings(receipt)} />
+    </div>)}
+  </section>;
 }

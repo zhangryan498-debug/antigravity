@@ -473,6 +473,22 @@ describe('P3 frozen runtime dispatch inventory', () => {
     expect(changed).not.toBe(source);
     expect(() => resolveTuple({ ...baseline, digest: digest(dispatchInventory(changed)) })).toThrow('Unknown or ambiguous protected tuple');
   });
+
+  it('rejects a change to the health response status alone', async () => {
+    const { baseline, rows, source } = await reviewedRuntime();
+    const predicate = 'if:method === "GET" && path === "/api/v1/health"';
+    const changed = source.replace(/("\/api\/v1\/health"\)\s*\{[^}]*?req, res, )200,/, '$1201,');
+    const changedRows = dispatchInventory(changed);
+    const bodyHash = (inventory: string[]) => {
+      const healthRows = inventory.filter(row => row.startsWith(predicate + ':'));
+      expect(healthRows).toHaveLength(1);
+      const hash = healthRows[0].slice(predicate.length + 1);
+      expect(hash).toMatch(/^[0-9a-f]{64}$/);
+      return hash;
+    };
+    expect(bodyHash(changedRows)).not.toBe(bodyHash(rows));
+    expect(() => resolveTuple({ ...baseline, digest: digest(changedRows) })).toThrow('Unknown or ambiguous protected tuple');
+  });
 });
 describe('P5 non-CLI copy preservation (partial)', () => {
   it('preserves exact D4-06A in both client definitions', () => {

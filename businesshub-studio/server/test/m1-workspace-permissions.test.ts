@@ -4,6 +4,8 @@ import { createBusinessHubServer } from "../src/app.js";
 import { type Role, type StudioState } from "../src/contracts.js";
 import { SqliteRepository } from "../src/db/repository.js";
 
+import { authorizeWorkspaceChange } from "../src/modules/workspace/permissions.js";
+
 const roles: Role[] = ["owner", "admin", "merchandiser", "editor", "operator", "reviewer", "viewer"];
 const managers: Role[] = ["owner", "admin"];
 const writers: Role[] = [...managers, "merchandiser", "editor", "operator"];
@@ -62,6 +64,118 @@ describe("M1 U-01 semantic workspace authorization", () => {
   function counts() {
     return ["outbox_events", "audit_logs"].map(table => repo.db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get());
   }
+
+  function write(path: string, state: StudioState, revision: number) {
+    return path === "/workspace"
+      ? request(path, "PUT", { state, expectedRevision: revision })
+      : request(path, "POST", { state });
+  }
+
+  async function fixture(state: StudioState) {
+    return repo.saveWorkspace({ tenantId, actorId, state, eventType: "fixture", traceId: "fixture" });
+  }
+
+  function duplicateTasks(state: StudioState) {
+    return ["missing-a", "missing-b"].map(linkedProductId => ({ ...state.tasks[0], linkedProductId }));
+  }
+
+  it("allows each stored stale assignment once when task IDs collide", () => {
+    const current = clone(initial.state);
+    current.tasks = duplicateTasks(current);
+    const next = clone(current);
+    next.tasks.reverse();
+    expect(() => authorizeWorkspaceChange("owner", current, next)).not.toThrow();
+    for (const task of current.tasks) {
+      expect(() => authorizeWorkspaceChange("owner", current, { ...next, tasks: [...next.tasks, task] }))
+        .toThrowError(expect.objectContaining({ statusCode: 422, code: "VALIDATION_FAILED" }));
+    }
+  });
+
+  for (const path of ["/workspace", "/migrate/import-backup"]) {
+    it(`${path} rejects new and retargeted absent product IDs, including empty IDs`, async () => {
+      for (const id of ["outside-catalog", ""]) {
+        for (const newTask of [true, false]) {
+          const state = clone(initial.state);
+          const task = newTask ? { ...state.tasks[0], id: "additional-task" } : state.tasks[0];
+          task.linkedProductId = id;
+          if (newTask) state.tasks.push(task);
+          const response = await write(path, state, initial.revision);
+          expect(response.status).toBe(422);
+          expect((await response.json()).error.code).toBe("VALIDATION_FAILED");
+          expect(await repo.getWorkspace(tenantId)).toEqual(initial);
+        }
+      }
+    });
+
+    it(`${path} denies duplicate rows before product validation`, async () => {
+      const state = clone(initial.state);
+      state.tasks = duplicateTasks(state);
+      const stored = await fixture(state);
+      for (const tasks of [state.tasks, [...state.tasks, state.tasks[0]]]) {
+        const response = await write(path, { ...state, tasks }, stored.revision);
+        expect(response.status).toBe(403);
+        expect((await response.json()).error).toMatchObject({ code: "PERMISSION_DENIED", message: "Scoped records are read-only" });
+        expect(await repo.getWorkspace(tenantId)).toEqual(stored);
+      }
+    });
+  }
+
+  it("accepts draft, same-write and empty product IDs, and clearing a link", async () => {
+    const state = clone(initial.state);
+    const draft = state.products.find(product => product.status === "draft")!;
+    let revision = initial.revision;
+    for (const id of [draft.id, "new-product", "", undefined]) {
+      if (id !== undefined && id !== draft.id) state.products.push({ ...draft, id });
+      if (id === undefined) delete state.tasks[0].linkedProductId;
+      else state.tasks[0].linkedProductId = id;
+      const response = await write("/workspace", state, revision);
+      expect(response.status).toBe(200);
+      expect(await repo.getWorkspace(tenantId)).toMatchObject({ revision: ++revision });
+      expect((await repo.getWorkspace(tenantId)).state).toEqual(state);
+    }
+  });
+
+  it("preserves stored sibling tasks and historical references across deletion and unrelated edits", async () => {
+    const state = clone(initial.state);
+    const id = state.releases[0].products[0].id;
+    state.tasks[0].linkedProductId = id;
+    state.tasks.push({ ...state.tasks[0], id: "sibling-task", linkedSiteId: "sibling" });
+    state.runs.push({ id: "history", title: "History", workflowId: "deleted-workflow", taskIds: ["deleted-task"],
+      createdAt: "2026-01-01", createdTasks: 1 });
+    state.restoreBackup = { savedAt: "2026-01-01", targetVersion: 1, site: { ...clone(state.site), productIds: [id] } };
+    const stored = await fixture(state);
+    const expected = clone(stored.state);
+    expected.products = expected.products.filter(product => product.id !== id);
+    expected.site.productIds = expected.site.productIds.filter(productId => productId !== id);
+    let revision = stored.revision;
+    for (const editTitle of [false, true]) {
+      if (editTitle) expected.tasks[0].title = "Unrelated edit";
+      const submitted = clone(expected);
+      submitted.tasks = submitted.tasks.filter(task => task.id !== "sibling-task");
+      const response = await write("/workspace", submitted, revision);
+      expect(response.status).toBe(200);
+      const actual = await repo.getWorkspace(tenantId);
+      expect(actual.revision).toBe(++revision);
+      expect(actual.state).toEqual(expected);
+    }
+  });
+
+  it("preserves permission and immutable-history errors for edits with invalid links", async () => {
+    const state = clone(initial.state);
+    state.tasks[0].linkedProductId = "outside-catalog";
+    state.releases[0].site.brand = "Tampered";
+    const immutable = await write("/workspace", state, initial.revision);
+    expect(immutable.status).toBe(403);
+    expect((await immutable.json()).error.code).toBe("RELEASE_HISTORY_IMMUTABLE");
+    expect(await repo.getWorkspace(tenantId)).toEqual(initial);
+    state.releases = clone(initial.state.releases);
+    await asRole("operator");
+    state.products.find(product => product.status === "review")!.status = "ready";
+    const forbidden = await write("/workspace", state, initial.revision);
+    expect(forbidden.status).toBe(403);
+    expect((await forbidden.json()).error.code).toBe("PERMISSION_DENIED");
+    expect(await repo.getWorkspace(tenantId)).toEqual(initial);
+  });
 
   const cases: Array<{ name: string; allowed: Role[]; mutate: (state: StudioState) => void }> = [
     { name: "unchanged workspace", allowed: writers, mutate: () => {} },

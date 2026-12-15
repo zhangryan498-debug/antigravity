@@ -1,6 +1,6 @@
 import { createServer, request } from "node:http";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -244,6 +244,20 @@ export async function startCustomStack(createVite, accounting = false) {
         generate({openaiBaseUrl: legacyBase}),
       ]);
     }
+    async function dbContains(needle) {
+      const bytes = Buffer.from(needle);
+      if (!bytes.length) throw Error("Expected non-empty needle");
+      repo.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+      const files = [await readFile(join(dir, "custom.sqlite"))];
+      for (const sidecar of ["custom.sqlite-wal", "custom.sqlite-shm"]) {
+        try {
+          files.push(await readFile(join(dir, sidecar)));
+        } catch (error) {
+          if (error?.code !== "ENOENT") throw error;
+        }
+      }
+      return files.some(file => file.includes(bytes));
+    }
     async function start() {
       repo = new SqliteRepository(join(dir, "custom.sqlite"));
       api = createBusinessHubServer({repo, ...startup, corsOrigin: origin, appEnv: "development",
@@ -255,7 +269,7 @@ export async function startCustomStack(createVite, accounting = false) {
     const local = "http://" + host + ":" + apiPort;
     vite = await createVite({root: fileURLToPath(new URL("../app", import.meta.url)), mode: "m1-test", cacheDir: join(dir, "vite"), server: {middlewareMode: true, hmr: false,
       proxy: {"/api": {target: local, changeOrigin: true}}}});
-    return {origin, local, baseUrl, counts, calls, script, round, modelId,
+    return {origin, local, baseUrl, counts, calls, script, round, modelId, dbContains,
       custom: (actor, action) => repo.customAi({...actor, action}, startup.aiCredentialKeys), ports: [stubPort, uiPort, apiPort],
       get repo() { return repo; }, async restart() { await stop(); await start(); }, shutdown};
   } catch (error) {

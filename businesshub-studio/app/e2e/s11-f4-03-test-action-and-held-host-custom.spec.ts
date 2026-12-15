@@ -222,7 +222,8 @@ test("confirmed private Test, quota, lifetime and held hosts", async ({page}) =>
       ? "Test failed (JSON parse check): the endpoint's reply could not be parsed as a JSON object. Raw reply text is not stored."
       : 'Test failed (required {"ok": true} field check): the endpoint returned JSON, but it did not contain "ok": true. Raw reply text is not stored.');
     expect(JSON.stringify([data, await api(actor, path(), 200)])).not.toContain(script.canary);
-    expect(repo.db.serialize().includes(Buffer.from(script.canary))).toBe(false);
+    expect(await stack.dbContains(configRef)).toBe(true);
+    expect(await stack.dbContains(script.canary)).toBe(false);
     await expect(page.locator("body")).not.toContainText(script.canary);
   }
   delete script.invalidTest;

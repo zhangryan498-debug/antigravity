@@ -155,7 +155,8 @@ for (const [scenario, status, code] of cases) test("custom batch: " + scenario, 
           expect(row()).toEqual(before);
           await resolves(1, initial);
         }
-        expect(repo.db.serialize().includes(Buffer.from(candidate))).toBe(false);
+        expect(await stack.dbContains(tenantId)).toBe(true);
+        expect(await stack.dbContains(candidate)).toBe(false);
       }
       return item;
     };

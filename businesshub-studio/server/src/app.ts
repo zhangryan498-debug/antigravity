@@ -15,6 +15,8 @@ import {
   createSiteSchema,
   customTestRequestSchema,
   customSpendAlertsResponseSchema,
+  customSpendAlertAckRequestSchema,
+  customSpendAlertAckResponseSchema,
   customGenerationSchema,
   patchSiteSchema,
   listingSourceSchema,
@@ -115,6 +117,7 @@ class HttpError extends Error {
 function aiSettingsStatus(code: string) {
   switch (code) {
     case "PERMISSION_DENIED": return 403;
+    case "ALERT_NOT_ACTIVE":
     case "CONFIG_UNAVAILABLE": return 409;
     case "CREDENTIAL_REENTRY_REQUIRED":
     case "VALIDATION_FAILED": return 422;
@@ -826,6 +829,10 @@ export function createBusinessHubServer(options: ServerOptions) {
     }
 
     try {
+      if ((method === "GET" && /^\/api\/v1\/tenants\/[^/]+\/ai\/custom-alerts$/.test(path)) ||
+          (method === "POST" && /^\/api\/v1\/tenants\/[^/]+\/ai\/custom-alerts\/ack$/.test(path))) {
+        res.setHeader("Cache-Control", "private, no-store");
+      }
       const customSave = (method === "POST" && /^\/api\/v1\/tenants\/[^/]+\/ai\/custom-configs$/.test(path)) ||
         (method === "PATCH" && /^\/api\/v1\/tenants\/[^/]+\/ai\/custom-configs\/[a-f0-9]{32}\/[1-9]\d*$/.test(path));
       const customTest = (method === "GET" || method === "POST") &&
@@ -1511,14 +1518,38 @@ export function createBusinessHubServer(options: ServerOptions) {
           sendJson(req, res, 200, result, traceId);
           return;
         }
-        if (method === "GET" && subPath === "/ai/custom-alerts") {
-          const { session } = await requireTenantAccess(req, tenantId, "tenant:manage");
-          const tenant = await repo.getTenant(tenantId);
-          if (tenant?.status !== "active") throw new HttpError(403, "TENANT_ACCESS_DENIED", "Active tenant required");
-          if (url.search || req.url?.includes("?")) throw new HttpError(422, "INVALID_AI_CONTEXT", "Model context is server-owned");
-          const summary = await repo.customAi({ tenantId, userId: session.user.id, action: { kind: "alertsSummary" } });
-          res.setHeader("Cache-Control", "private, no-store");
-          sendJson(req, res, 200, customSpendAlertsResponseSchema.parse(summary), traceId);
+        if ((method === "GET" && subPath === "/ai/custom-alerts") ||
+            (method === "POST" && subPath === "/ai/custom-alerts/ack")) {
+          try {
+            const { session } = await requireTenantAccess(req, tenantId, "tenant:manage");
+            const tenant = await repo.getTenant(tenantId);
+            if (tenant?.status !== "active") throw new HttpError(403, "TENANT_ACCESS_DENIED", "Active tenant required");
+            if (url.search || req.url?.includes("?")) throw new HttpError(422, "INVALID_AI_CONTEXT", "INVALID_AI_CONTEXT");
+            const actor = { tenantId, userId: session.user.id };
+            if (method === "GET") {
+              const summary = await repo.customAi({ ...actor, action: { kind: "alertsSummary" } });
+              sendJson(req, res, 200, customSpendAlertsResponseSchema.parse(summary), traceId);
+            } else {
+              const type = req.headers["content-type"]?.trim() ?? "";
+              if (!/^application\/json(?:\s*;\s*charset\s*=\s*(?:utf-8|"utf-8"))?$/i.test(type)) {
+                throw new HttpError(415, "UNSUPPORTED_MEDIA_TYPE", "UNSUPPORTED_MEDIA_TYPE");
+              }
+              const body = customSpendAlertAckRequestSchema.safeParse(await readJsonBody(req, true));
+              if (!body.success) throw new HttpError(422, "VALIDATION_FAILED", "VALIDATION_FAILED");
+              const result = await repo.customAi({ ...actor, action: { kind: "ackAlert", ...body.data } });
+              const ack = customSpendAlertAckResponseSchema.parse(result);
+              if (ack.claimed && (ack.alert.localDay !== body.data.localDay || ack.alert.threshold !== body.data.threshold)) {
+                throw new HttpError(503, "ALERTS_UNAVAILABLE", "ALERTS_UNAVAILABLE");
+              }
+              sendJson(req, res, 200, ack, traceId);
+            }
+          } catch (error) {
+            if (error instanceof HttpError) {
+              throw new HttpError(error.statusCode, error.code, error.code === "INVALID_JSON" ? error.code : error.message);
+            }
+            if (error instanceof AiSettingsError && ["PERMISSION_DENIED", "VALIDATION_FAILED", "ALERT_NOT_ACTIVE"].includes(error.code)) throw error;
+            throw new HttpError(503, "ALERTS_UNAVAILABLE", "ALERTS_UNAVAILABLE");
+          }
           return;
         }
         const customPolicy = subPath === "/ai/custom-policy";

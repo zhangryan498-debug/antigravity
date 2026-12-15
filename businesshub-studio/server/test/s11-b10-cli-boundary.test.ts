@@ -388,27 +388,34 @@ describe('P6 subject under guards', () => {
 // Reading the checkout bytes works with shallow pull-request merge checkouts.
 const reviewedBaselines = [
   { commit: '021a2a814d9443b986e2beaa2affa28dc043a710', app: '4613526618aa62b01d178b630c06d2bee9b49644',
-    src: '2f4726d01d1dbe67ac3bfe8c2aeb4c215c92e9a1', predicates: 46, rows: 52,
+    src: '2f4726d01d1dbe67ac3bfe8c2aeb4c215c92e9a1', sql: 'e31904f8b4b6b0480e0eae91714c859d7de8e9d3', expectsPin: false, predicates: 46, rows: 52,
     digest: '5d1cbc7c0d4c74c019cb18c1cad2d6836aee6a2732400b481a845c1675337a0e' },
   { commit: '5f77f39652072033155be68bb3382bf6858ecf1f', app: 'c817f430f008a13af9aa4180a89b7e3e5f94a420',
-    src: 'e073ca7eecb1330cc11815070414c96ebc8d668c', predicates: 47, rows: 53,
+    src: 'e073ca7eecb1330cc11815070414c96ebc8d668c', sql: 'e31904f8b4b6b0480e0eae91714c859d7de8e9d3', expectsPin: false, predicates: 47, rows: 53,
     digest: '95addbf4f6e62b458736709e074b2aa03f8493f5886a7045e0f57757d320cfc3' },
   { commit: '835f752368c5c5dff534406def50d3deb24cae43', app: 'ebdf4345acfefadca36505f0e148b3e8854b90f6',
-    src: '455e163d62cd731ea3798a158eb7bbb63be7cd3b', predicates: 47, rows: 53,
+    src: '455e163d62cd731ea3798a158eb7bbb63be7cd3b', sql: 'e31904f8b4b6b0480e0eae91714c859d7de8e9d3', expectsPin: true, predicates: 47, rows: 53,
     digest: '3f74fbecf1b43341c4574a434faf50c4141422113245144f4f4086a14096d799' },
-  { commit: '0ff736c38c497c810f20280b5630f5694845d93e', app: 'f42a628eca263f3652b7d27f73bc5c8e282f820c',
-    src: '9fa78c9bbeacb8b62d32013cf7f7f1e30dd96ad2', predicates: 48, rows: 54,
+  { commit: 'bdd93ec5bf1f7a3877ef9efbfc28b1001513ac7a', alias: '0ff736c38c497c810f20280b5630f5694845d93e', app: 'f42a628eca263f3652b7d27f73bc5c8e282f820c',
+    src: '9fa78c9bbeacb8b62d32013cf7f7f1e30dd96ad2', sql: 'e31904f8b4b6b0480e0eae91714c859d7de8e9d3', expectsPin: true, predicates: 48, rows: 54,
     digest: '496c9f091d86ee1b9d400c8a8ca634d316dd4c2e6b3aee842a7216770873b169' },
-  { commit: 'd4b1bd93a1f97fe8970aa6c4019becf6ade1c6bf', app: 'e1e52948337fe030d03b80da0927c0816f0f4d15',
-    src: '0588c4831fa779abcb2717c77871164f45109fd5', predicates: 48, rows: 54,
+  { commit: 'd4b1bd93a1f97fe8970aa6c4019becf6ade1c6bf', alias: 'fc5f34e152b183b5732861716f21e0455d0a5480', app: 'e1e52948337fe030d03b80da0927c0816f0f4d15',
+    src: '0588c4831fa779abcb2717c77871164f45109fd5', sql: 'e31904f8b4b6b0480e0eae91714c859d7de8e9d3', expectsPin: true, predicates: 48, rows: 54,
     digest: '30104979df6c898d9b8f4b6ecaf11e1a2df592620ba1b34c76137f602b4c4c12' },
+  { commit: 'b0f004e4eb3cc754f07e31f13a8909aa602417cf', app: 'd25593ae34eeea40e7358be63b8b653303fd4641',
+    src: '200c38551e264be4a7fc4975286204f70ed303fb', sql: '53350c77c068838c2d57b9dd9bf558eda2f09c81', expectsPin: true,
+    predicates: 50, rows: 56, digest: 'fdbf6fd28761b25b75138629f3e14579cffab77b9120de461703ac982eebf20f' },
 ] as const;
+
+function resolvePair(app: string, src: string, rows: readonly (typeof reviewedBaselines[number])[] = reviewedBaselines) {
+  const matches = rows.filter(row => row.app === app && row.src === src);
+  if (matches.length !== 1) throw new Error('Unknown or ambiguous protected source tree');
+  return matches[0];
+}
 
 function reviewedSource(files: Record<string, Buffer>) {
   const blob = gitObject('blob', files['app.ts']).toString('hex');
-  const baseline = reviewedBaselines.find(row => row.app === blob);
-  if (!baseline || baseline.src !== treeHash(files)) throw new Error('Unreviewed protected source tree');
-  return baseline;
+  return resolvePair(blob, treeHash(files));
 }
 function dispatchInventory(source: string): string[] {
   const ast = ts.createSourceFile('listener.js', `(${source})`, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
@@ -469,10 +476,8 @@ describe('P5 guarded custom acceptance', () => {
     const settings = { name: 'Fixture', baseUrl: 'https://gateway.example/v1', consentCategories: ['site'],
       defaultModelId: 'Vendor/Model', supportsReasoningEffort: false, prices: [], presetModels: [] };
     const baseline = reviewedSource(diskTree(path.resolve(process.cwd(), 'src')));
-    const expectsPin = baseline.commit === '835f752368c5c5dff534406def50d3deb24cae43' ||
-      baseline.commit === '0ff736c38c497c810f20280b5630f5694845d93e' ||
-      baseline.commit === 'd4b1bd93a1f97fe8970aa6c4019becf6ade1c6bf';
-    const expectedActions = expectsPin ? ['settings', 'resolve', 'pin', 'attempt'] : ['settings', 'resolve', 'attempt'];
+    const { expectsPin } = baseline;
+    const actionOrder = ({ expectsPin }: { expectsPin: boolean }) => expectsPin ? ['settings', 'resolve', 'pin', 'attempt'] : ['settings', 'resolve', 'attempt'];
     const customAi = vi.fn(async ({ action }: { action: { kind: string } }) => {
       if (action.kind === 'settings') return settings;
       if (action.kind === 'resolve') return { protocol: 'openai-compatible', baseUrl: settings.baseUrl, apiKey: 'synthetic-key' };
@@ -491,7 +496,11 @@ describe('P5 guarded custom acceptance', () => {
     expect(requestCustom).not.toHaveBeenCalled();
     await expect(run(selection.model)).resolves.toMatchObject({ requestedModel: selection.model,
       returnedModel: selection.model, output: { content: 'Fixture' }, spendCalculated: true, costUsd: 0.25 });
-    expect(customAi.mock.calls.map(([call]) => call.action.kind)).toEqual(expectedActions);
+    const actions = customAi.mock.calls.map(([call]) => call.action.kind);
+    const expectedActions = actionOrder(baseline);
+    expect(actions).toEqual(expectedActions);
+    if (baseline.commit === 'b0f004e4eb3cc754f07e31f13a8909aa602417cf')
+      expect(actions).not.toEqual(actionOrder({ ...baseline, expectsPin: false }));
     expect(customAi.mock.calls[0][0]).toMatchObject({ ...actor, action: { kind: 'settings', configRef: 'cfg_1', revision: 1 } });
     if (expectsPin) {
       expect(customAi.mock.calls[2][0]).toEqual({ ...actor, action: { kind: 'pin', ...selection, effort: null } });
@@ -609,9 +618,17 @@ function diskTree(root: string): Record<string, Buffer> {
 
 describe('P1 and P4 frozen protected trees', () => {
   it('matches source and schema trees and detects synthetic additions, moves and edits', () => {
-    for (const dir of ['src', 'sql']) {
+    const baseline = reviewedSource(diskTree(path.resolve(process.cwd(), 'src')));
+    expect(() => resolvePair(baseline.app, 'unknown')).toThrow();
+    expect(() => resolvePair(baseline.app, baseline.src, [baseline, baseline])).toThrow();
+    const other = reviewedBaselines.find(row => row.sql !== baseline.sql)!;
+    const schemaTree = treeHash(diskTree(path.resolve(process.cwd(), 'sql')));
+    const matchesSchema = (row: { sql: string }) => row.sql === schemaTree;
+    expect(matchesSchema(baseline)).toBe(true);
+    expect(matchesSchema({ ...baseline, sql: other.sql })).toBe(false);
+    for (const dir of ['src', 'sql'] as const) {
       const files = diskTree(path.resolve(process.cwd(), dir));
-      const expected = dir === 'src' ? reviewedSource(files).src : 'e31904f8b4b6b0480e0eae91714c859d7de8e9d3';
+      const expected = baseline[dir];
       expect(treeHash(files)).toBe(expected);
       const first = Object.keys(files)[0];
       expect(first).toBeDefined();

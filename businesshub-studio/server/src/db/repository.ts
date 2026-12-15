@@ -12,6 +12,9 @@ import pg from "pg";
 import { migrateSqlite } from "./migrations.js";
 import {
   createDefaultStudioSeed,
+  customSpendAlertAckActionSchema,
+  customSpendAlertAckResponseSchema,
+  customSpendAlertItemSchema,
   hasPermission,
   memberPasswordSchema,
   stateSchema,
@@ -776,6 +779,7 @@ type CustomAction =
   | { kind: "failedDiscovery"; configRef?: string; revision?: number; protocol: string; origin: string; errorCode: string }
   | { kind: "alerts" }
   | { kind: "alertsSummary" }
+  | { kind: "ackAlert"; localDay: string; threshold: 80 | 100 }
   | { kind: "list" }
   | { kind: "create" | "edit"; name: string; protocol: string; baseUrl: string; apiKey?: string | null;
       defaultModelId?: string | null; supportsReasoningEffort?: boolean; reasoningEffort?: "low" | "medium" | "high" | null;
@@ -794,6 +798,7 @@ type CustomAction =
       token?: string; batchToken?: string; failedCheck?: "json_parse" | "ok_field_mismatch" | null;
       status?: "succeeded" | "failed"; errorCode?: string | null;
       inputTokens: number | null; outputTokens: number | null; batch?: { ref: string; index: number } };
+
 
 type CustomInput = { tenantId: string; userId: string; action: CustomAction };
 
@@ -852,7 +857,7 @@ function* customOperation({ tenantId, userId, action }: CustomInput, keys?: Cred
     WHERE tenant_id=? AND user_id=? AND memberships.status='active' AND tenants.status='active'`,tenantId,userId];
   const manager = actor && hasPermission(actor.role as Role, "tenant:manage");
   const canUse = actor && (hasPermission(actor.role as Role, "ai:generate") || (action.kind === "readPolicy" && manager));
-  if (!actor || ((action.kind === "policy" || action.kind === "audit" || action.kind === "alerts" || action.kind === "alertsSummary") ? !manager : !canUse)) {
+  if (!actor || ((action.kind === "policy" || action.kind === "audit" || action.kind === "alerts" || action.kind === "alertsSummary" || action.kind === "ackAlert") ? !manager : !canUse)) {
     throw new AiSettingsError("PERMISSION_DENIED");
   }
   if (action.kind === "alerts") {
@@ -890,27 +895,71 @@ function* customOperation({ tenantId, userId, action }: CustomInput, keys?: Cred
     }
     return {};
   }
+  if (action.kind === "ackAlert" && !customSpendAlertAckActionSchema.safeParse(action).success) {
+    throw new AiSettingsError("VALIDATION_FAILED");
+  }
   const [policy] = yield ["SELECT * FROM custom_ai_workspace WHERE tenant_id=?",tenantId];
-  if (action.kind === "alertsSummary") {
-    if (!policy) return { enabled: false, ceilingMicros: null, timezone: null, localDay: null, alerts: [] };
-    const timezone = String(policy.timezone);
+  if (action.kind === "alertsSummary" || action.kind === "ackAlert") {
+    if (!policy) {
+      if (action.kind === "ackAlert") throw new AiSettingsError("ALERT_NOT_ACTIVE");
+      return { enabled: false, ceilingMicros: null, timezone: null, localDay: null, alerts: [] };
+    }
+    const timezone = policy.timezone;
+    const enabled = policy.enabled === 1;
+    const ceilingMicros = policy.ceiling_usd_micros === null ? null : Number(policy.ceiling_usd_micros);
+    if (typeof timezone !== "string" || !timezone || (!enabled && policy.enabled !== 0) ||
+        (ceilingMicros !== null && (!Number.isSafeInteger(ceilingMicros) || ceilingMicros <= 0))) {
+      throw new AiSettingsError("ALERTS_UNAVAILABLE");
+    }
     const localDay = new Intl.DateTimeFormat("en-CA", {
       timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit",
     }).format(now);
-    const enabled = Number(policy.enabled) === 1;
-    const ceilingMicros = policy.ceiling_usd_micros == null ? null : Number(policy.ceiling_usd_micros);
     const summary = { enabled, ceilingMicros, timezone, localDay };
-    if (!enabled || ceilingMicros === null) return { ...summary, alerts: [] };
-    const rows = yield [`SELECT threshold FROM custom_ai_threshold_alerts
-      WHERE tenant_id=? AND local_day=? AND threshold IN (80,100) ORDER BY threshold`, tenantId, localDay];
-    if (!rows.length) return { ...summary, alerts: [] };
-    const spend = yield ["SELECT spend_units FROM custom_ai_daily_spend WHERE tenant_id=? AND local_day=?", tenantId, localDay];
-    const totalUnits = spend.reduce((sum, row) => sum + BigInt(String(row.spend_units)), 0n);
-    const ceilingUnits = customPriceUnits(ceilingMicros);
-    const alerts = rows.map(row => Number(row.threshold))
-      .filter(threshold => totalUnits * 100n >= ceilingUnits * BigInt(threshold))
-      .map(threshold => ({ localDay, threshold, totalUsdMicros: Number(`${totalUnits}e-324`) }));
-    return { ...summary, alerts };
+    if (action.kind === "ackAlert") {
+      if (action.localDay !== localDay) throw new AiSettingsError("ALERT_NOT_ACTIVE");
+      const existing = yield [`SELECT threshold FROM custom_ai_alert_acks
+        WHERE tenant_id=? AND user_id=? AND local_day=? AND threshold=?`, tenantId, userId, localDay, action.threshold];
+      if (existing.length === 1 && existing[0].threshold === action.threshold) {
+        return customSpendAlertAckResponseSchema.parse({ claimed: false, alert: null });
+      }
+      if (existing.length) throw new AiSettingsError("ALERTS_UNAVAILABLE");
+    }
+    const alerts = [];
+    if (enabled && ceilingMicros !== null) {
+      const rows = yield [`SELECT a.threshold FROM custom_ai_threshold_alerts a
+        WHERE a.tenant_id = ? AND a.local_day = ? AND a.threshold IN (80, 100)
+          AND NOT EXISTS (
+            SELECT 1 FROM custom_ai_alert_acks k
+            WHERE k.tenant_id = a.tenant_id AND k.user_id = ?
+              AND k.local_day = a.local_day AND k.threshold = a.threshold
+          )
+        ORDER BY a.threshold`, tenantId, localDay, userId];
+      if (rows.length) {
+        const spend = yield ["SELECT spend_units FROM custom_ai_daily_spend WHERE tenant_id=? AND local_day=?", tenantId, localDay];
+        const totalUnits = spend.reduce((sum, row) => {
+          if (typeof row.spend_units !== "string" || !/^\d+$/.test(row.spend_units)) throw new AiSettingsError("ALERTS_UNAVAILABLE");
+          return sum + BigInt(row.spend_units);
+        }, 0n);
+        const ceilingUnits = customPriceUnits(ceilingMicros);
+        for (const { threshold } of rows) {
+          if (threshold !== 80 && threshold !== 100) throw new AiSettingsError("ALERTS_UNAVAILABLE");
+          if (totalUnits * 100n >= ceilingUnits * BigInt(threshold)) {
+            alerts.push(customSpendAlertItemSchema.parse({ localDay, threshold, totalUsdMicros: Number(`${totalUnits}e-324`) }));
+          }
+        }
+      }
+    }
+    if (action.kind === "alertsSummary") return { ...summary, alerts };
+    const alert = alerts.find(item => item.threshold === action.threshold);
+    if (!alert) throw new AiSettingsError("ALERT_NOT_ACTIVE");
+    const inserted = yield [`INSERT INTO custom_ai_alert_acks
+      (tenant_id, user_id, local_day, threshold, acknowledged_at)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT (tenant_id, user_id, local_day, threshold) DO NOTHING
+      RETURNING threshold`, tenantId, userId, localDay, action.threshold, now.toISOString()];
+    if (inserted.length === 0) return customSpendAlertAckResponseSchema.parse({ claimed: false, alert: null });
+    if (inserted.length !== 1 || inserted[0].threshold !== action.threshold) throw new AiSettingsError("ALERTS_UNAVAILABLE");
+    return customSpendAlertAckResponseSchema.parse({ claimed: true, alert });
   }
   if (action.kind === "readPolicy") {
     return { enabled: Boolean(policy?.enabled),
@@ -1426,6 +1475,7 @@ export class SqliteRepository implements Repository {
 
   async customAi(input: CustomInput, keys?: CredentialKeys) {
     if (input.action.kind === "alertsSummary") return this.runSiteOperation(input, customOperation(input), true);
+    if (input.action.kind === "ackAlert") return this.runSiteOperation(input, customOperation(input), false);
     const {action} = input;
     if (this.filePath && (action.kind === "edit" ||
       ((action.kind === "beginEdit" || action.kind === "cancelEdit") && action.editRef === undefined))) {
@@ -2621,6 +2671,7 @@ export class PostgresRepository implements Repository {
 
   async customAi(input: CustomInput, keys?: CredentialKeys) {
     if (input.action.kind === "alertsSummary") return this.runSiteOperation(input, customOperation(input), true);
+    if (input.action.kind === "ackAlert") return this.runSiteOperation(input, customOperation(input), false, input.userId);
     return this.testSettlements.run(input, keys, op => this.runSiteOperation(input, op, false, input.userId));
   }
 

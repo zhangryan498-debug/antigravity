@@ -603,11 +603,27 @@ async function noAlerts(page: Page) {
   await expect(spendDialog(page)).toHaveCount(0);
 }
 
+const forbiddenAlertStorage = /custom-alerts|daily spend|spend[-_:]?alert|alert[-_:]?(ack|claim|delivery)|2026-12-1[45](?!T\d{2}:\d{2}:\d{2}\.\d+(?:Z|[+-]\d{2}:?\d{2})).{1,12}(in-app|modal|80|100)|8123456|9234567|11567890/i;
+
+test("storage guard distinguishes session timestamps from spend alerts", () => {
+  for (const createdAt of ["2026-12-15T15:18:40.804Z", "2026-12-15T15:18:40.100Z"]) {
+    const session = { "businesshub-cloud-session:v1": JSON.stringify({ createdAt }) };
+    expect(JSON.stringify(session)).not.toMatch(forbiddenAlertStorage);
+  }
+  for (const marker of [
+    "custom-alerts", "daily spend", "spend-alert", "alert_ack", "alert-claim", "alert:delivery",
+    "2026-12-15:80", "2026-12-15|100", "2026-12-15-modal", "2026-12-14:in-app",
+    "8123456", "9234567", "11567890",
+  ]) {
+    expect(marker).toMatch(forbiddenAlertStorage);
+  }
+});
+
 async function checkStorage(page: Page) {
   const stored = await page.evaluate(async () => JSON.stringify([
     localStorage, sessionStorage, await indexedDB.databases(), document.cookie, await caches.keys(),
   ]));
-  expect(stored).not.toMatch(/custom-alerts|daily spend|spend[-_:]?alert|alert[-_:]?(ack|claim|delivery)|2026-12-1[45].{1,12}(in-app|modal|80|100)|8123456|9234567|11567890/i);
+  expect(stored).not.toMatch(forbiddenAlertStorage);
 }
 
 function barrier() {

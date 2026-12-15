@@ -98,6 +98,124 @@ export function useGenerationModelSelector(
   return { controller, snapshot };
 }
 
+import { canReadSpendAlerts, customSettingsClient, generateCustomSuggestion } from "./domain/cloudClient";
+import { CUSTOM_ENDPOINT_COPY, connectionError, generationCopy, type DataCategory, type StoredCustomConfig } from "./domain/customEndpoint";
+import { customSelection, generationError, resultWarnings, type Choice } from "./domain/modelSelectorCustom";
+
+type GenerationState = {
+  editorKey?: string | null;
+  session: CloudSession;
+  signal: AbortSignal;
+  enabled: boolean | null;
+  configs: StoredCustomConfig[];
+  selected: string;
+  choice: Choice;
+  retired?: Choice;
+  loading: boolean;
+  error?: string;
+  generation?: number;
+  warnings?: ReturnType<typeof resultWarnings>;
+};
+
+async function refreshGeneration(previous: GenerationState, signal = previous.signal, onPolicy?: (enabled: boolean) => void): Promise<GenerationState> {
+  const client = customSettingsClient(previous.session, signal);
+  const { enabled } = await client.policy();
+  onPolicy?.(enabled);
+  const configs = enabled ? await client.list(enabled) : [];
+  const old = previous.configs.find(row => row.id === previous.selected);
+  const fresh = configs.find(row => row.id === previous.selected);
+  const changed = old && fresh && old.revision !== fresh.revision;
+  const retired = changed ? previous.retired ??
+    (previous.choice.model || previous.choice.reasoningEffort ? previous.choice : old.pin) : previous.retired;
+  let error: string | undefined;
+  if (previous.selected && !enabled) error = CUSTOM_ENDPOINT_COPY.optIn.disabledMemberView;
+  else if (previous.selected && !fresh) error = generationCopy.revoked;
+  else if (changed && !retired) error = generationCopy.CONFIG_UNAVAILABLE;
+  return { ...previous, enabled, configs, loading: false, retired, error };
+}
+
+export function useCustomGeneration(session: CloudSession | null, category: DataCategory, editorKey?: string | null) {
+  const [stored, set] = useState<GenerationState>();
+  const state = stored && stored.editorKey === editorKey && session && stored.session.token === session.token &&
+    stored.session.tenant.id === session.tenant.id && stored.session.user.id === session.user.id &&
+    canReadSpendAlerts(stored.session) === canReadSpendAlerts(session) &&
+    session.permissions.includes("ai:generate") ? stored : undefined;
+  const config = state?.configs.find(row => row.id === state.selected);
+  const selection = state && config && customSelection(config, category, state.choice, !!state.retired);
+
+  async function load(previous: GenerationState) {
+    const { signal } = previous;
+    if (signal.aborted) return;
+    set({ ...previous, loading: true });
+    try {
+      const next = await refreshGeneration(previous, signal, enabled => {
+        if (!signal.aborted) set({ ...previous, enabled, loading: true });
+      });
+      if (!signal.aborted) set(next);
+    } catch (error) {
+      if (!signal.aborted) set({ ...previous, loading: false, error: connectionError(error) });
+    }
+  }
+
+  const tenant = session?.tenant.id;
+  const user = session?.user.id;
+  const token = session?.token;
+  const allowed = session?.permissions.includes("ai:generate");
+  const alertsAllowed = session && canReadSpendAlerts(session);
+  useEffect(() => {
+    if (!session || !allowed) {
+      set(undefined);
+      return;
+    }
+    const controller = new AbortController();
+    void load({ session, editorKey, signal: controller.signal, enabled: null, configs: [], selected: "", choice: { model: "" }, loading: true });
+    return () => controller.abort();
+    // A resource refresh recreates session objects without changing custom access.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tenant, user, token, allowed, alertsAllowed, editorKey]);
+
+  function select(selected: string) {
+    if (!state) return;
+    set({ ...state, selected, choice: { model: "" }, retired: undefined, error: undefined, warnings: undefined });
+  }
+  function choose(choice: Choice) {
+    if (state) set({ ...state, choice, retired: undefined, error: undefined });
+  }
+  async function submit(input: Parameters<typeof generateCustomSuggestion>[1], live: () => boolean, request?: AbortController) {
+    if (!state || !config || !selection?.ok || state.loading || state.signal.aborted) return null;
+    const signal = request ? AbortSignal.any([state.signal, request.signal]) : state.signal;
+    const pending = { ...state, error: undefined, warnings: undefined };
+    try {
+      const next = await refreshGeneration(pending, signal);
+      if (!live() || signal.aborted) return null;
+      const { configs } = next;
+      const fresh = configs.find(row => row.id === config.id);
+      if (!fresh || fresh.revision !== config.revision) {
+        set(next);
+        return null;
+      }
+      const checked = customSelection(fresh, input.target.kind === "product" ? "products" : "site", state.choice);
+      if (!checked.ok) {
+        set({ ...next, error: checked.error });
+        return null;
+      }
+      set(next);
+      const result = await generateCustomSuggestion(state.session, input, checked.body, signal);
+      if (!live() || signal.aborted) return null;
+      const pin = checked.body.model || checked.body.reasoningEffort
+        ? { model: checked.model, reasoningEffort: checked.body.reasoningEffort ?? fresh.reasoningEffort } : undefined;
+      set({ ...next, choice: { model: "" }, configs: configs.map(row => row.id === fresh.id ? { ...fresh, pin } : row),
+        generation: (next.generation ?? 0) + 1, warnings: resultWarnings(result.custom) });
+      return result;
+    } catch (error) {
+      if (!signal.aborted && live()) set({ ...pending, error: generationError(error, config, selection.model, input.target) });
+      return null;
+    }
+  }
+  return { state, config, select, choose, selection, submit, reload: () => state && void load(state),
+    active: !!state?.selected, blocked: state?.loading || !selection?.ok };
+}
+
 // A form owns its pairing. A token replacement starts a new epoch even for the same user.
 export function useCliBridge(session: CloudSession, snapshot: WiringSnapshot, siteId: string | undefined,
   owns: LiveSession["owns"]) {

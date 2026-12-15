@@ -227,6 +227,9 @@ async function setup(page: Page, { supported = true, member = false, cliMode = t
           if (sibling) return reply({ ...detail, site: other });
           break;
         case "sites/listing-source": return reply({ schemaVersion: 1, revision: 1, sites: [] });
+        case "ai/custom-policy":
+          if (!cliMode) return reply({ enabled: false, timezone: null, ceilingMicros: null });
+          break;
       }
     }
     if (req.method() === "POST" && ["suggestions/generate", "suggestions/batch-generate"].includes(api)) {

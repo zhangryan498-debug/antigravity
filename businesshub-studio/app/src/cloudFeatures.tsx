@@ -53,8 +53,8 @@ import {
   type SuggestionTarget,
 } from "./domain/cloudClient";
 import { CliForm, type CliItem } from "./CliQuotaDashboard";
-import { GenerationModelField } from "./GenerationModelField";
-import { useGenerationModelSelector } from "./useGenerationModelSelector";
+import { GenerationModelField, CustomGenerationField, CustomResultWarnings } from "./GenerationModelField";
+import { useGenerationModelSelector, useCustomGeneration } from "./useGenerationModelSelector";
 import { canSubmitFor, submitValue } from "./domain/modelSelectorWiring";
 import {
   ASSIGNABLE_SITE_ROLES,
@@ -812,7 +812,7 @@ export function CloudWorkbench({
     } catch (err) {
       setHealth(null);
       setHealthError(
-        err instanceof Error ? err.message : "暂未检测到双轨服务端连接",
+        err instanceof Error && err.message ? err.message : "暂未检测到双轨服务端连接",
       );
     }
   };
@@ -1203,8 +1203,13 @@ export function CloudWorkbench({
   // submit through it ("single" / "batch"), and only batch locks it.
   const models = useGenerationModelSelector(session);
   const modelFieldId = useId();
-  const singleBlocked = !canSubmitFor(models.snapshot, "single");
-  const batchBlocked = !canSubmitFor(models.snapshot, "batch");
+  const cli = models.snapshot.mode === "cli";
+  const cloudReady = !healthError && health?.ok !== false &&
+    (models.snapshot.mode === "legacy" || models.snapshot.mode === "a1");
+  const customGeneration = useCustomGeneration(cloudReady ? session : null, targetScope === "product" ? "products" : "site");
+  const custom = cli ? null : customGeneration;
+  const singleBlocked = custom?.active ? custom.blocked : !canSubmitFor(models.snapshot, "single");
+  const batchBlocked = custom?.active || !canSubmitFor(models.snapshot, "batch");
 
   // M2-S8 (A1 L158, Q1 = A): site AI targets one visible site.
   const visibleSites = session ? listVisibleCloudSites(session, localState) : [];
@@ -1300,7 +1305,9 @@ export function CloudWorkbench({
     const ticket = beginRequest();
     try {
       setSiteAiError(null);
-      const res = submitValue(
+      const res = custom?.active
+        ? await custom.submit({ target, tone, language: "zh-CN" }, () => isLive(ticket))
+        : submitValue(
         await models.controller.submit(
           (model, routeProvider) =>
             generateSuggestion(session, {
@@ -2810,6 +2817,7 @@ export function CloudWorkbench({
                 </>
               )}
 
+              {custom && <CustomGenerationField id={modelFieldId} custom={custom} busy={Boolean(busy)} />}
               {models.snapshot.mode === "cli" && session ? (
                 <CliForm key={targetScope === "site" ? "site:" + selectedAiSiteId : "products"} session={session}
                   controller={models.controller} snapshot={models.snapshot}
@@ -2818,7 +2826,7 @@ export function CloudWorkbench({
                   items={cliItems} tone={tone} batch={targetScope === "product" ? missingCopyProducts.flatMap(p =>
                     (["description", "seoTitle"] as const).filter(field => !p[field].trim()).map(field => productItem(p, field))
                   ) : undefined} />
-              ) : models.snapshot.mode === "legacy" ? (
+              ) : custom?.active ? null : models.snapshot.mode === "legacy" ? (
               <label>
                 <span>选择大模型接口</span>
                 <select
@@ -2891,6 +2899,7 @@ export function CloudWorkbench({
               </div>}
             </form>
 
+            {custom && <CustomResultWarnings warnings={custom.state?.warnings} />}
             {/* 建议审核列表 */}
             <div
               className="suggestion-queue"

@@ -410,16 +410,36 @@ const reviewedBaselines = [
     predicates: 50, rows: 56, digest: 'fdbf6fd28761b25b75138629f3e14579cffab77b9120de461703ac982eebf20f' },
 ] as const;
 
-function resolvePair(app: string, src: string, rows: readonly (typeof reviewedBaselines[number])[] = reviewedBaselines) {
-  const matches = rows.filter(row => row.app === app && row.src === src);
-  if (matches.length !== 1) throw new Error('Unknown or ambiguous protected source tree');
+type Tuple = { app: string; src: string; sql: string; digest: string };
+
+function resolveTuple(tuple: Tuple, rows: readonly (typeof reviewedBaselines[number])[] = reviewedBaselines) {
+  const matches = rows.filter(row => row.app === tuple.app && row.src === tuple.src &&
+    row.sql === tuple.sql && row.digest === tuple.digest);
+  if (matches.length !== 1) throw new Error('Unknown or ambiguous protected tuple');
   return matches[0];
 }
 
-function reviewedSource(files: Record<string, Buffer>) {
-  const blob = gitObject('blob', files['app.ts']).toString('hex');
-  return resolvePair(blob, treeHash(files));
+function digest(items: string[]) {
+  return createHash('sha256').update(JSON.stringify(items)).digest('hex');
 }
+
+async function reviewedRuntime() {
+  const { createBusinessHubServer } = await import('../src/app');
+  const server = createBusinessHubServer({ repo: {} as never, appEnv: 'development' });
+  const listeners = server.listeners('request');
+  expect(listeners).toHaveLength(1);
+  const source = Function.prototype.toString.call(listeners[0]);
+  const rows = dispatchInventory(source);
+  const files = diskTree(path.resolve(process.cwd(), 'src'));
+  const baseline = resolveTuple({
+    app: gitObject('blob', files['app.ts']).toString('hex'),
+    src: treeHash(files),
+    sql: treeHash(diskTree(path.resolve(process.cwd(), 'sql'))),
+    digest: digest(rows),
+  });
+  return { baseline, rows, source };
+}
+
 function dispatchInventory(source: string): string[] {
   const ast = ts.createSourceFile('listener.js', `(${source})`, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
   const rows: string[] = [];
@@ -439,14 +459,7 @@ function dispatchInventory(source: string): string[] {
 
 describe('P3 frozen runtime dispatch inventory', () => {
   it('pins dispatch predicates and handler bodies and detects a disguised route', async () => {
-    const { createBusinessHubServer } = await import('../src/app');
-    const server = createBusinessHubServer({ repo: {} as never, appEnv: 'development' });
-    const listeners = server.listeners('request');
-    expect(listeners).toHaveLength(1);
-    const source = Function.prototype.toString.call(listeners[0]);
-    const baseline = reviewedSource(diskTree(path.resolve(process.cwd(), 'src')));
-    const rows = dispatchInventory(source);
-    const digest = (items: string[]) => createHash('sha256').update(JSON.stringify(items)).digest('hex');
+    const { baseline, rows, source } = await reviewedRuntime();
     expect(rows.filter(row => row.startsWith('if:'))).toHaveLength(baseline.predicates);
     expect(rows).toHaveLength(baseline.rows);
     expect(rows.some(row => row.includes('method === "OPTIONS"'))).toBe(true);
@@ -458,7 +471,7 @@ describe('P3 frozen runtime dispatch inventory', () => {
       expect(digest(rows)).not.toBe(other.digest);
     const changed = source.replace('/api/v1/health', '/api/v1/healtH');
     expect(changed).not.toBe(source);
-    expect(digest(dispatchInventory(changed))).not.toBe(baseline.digest);
+    expect(() => resolveTuple({ ...baseline, digest: digest(dispatchInventory(changed)) })).toThrow('Unknown or ambiguous protected tuple');
   });
 });
 describe('P5 non-CLI copy preservation (partial)', () => {
@@ -478,7 +491,7 @@ describe('P5 guarded custom acceptance', () => {
     const actor = { tenantId: 'tenant_fixture', userId: 'user_fixture' };
     const settings = { name: 'Fixture', baseUrl: 'https://gateway.example/v1', consentCategories: ['site'],
       defaultModelId: 'Vendor/Model', supportsReasoningEffort: false, prices: [], presetModels: [] };
-    const baseline = reviewedSource(diskTree(path.resolve(process.cwd(), 'src')));
+    const { baseline } = await reviewedRuntime();
     const { expectsPin } = baseline;
     const actionOrder = ({ expectsPin }: { expectsPin: boolean }) => expectsPin ? ['settings', 'resolve', 'pin', 'attempt'] : ['settings', 'resolve', 'attempt'];
     const customAi = vi.fn(async ({ action }: { action: { kind: string } }) => {
@@ -623,15 +636,14 @@ function diskTree(root: string): Record<string, Buffer> {
 }
 
 describe('P1 and P4 frozen protected trees', () => {
-  it('matches source and schema trees and detects synthetic additions, moves and edits', () => {
-    const baseline = reviewedSource(diskTree(path.resolve(process.cwd(), 'src')));
-    expect(() => resolvePair(baseline.app, 'unknown')).toThrow();
-    expect(() => resolvePair(baseline.app, baseline.src, [baseline, baseline])).toThrow();
+  it('matches source and schema trees and detects synthetic additions, moves and edits', async () => {
+    const { baseline } = await reviewedRuntime();
     const other = reviewedBaselines.find(row => row.sql !== baseline.sql)!;
-    const schemaTree = treeHash(diskTree(path.resolve(process.cwd(), 'sql')));
-    const matchesSchema = (row: { sql: string }) => row.sql === schemaTree;
-    expect(matchesSchema(baseline)).toBe(true);
-    expect(matchesSchema({ ...baseline, sql: other.sql })).toBe(false);
+    for (const field of ['app', 'src', 'sql'] as const) {
+      expect(() => resolveTuple({ ...baseline, [field]: other[field] })).toThrow('Unknown or ambiguous protected tuple');
+    }
+    expect(() => resolveTuple(baseline, reviewedBaselines.filter(row => row !== baseline))).toThrow('Unknown or ambiguous protected tuple');
+    expect(() => resolveTuple(baseline, [baseline, baseline])).toThrow('Unknown or ambiguous protected tuple');
     for (const dir of ['src', 'sql'] as const) {
       const files = diskTree(path.resolve(process.cwd(), dir));
       const expected = baseline[dir];

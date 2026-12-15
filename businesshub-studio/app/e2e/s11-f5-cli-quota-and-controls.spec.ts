@@ -1,8 +1,27 @@
 import { createSeed } from "../src/domain/seed";
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test as base, type Page, type Response } from "@playwright/test";
 import { cliCatalog } from "../../local-worker/cliCatalog";
 import { BRIDGE_TOKEN_HEADER, decodeSessionContext, parseLimits, SESSION_CONTEXT_HEADER } from "../../local-worker/cliContract";
 import { bridgeCopy } from "../src/domain/cliQuota";
+
+const test = base.extend({
+  page: async ({ page }, runTest) => {
+    // offline() can run mid-test. Keep checking responses through the last action.
+    const addresses: Promise<boolean>[] = [];
+    const onResponse = (response: Response) => {
+      addresses.push(response.serverAddr().then(address => address === null, () => false));
+    };
+    page.on("response", onResponse);
+    try {
+      await runTest(page);
+    } finally {
+      page.off("response", onResponse);
+      const inMemory = await Promise.all(addresses);
+      expect(inMemory.length).toBeGreaterThan(0);
+      expect(inMemory.filter(ok => !ok), "Every response must resolve serverAddr() to null").toHaveLength(0);
+    }
+  },
+});
 
 test.use({ serviceWorkers: "block" });
 
@@ -40,8 +59,6 @@ const effort = (page: Page) => page.getByLabel("Reasoning effort (this invocatio
 
 async function setup(page: Page, { supported = true, member = false, cliMode = true, archive = false, extraItem = false,
   sibling = false, builderSite = "current" } = {}) {
-  const addresses: Promise<boolean>[] = [];
-  page.on("response", response => addresses.push(response.serverAddr().then(address => address === null)));
   const external: string[] = [];
   const cloud: string[] = [];
   const reads: string[] = [];
@@ -64,7 +81,7 @@ async function setup(page: Page, { supported = true, member = false, cliMode = t
   if (sibling) session.siteRoles.push({ siteId: other.id, role: "owner", permissions });
   const siteSaves: (typeof detail.draft)[] = [];
   const saves: (typeof workspace.state)[] = [];
-  const stub = { addresses, saves, siteSaves, pairedContext: "", status: 200, health: 200,
+  const stub = { saves, siteSaves, pairedContext: "", status: 200, health: 200,
     invokes, reads, cloud, external, writes, leaks,
     beforeQuota: async () => {}, beforeRevoke: async () => {},
     ack: true, revokes: 0, version: "q13c-r5", pairs: 0,
@@ -252,9 +269,6 @@ async function offline(stub: Awaited<ReturnType<typeof setup>>, expected: {
   expect(stub.cloud).toEqual(expected.cloud ?? []);
   expect(stub.writes).toEqual([]);
   expect(stub.leaks).toEqual([]);
-  expect(stub.addresses.length).toBeGreaterThan(0);
-  const inMemory = await Promise.all(stub.addresses);
-  expect(inMemory.filter(ok => !ok)).toHaveLength(0);
 }
 
 async function pair(page: Page) {

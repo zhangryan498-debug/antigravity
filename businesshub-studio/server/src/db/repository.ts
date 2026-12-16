@@ -2715,7 +2715,7 @@ export class PostgresRepository implements Repository {
     return this.runSiteOperation(site,operation);
   }
   async hosting(input: HostingInput) {
-    return this.runSiteOperation(input, hostingOperation(input,visibleRolesSql,visibleRoles), input.method === "GET");
+    return this.runSiteOperation(input, hostingOperation(input,visibleRolesSql,visibleRoles), input.method === "GET", undefined, input.action==="releases" && input.method==="POST");
   }
 
   async siteGrant(input: GrantInput) { return this.runSiteOperation(input,grantOperation(input)); }

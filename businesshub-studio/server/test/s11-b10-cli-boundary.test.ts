@@ -408,6 +408,9 @@ const reviewedBaselines = [
   { commit: 'e0b08fe924b3b050fda2ed47f66eb0ce77457f7d', app: 'd25593ae34eeea40e7358be63b8b653303fd4641',
     src: 'c60145ddf4518d24760b6d514d58ebc658b9aad6', sql: '53350c77c068838c2d57b9dd9bf558eda2f09c81', expectsPin: true,
     predicates: 50, rows: 56, digest: 'fdbf6fd28761b25b75138629f3e14579cffab77b9120de461703ac982eebf20f' },
+  { commit: 'd457ecee8254a0a0fa7e13cab73c1845765d2aec', app: 'd25593ae34eeea40e7358be63b8b653303fd4641',
+    src: 'a676238ba546b38414769da204a03642a41dad73', sql: '019a19da2a41116e5324f9a4e1593dfe8f7added', expectsPin: true,
+    predicates: 50, rows: 56, digest: 'fdbf6fd28761b25b75138629f3e14579cffab77b9120de461703ac982eebf20f' },
 ] as const;
 
 type Tuple = { app: string; src: string; sql: string; digest: string };

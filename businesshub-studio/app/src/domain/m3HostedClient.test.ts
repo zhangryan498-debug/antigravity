@@ -1,0 +1,206 @@
+import { expect, expectTypeOf, it } from "vitest";
+import type { z } from "zod";
+import * as h from "./hostedPublishing";
+
+// Independent snapshot of contracts.ts @ b7b609bb:721, 743-787.
+// HostedDomain 743, HostedEnvironment 750, HostedJob 761, RevocationTarget 765,
+// HostedRevocation 766, RollbackPreview 769, hostingErrors 775.
+type HostingEnvironment = "preview" | "production";
+type HostedDomain = {
+  id:string; environment:HostingEnvironment; kind:"custom"; hostname:string; isPrimary:boolean; domainGeneration:number;
+  status:"pending_ownership"|"verified_ownership"|"tls_pending"|"ready"|"failed"|"suspended"|"retired";
+  ownershipVerifiedAt:string|null; tlsVerifiedAt:string|null; lastCheckedAt:string|null; expiresAt:string|null;
+  challengeExpiresAt:string|null; lastErrorCode:string|null; proofReady:boolean; dnsVerified:boolean;
+  challengeInstructions:{type:"TXT";name:string}|null;
+};
+type HostedEnvironment = {
+  environment:HostingEnvironment; generation:number; status:"empty"|"live"|"degraded"|"unpublished";
+  currentReleaseId:string|null; activeDomainBindingId:string|null; activeDomainGeneration:number|null;
+  activeBundleKey:string|null; activeContentManifestSha256:string|null; activatedAt:string|null;
+  activeHostname:string|null; primaryHostname:string|null; primaryProofReady:boolean; activeProofReady:boolean;
+  measuredHealth:{
+    status:"unobserved"|"unknown"|"healthy"|"degraded"|"stale";
+    source:"none"|"pre_commit_probe"|"post_commit_monitor"|"domain_monitor";
+    checkedAt:string|null; freshUntil:string|null; generationChecked:number|null; detailCode:string|null;
+  };
+};
+type HostedJob = {
+  jobId:string; targetId:string; stage:string; attempt:number; traceId:string;
+  status:"queued"|"running"|"failed"|"succeeded"|"dead_letter"; safeErrorCode:string|null;
+};
+type RevocationTarget = {targetKind:"asset"|"product"|"release"; targetId:string};
+type HostedRevocation = RevocationTarget & {
+  revocationId:string; siteId:string|null; reason:string; revokedBy:string; revokedAt:string;
+};
+type RollbackPreview = {
+  currentProductionGeneration:number; incumbentReleaseId:string|null; targetReleaseId:string;
+  withdrawnProductIds:string[]; revokedTargets:RevocationTarget[]; withdrawalPolicy:"8b-Permissive-Withdrawal";
+  eligible:boolean; rollbackPreviewDigest:string;
+  diff:{added:string[]; modified:string[]; unchanged:string[]; removed:string[]};
+};
+const hostingErrors = {
+  SITE_NOT_FOUND:404, JOB_NOT_FOUND:404, DOMAIN_NOT_FOUND:404, RELEASE_NOT_FOUND:404, ASSET_NOT_FOUND:404,
+  PERMISSION_DENIED:403, SEPARATION_OF_DUTIES_REQUIRED:403, IDEMPOTENCY_KEY_REQUIRED:400,
+  IDEMPOTENCY_KEY_CONFLICT:409, VERSION_CONFLICT:409, APPROVAL_STALE_DOMAIN:409, APPROVAL_STALE_POLICY:409,
+  DOMAIN_PROOF_EXPIRED:409, DOMAIN_PROOF_SUSPENDED:409, DOMAIN_NOT_READY:409, DOMAIN_DNS_MISMATCH:409,
+  DOMAIN_ENVIRONMENT_MISMATCH:409, DOMAIN_RETIRE_FORBIDDEN_PRIMARY_OR_ACTIVE:409, DOMAIN_ALREADY_RETIRED:409,
+  HOSTNAME_IN_USE:409, DOMAIN_SLOT_OCCUPIED:409, LIVE_RELEASE_HOST_MISMATCH:409, SITE_HOSTING_ACTIVE:409,
+  ROLLBACK_WITHDRAWAL_DISCLOSURE_STALE:409, INVALID_STATE:409, PAYLOAD_TOO_LARGE:413,
+  PLATFORM_MANAGED_DOMAIN_UNSUPPORTED_FOR_STUDIO_HOSTING:422, PREVIEW_DOMAIN_NOT_READY:422,
+  PRODUCTION_DOMAIN_NOT_READY:422, RELEASE_CHECK_FAILED:422, RELEASE_MEDIA_MISSING:422,
+  ROLLBACK_CONTAINS_REVOKED_CONTENT:422, RELEASE_CONTAINS_REVOKED_CONTENT:422, VALIDATION_FAILED:422,
+  RATE_LIMITED:429, ADAPTER_UNAVAILABLE:503,
+} as const;
+
+it("matches the frozen contracts in both directions", () => {
+  expectTypeOf<z.infer<typeof h.hostedDomainSchema>>().toEqualTypeOf<HostedDomain>();
+  expectTypeOf<z.infer<typeof h.hostedEnvironmentSchema>>().toEqualTypeOf<HostedEnvironment>();
+  expectTypeOf<z.infer<typeof h.hostedJobSchema>>().toEqualTypeOf<HostedJob>();
+  expectTypeOf<z.infer<typeof h.revocationTargetSchema>>().toEqualTypeOf<RevocationTarget>();
+  type Revocation = z.infer<typeof h.hostedRevocationSchema>;
+  expectTypeOf<Revocation>().toExtend<HostedRevocation>();
+  expectTypeOf<HostedRevocation>().toExtend<Revocation>();
+  expectTypeOf<z.infer<typeof h.rollbackPreviewSchema>>().toEqualTypeOf<RollbackPreview>();
+  expectTypeOf<z.infer<typeof h.hostingErrorCodeSchema>>().toEqualTypeOf<keyof typeof hostingErrors>();
+  expect(h.hostingErrors).toEqual(hostingErrors);
+  for (const code of Object.keys(hostingErrors)) {
+    expect(h.hostingErrorSchema.parse({ error: { code, message: code } }).error.code).toBe(code);
+  }
+});
+
+const sha = "ab".repeat(32);
+const domain = {
+  id: "d", environment: "preview", kind: "custom", hostname: "shop.merchant.org",
+  isPrimary: false, domainGeneration: 1, status: "pending_ownership",
+  ownershipVerifiedAt: null, tlsVerifiedAt: null, lastCheckedAt: null, expiresAt: null,
+  challengeExpiresAt: null, lastErrorCode: null, proofReady: false, dnsVerified: false,
+  challengeInstructions: { type: "TXT", name: "_businesshub.shop.merchant.org" },
+};
+const health = {
+  status: "unobserved", source: "none", checkedAt: null, freshUntil: null, generationChecked: null, detailCode: null,
+};
+const env = {
+  environment: "preview", generation: 0, status: "empty", currentReleaseId: null, activeDomainBindingId: null,
+  activeDomainGeneration: null, activeBundleKey: null, activeContentManifestSha256: null, activatedAt: null,
+  activeHostname: null, primaryHostname: null, primaryProofReady: false, activeProofReady: false, measuredHealth: health,
+};
+const incumbent = {
+  environment: "preview", expectedEnvironmentGeneration: 0,
+  expectedIncumbentPrimaryId: null, expectedIncumbentPrimaryGeneration: 0,
+};
+const target = { targetKind: "product", targetId: "p" };
+const reason = "withdraw";
+const revocation = { ...target, reason, siteId: null, revocationId: "r", revokedBy: "u", revokedAt: "2026-12-16T00:00:00Z" };
+const consent = { consentConfirmed: true, productId: "p", mediaRefId: "m", sourceRevision: 1, inputSha256: sha } as const;
+const base = { expectedBaseGeneration: 0, expectedBaseReleaseId: null };
+const bundle = { bundleKey: sha, contentManifestSha256: sha };
+const submit = { expectedReleaseVersion: 1, ...bundle };
+const production = { expectedProductionGeneration: 1, expectedPreviousReleaseId: "previous" };
+const rollback = { ...production, confirmedWithdrawnProductIds: ["a", "b"], rollbackPreviewDigest: sha, reason };
+const accepted = { jobId: "j", targetId: "t", statusPath: "/jobs/j" };
+const capture = {
+  id: "t", releaseNumber: 1, version: 1, baseReleaseId: null, baseGeneration: 0, canonicalHost: domain.hostname,
+  canonicalDomainEnvironment: "preview", canonicalDomainBindingId: "d", previewOnlyHost: true, ...bundle,
+};
+
+const valid = {
+  hostedDomainSchema: domain,
+  domainsSchema: { domains: [domain] },
+  hostedEnvironmentSchema: env,
+  environmentsSchema: { environments: [env, { ...env, environment: "production" }] },
+  hostedJobSchema: { jobId: "j", targetId: "d", stage: "queued", status: "queued", attempt: 0, traceId: "t", safeErrorCode: null },
+  revocationTargetSchema: target,
+  hostedRevocationSchema: revocation,
+  revocationsSchema: { revocations: [revocation], nextCursor: null },
+  rollbackPreviewSchema: {
+    currentProductionGeneration: 1, incumbentReleaseId: null, targetReleaseId: "t", withdrawnProductIds: ["a"],
+    revokedTargets: [target], withdrawalPolicy: "8b-Permissive-Withdrawal", eligible: false, rollbackPreviewDigest: sha,
+    diff: { added: ["p"], modified: [], unchanged: [], removed: [] },
+  },
+  hostingErrorCodeSchema: "VERSION_CONFLICT",
+  hostingErrorSchema: { error: { code: "DOMAIN_NOT_READY", message: "DOMAIN_NOT_READY" } },
+  registerDomainSchema: { ...incumbent, hostname: domain.hostname },
+  promoteDomainSchema: { ...incumbent, expectedDomainGeneration: 1 },
+  versionedDomainSchema: { environment: "production", expectedDomainGeneration: 1 },
+  hostingRevocationSchema: { ...target, reason },
+  domainGenerationSchema: 1,
+  revocationLimitSchema: "50",
+  revocationCursorSchema: "af672ee7-66b9-4f3e-b276-a3fb69bba2b6",
+  assetConsentSchema: consent,
+  captureSchema: { ...base, expectedWorkspaceRevision: 1, expectedSiteRevision: 1, assetUploadIds: ["u"] },
+  releaseQuerySchema: { cursor: "opaque", limit: 50 },
+  previewAccessSchema: { expectedPreviewGeneration: 0 },
+  previewSchema: { expectedPreviewGeneration: 0, expectedPreviewReleaseId: null, expectedReleaseVersion: 1 },
+  submitSchema: submit,
+  approveSchema: { ...submit, ...base, expectedDomainBindingId: "d", expectedDomainGeneration: 1, expectedPolicyVersion: "v1" },
+  rejectSchema: { expectedReleaseVersion: 1, reason },
+  publishSchema: { ...production, expectedReleaseVersion: 2, reason, approvalDigest: sha },
+  rollbackSchema: rollback,
+  unpublishSchema: { expectedGeneration: 1, expectedPreviousReleaseId: "r", reason },
+  jobAcceptedSchema: accepted,
+  rollbackAcceptedSchema: { ...accepted, releaseId: "r", releaseNumber: 2, version: 1 },
+  captureFieldsSchema: capture,
+  releaseFieldsSchema: {
+    ...capture, sourceWorkspaceRevision: 1, sourceSiteRevision: 1, approvedDomainBindingId: null,
+    approvedDomainGeneration: null, approvedPolicyVersion: null, status: "draft", jobId: null,
+  },
+} satisfies Record<Extract<keyof typeof h, `${string}Schema`>, unknown>;
+
+it.each(Object.keys(valid) as (keyof typeof valid)[])("%s accepts its fixture and rejects extra fields", name => {
+  const value = valid[name];
+  expect(h[name].safeParse(value).success).toBe(true);
+  if (typeof value === "object") expect(h[name].safeParse({ ...value, extra: true }).success).toBe(false);
+});
+
+it.each(["healthy", "unknown", "unobserved", "stale", "degraded"])("accepts health %s", status => {
+  expect(h.hostedEnvironmentSchema.parse({ ...env, measuredHealth: { ...health, status } }).measuredHealth.status).toBe(status);
+});
+
+it("preserves M3-03 normalization and optional If-Match body semantics", () => {
+  expect(h.registerDomainSchema.parse({ ...incumbent, hostname: " SHOP.MERCHANT.ORG " }).hostname).toBe(domain.hostname);
+  expect(h.versionedDomainSchema.parse({ environment: "preview" })).toEqual({ environment: "preview" });
+  expect(h.hostingRevocationSchema.parse({ ...target, reason: " withdraw " })).toEqual({ ...target, siteId: null, reason });
+  expect(h.revocationLimitSchema.parse("50")).toBe(50);
+});
+
+it("rejects invalid enums, nulls, omissions and nested extras", () => {
+  expect(h.hostedDomainSchema.safeParse({ ...domain, kind: "managed" }).success).toBe(false);
+  expect(h.hostedEnvironmentSchema.safeParse({ ...env, activeProofReady: null }).success).toBe(false);
+  expect(h.hostedEnvironmentSchema.safeParse({ ...env, measuredHealth: { ...health, extra: 1 } }).success).toBe(false);
+  expect(h.environmentsSchema.safeParse({ environments: [env, env] }).success).toBe(false);
+  expect(h.registerDomainSchema.safeParse(incumbent).success).toBe(false);
+  expect(h.hostingErrorCodeSchema.safeParse("OTHER").success).toBe(false);
+  expect(h.captureFieldsSchema.safeParse({ ...capture, previewOnlyHost: false }).success).toBe(false);
+  expect(h.releaseQuerySchema.safeParse({ limit: 51 }).success).toBe(false);
+  expect(h.releaseQuerySchema.safeParse({ limit: 0 }).success).toBe(false);
+});
+
+it("requires a sorted withdrawal disclosure and a 64-hex digest", () => {
+  expect(h.rollbackSchema.safeParse({ ...rollback, confirmedWithdrawnProductIds: ["b", "a"] }).success).toBe(false);
+  for (const rollbackPreviewDigest of [sha.slice(1), sha + "0", "g".repeat(64)]) {
+    expect(h.rollbackSchema.safeParse({ ...rollback, rollbackPreviewDigest }).success).toBe(false);
+    expect(h.rollbackPreviewSchema.safeParse({ ...valid.rollbackPreviewSchema, rollbackPreviewDigest }).success).toBe(false);
+  }
+});
+
+it("builds stable keys and validates preconditions and explicit consent", () => {
+  expect(h.buildIdempotencyKey("a/b")).toBe("hosting:a%2Fb");
+  expect(h.buildIdempotencyKey("a/b")).toBe(h.buildIdempotencyKey("a/b"));
+  expect(() => h.buildIdempotencyKey("  ")).toThrow();
+  expect(h.environmentPrecondition(0)).toEqual({ expectedEnvironmentGeneration: 0 });
+  expect(h.domainPrecondition(1)).toEqual({ expectedDomainGeneration: 1 });
+  expect(() => h.domainPrecondition(0)).toThrow();
+  for (const n of [-1, 1.2, NaN]) {
+    expect(() => h.environmentPrecondition(n)).toThrow();
+    expect(() => h.domainPrecondition(n)).toThrow();
+  }
+  expect(h.buildAssetConsent(consent)).toEqual(consent);
+  expect(h.assetConsentSchema.safeParse({ ...consent, consentConfirmed: false }).success).toBe(false);
+});
+
+it("keeps hosted DTOs free of browser storage and network calls", async () => {
+  const fsModule = "node:fs";
+  const { readFileSync } = await import(fsModule);
+  const source: string = readFileSync(new URL("./hostedPublishing.ts", import.meta.url), "utf8");
+  expect(source).not.toMatch(/localStorage|sessionStorage|indexedDB|\bfetch\b/);
+});

@@ -19,6 +19,7 @@ export const sqliteMigrations: readonly SqliteMigration[] = [
   { version: 7, name: 'site-listing-and-assortment', sql: readFileSync(new URL('../../sql/migrations/sqlite/007-site-listing-and-assortment.sql', import.meta.url), 'utf8') },
   { version: 8, name: 'custom-ai-configs', sql: readFileSync(new URL('../../sql/migrations/sqlite/008-custom-ai-configs.sql', import.meta.url), 'utf8') },
   { version: 9, name: 'custom-ai-alert-acks', sql: readFileSync(new URL('../../sql/migrations/sqlite/009-custom-ai-alert-acks.sql', import.meta.url), 'utf8') },
+  { version: 10, name: 'hosted-publishing', sql: readFileSync(new URL('../../sql/migrations/sqlite/010-hosted-publishing.sql', import.meta.url), 'utf8') },
 ];
 
 function checksum(migration: SqliteMigration) {

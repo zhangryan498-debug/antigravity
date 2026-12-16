@@ -1147,7 +1147,8 @@ export function createBusinessHubServer(options: ServerOptions) {
           const reserved = [...(options.reservedHostingHosts ?? []), ...rawCorsList.flatMap(origin => {
             try { return [new URL(origin).hostname]; } catch { return []; }
           }), (req.headers.host ?? "").split(":")[0]].map(host => host.toLowerCase().replace(/\.$/,""));
-          const hosted = await handleHostingRoute(repo, {
+          const hosted = await handleHostingRoute(repo,
+            method==="POST" && /^\/sites\/[^/]+\/hosting\/assets$/.test(subPath) ? req : undefined, {
             tenantId,method,subPath,traceId,idemKey,query:url.searchParams,match:req.headers["if-match"],reserved,
           }, async () => (await requireAuth(req)).session.user.id, () => readJsonBody(req,true), options.retireCaches);
           if (hosted) {

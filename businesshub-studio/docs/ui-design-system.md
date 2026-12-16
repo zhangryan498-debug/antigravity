@@ -654,7 +654,7 @@ z.tooltip    = 500
 
 ## 10. M3 托管发布设计契约（增量）
 
-本节是 `M3-FE-1` 至 `M3-FE-4` 托管发布界面的设计契约，依据锁定框架 `m3-framework-converged-r8.md`（`C4FA95BA`）L974 与 L1079。全部可见文案以 `artifacts/next-phase/m3-hosted-publishing/m3-ui-copy-spec.md`（`d2fbbd7a`，Role 2 第 2 轮 APPROVED）为唯一来源；本节只规定 Token、图标、ARIA 与交互规则，不另写文案。
+本节是 `M3-FE-1` 至 `M3-FE-4` 托管发布界面的设计契约，依据锁定框架 `m3-framework-converged-r8.md`（`C4FA95BA`）L974 与 L1079。全部可见文案以 `artifacts/next-phase/m3-hosted-publishing/m3-ui-copy-spec.md` 为唯一来源；本节只规定 Token、图标、ARIA 与交互规则，不另写文案。
 
 ### 10.1 范围与 Token 护栏
 

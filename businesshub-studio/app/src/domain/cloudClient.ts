@@ -1,3 +1,5 @@
+import * as hosted from "./hostedPublishing";
+import { runFencedResult, siteRequestFence, StaleCloudResponseError, type SiteRequestFence } from "./cloudRequestGuard";
 import { z } from "zod";
 import {
   connectionCopy, CUSTOM_ENDPOINT_COPY, isHeldCustomHost, projectMaskedCustomConfig, restoreTestDisplay, testDisplay, validateModelId,
@@ -282,6 +284,7 @@ async function requestJson<T>(
     /** M2-S6b: resolve `{ text, data }` with the exact response bytes. */
     readText?: boolean;
     require200?: boolean;
+    validateError?: (data: unknown) => void;
     parseBatch?: (data: unknown, status: number) => T | undefined;
   } = {},
 ): Promise<T> {
@@ -352,6 +355,7 @@ async function requestJson<T>(
   }
 
   if (!res.ok || (options.require200 && res.status !== 200)) {
+    options.validateError?.(data);
     const errObj =
       data && typeof data === "object" && "error" in data
         ? (data as {
@@ -1862,4 +1866,154 @@ export async function batchGenerateCustomSuggestions(
       return { ...result, statusCode };
     },
   });
+}
+
+// M3 hosted transport. The caller owns one intent key across retries.
+type HostedOptions = SiteRequestOptions & { fence?: SiteRequestFence };
+type DomainVersion = Required<z.input<typeof hosted.versionedDomainSchema>>;
+
+// Shared auth and network errors remain on the standard CloudApiError path.
+function validateHostedError(data: unknown) {
+  const code = z.object({ error: z.object({ code: hosted.hostingErrorCodeSchema }) }).safeParse(data);
+  if (!code.success) return;
+  // The global validation handler also sends a field-level issues array.
+  if (code.data.error.code === "VALIDATION_FAILED") {
+    const { error } = z.object({ error: hosted.hostingErrorSchema.shape.error.extend({
+      issues: z.array(z.strictObject({ path: z.string(), message: z.string() })).optional(),
+    }) }).strict().parse(data);
+    hosted.hostingErrorSchema.parse({ error: { code: error.code, message: error.message } });
+    return;
+  }
+  hosted.hostingErrorSchema.parse(data);
+}
+
+function hostedTransport(session: CloudSession, options: HostedOptions) {
+  const fence = options.fence ?? siteRequestFence;
+  const ticket = fence.begin();
+  async function send<T>(path: string, schema: z.ZodType<T>, mutation?: { key: string; body: object }) {
+    if (!fence.isCurrent(ticket)) throw new StaleCloudResponseError();
+    const result = await runFencedResult(async () => {
+      const raw = await requestJson<unknown>(path, {
+        token: session.token, ...transport(options),
+        validateError: validateHostedError,
+        ...(mutation && {
+          method: "POST", body: mutation.body, idempotencyKey: hosted.buildIdempotencyKey(mutation.key),
+        }),
+      });
+      return schema.parse(raw);
+    }, fence);
+    if (result.status === "discarded" || !fence.isCurrent(ticket)) throw new StaleCloudResponseError();
+    return result.value;
+  }
+  return send;
+}
+
+const revocationQuery = z.strictObject({
+  siteId: z.string().min(1).optional(), cursor: z.string().min(1).optional(),
+  limit: hosted.revocationLimitSchema.optional(),
+});
+
+export function hostedRevocations(session: CloudSession, options: HostedOptions = {}) {
+  const send = hostedTransport(session, options);
+  const path = tenantBase(session) + "/hosting/revocations";
+  return {
+    async list(query: z.output<typeof revocationQuery> = {}) {
+      const params = new URLSearchParams();
+      // The UUID validator applies after server-side decoding of this opaque cursor.
+      for (const [name, value] of Object.entries(revocationQuery.parse(query))) {
+        if (value !== undefined) params.set(name, String(value));
+      }
+      return send(path + (params.size ? "?" + params : ""), hosted.revocationsSchema);
+    },
+    async revoke(key: string, input: z.input<typeof hosted.hostingRevocationSchema>) {
+      return send(path, hosted.hostedRevocationSchema, { key, body: hosted.hostingRevocationSchema.parse(input) });
+    },
+  };
+}
+
+function projectedRelease<S extends typeof hosted.captureFieldsSchema | typeof hosted.releaseFieldsSchema>(schema: S) {
+  return z.preprocess((raw) => {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return raw;
+    return Object.fromEntries(Object.entries(raw).filter(([key]) => Object.hasOwn(schema.shape, key)));
+  }, schema);
+}
+
+const captureResponse = projectedRelease(hosted.captureFieldsSchema);
+const releaseResponse = projectedRelease(hosted.releaseFieldsSchema);
+const pathId = z.string().min(1).refine(value => value !== "." && value !== "..");
+const hostedId = pathId.transform(encodeURIComponent);
+
+// Create a fresh client when the active account, tenant or site changes.
+export function hostedSite(session: CloudSession, siteId: string, options: HostedOptions = {}) {
+  const send = hostedTransport(session, options);
+  const root = sitePath(session, pathId.parse(siteId), "/hosting");
+  const domains = root + "/domains";
+  const releases = root + "/releases";
+  const domain = (id: string) => domains + "/" + hostedId.parse(id);
+  const release = (id: string) => releases + "/" + hostedId.parse(id);
+  function version(input: DomainVersion) {
+    return hosted.versionedDomainSchema.parse({ ...input, ...hosted.domainPrecondition(input.expectedDomainGeneration) });
+  }
+
+  // TODO M3-FE-2/3: type capture preflight/diffSummary, detail checks/actors,
+  // list envelope, forward diff, preview-access and failure-task items when frozen.
+  return {
+    environments: () => send(root + "/environments", hosted.environmentsSchema),
+    domains: () => send(domains, hosted.domainsSchema),
+    async job(id: string) {
+      return send(root + "/jobs/" + hostedId.parse(id), hosted.hostedJobSchema);
+    },
+    async register(key: string, input: z.input<typeof hosted.registerDomainSchema>) {
+      const body = hosted.registerDomainSchema.parse({
+        ...input, ...hosted.environmentPrecondition(input.expectedEnvironmentGeneration),
+      });
+      return send(domains, hosted.hostedDomainSchema, { key, body });
+    },
+    async verify(id: string, key: string, input: DomainVersion) {
+      return send(domain(id) + "/verify", hosted.jobAcceptedSchema, { key, body: version(input) });
+    },
+    async promote(id: string, key: string, input: z.input<typeof hosted.promoteDomainSchema>) {
+      const body = hosted.promoteDomainSchema.parse({
+        ...input, ...hosted.environmentPrecondition(input.expectedEnvironmentGeneration),
+        ...hosted.domainPrecondition(input.expectedDomainGeneration),
+      });
+      return send(domain(id) + "/promote", hosted.hostedDomainSchema, { key, body });
+    },
+    async retire(id: string, key: string, input: DomainVersion) {
+      return send(domain(id) + "/retire", hosted.hostedDomainSchema, { key, body: version(input) });
+    },
+    async capture(key: string, input: z.input<typeof hosted.captureSchema>) {
+      return send(releases, captureResponse, { key, body: hosted.captureSchema.parse(input) });
+    },
+    async detail(id: string) {
+      return send(release(id), releaseResponse);
+    },
+    async rollbackPreview(id: string) {
+      return send(release(id) + "/rollback-preview", hosted.rollbackPreviewSchema);
+    },
+    async preview(id: string, key: string, input: z.input<typeof hosted.previewSchema>) {
+      return send(release(id) + "/preview", hosted.jobAcceptedSchema, { key, body: hosted.previewSchema.parse(input) });
+    },
+    async submit(id: string, key: string, input: z.input<typeof hosted.submitSchema>) {
+      return send(release(id) + "/submit", releaseResponse, { key, body: hosted.submitSchema.parse(input) });
+    },
+    async approve(id: string, key: string, input: z.input<typeof hosted.approveSchema>) {
+      const body = hosted.approveSchema.parse({ ...input, ...hosted.domainPrecondition(input.expectedDomainGeneration) });
+      return send(release(id) + "/approve", releaseResponse, { key, body });
+    },
+    async reject(id: string, key: string, input: z.input<typeof hosted.rejectSchema>) {
+      return send(release(id) + "/reject", releaseResponse, { key, body: hosted.rejectSchema.parse(input) });
+    },
+    async publish(id: string, key: string, input: z.input<typeof hosted.publishSchema>) {
+      return send(release(id) + "/publish", hosted.jobAcceptedSchema, { key, body: hosted.publishSchema.parse(input) });
+    },
+    async rollback(id: string, key: string, input: z.input<typeof hosted.rollbackSchema>) {
+      return send(release(id) + "/rollback", hosted.rollbackAcceptedSchema, { key, body: hosted.rollbackSchema.parse(input) });
+    },
+    async unpublish(environment: "preview" | "production", key: string, input: z.input<typeof hosted.unpublishSchema>) {
+      const name = hosted.hostedEnvironmentSchema.shape.environment.parse(environment);
+      return send(root + "/environments/" + name + "/unpublish", hosted.hostedEnvironmentSchema,
+        { key, body: hosted.unpublishSchema.parse(input) });
+    },
+  };
 }

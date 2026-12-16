@@ -34,7 +34,7 @@ it('enforces the migration 009 ledger, constraints, foreign keys and ordered ind
   try {
     migrateSqlite(db);
     const ledger = db.prepare('SELECT version,name,checksum FROM schema_migrations ORDER BY version').all();
-    expect(ledger.map(row => row.version)).toEqual([1,2,3,4,5,6,7,8,9]);
+    expect(ledger.map(row => row.version)).toEqual([1,2,3,4,5,6,7,8,9,10]);
     const checksum = createHash('sha256').update('9:custom-ai-alert-acks\n' + sqliteMigrations[8].sql.replaceAll('\r\n','\n')).digest('hex');
     expect(ledger[8]).toEqual({ version: 9, name: 'custom-ai-alert-acks', checksum });
     const columns = db.prepare('PRAGMA table_info(custom_ai_alert_acks)').all();

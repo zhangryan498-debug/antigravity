@@ -336,6 +336,16 @@ function* checkCapacity(tenantId: string): Generator<Statement, void, Row[]> {
   const [count] = yield ["SELECT count(*) AS total FROM sites WHERE tenant_id=? AND lifecycle_status <> 'archived'",tenantId];
   if (Number(count.total) >= 50) throw new WorkspaceChangeError(422,"SITE_LIMIT_EXCEEDED","Tenant site limit reached");
 }
+function hostedSiteSeeds(tenantId: string, siteId: string, now: string): Statement[] {
+  return [
+    ["INSERT INTO site_environments (tenant_id, site_id, environment, generation, status, health_status, health_source, updated_at) " +
+      "VALUES (?, ?, 'preview', 0, 'empty', 'unobserved', 'none', ?), (?, ?, 'production', 0, 'empty', 'unobserved', 'none', ?)",
+      tenantId, siteId, now, tenantId, siteId, now],
+    ["INSERT INTO hosted_site_event_streams (tenant_id, site_id, last_site_seq, updated_at) VALUES (?, ?, 0, ?)",
+      tenantId, siteId, now],
+  ];
+}
+
 function* registryOperation(input: Omit<RegistryInput,"action"> & {action: RegistryAction | {kind:"committedSave"; now:string; previous:StudioState} | {kind:"initialize"} | {kind:"scheduled"}}): Generator<Statement, Row, Row[]> {
   const { tenantId, actorId, action, traceId } = input;
   const [member] = yield ["SELECT m.role,u.email FROM memberships m JOIN users u ON u.id=m.user_id WHERE m.tenant_id=? AND m.user_id=? AND m.status='active'",tenantId,actorId];
@@ -629,6 +639,7 @@ function* registryOperation(input: Omit<RegistryInput,"action"> & {action: Regis
     const readyCount = source ? Number((yield* project(source,false)).effectiveReadyProductCount) : 0;
     const reason = listingBlockers(false,draft.generated === true,readyCount,0,false)[0];
     yield ["INSERT INTO sites (tenant_id,id,slug,name,listing_state,listing_reason,auto_maintain_listing,draft_json,created_at,updated_at) VALUES (?,?,?,?,'unlisted',?,TRUE,?,?,?)",tenantId,siteId,slug,body.name,reason,JSON.stringify({...draft,template:body.template ?? draft.template}),now,now];
+    yield* hostedSiteSeeds(tenantId, siteId, now);
     if (source) yield ["INSERT INTO site_product_flags (tenant_id,site_id,product_id,publication_state,featured) SELECT tenant_id,?,product_id,publication_state,featured FROM site_product_flags WHERE tenant_id=? AND site_id=?",siteId,tenantId,String(source.id)];
     revision = 1;
   } else if (action.kind === "release") {
@@ -1643,6 +1654,9 @@ export class SqliteRepository implements Repository {
       this.db.prepare(`INSERT INTO sites (tenant_id, id, slug, name, draft_json, releases_json, created_at, updated_at)
         VALUES (?, 'site-default', 'default-site', ?, ?, ?, ?, ?)`)
         .run(tenantId, seed.site.brand, JSON.stringify(seed.site), JSON.stringify(seed.releases), now, now);
+      for (const [sql, ...params] of hostedSiteSeeds(tenantId, "site-default", now)) {
+        this.db.prepare(sql).run(...params);
+      }
       this.db.exec("COMMIT");
     } catch (e) {
       this.db.exec("ROLLBACK");
@@ -2765,6 +2779,9 @@ export class PostgresRepository implements Repository {
          VALUES ($1, 'site-default', 'default-site', $2, $3::jsonb, $4::jsonb, $5, $5)`,
         [tenantId, seed.site.brand, JSON.stringify(seed.site), JSON.stringify(seed.releases), now],
       );
+      for (const [sql, ...params] of hostedSiteSeeds(tenantId, "site-default", now)) {
+        await client.query(pgSql(sql), params);
+      }
       await client.query("COMMIT");
     } catch (e) {
       await client.query("ROLLBACK");

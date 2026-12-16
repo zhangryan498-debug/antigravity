@@ -13,6 +13,7 @@ description: Structured project knowledge for businesshub-studio. Owner He. Tidi
 | 06-Operations | Team, tracks, rules, Gemini station, tool admissions: [project-operating-rules](../../docs/operations/project-operating-rules.md), [[gemini-dispatch]], [[tool-admissions]] |
 | 07-Reviews-and-PRs | [[pr-register]] |
 | 99-Archive | Superseded notes and [[tidy-log]] |
+
 Rules: no tokens, secrets or .env content anywhere in this vault (credentials are on the server, see deployment documentation). Superseded facts move to 99-Archive with a dated line in tidy-log; nothing is deleted without a log line.
 
 

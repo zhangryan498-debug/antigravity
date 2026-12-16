@@ -36,4 +36,5 @@ BusinessHub Studio is an e-commerce operations workspace for a merchant team. On
 | Short-video analysis | not yet |
 | Douyin CLI operations | not yet |
 | Trending product and supply-chain search | not yet |
+
 Source: He's read-through of main 5aec9807 (2026-12-01) and the A1 r2 retrospective. Not yet means not found in that read-through; the final W1-RETRO capability inventory (running 2026-12-10) confirms or corrects every row, and this table is updated from it.

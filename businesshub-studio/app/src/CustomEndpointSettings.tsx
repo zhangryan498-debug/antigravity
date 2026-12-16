@@ -354,8 +354,8 @@ export function CustomEndpointSettings({
     <section className="custom-endpoints" aria-labelledby={headingId}>
       <h3 id={headingId}>{copy.panel.heading}</h3>
 
-      {error && <div role="alert">{error} <button type="button" onClick={() => setReload(n => n + 1)}>{live.reload}</button></div>}
-      {receipt.map(line => <p key={line} role="status">{line}</p>)}
+      {error && <div role="alert"><Icon name="alert" size={14} />{error} <button type="button" onClick={() => setReload(n => n + 1)}>{live.reload}</button></div>}
+      {receipt.map(line => <p key={line} role="status"><Icon name="check" size={14} />{line}</p>)}
       <fieldset disabled={busy || !ready} aria-busy={busy} aria-labelledby={headingId}
         className="custom-endpoints__controls">
       {access === "manage" && (
@@ -375,11 +375,11 @@ export function CustomEndpointSettings({
           <p id={`${id}-optin-helper`} className="custom-endpoints__helper">
             {copy.optIn.toggleHelper}
           </p>
-          <p role="status">{state.optedIn ? copy.optIn.enabledStatus : copy.optIn.disabledStatus}</p>
+          <p role="status"><Icon name={state.optedIn ? "check" : "pause"} size={14} />{state.optedIn ? copy.optIn.enabledStatus : copy.optIn.disabledStatus}</p>
         </div>
       )}
 
-      {access === "disabled" && <p role="status">{copy.optIn.disabledMemberView}</p>}
+      {access === "disabled" && <p role="status"><Icon name="help" size={14} />{copy.optIn.disabledMemberView}</p>}
 
       {state.optedIn && session.permissions.includes("ai:generate") && (
         <div className="custom-endpoints__configs">
@@ -453,7 +453,7 @@ export function CustomEndpointSettings({
           </p>
           {state.ceilingError && (
             <p id={ceilingErrorId} className="custom-endpoints__error" role="alert">
-              {state.ceilingError}
+              <Icon name="alert" size={14} />{state.ceilingError}
             </p>
           )}
           <div className="custom-endpoints__actions">
@@ -492,15 +492,19 @@ function ConfigCard(props: {
   return (
     <li className="custom-endpoints__card">
       <h4>{config.configName}</h4>
-      <p>{fillTemplate(copy.ownership.privateBadge, { ownerName: props.ownerName })}</p>
-      <p>{credentialStatusCopy(config.credential)}</p>
+      <p><Icon name="help" size={14} />{fillTemplate(copy.ownership.privateBadge, { ownerName: props.ownerName })}</p>
+      <p><Icon name={config.credential === "none" ? "alert" : config.credential === "keyless" ? "circle" : "check"} size={14} />{credentialStatusCopy(config.credential)}</p>
       {config.prices.length > 0 && (
         <ul>
-          {config.prices.map((row) => (
-            <li key={row.model}>
-              {row.model}{copy.pricing.badgeSeparator}{pricingCopy(pricingStatus(row)).badge}
-            </li>
-          ))}
+          {config.prices.map((row) => {
+            const status = pricingStatus(row);
+            return (
+              <li key={row.model}>
+                <Icon name={status === "unpriced" ? "alert" : "check"} size={14} />
+                {row.model}{copy.pricing.badgeSeparator}{pricingCopy(status).badge}
+              </li>
+            );
+          })}
         </ul>
       )}
       <div className="custom-endpoints__actions">
@@ -530,7 +534,7 @@ function ConfigCard(props: {
           </div>
         </div>
       )}
-      {props.revoked && <p role="status">{copy.revoke.receipt}</p>}
+      {props.revoked && <p role="status"><Icon name="check" size={14} />{copy.revoke.receipt}</p>}
     </li>
   );
 }
@@ -596,7 +600,7 @@ function ConnectionActions({ session, config, run, onConsent }: {
     return () => window.clearTimeout(timer);
   }, [result]);
 
-  if (!destination.ok) return <p role="alert">{destination.error}</p>;
+  if (!destination.ok) return <p role="alert"><Icon name="alert" size={14} />{destination.error}</p>;
   const endpointOrigin = new URL(destination.value).origin;
 
   function confirmTest() {
@@ -644,7 +648,7 @@ function ConnectionActions({ session, config, run, onConsent }: {
             <input list={listId} autoComplete="off" value={model} onChange={e => setModel(e.target.value)} />
           </label>
           <datalist id={listId}>{config.presetModels.map(m => <option key={m} value={m} />)}</datalist>
-          {!checked.ok && <p role="status">{model.trim() ? checked.error : live.missing}</p>}
+          {!checked.ok && <p role="status"><Icon name="alert" size={14} />{model.trim() ? checked.error : live.missing}</p>}
           <p>{fillTemplate(live.notice, { endpointOrigin })}</p>
           {config.credential === "keyless" && <p>{live.keyless}</p>}
           <p>{live.helper}</p>
@@ -654,8 +658,9 @@ function ConnectionActions({ session, config, run, onConsent }: {
           </div>
         </fieldset>
       )}
-      {readError && <p role="alert">{readError}</p>}
+      {readError && <p role="alert"><Icon name="alert" size={14} />{readError}</p>}
       {!held && <div role="status">
+        <Icon name={!result ? "clock" : result.warning ? "alert" : "check"} size={14} />
         {result?.warning ? <strong className="custom-endpoints__notice">{result.message}</strong> : result?.message ?? live.expired}
         {result?.usage && <p>{result.usage}</p>}
         {result && <p>{live.lifetime}</p>}
@@ -698,7 +703,7 @@ function FieldError({ id, error }: { id: string; error?: string }) {
   if (!error) return null;
   return (
     <p id={id} className="custom-endpoints__error" role="alert">
-      {error}
+      <Icon name="alert" size={14} />{error}
     </p>
   );
 }
@@ -734,7 +739,7 @@ function ConfigForm(props: {
     >
       {hasErrors && (
         <p className="custom-endpoints__error" role="alert">
-          {copy.errors.formInvalid}
+          <Icon name="alert" size={14} />{copy.errors.formInvalid}
         </p>
       )}
 
@@ -795,7 +800,7 @@ function ConfigForm(props: {
 
       {needsCredentialReentry(props.existing, draft) && (
         <p className="custom-endpoints__notice" role="status">
-          {f.credentialReentry}
+          <Icon name="alert" size={14} />{f.credentialReentry}
         </p>
       )}
 

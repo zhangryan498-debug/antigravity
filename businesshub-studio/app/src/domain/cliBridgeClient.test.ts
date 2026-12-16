@@ -1,4 +1,5 @@
 import { createElement } from "react";
+import { Icon } from "../Icon";
 import { renderToStaticMarkup } from "react-dom/server";
 import { QuotaReading } from "../CliQuotaDashboard";
 import { bridgeCopy, createQuota } from "./cliQuota";
@@ -357,7 +358,7 @@ it("denies health 403 without dispatch or losing the pairing or sibling readings
   await cards.refresh("codex");
   expect(calls("/read-quota")).toHaveLength(1);
   expect(renderToStaticMarkup(createElement(QuotaReading, { card: cards.card("codex") })))
-    .toBe(`<p role="alert">${bridgeCopy.denied}</p>`);
+    .toBe(`<p role="alert">${renderToStaticMarkup(createElement(Icon, { name: "alert", size: 14 }))}${bridgeCopy.denied}</p>`);
   expect(cards.card("hermes")).toBe(sibling);
   expect(bridge.state()).toEqual(paired);
   expect(reset).not.toHaveBeenCalled();
@@ -392,7 +393,7 @@ it.each(["/catalog", "/read-quota", "/invoke"])(
       const card = cards.card("codex");
       expect(card).toMatchObject({ error: { status: 403 } });
       expect(renderToStaticMarkup(createElement(QuotaReading, { card }))).toBe(
-        `<p role="alert">${bridgeCopy.denied}</p>`,
+        `<p role="alert">${renderToStaticMarkup(createElement(Icon, { name: "alert", size: 14 }))}${bridgeCopy.denied}</p>`,
       );
     }
     expect(bridge.state()).toEqual(paired);

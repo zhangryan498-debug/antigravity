@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState, type FormEvent, useMemo } from "react";
+import { Icon } from "./Icon";
 import { BusyLabel, SkeletonRegion } from "./AsyncFeedback";
 import { EmptyState } from "./EmptyState";
 import { formatDemoConnectError } from "./p14ErrorCopy";
@@ -2800,8 +2801,8 @@ export function CloudWorkbench({
                   </select>
                 </label>
                 {!canGenerateSelectedSiteAi && (
-                  <p className="field-hint" data-testid="site-ai-denied">
-                    当前角色在该站点无生成站点 AI 内容的权限，请联系租户管理员。
+                  <p className="field-hint" data-testid="site-ai-denied" role="status">
+                    <Icon name="help" size={14} />当前角色在该站点无生成站点 AI 内容的权限，请联系租户管理员。
                   </p>
                 )}
                 <label>
@@ -2883,10 +2884,7 @@ export function CloudWorkbench({
                 <span>{factInfo.value}</span>
               </div>
 
-              {models.snapshot.mode !== "cli" && <div
-                className="cloud-form-actions"
-                style={{ gridColumn: "1 / -1" }}
-              >
+              {models.snapshot.mode !== "cli" && <div className="cloud-form-actions cloud-generation-actions">
                 <button
                   type="submit"
                   className="button button-primary"

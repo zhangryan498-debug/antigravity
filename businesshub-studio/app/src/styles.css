@@ -1771,6 +1771,8 @@ textarea {
   gap: 6px;
 }
 
+.cloud-generation-actions { grid-column: 1 / -1; }
+
 .cloud-form-actions,
 .cloud-sync-actions {
   display: flex;

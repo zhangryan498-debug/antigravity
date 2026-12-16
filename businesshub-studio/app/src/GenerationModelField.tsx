@@ -3,6 +3,7 @@
 // (D4-10 legacy CLI, D4-07A forbidden, D4-08 first-load failure) without a selector,
 // and otherwise the read-only provider plus the D4 selector.
 import { useId, useSyncExternalStore } from "react";
+import { Icon } from "./Icon";
 import { quotaCopy } from "./domain/cliQuota";
 import type { CliSelection } from "./domain/modelSelector";
 import { ModelSelector } from "./ModelSelector";
@@ -36,11 +37,11 @@ export function GenerationModelField({ id, kind, snapshot, controller, cliSelect
     <div id={id} className="generation-model-field" style={{ gridColumn: "1 / -1" }}>
       {snapshot.mode === "cli" && (cliSelection
         ? <CliModelControls selection={cliSelection} />
-        : <p role="status">{D4["D4-10"]}</p>)}
-      {snapshot.mode === "forbidden" ? <p role="alert">{D4["D4-07A"]}</p> : null}
+        : <p role="status"><Icon name="help" size={14} />{D4["D4-10"]}</p>)}
+      {snapshot.mode === "forbidden" ? <p role="alert"><Icon name="alert" size={14} />{D4["D4-07A"]}</p> : null}
       {snapshot.mode === "failed" ? (
         <>
-          <p role="alert">{D4["D4-08"]}</p>
+          <p role="alert"><Icon name="alert" size={14} />{D4["D4-08"]}</p>
           <button type="button" className="button button-secondary" onClick={controller.reload}>
             {RELOAD_MODELS_LABEL}
           </button>
@@ -128,13 +129,13 @@ export function CustomGenerationField({ id, custom, busy, showSettings = true }:
         <p>{copy.override}</p>
         {config.pin && <button type="button" className="button button-secondary"
           onClick={() => choose(config.pin!)}>{copy.recovery[1]} · {config.pin.model}</button>}
-        {selection?.ok && <p role="status">{fillTemplate(copy.summary, {
+        {selection?.ok && <p role="status"><Icon name="help" size={14} />{fillTemplate(copy.summary, {
           endpointOrigin: new URL(config.baseUrl).origin, protocol: config.protocol,
           modelId: selection.model, pricingStatus: price.badge,
         })}</p>}
       </>}
       <div id={active ? id : undefined}>
-        {problem && <p role="alert">{problem}</p>}
+        {problem && <p role="alert"><Icon name="alert" size={14} />{problem}</p>}
         {config && retired && <>
           <p>{retired.model} {retired.reasoningEffort}</p>
           <button type="button" className="button button-secondary" disabled={config.inactive ||
@@ -153,7 +154,7 @@ export function CustomGenerationField({ id, custom, busy, showSettings = true }:
 export function CustomResultWarnings({ warnings }: { warnings?: ReturnType<typeof resultWarnings> }) {
   return warnings?.map(({ badge, message }) => (
     <div role="alert" className="cloud-error-banner" key={badge} style={{ overflowWrap: "anywhere" }}>
-      <strong>{badge}</strong> {message}
+      <strong><Icon name="alert" size={14} />{badge}</strong> {message}
     </div>
   )) ?? null;
 }
@@ -227,7 +228,7 @@ function SpendAlerts({ session, generation }: { session: CloudSession; generatio
   if (!display) return null;
   const { notice, dismiss } = display;
   return <div style={{ gridColumn: "1 / -1", minWidth: 0, overflowWrap: "anywhere" }}>
-    <p role="status">{notice.notification}</p>
+    <p role="status"><Icon name="alert" size={14} />{notice.notification}</p>
     <dialog open aria-label={notice.title} style={{ position: "static", width: "auto", maxWidth: "100%",
       boxSizing: "border-box", background: "var(--surface-soft)", color: "inherit", border: "1px solid var(--line-strong)",
       borderRadius: "var(--radius-lg)" }}>
@@ -269,9 +270,9 @@ export function CliModelControls({ selection }: { selection: CliSelection }) {
         <div id={id + "-model-help"} className="field-hint">
           Applies to this request only and is not saved as a preference. Only models from this CLI's reviewed static list can be selected.
           {invalidModel ? (
-            <p role="alert" className="field-error">{modelRejectionMessage(name, rejectedModel)}</p>
+            <p role="alert" className="field-error"><Icon name="alert" size={14} />{modelRejectionMessage(name, rejectedModel)}</p>
           ) : (
-            <p role="status">{model === undefined
+            <p role="status"><Icon name="help" size={14} />{model === undefined
               ? `When no model is specified, ${name} uses its default model.`
               : `Selected model "${model}" will be invoked directly on ${name} for this request.`}</p>
           )}
@@ -289,7 +290,7 @@ export function CliModelControls({ selection }: { selection: CliSelection }) {
           Applies to this request only using this CLI's reviewed static reasoning-effort options.
           {hint && <p>{hint}</p>}
           {invalidEffort && (
-            <p role="alert" className="field-error">{`The selected reasoning effort is not allowed for ${name} with this model selection. Choose an enabled option or leave reasoning effort unset to use the CLI default.`}</p>
+            <p role="alert" className="field-error"><Icon name="alert" size={14} />{`The selected reasoning effort is not allowed for ${name} with this model selection. Choose an enabled option or leave reasoning effort unset to use the CLI default.`}</p>
           )}
         </div>
       </div>
@@ -315,9 +316,11 @@ export function CustomBatchResult({ custom, busy, resume }: {
   const needsConsent = batch.renewConsent;
   const canResume = config && canResumeConfig(config, batch);
   return <section style={{ minWidth: 0, overflowWrap: "anywhere" }} aria-label="批量生成结果">
-    {batch.message && <p className={batch.state === "halted" ? "cloud-error-banner" : "m2-notice"} role={batch.state === "halted" ? "alert" : "status"}>{batch.message}</p>}
+    {batch.message && <p className={batch.state === "halted" ? "cloud-error-banner" : "m2-notice"} role={batch.state === "halted" ? "alert" : "status"}>
+      <Icon name={batch.state === "halted" ? "alert" : "help"} size={14} />{batch.message}
+    </p>}
     {prompt && <div className="m2-notice" style={{ flexDirection: "column" }}>
-      <strong role="alert">{prompt[0]}</strong>
+      <strong role="alert"><Icon name="pause" size={14} />{prompt[0]}</strong>
       {canResume && endpointOrigin ? <>
         <p>{fillTemplate(prompt[1], { completedCount: String(batch.createdCount),
           remainingCount: String(remaining.length), endpointOrigin })}</p>
@@ -335,7 +338,7 @@ export function CustomBatchResult({ custom, busy, resume }: {
         </>}
         <button type="button" className="button button-primary" disabled={busy || (needsConsent && !confirmed)}
           onClick={() => resume({ productsApproved: confirmed })}>{prompt[2]}</button>
-      </> : <p role="alert">{copy.CONFIG_UNAVAILABLE}</p>}
+      </> : <p role="alert"><Icon name="alert" size={14} />{copy.CONFIG_UNAVAILABLE}</p>}
       <button type="button" className="button button-secondary" disabled={busy} onClick={cancelBatch}>{prompt[3]}</button>
     </div>}
     {batch.items.map(({ id, target, custom: receipt }) => <div key={id}>

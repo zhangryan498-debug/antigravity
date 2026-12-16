@@ -41,11 +41,11 @@ function WindowReading({ reading }: { reading: WindowResult }) {
         </>}
       </dl>
       {reading.status === "unreadable" && <>
-        <strong>{quotaCopy.unavailable}</strong>
+        <strong><Icon name="alert" size={14} />{quotaCopy.unavailable}</strong>
         <p>{quotaCopy.unavailableText}</p>
       </>}
       {reading.status === "exhausted" && <>
-        <strong>{quotaCopy.exhausted}</strong>
+        <strong><Icon name="pause" size={14} />{quotaCopy.exhausted}</strong>
         <p>{quotaCopy.exhaustedText}</p>
         <p className="field-hint">{bridgeCopy.exhausted}</p>
       </>}
@@ -56,13 +56,13 @@ function WindowReading({ reading }: { reading: WindowResult }) {
 export function QuotaReading({ card }: { card: QuotaCard }) {
   switch (card.status) {
     case "idle": return null;
-    case "loading": return <p role="status">{card.copy}</p>;
-    case "denied": return <p role="alert">{card.copy}</p>;
+    case "loading": return <p role="status"><Icon name="clock" size={14} />{card.copy}</p>;
+    case "denied": return <p role="alert"><Icon name="alert" size={14} />{card.copy}</p>;
     case "unavailable":
-      if (card.error?.error.code === "ACCESS_DENIED") return <p role="alert">{bridgeCopy.denied}</p>;
+      if (card.error?.error.code === "ACCESS_DENIED") return <p role="alert"><Icon name="alert" size={14} />{bridgeCopy.denied}</p>;
       return (
         <div role="status">
-          <strong>{card.badge}</strong>
+          <strong><Icon name="alert" size={14} />{card.badge}</strong>
           <p>{card.copy}</p>
           <p className="field-hint">{card.detail}</p>
         </div>
@@ -72,7 +72,7 @@ export function QuotaReading({ card }: { card: QuotaCard }) {
         <div role="status">
           {card.windows.map((reading, i) => <WindowReading key={i} reading={reading} />)}
           {card.helper && <p>{card.helper}</p>}
-          <dl><dt>{quotaCopy.refreshed}</dt><dd><time dateTime={card.refreshedAt}>{card.refreshedAt}</time></dd></dl>
+          <dl><dt><Icon name="clock" size={14} />{quotaCopy.refreshed}</dt><dd><time dateTime={card.refreshedAt}>{card.refreshedAt}</time></dd></dl>
         </div>
       );
   }
@@ -95,6 +95,7 @@ function QuotaCards({ bridge }: { bridge: Bridge }) {
   const pending = cards.filter(({ card }) => card?.status === "loading").length;
   const failed = cards.filter(({ card }) => card?.status === "unavailable" ||
     (card?.status === "windows" && card.windows.some(w => w.status === "unreadable"))).length;
+  const summary = all && refreshSummary(cards.length - pending, failed);
   return (
     <>
       <div className="cloud-form-actions">
@@ -104,7 +105,7 @@ function QuotaCards({ bridge }: { bridge: Bridge }) {
           {bridgeCopy.refreshAll}
         </button>
       </div>
-      <p role="status">{all && refreshSummary(cards.length - pending, failed)}</p>
+      <p role="status">{summary && <><Icon name={pending ? "repeat" : "alert"} size={14} />{summary}</>}</p>
       <div className="cli-quota-cards">
         {cards.map(({ cli, displayName, card }) => (
           <article className="card" key={cli} aria-labelledby={id + cli}>
@@ -181,7 +182,9 @@ export function CliQuotaDashboard({ bridge, target }: { bridge: Bridge; target?:
     <section className="card cli-quota" aria-labelledby={id} aria-describedby={id + "-visibility"}>
       <h2 id={id}>{quotaCopy.heading}</h2>
       <p id={id + "-visibility"}>{quotaCopy.visibility}</p>
-      {notice && <p role={notice === bridgeCopy.confirmed ? "status" : "alert"}>{notice}</p>}
+      {notice && <p role={notice === bridgeCopy.confirmed ? "status" : "alert"}>
+        <Icon name={notice === bridgeCopy.confirmed ? "check" : "alert"} size={14} />{notice}
+      </p>}
       {state ? (
         <>
           <div className="cloud-form-actions">
@@ -191,7 +194,7 @@ export function CliQuotaDashboard({ bridge, target }: { bridge: Bridge; target?:
               {bridgeCopy.disconnect}
             </button>
           </div>
-          {state.visible ? <QuotaCards key={state.generation} bridge={bridge} /> : <p role="alert">{bridgeCopy.quotaDenied}</p>}
+          {state.visible ? <QuotaCards key={state.generation} bridge={bridge} /> : <p role="alert"><Icon name="alert" size={14} />{bridgeCopy.quotaDenied}</p>}
         </>
       ) : (
         <>
@@ -213,7 +216,7 @@ export function CliQuotaDashboard({ bridge, target }: { bridge: Bridge; target?:
             {bridgeCopy.pair}
           </button>
           <div role="status">
-            <strong>{quotaCopy.unavailable}</strong>
+            <strong><Icon name="alert" size={14} />{quotaCopy.unavailable}</strong>
             <p>{quotaCopy.unavailableText}</p>
             <p>{bridgeCopy.unpaired}</p>
           </div>
@@ -262,13 +265,13 @@ export function failureMessage(result: BridgeError, name: string, maxChars: numb
 function Identity({ result, name }: Preview) {
   const { requestedModel, effectiveModel } = result;
   if (!effectiveModel) return <p role="alert">
-    {!requestedModel && "CLI default model · "}Model identity missing. {requestedModel
+    <Icon name="alert" size={14} />{!requestedModel && "CLI default model · "}Model identity missing. {requestedModel
       ? `Warning: ${name} did not report a model identity for requested: ${requestedModel}. The editable local preview is retained, and this result is not a verified model match.`
       : `Warning: ${name} used its default model path and did not report which model produced this output. The editable local preview is retained, and the model identity is not verified.`}
   </p>;
-  if (!requestedModel) return <p>CLI default model · CLI-reported model: {effectiveModel}</p>;
-  if (requestedModel !== effectiveModel) return <p role="alert">Model identity mismatch. Warning: model identity mismatch on {name} (requested: {requestedModel}, reported: {effectiveModel}). The editable local preview is retained, and this result is not a verified model match.</p>;
-  return <p>Verified model: {effectiveModel}</p>;
+  if (!requestedModel) return <p><Icon name="help" size={14} />CLI default model · CLI-reported model: {effectiveModel}</p>;
+  if (requestedModel !== effectiveModel) return <p role="alert"><Icon name="alert" size={14} />Model identity mismatch. Warning: model identity mismatch on {name} (requested: {requestedModel}, reported: {effectiveModel}). The editable local preview is retained, and this result is not a verified model match.</p>;
+  return <p><Icon name="check" size={14} />Verified model: {effectiveModel}</p>;
 }
 
 function batchHalt(error: BridgeError["error"], label: string, completed: number, total: number) {
@@ -294,7 +297,7 @@ export function CliPreview({ preview, apply, discard, confirm }: {
     <article aria-labelledby={id}>
       <h4 id={id}>{item.label} · {item.target.field}</h4>
       <Identity {...preview} />
-      {applied ? <p role="status">Applied to your local draft. Use the normal workspace save action to persist this change.</p> : <>
+      {applied ? <p role="status"><Icon name="check" size={14} />Applied to your local draft. Use the normal workspace save action to persist this change.</p> : <>
         <strong role="status" className="status-chip status-neutral"><Icon name="pen" size={14} />Local preview (unsaved)</strong>
         {result.suggestion.rationale && <>
           <h5>Rationale (read-only)</h5>
@@ -435,7 +438,7 @@ export function CliForm({ session, controller, snapshot, siteId, items, batch, t
           kind={formKind} cliSelection={selection} />
         <strong>Local CLI data disclosure</strong>
         <p>Sending to local {name}: only this item's target kind (product or site), target field, character limit, optional tone and language, and (for product targets) this single product's name and category. No item IDs, tenant, customer, cross-item, or secret data is sent.</p>
-        {!permitted && <p role="alert">{bridgeCopy.generateDenied}</p>}
+        {!permitted && <p role="alert"><Icon name="alert" size={14} />{bridgeCopy.generateDenied}</p>}
         {items.map(item => <button key={item.target.field} className="button button-primary" type="button"
           disabled={!permitted} onClick={() => void generate([item])}>
           {siteInline ? "生成建议 · " + item.target.field : editor ? item.target.field === "description" ? "生成详情描述建议" : "生成 SEO 标题建议" : "生成文案建议"}
@@ -449,8 +452,8 @@ export function CliForm({ session, controller, snapshot, siteId, items, batch, t
       {busy && <button type="button" className="button button-secondary" onClick={() => running.current?.abort()}>
         {batching.current ? "Cancel batch" : "Cancel generation"}
       </button>}
-      {message && <p role="alert">{message}</p>}
-      {summary && <p role={message ? "alert" : "status"}>{summary}</p>}
+      {message && <p role="alert"><Icon name="alert" size={14} />{message}</p>}
+      {summary && <p role={message ? "alert" : "status"}><Icon name={message ? "alert" : busy ? "repeat" : "circle"} size={14} />{summary}</p>}
       {visible.length > 0 && <h3>Local draft preview</h3>}
       {visible.map(p => (
         <CliPreview key={p.result.requestId} preview={p} apply={apply}

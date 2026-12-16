@@ -228,7 +228,7 @@ describe("configuration form (Q06(a), S-1, Q10, Q02(b), 4c(i))", () => {
     expect(html).toContain(copy.errors.formInvalid);
     expect(html).toContain(copy.errors.configNameInvalid);
     expect(html).toContain(copy.errors.priceDuplicate);
-    const nameError = /<p id="([^"]+)" class="custom-endpoints__error" role="alert">Enter a unique configuration name/.exec(html);
+    const nameError = /<p id="([^"]+)" class="custom-endpoints__error" role="alert"><svg[^>]*aria-hidden="true"[^>]*>.*?<\/svg>Enter a unique configuration name/.exec(html);
     expect(nameError).not.toBeNull();
     expect(html).toMatch(new RegExp(`aria-invalid="true" aria-describedby="[^"]*${nameError?.[1]}`));
     const ceiling = decode(render({ initialState: { ceilingDraft: "0", ceilingError: copy.errors.amountInvalid } }));

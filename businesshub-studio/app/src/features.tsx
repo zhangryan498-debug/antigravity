@@ -3561,7 +3561,7 @@ export function SiteCliFields({ state, session, activeSiteId, siteId, pending, o
   const site = owned();
   const models = useGenerationModelSelector(session, { open: Boolean(site), reopenKey: site?.id });
   if (models.snapshot.mode !== "cli") return null;
-  if (!site) return <p role="alert">{bridgeCopy.denied}</p>;
+  if (!site) return <p role="alert"><Icon name="alert" size={14} />{bridgeCopy.denied}</p>;
   return (
     <CliForm key={site.id} session={session} {...models} siteId={site.id} siteInline
       items={siteCliFields.map(field => ({ label: site.id, target: { kind: "site", field } }))}
@@ -4159,7 +4159,7 @@ export function Builder({
     if (!onSave(savedSite)) return;
     setDraft(savedSite);
   };
-  if (invalidSite) return <p role="alert">{bridgeCopy.denied}</p>;
+  if (invalidSite) return <p role="alert"><Icon name="alert" size={14} />{bridgeCopy.denied}</p>;
   if (unresolved && !cloudDenied) {
     return (
       <section className="card" role="status" data-testid="builder-cloud-unresolved">
@@ -7374,7 +7374,7 @@ export function SiteWorkspace({
           </button>
         </div>
       )}
-      {cloudSession && !activeSiteId?.trim() && <p role="alert">{bridgeCopy.denied}</p>}
+      {cloudSession && !activeSiteId?.trim() && <p role="alert"><Icon name="alert" size={14} />{bridgeCopy.denied}</p>}
       {cloudSession && activeSite && !activeSite.archived && !directoryDenied && activeCaps?.canEditSite && (
         <SiteCliFields state={state} session={cloudSession} activeSiteId={activeSiteId}
           siteId={activeSite.id} pending={builderPending} onDraft={onReplaceBuilderPending} />

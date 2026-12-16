@@ -1,0 +1,111 @@
+import { createHash, randomUUID } from "node:crypto";
+import type { Repository, Row } from "../../db/repository.js";
+import { hostingRevocationSchema, type Role } from "../../contracts.js";
+import { hostedPermissions } from "../workspace/permissions.js";
+import { fail, getJob, type Operation } from "./jobQueue.js";
+import { domainCommand, environments, listDomains, mutateDomain } from "./domainService.js";
+import { appendRevocation, listRevocations, type CacheTarget, type RetireCaches } from "./revocationService.js";
+
+type Request = {
+  tenantId:string; method:string; subPath:string; traceId:string; idemKey:string; query:URLSearchParams;
+  match?:string; reserved:string[];
+};
+export type HostingInput = Request & {actorId:string; siteId:string|null; action:string; id:string; body:unknown};
+export type HostingResult = {status:number;body:Row;caches?:CacheTarget[]};
+
+// Keep unfinished work private and durable in the same transaction as the mutation.
+function receipt(body:Row, pending:CacheTarget[] = []) {
+  return JSON.stringify(pending.length ? {body,pending} : body);
+}
+
+export type RetirementProgress = {
+  tenantId:string; actorId:string; idemKey:string; before:string; after:string;
+};
+
+export function* saveRetirementProgress(progress:RetirementProgress):Operation<Row> {
+  const {tenantId,actorId,idemKey,before,after} = progress;
+  // A concurrent retry can only remove work. Never overwrite a newer receipt.
+  yield [`UPDATE idempotency_keys SET response_json=?
+    WHERE tenant_id=? AND actor_id=? AND idem_key=? AND response_json=?`,after,tenantId,actorId,idemKey,before];
+  return {};
+}
+
+export async function handleHostingRoute(repo:Repository, request:Request, authenticate:()=>Promise<string>,
+  read:()=>Promise<unknown>, retireCaches?:RetireCaches) {
+  const {method,subPath} = request;
+  const site = /^\/sites\/([^/]+)\/hosting\/(environments|domains|jobs)(?:\/([^/]+)(?:\/(verify|promote|retire))?)?$/.exec(subPath);
+  let action:string;
+  if (subPath==="/hosting/revocations" && ["GET","POST"].includes(method)) action="revocations";
+  else if (site && method==="GET" && !site[4] && (site[2]==="jobs")===!!site[3]) action=site[2];
+  else if (site && method==="POST" && site[2]==="domains" && (!site[3] || site[4])) action=site[4]??"register";
+  else return;
+  const actorId = await authenticate();
+  const result = await repo.hosting({...request,actorId,action,siteId:site?decodeURIComponent(site[1]):null,
+    id:decodeURIComponent(site?.[3]??""),body:method==="POST"?await read():undefined});
+  if (result.caches?.length) {
+    if (!retireCaches) fail("ADAPTER_UNAVAILABLE");
+    const pending:CacheTarget[] = [];
+    for (const target of result.caches) {
+      try { await retireCaches({...target}); }
+      catch { pending.push(target); }
+    }
+    if (pending.length < result.caches.length) {
+      await repo.recordRetirementProgress({
+        tenantId:request.tenantId,actorId,idemKey:request.idemKey,
+        before:receipt(result.body,result.caches),after:receipt(result.body,pending),
+      });
+    }
+    if (pending.length) fail("ADAPTER_UNAVAILABLE");
+  }
+  return result;
+}
+
+export function* hostingOperation(input:HostingInput, rolesSql:string, project:(rows:Row[])=>{siteId:string;role:Role}[]):Operation<HostingResult> {
+  const {tenantId,actorId,siteId,method,action,id,traceId,idemKey,query} = input;
+  const [member] = yield [`SELECT m.role,u.email FROM memberships m JOIN users u ON u.id=m.user_id
+    WHERE m.tenant_id=? AND m.user_id=? AND m.status='active'`,tenantId,actorId];
+  if (!member) fail("SITE_NOT_FOUND");
+  const roles = project(yield [rolesSql,tenantId,actorId]);
+  const role = siteId===null ? member.role as Role : roles.find(r=>r.siteId===siteId)?.role;
+  if (!role) fail("SITE_NOT_FOUND");
+  const permission = method==="GET"?"hosting:read":siteId===null?"hosting:revoke":"hosting:domain_manage";
+  if (!hostedPermissions[role].includes(permission)) fail("PERMISSION_DENIED");
+  const now = new Date().toISOString();
+  const actor = {tenantId,actorId,role,traceId,now,email:String(member.email)};
+  const scope = {...actor,siteId:siteId??""};
+  const visible = roles.map(r=>r.siteId);
+  if (method==="GET") {
+    if (action==="revocations") return {status:200,body:yield* listRevocations(tenantId,visible,query)};
+    if (action==="domains") return {status:200,body:{domains:yield* listDomains(scope)}};
+    if (action==="environments") return {status:200,body:{environments:yield* environments(scope)}};
+    return {status:200,body:yield* getJob(scope,id)};
+  }
+  if (!idemKey) fail("IDEMPOTENCY_KEY_REQUIRED");
+  const command = siteId===null ? hostingRevocationSchema.parse(input.body) : domainCommand(action,input.body,input.match,input.reserved);
+  if ("siteId" in command && command.siteId!==null && !visible.includes(command.siteId)) fail("SITE_NOT_FOUND");
+  const path = "/api/v1/tenants/"+encodeURIComponent(tenantId)+input.subPath.split("/").map(p=>encodeURIComponent(decodeURIComponent(p))).join("/");
+  const digest = createHash("sha256").update(JSON.stringify(command)).digest("hex");
+  const cutoff = new Date(Date.parse(now)-90*86400000).toISOString();
+  const [cached] = yield ["SELECT * FROM idempotency_keys WHERE tenant_id=? AND idem_key=?",tenantId,idemKey];
+  if (cached) {
+    if (new Date(String(cached.created_at)).getTime()<=Date.parse(cutoff) &&
+        /^\/api\/v1\/tenants\/[^/]+\/(?:sites\/[^/]+\/)?hosting\//.test(String(cached.path))) {
+      yield ["DELETE FROM idempotency_keys WHERE tenant_id=? AND idem_key=? AND created_at<=?",tenantId,idemKey,cutoff];
+    } else {
+      if (cached.actor_id!==actorId || cached.method!==method || cached.path!==path || cached.request_digest!==digest)
+        fail("IDEMPOTENCY_KEY_CONFLICT");
+      const stored = typeof cached.response_json==="string" ? JSON.parse(cached.response_json) : cached.response_json;
+      const status = Number(cached.status_code);
+      return stored.pending ? {status,body:stored.body,caches:stored.pending} : {status,body:stored};
+    }
+  }
+  const result:HostingResult = "siteId" in command ? {status:201,...yield* appendRevocation(actor,command)} :
+    {status:action==="register"?201:action==="verify"?202:200,...yield* mutateDomain(scope,id,command)};
+  yield [`INSERT INTO audit_logs(id,tenant_id,actor_id,actor_email,actor_role,action,resource_type,resource_id,reason,trace_id,metadata_json,created_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,randomUUID(),tenantId,actorId,actor.email,role,"hosting."+action,siteId?"domain":"revocation",
+    String(result.body.revocationId??result.body.id??id),result.body.reason as string??null,traceId,
+    JSON.stringify({siteId:siteId??result.body.siteId}),now];
+  yield [`INSERT INTO idempotency_keys(tenant_id,idem_key,method,path,status_code,response_json,created_at,actor_id,request_digest,site_id)
+    VALUES (?,?,?,?,?,?,?,?,?,?)`,tenantId,idemKey,method,path,result.status,receipt(result.body,result.caches),now,actorId,digest,siteId];
+  return result;
+}

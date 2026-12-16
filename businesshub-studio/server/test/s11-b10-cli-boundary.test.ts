@@ -461,6 +461,18 @@ function dispatchInventory(source: string): string[] {
 }
 
 describe('P3 frozen runtime dispatch inventory', () => {
+  it('captures exactly one nested hosting dispatch inside the tenant branch', async () => {
+    const { createBusinessHubServer } = await import('../src/app');
+    const server = createBusinessHubServer({ repo: {} as never, appEnv: 'development' });
+    const source = Function.prototype.toString.call(server.listeners('request')[0]);
+    expect(source.match(/\bhandleHostingRoute\b/g)).toHaveLength(1);
+    const before = dispatchInventory(source);
+    const after = dispatchInventory(source.replace('handleHostingRoute', 'changedHostingRoute'));
+    const changed = before.filter((row,index) => row !== after[index]);
+    expect(changed.some(row => row.startsWith('if:tenantMatch:'))).toBe(true);
+    expect(changed.some(row => row.startsWith('if:subPath.startsWith') && row.includes('/hosting/'))).toBe(true);
+  });
+
   it('pins dispatch predicates and handler bodies and detects a disguised route', async () => {
     const { baseline, rows, source } = await reviewedRuntime();
     expect(rows.filter(row => row.startsWith('if:'))).toHaveLength(baseline.predicates);

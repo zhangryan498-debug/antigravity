@@ -1237,6 +1237,8 @@ class CustomSettlements extends TestSettlements {
 }
 
 export interface Repository {
+  readonly mediaRoot?:string;
+  mediaTransaction<T extends Row>(site:{tenantId:string}, operation:Generator<Statement,T,Row[]>):Promise<T>;
   hosting(input: HostingInput): Promise<HostingResult>;
   recordRetirementProgress(progress: RetirementProgress): Promise<void>;
   inspectCustomBatchRetirement(scope: BatchScope): Promise<{causes:string[]}>;
@@ -1399,6 +1401,7 @@ const liveEditLocks = new Set<DatabaseSync>();
 
 export class SqliteRepository implements Repository {
   readonly driver = "sqlite" as const;
+  readonly mediaRoot?:string;
   private readonly filePath?: string;
   private readonly editLocks = new Map<string, DatabaseSync>();
 
@@ -1547,6 +1550,9 @@ export class SqliteRepository implements Repository {
     await this.runSiteOperation(progress, saveRetirementProgress(progress));
   }
 
+  async mediaTransaction<T extends Row>(site:{tenantId:string}, operation:Generator<Statement,T,Row[]>) {
+    return this.runSiteOperation(site,operation);
+  }
   async hosting(input: HostingInput) {
     return this.runSiteOperation(input, hostingOperation(input,visibleRolesSql,visibleRoles), input.method === "GET");
   }
@@ -1575,6 +1581,7 @@ export class SqliteRepository implements Repository {
       migrateSqlite(this.db);
       if (dbPath !== ":memory:") {
         this.filePath = realpathSync(dbPath);
+        this.mediaRoot = this.filePath + ".hosted-media";
         this.db.exec("BEGIN IMMEDIATE");
         this.reconcileEditOwners();
         this.db.exec("COMMIT");
@@ -2704,6 +2711,9 @@ export class PostgresRepository implements Repository {
     await this.runSiteOperation(progress, saveRetirementProgress(progress));
   }
 
+  async mediaTransaction<T extends Row>(site:{tenantId:string}, operation:Generator<Statement,T,Row[]>) {
+    return this.runSiteOperation(site,operation);
+  }
   async hosting(input: HostingInput) {
     return this.runSiteOperation(input, hostingOperation(input,visibleRolesSql,visibleRoles), input.method === "GET");
   }

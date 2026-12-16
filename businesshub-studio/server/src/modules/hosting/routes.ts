@@ -1,3 +1,5 @@
+import type { IncomingMessage } from "node:http";
+import { intakeAsset, privateMediaStorage, readAsset, reserveAsset } from "./mediaIntake.js";
 import { createHash, randomUUID } from "node:crypto";
 import type { Repository, Row } from "../../db/repository.js";
 import { hostingRevocationSchema, type Role } from "../../contracts.js";
@@ -30,16 +32,29 @@ export function* saveRetirementProgress(progress:RetirementProgress):Operation<R
   return {};
 }
 
-export async function handleHostingRoute(repo:Repository, request:Request, authenticate:()=>Promise<string>,
+export async function handleHostingRoute(repo:Repository, upload:IncomingMessage|undefined, request:Request, authenticate:()=>Promise<string>,
   read:()=>Promise<unknown>, retireCaches?:RetireCaches) {
   const {method,subPath} = request;
-  const site = /^\/sites\/([^/]+)\/hosting\/(environments|domains|jobs)(?:\/([^/]+)(?:\/(verify|promote|retire))?)?$/.exec(subPath);
+  const site = /^\/sites\/([^/]+)\/hosting\/(environments|domains|jobs|assets)(?:\/([^/]+)(?:\/(verify|promote|retire))?)?$/.exec(subPath);
   let action:string;
   if (subPath==="/hosting/revocations" && ["GET","POST"].includes(method)) action="revocations";
-  else if (site && method==="GET" && !site[4] && (site[2]==="jobs")===!!site[3]) action=site[2];
+  else if (site && method==="GET" && !site[4] && (["jobs","assets"].includes(site[2]))===!!site[3]) action=site[2];
   else if (site && method==="POST" && site[2]==="domains" && (!site[3] || site[4])) action=site[4]??"register";
+  else if (site && method==="POST" && site[2]==="assets" && !site[3]) {
+    action="assets";
+  }
   else return;
   const actorId = await authenticate();
+  if (action==="assets" && method==="POST" && site) {
+    if (!upload || !/^image\/(?:png|jpeg|webp)$/i.test(upload.headers["content-type"]??"")) fail("VALIDATION_FAILED");
+    const metadata = upload.headers["x-asset-metadata"];
+    if (typeof metadata!=="string") fail("VALIDATION_FAILED");
+    let body:unknown;
+    try { body=JSON.parse(metadata); } catch { fail("VALIDATION_FAILED"); }
+    // Keep the socket writable for 413 when the byte limit ends iteration early.
+    return intakeAsset(repo,{...request,actorId,action,siteId:decodeURIComponent(site[1]),id:"",body},
+      upload.iterator({destroyOnReturn:false}),privateMediaStorage(repo.mediaRoot));
+  }
   const result = await repo.hosting({...request,actorId,action,siteId:site?decodeURIComponent(site[1]):null,
     id:decodeURIComponent(site?.[3]??""),body:method==="POST"?await read():undefined});
   if (result.caches?.length) {
@@ -68,19 +83,21 @@ export function* hostingOperation(input:HostingInput, rolesSql:string, project:(
   const roles = project(yield [rolesSql,tenantId,actorId]);
   const role = siteId===null ? member.role as Role : roles.find(r=>r.siteId===siteId)?.role;
   if (!role) fail("SITE_NOT_FOUND");
-  const permission = method==="GET"?"hosting:read":siteId===null?"hosting:revoke":"hosting:domain_manage";
+  const permission = method==="GET"?"hosting:read":action==="assets"?"hosting:upload":siteId===null?"hosting:revoke":"hosting:domain_manage";
   if (!hostedPermissions[role].includes(permission)) fail("PERMISSION_DENIED");
   const now = new Date().toISOString();
   const actor = {tenantId,actorId,role,traceId,now,email:String(member.email)};
   const scope = {...actor,siteId:siteId??""};
   const visible = roles.map(r=>r.siteId);
   if (method==="GET") {
+    if (action==="assets") return {status:200,body:yield* readAsset(scope,id)};
     if (action==="revocations") return {status:200,body:yield* listRevocations(tenantId,visible,query)};
     if (action==="domains") return {status:200,body:{domains:yield* listDomains(scope)}};
     if (action==="environments") return {status:200,body:{environments:yield* environments(scope)}};
     return {status:200,body:yield* getJob(scope,id)};
   }
   if (!idemKey) fail("IDEMPOTENCY_KEY_REQUIRED");
+  if (action==="assets") return yield* reserveAsset(scope,input);
   const command = siteId===null ? hostingRevocationSchema.parse(input.body) : domainCommand(action,input.body,input.match,input.reserved);
   if ("siteId" in command && command.siteId!==null && !visible.includes(command.siteId)) fail("SITE_NOT_FOUND");
   const path = "/api/v1/tenants/"+encodeURIComponent(tenantId)+input.subPath.split("/").map(p=>encodeURIComponent(decodeURIComponent(p))).join("/");

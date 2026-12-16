@@ -1,3 +1,6 @@
+import { vi } from "vitest";
+import { CloudApiError, hostedSite, hostedRevocations, type CloudSession } from "./cloudClient";
+import { CloudRequestGuard, SiteRequestFence, StaleCloudResponseError } from "./cloudRequestGuard";
 import { expect, expectTypeOf, it } from "vitest";
 import type { z } from "zod";
 import * as h from "./hostedPublishing";
@@ -211,4 +214,153 @@ it("keeps hosted DTOs free of browser storage and network calls", async () => {
   const { readFileSync } = await import(fsModule);
   const source: string = readFileSync(new URL("./hostedPublishing.ts", import.meta.url), "utf8");
   expect(source).not.toMatch(/(?:local|session)storage|indexeddb|\bfetch\b/i);
+});
+
+const session: CloudSession = {
+  token: "demo", role: "owner", permissions: [],
+  user: { id: "u", email: "", displayName: "" },
+  tenant: { id: "a/b", name: "", slug: "", dailyBudgetUsdMicros: 0, aiCircuitOpen: false },
+};
+const tenant = "/api/v1/tenants/a%2Fb";
+const root = tenant + "/sites/s%20x/hosting";
+const key = "intent 1";
+
+function stub(response: unknown, status = 200) {
+  const fetchImpl = vi.fn<typeof fetch>(async () => Response.json(response, { status }));
+  const site = hostedSite(session, "s x", { fetchImpl });
+  const registry = hostedRevocations(session, { fetchImpl });
+  function check(path: string, body?: object) {
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchImpl.mock.calls[0];
+    expect(url).toBe(path);
+    expect(init?.method).toBe(body ? "POST" : "GET");
+    expect(init?.headers).toEqual({
+      Authorization: "Bearer demo",
+      ...(body && { "Idempotency-Key": "hosting:intent%201", "Content-Type": "application/json" }),
+    });
+    expect(init?.body ? JSON.parse(String(init.body)) : undefined).toEqual(body);
+  }
+  return { site, registry, check, fetchImpl };
+}
+
+it("requests scoped reads and keeps the revocation cursor opaque", async () => {
+  const e = stub(valid.environmentsSchema);
+  expect(await e.site.environments()).toEqual(valid.environmentsSchema);
+  e.check(root + "/environments");
+  const d = stub(valid.domainsSchema);
+  expect(await d.site.domains()).toEqual(valid.domainsSchema);
+  d.check(root + "/domains");
+  const j = stub(valid.hostedJobSchema);
+  expect(await j.site.job("j/1")).toEqual(valid.hostedJobSchema);
+  j.check(root + "/jobs/j%2F1");
+  const p = stub(valid.rollbackPreviewSchema);
+  expect(await p.site.rollbackPreview("t")).toEqual(valid.rollbackPreviewSchema);
+  p.check(root + "/releases/t/rollback-preview");
+  const r = stub(valid.revocationsSchema);
+  expect(await r.registry.list({ siteId: "s x", limit: 2, cursor: "YWJj" })).toEqual(valid.revocationsSchema);
+  r.check(tenant + "/hosting/revocations?siteId=s+x&cursor=YWJj&limit=2");
+  const write = stub(revocation, 201);
+  expect(await write.registry.revoke(key, { targetKind: "product", targetId: "p", reason })).toEqual(revocation);
+  write.check(tenant + "/hosting/revocations", { ...target, reason, siteId: null });
+});
+
+it("sends domain generations, incumbent, environment and stable keys", async () => {
+  const reg = stub(domain, 201);
+  await reg.site.register(key, h.registerDomainSchema.parse(valid.registerDomainSchema));
+  reg.check(root + "/domains", valid.registerDomainSchema);
+  const promote = stub(domain);
+  await promote.site.promote("d", key, h.promoteDomainSchema.parse(valid.promoteDomainSchema));
+  promote.check(root + "/domains/d/promote", valid.promoteDomainSchema);
+  const version = { environment: "preview", expectedDomainGeneration: 1 } as const;
+  const verify = stub(accepted, 202);
+  await verify.site.verify("d", key, version);
+  verify.check(root + "/domains/d/verify", version);
+  const retire = stub(domain);
+  await retire.site.retire("d", key, version);
+  retire.check(root + "/domains/d/retire", version);
+});
+
+it("selects only frozen fields before strict capture and detail parsing", async () => {
+  const raw = { ...capture, preflight: {}, diffSummary: {} };
+  expect(h.captureFieldsSchema.safeParse(raw).success).toBe(false);
+  const c = stub(raw, 201);
+  expect(await c.site.capture(key, valid.captureSchema)).toEqual(capture);
+  c.check(root + "/releases", valid.captureSchema);
+  const detail = { ...valid.releaseFieldsSchema, checks: [], actors: [] };
+  expect(h.releaseFieldsSchema.safeParse(detail).success).toBe(false);
+  const d = stub(detail);
+  expect(await d.site.detail("t")).toEqual(valid.releaseFieldsSchema);
+  d.check(root + "/releases/t");
+  await expect(stub({ ...detail, version: 0 }).site.detail("t")).rejects.toThrow();
+});
+
+it("validates release transitions and sends exact preconditions", async () => {
+  const path = root + "/releases/t/";
+  const preview = stub(accepted, 202);
+  await preview.site.preview("t", key, valid.previewSchema);
+  preview.check(path + "preview", valid.previewSchema);
+  const s = stub(valid.releaseFieldsSchema);
+  await s.site.submit("t", key, submit);
+  s.check(path + "submit", submit);
+  const a = stub(valid.releaseFieldsSchema);
+  await a.site.approve("t", key, valid.approveSchema);
+  a.check(path + "approve", valid.approveSchema);
+  const r = stub(valid.releaseFieldsSchema);
+  await r.site.reject("t", key, valid.rejectSchema);
+  r.check(path + "reject", valid.rejectSchema);
+  const pub = stub(accepted, 202);
+  await pub.site.publish("t", key, valid.publishSchema);
+  pub.check(path + "publish", valid.publishSchema);
+  const back = stub(valid.rollbackAcceptedSchema, 202);
+  expect(await back.site.rollback("t", key, rollback)).toEqual(valid.rollbackAcceptedSchema);
+  back.check(path + "rollback", rollback);
+  const u = stub(env);
+  await u.site.unpublish("production", key, valid.unpublishSchema);
+  u.check(root + "/environments/production/unpublish", valid.unpublishSchema);
+});
+
+it("rejects invalid inputs before sending, rejects malformed responses and preserves cloud errors", async () => {
+  const bad = stub({ ...valid.domainsSchema, extra: true });
+  await expect(bad.site.retire("d", key, { environment: "preview", expectedDomainGeneration: 0 })).rejects.toThrow();
+  await expect(bad.site.publish("t", " ", valid.publishSchema)).rejects.toThrow();
+  await expect(bad.registry.list({ limit: 51 })).rejects.toThrow();
+  expect(bad.fetchImpl).not.toHaveBeenCalled();
+  await expect(bad.site.domains()).rejects.toThrow();
+  await expect(stub(accepted).site.rollback("t", key, rollback)).rejects.toThrow();
+  const malformed = stub({ ...valid.hostingErrorSchema, extra: true }, 409);
+  await expect(malformed.site.domains()).rejects.toMatchObject({ name: "ZodError" });
+  const validation = stub({ error: { code: "VALIDATION_FAILED", message: "invalid", issues: [] } }, 422);
+  await expect(validation.site.domains()).rejects.toMatchObject({ code: "VALIDATION_FAILED" });
+  const error = stub(valid.hostingErrorSchema, 409);
+  await expect(error.site.domains()).rejects.toBeInstanceOf(CloudApiError);
+  await expect(error.site.domains()).rejects.toMatchObject({ code: "DOMAIN_NOT_READY", statusCode: 409 });
+});
+
+it.each(["siteId", "tenantId", "accountId", "logout"])("never applies a hosted result after %s changes", async change => {
+  const guard = new CloudRequestGuard(session);
+  const scope = { siteId: "s", tenantId: session.tenant.id, accountId: session.user.id };
+  const fence = new SiteRequestFence(guard, scope);
+  let finish!: (response: Response) => void;
+  const pending = new Promise<Response>(resolve => { finish = resolve; });
+  const fetchImpl = vi.fn<typeof fetch>(() => pending);
+  const client = hostedSite(session, "s", { fence, fetchImpl });
+  const apply = vi.fn();
+  const result = client.domains().then(apply);
+  expect(fetchImpl).toHaveBeenCalledOnce();
+  if (change === "logout") guard.noteSession(null);
+  else fence.noteScope({ ...scope, [change]: "next" });
+  finish(Response.json(valid.domainsSchema));
+  await expect(result).rejects.toBeInstanceOf(StaleCloudResponseError);
+  expect(apply).not.toHaveBeenCalled();
+  await expect(client.domains()).rejects.toBeInstanceOf(StaleCloudResponseError);
+  expect(fetchImpl).toHaveBeenCalledOnce();
+});
+
+it("keeps hosted methods independent of browser storage and saved sessions", async () => {
+  const fsModule = "node:fs";
+  const { readFileSync } = await import(fsModule);
+  const source: string = readFileSync(new URL("./cloudClient.ts", import.meta.url), "utf8");
+  const start = source.indexOf("// M3 hosted transport");
+  expect(start).toBeGreaterThan(0);
+  expect(source.slice(start)).not.toMatch(/(?:local|session)storage|indexeddb|(?:save|loadSaved|clear)CloudSession/i);
 });

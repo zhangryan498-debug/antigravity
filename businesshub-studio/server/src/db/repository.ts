@@ -1,3 +1,4 @@
+import { hostingOperation, saveRetirementProgress, type RetirementProgress, type HostingInput, type HostingResult } from "../modules/hosting/routes.js";
 import { AiSettingsError, openCustomCredential, sealCustomCredential } from "../modules/ai/settings.js";
 import type { CredentialKeys } from "../modules/shopify/credentials.js";
 import { listingBlockers, reconcileListing } from "../modules/workspace/siteReconciler.js";
@@ -246,7 +247,7 @@ function redactMetadata(meta: Record<string, unknown>): Record<string, unknown> 
 
 type SiteRoleView = NonNullable<ReturnType<typeof siteProjection>>;
 type GrantInput = { tenantId: string; siteId: string; actorId: string; traceId: string; memberId?: string; method: string; role?: Role; revision?: number };
-type Row = Record<string, unknown>;
+export type Row = Record<string, unknown>;
 const visibleRolesSql = `SELECT s.id, s.lifecycle_status, m.role AS tenant_role, b.role AS binding FROM memberships m
   JOIN sites s ON s.tenant_id=m.tenant_id LEFT JOIN site_role_bindings b ON b.tenant_id=m.tenant_id AND b.site_id=s.id AND b.user_id=m.user_id
   WHERE m.tenant_id=? AND m.user_id=? AND m.status='active' ORDER BY s.id`;
@@ -281,7 +282,7 @@ function authorizeLegacySave(rows: Row[], stored: unknown, incoming: StudioState
   authorizeWorkspaceChange(role,current,merged,site.permissions);
   return merged;
 }
-type Statement = [string, ...(string | number | null)[]];
+export type Statement = [string, ...(string | number | null)[]];
 function* grantOperation(input: GrantInput): Generator<Statement, Record<string, unknown>, Row[]> {
   const { tenantId, siteId, actorId, memberId, method, traceId } = input;
   const [actor] = yield [`SELECT m.role,u.email FROM memberships m JOIN users u ON u.id=m.user_id
@@ -1236,6 +1237,8 @@ class CustomSettlements extends TestSettlements {
 }
 
 export interface Repository {
+  hosting(input: HostingInput): Promise<HostingResult>;
+  recordRetirementProgress(progress: RetirementProgress): Promise<void>;
   inspectCustomBatchRetirement(scope: BatchScope): Promise<{causes:string[]}>;
   customAi(input: CustomInput, keys?: CredentialKeys): Promise<Row>;
   getSiteGenerationDraft(tenantId: string, siteId: string, userId: string): Promise<StudioState["site"] | undefined>;
@@ -1538,6 +1541,14 @@ export class SqliteRepository implements Repository {
     } finally {
       if (action.kind === "cancelEdit") this.releaseEditLock(ref);
     }
+  }
+
+  async recordRetirementProgress(progress: RetirementProgress) {
+    await this.runSiteOperation(progress, saveRetirementProgress(progress));
+  }
+
+  async hosting(input: HostingInput) {
+    return this.runSiteOperation(input, hostingOperation(input,visibleRolesSql,visibleRoles), input.method === "GET");
   }
 
   async siteGrant(input: GrantInput) { return this.runSiteOperation(input,grantOperation(input)); }
@@ -2687,6 +2698,14 @@ export class PostgresRepository implements Repository {
     if (input.action.kind === "alertsSummary") return this.runSiteOperation(input, customOperation(input), true);
     if (input.action.kind === "ackAlert") return this.runSiteOperation(input, customOperation(input), false, input.userId);
     return this.testSettlements.run(input, keys, op => this.runSiteOperation(input, op, false, input.userId));
+  }
+
+  async recordRetirementProgress(progress: RetirementProgress) {
+    await this.runSiteOperation(progress, saveRetirementProgress(progress));
+  }
+
+  async hosting(input: HostingInput) {
+    return this.runSiteOperation(input, hostingOperation(input,visibleRolesSql,visibleRoles), input.method === "GET");
   }
 
   async siteGrant(input: GrantInput) { return this.runSiteOperation(input,grantOperation(input)); }

@@ -145,3 +145,14 @@ export function permitsSiteReferences(value: unknown, visible: Set<string>): boo
     return permitsSiteReferences(item,visible);
   });
 }
+
+const readHosting = ["hosting:read", "hosting:preview"] as const;
+const editHosting = [...readHosting, "hosting:upload", "hosting:stage", "hosting:submit"] as const;
+const manageHosting = [...editHosting, "hosting:approve", "hosting:publish", "hosting:rollback",
+  "hosting:domain_manage", "hosting:unpublish", "hosting:revoke"] as const;
+export type HostingPermission = typeof manageHosting[number];
+export const hostedPermissions: Record<Role, readonly HostingPermission[]> = {
+  viewer: readHosting, merchandiser: readHosting, editor: editHosting,
+  reviewer: [...readHosting, "hosting:approve"], operator: [...editHosting, "hosting:publish"],
+  owner: manageHosting, admin: manageHosting,
+};

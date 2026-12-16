@@ -1,3 +1,4 @@
+import { handleHostingRoute } from "./modules/hosting/routes.js";
 import { createHash } from "node:crypto";
 import { randomBytes } from "node:crypto";
 import { getHeapStatistics } from "node:v8";
@@ -75,6 +76,8 @@ import {
 export type AppEnv = "development" | "production";
 
 export type ServerOptions = {
+  retireCaches?: import("./modules/hosting/revocationService.js").RetireCaches;
+  reservedHostingHosts?: string[];
   repo: Repository;
   appEnv?: AppEnv;
   providerConfig?: ProviderEnvConfig;
@@ -1139,6 +1142,19 @@ export function createBusinessHubServer(options: ServerOptions) {
           typeof req.headers["idempotency-key"] === "string"
             ? req.headers["idempotency-key"].trim()
             : "";
+
+        if (subPath.startsWith("/hosting/") || /^\/sites\/[^/]+\/hosting\//.test(subPath)) {
+          const reserved = [...(options.reservedHostingHosts ?? []), ...rawCorsList.flatMap(origin => {
+            try { return [new URL(origin).hostname]; } catch { return []; }
+          }), (req.headers.host ?? "").split(":")[0]].map(host => host.toLowerCase().replace(/\.$/,""));
+          const hosted = await handleHostingRoute(repo, {
+            tenantId,method,subPath,traceId,idemKey,query:url.searchParams,match:req.headers["if-match"],reserved,
+          }, async () => (await requireAuth(req)).session.user.id, () => readJsonBody(req,true), options.retireCaches);
+          if (hosted) {
+            sendJson(req,res,hosted.status,hosted.body,traceId,{"Cache-Control":"private, no-store"});
+            return;
+          }
+        }
 
         const siteAccess = async (actorId: string) => {
           const roles = await repo.listSiteRoles(tenantId, actorId);

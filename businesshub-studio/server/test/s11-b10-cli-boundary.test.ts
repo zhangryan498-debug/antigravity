@@ -411,6 +411,9 @@ const reviewedBaselines = [
   { commit: 'd457ecee8254a0a0fa7e13cab73c1845765d2aec', app: 'd25593ae34eeea40e7358be63b8b653303fd4641',
     src: 'a676238ba546b38414769da204a03642a41dad73', sql: '019a19da2a41116e5324f9a4e1593dfe8f7added', expectsPin: true,
     predicates: 50, rows: 56, digest: 'fdbf6fd28761b25b75138629f3e14579cffab77b9120de461703ac982eebf20f' },
+  { commit: '29dd385cecc5f5135495866c0a4c15704295b885', app: '8354d3af5d5a308ab7ea82c764ad16eafd937f88',
+    src: '2506d10fa4c56d7a396bd7076ef885a46ed61134', sql: '019a19da2a41116e5324f9a4e1593dfe8f7added', expectsPin: true,
+    predicates: 51, rows: 57, digest: '5e3991680ae308e9b235989f90b95006446020bcaef007f2ec19c1bd232ead1f' },
 ] as const;
 
 type Tuple = { app: string; src: string; sql: string; digest: string };
@@ -461,6 +464,18 @@ function dispatchInventory(source: string): string[] {
 }
 
 describe('P3 frozen runtime dispatch inventory', () => {
+  it('captures exactly one nested hosting dispatch inside the tenant branch', async () => {
+    const { createBusinessHubServer } = await import('../src/app');
+    const server = createBusinessHubServer({ repo: {} as never, appEnv: 'development' });
+    const source = Function.prototype.toString.call(server.listeners('request')[0]);
+    expect(source.match(/\bhandleHostingRoute\b/g)).toHaveLength(1);
+    const before = dispatchInventory(source);
+    const after = dispatchInventory(source.replace('handleHostingRoute', 'changedHostingRoute'));
+    const changed = before.filter((row,index) => row !== after[index]);
+    expect(changed.some(row => row.startsWith('if:tenantMatch:'))).toBe(true);
+    expect(changed.some(row => row.startsWith('if:subPath.startsWith') && row.includes('/hosting/'))).toBe(true);
+  });
+
   it('pins dispatch predicates and handler bodies and detects a disguised route', async () => {
     const { baseline, rows, source } = await reviewedRuntime();
     expect(rows.filter(row => row.startsWith('if:'))).toHaveLength(baseline.predicates);

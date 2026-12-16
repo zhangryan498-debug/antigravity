@@ -717,3 +717,71 @@ export const customTestResponseSchema = z.union([
   z.object({ ...testIdentity, ...testCounts, usageStatus: z.literal("returned"), spendCalculated: z.literal(true),
     costUsd: z.number().finite().nonnegative() }).strict(),
 ]).refine(r => (r.identityStatus === "verified") === (r.requestedModel === r.returnedModel));
+
+const hostingEnvironmentSchema = z.enum(["preview","production"]);
+export const domainGenerationSchema = z.number().int().positive();
+const hostingIncumbent = {
+  environment:hostingEnvironmentSchema, expectedEnvironmentGeneration:z.number().int().nonnegative(),
+  expectedIncumbentPrimaryId:z.string().min(1).nullable(),
+  expectedIncumbentPrimaryGeneration:z.number().int().nonnegative(),
+};
+export const registerDomainSchema = z.strictObject({...hostingIncumbent,hostname:z.string().trim().regex(/^[a-zA-Z0-9.-]+$/).toLowerCase()});
+export const promoteDomainSchema = z.strictObject({...hostingIncumbent,expectedDomainGeneration:domainGenerationSchema});
+export const versionedDomainSchema = z.strictObject({environment:hostingEnvironmentSchema,expectedDomainGeneration:domainGenerationSchema.optional()});
+
+export const hostingRevocationSchema = z.strictObject({
+  siteId:z.string().min(1).nullable().default(null),targetKind:z.enum(["product","release","asset"]),
+  targetId:z.string().trim().min(1),reason:z.string().trim().min(1),
+});
+export const revocationLimitSchema = z.coerce.number().int().min(1).max(50);
+export const revocationCursorSchema = z.uuid();
+
+export type HostingEnvironment = z.infer<typeof hostingEnvironmentSchema>;
+export type RegisterDomainInput = z.infer<typeof registerDomainSchema>;
+export type PromoteDomainInput = z.infer<typeof promoteDomainSchema>;
+export type HostingRevocationInput = z.infer<typeof hostingRevocationSchema>;
+export type HostedDomain = {
+  id:string; environment:HostingEnvironment; kind:"custom"; hostname:string; isPrimary:boolean; domainGeneration:number;
+  status:"pending_ownership"|"verified_ownership"|"tls_pending"|"ready"|"failed"|"suspended"|"retired";
+  ownershipVerifiedAt:string|null; tlsVerifiedAt:string|null; lastCheckedAt:string|null; expiresAt:string|null;
+  challengeExpiresAt:string|null; lastErrorCode:string|null; proofReady:boolean; dnsVerified:boolean;
+  challengeInstructions:{type:"TXT";name:string}|null;
+};
+export type HostedEnvironment = {
+  environment:HostingEnvironment; generation:number; status:"empty"|"live"|"degraded"|"unpublished";
+  currentReleaseId:string|null; activeDomainBindingId:string|null; activeDomainGeneration:number|null;
+  activeBundleKey:string|null; activeContentManifestSha256:string|null; activatedAt:string|null;
+  activeHostname:string|null; primaryHostname:string|null; primaryProofReady:boolean; activeProofReady:boolean;
+  measuredHealth:{
+    status:"unobserved"|"unknown"|"healthy"|"degraded"|"stale";
+    source:"none"|"pre_commit_probe"|"post_commit_monitor"|"domain_monitor";
+    checkedAt:string|null; freshUntil:string|null; generationChecked:number|null; detailCode:string|null;
+  };
+};
+export type HostedJob = {
+  jobId:string; targetId:string; stage:string; attempt:number; traceId:string;
+  status:"queued"|"running"|"failed"|"succeeded"|"dead_letter"; safeErrorCode:string|null;
+};
+export type RevocationTarget = {targetKind:"asset"|"product"|"release"; targetId:string};
+export type HostedRevocation = RevocationTarget & {
+  revocationId:string; siteId:string|null; reason:string; revokedBy:string; revokedAt:string;
+};
+export type RollbackPreview = {
+  currentProductionGeneration:number; incumbentReleaseId:string|null; targetReleaseId:string;
+  withdrawnProductIds:string[]; revokedTargets:RevocationTarget[]; withdrawalPolicy:"8b-Permissive-Withdrawal";
+  eligible:boolean; rollbackPreviewDigest:string;
+  diff:{added:string[]; modified:string[]; unchanged:string[]; removed:string[]};
+};
+export const hostingErrors = {
+  SITE_NOT_FOUND:404, JOB_NOT_FOUND:404, DOMAIN_NOT_FOUND:404, RELEASE_NOT_FOUND:404, ASSET_NOT_FOUND:404,
+  PERMISSION_DENIED:403, SEPARATION_OF_DUTIES_REQUIRED:403, IDEMPOTENCY_KEY_REQUIRED:400,
+  IDEMPOTENCY_KEY_CONFLICT:409, VERSION_CONFLICT:409, APPROVAL_STALE_DOMAIN:409, APPROVAL_STALE_POLICY:409,
+  DOMAIN_PROOF_EXPIRED:409, DOMAIN_PROOF_SUSPENDED:409, DOMAIN_NOT_READY:409, DOMAIN_DNS_MISMATCH:409,
+  DOMAIN_ENVIRONMENT_MISMATCH:409, DOMAIN_RETIRE_FORBIDDEN_PRIMARY_OR_ACTIVE:409, DOMAIN_ALREADY_RETIRED:409,
+  HOSTNAME_IN_USE:409, DOMAIN_SLOT_OCCUPIED:409, LIVE_RELEASE_HOST_MISMATCH:409, SITE_HOSTING_ACTIVE:409,
+  ROLLBACK_WITHDRAWAL_DISCLOSURE_STALE:409, INVALID_STATE:409, PAYLOAD_TOO_LARGE:413,
+  PLATFORM_MANAGED_DOMAIN_UNSUPPORTED_FOR_STUDIO_HOSTING:422, PREVIEW_DOMAIN_NOT_READY:422,
+  PRODUCTION_DOMAIN_NOT_READY:422, RELEASE_CHECK_FAILED:422, RELEASE_MEDIA_MISSING:422,
+  ROLLBACK_CONTAINS_REVOKED_CONTENT:422, RELEASE_CONTAINS_REVOKED_CONTENT:422, VALIDATION_FAILED:422,
+  RATE_LIMITED:429, ADAPTER_UNAVAILABLE:503,
+} as const;

@@ -651,3 +651,99 @@ z.tooltip    = 500
 - [ ] Sweep #11 新增与改动样式仅引用 `app/src/styles.css` 既有 `:root` 变量，零原始十六进制色值与未 token 化色值；文本与状态对比度满足 WCAG AA `>= 4.5:1`。
 - [ ] 受限主机态、配额 `Status unavailable` / `0% remaining`、刷新中与错误/警告态均具备非颜色可见文案与规范 ARIA（`role="status"`/`role="alert"`/`aria-invalid`/`aria-describedby`/`aria-busy`），且 `Status unavailable` 与 `0% remaining` 不阻断 CLI 提交。
 - [ ] 未对下游待实现切片（`S11-F3a` R2 预警确认 UI、`S11-F3b` 自定义批量 UI）编造未落地 Token、状态或组件契约。
+
+## 10. M3 托管发布设计契约（增量）
+
+本节是 `M3-FE-1` 至 `M3-FE-4` 托管发布界面的设计契约，依据锁定框架 `m3-framework-converged-r8.md`（`C4FA95BA`）L974 与 L1079。全部可见文案以 `artifacts/next-phase/m3-hosted-publishing/m3-ui-copy-spec.md`（`d2fbbd7a`，Role 2 第 2 轮 APPROVED）为唯一来源；本节只规定 Token、图标、ARIA 与交互规则，不另写文案。
+
+### 10.1 范围与 Token 护栏
+
+- **零原始十六进制色值与零新增 Token**：M3 新增样式仅引用 `app/src/styles.css`（`b7b609bb`）既有 `:root` 变量，禁止写入原始十六进制色值或 `rgb`/`rgba` 常量，也不新增任何 CSS 变量。
+- **徽标形态**：所有 M3 状态徽标复用 `.status-chip` 形态：文字 `var(--*-ink)`、底色 `var(--*-soft)`、描边 `1px solid var(--*-border)`、圆角 `var(--radius-pill)`。
+- **允许的 6 组三元组**（均为既有变量）：
+  1. 成功阶：`var(--teal-ink)` / `var(--teal-soft)` / `var(--teal-border)`
+  2. 信息/进行中阶：`var(--blue-ink)` / `var(--blue-soft)` / `var(--blue-border)`
+  3. 已批准阶：`var(--purple-ink)` / `var(--purple-soft)` / `var(--purple-border)`
+  4. 告警阶：`var(--amber-ink)` / `var(--amber-soft)` / `var(--amber-border)`
+  5. 错误阶：`var(--red-ink)` / `var(--red-soft)` / `var(--red-border)`
+  6. 中性阶：`var(--ink-600)` / `var(--ink-100)` / `var(--line-strong)`（与第 9.2 节 `.status-chip.status-neutral` 一致）
+- 不使用中亮阶色（`var(--amber)`、`var(--red)` 等）承载徽标文字。
+
+### 10.2 M3 状态徽标 WS1 Token 映射与非颜色识别规则
+
+- **非颜色双编码**：每个徽标同时具备 `Icon.tsx` 既有 `12×12` 图标（`aria-hidden="true"`）、可见中文标签与语义色，严禁只靠颜色区分状态。
+- **ARIA**：卡片内状态用 `role="status"`；失败与异常态用 `role="alert"` 仅限用户操作触发的即时结果，监测类异常走第 10.3 节被动通知；进行中状态在所属卡片或按钮上设置 `aria-busy="true"`。
+- **中文标签**：下表标签与 `m3-ui-copy-spec.md` 第 1、1.1、1.2、2 节逐字一致。
+
+| 分组 | 值 | 中文标签（逐字） | 三元组 | 图标 | ARIA |
+| --- | --- | --- | --- | --- | --- |
+| 发布版本 | `draft` | 草稿 | 中性阶 | `pen` | `role="status"` |
+| 发布版本 | `awaiting_review` | 待审核 | 信息阶 | `clock` | `role="status"` |
+| 发布版本 | `approved` | 已批准 | 已批准阶 | `check-square` | `role="status"` |
+| 发布版本 | `publishing` | 发布中 | 信息阶 | `repeat` | `role="status"` + `aria-busy="true"` |
+| 发布版本 | `published` | 已发布 | 成功阶 | `check` | `role="status"` |
+| 发布版本 | `failed` | 发布失败 | 错误阶 | `alert` | `role="alert"`（操作结果）或 `role="status"`（历史列表） |
+| 发布版本 | `rolled_back` | 已回滚 | 告警阶 | `undo` | `role="status"` |
+| 环境 | `empty` | 尚未发布 | 中性阶 | `circle` | `role="status"` |
+| 环境 | `live` | 已上线 | 成功阶 | `globe` | `role="status"` |
+| 环境 | `degraded` | 运行异常 | 错误阶 | `alert` | `role="status"` + 第 10.3 节被动通知 |
+| 环境 | `unpublished` | 已下线 | 中性阶 | `pause` | `role="status"` |
+| 域名 | `pending_ownership` | 待验证所有权 | 告警阶 | `clock` | `role="status"` |
+| 域名 | `verified_ownership` | 所有权已验证 | 信息阶 | `check-square` | `role="status"` |
+| 域名 | `tls_pending` | 证书准备中 | 信息阶 | `repeat` | `role="status"` + `aria-busy="true"` |
+| 域名 | `ready` | 已就绪 | 成功阶 | `check` | `role="status"` |
+| 域名 | `failed` | 验证失败 | 错误阶 | `alert` | `role="alert"`（检查记录结果）或 `role="status"`（列表） |
+| 域名 | `suspended` | 已暂停 | 告警阶 | `pause` | `role="status"` |
+| 域名 | `retired` | 已停用 | 中性阶 | `x` | `role="status"` |
+| 运行状况 | `healthy` | 运行正常 | 成功阶 | `check` | `role="status"` |
+| 运行状况 | `stale` | 检测已过期 | 告警阶 | `clock` | `role="status"` |
+| 运行状况 | `unobserved` | 尚未检测 | 告警阶 | `circle` | `role="status"` |
+| 运行状况 | `degraded` | 运行异常 | 错误阶 | `alert` | `role="status"` + 第 10.3 节被动通知 |
+| 运行状况 | `unknown` | 状况未知 | 告警阶 | `help` | `role="status"` |
+
+### 10.3 运营真实状态与被动事件通知
+
+- 正式环境卡片把"线上版本"与"运行状况"分两行展示，两者各自带徽标，不合并为一个状态。
+- 真实状态 T1-T4（文案见规范第 3 节）：T1 沿用当前 `measuredHealth` 徽标；T2 中性阶 + `circle`；T3 错误阶 + `alert`，同时保留线上版本行；T4 告警阶 + `help`，主按钮为"刷新状态"，刷新进行中按钮设 `aria-busy="true"`，刷新完成前不渲染"重试"。
+- 被动站点事件通知：错误阶三元组 + `alert` 图标；容器 `role="status"` 与 `aria-live="polite"`；只向该站点授权成员渲染；不移动焦点、不弹出模态、不自动回滚或下线；关闭只隐藏通知。
+
+### 10.4 交互、焦点与动效规则
+
+- **模态框**：复核、退回、审核失效重新提交、回滚确认、下线、域名设置/更换/停用、媒体上传同意均为 `role="dialog"` + `aria-modal="true"` + `aria-labelledby`；下线、回滚、停用域名三类破坏性确认使用 `role="alertdialog"`。打开时焦点锁定在框内，Esc 关闭，关闭后焦点回到触发按钮。
+- **命中区域**：桌面端可点击控件最小 `36px`；`390px` 窄屏与模态框主操作按钮最小 `40px`。
+- **焦点环**：所有可聚焦控件使用 `outline: 2px solid var(--indigo)`，不得以 `outline: none` 去除且无替代。
+- **忙碌态**：异步按钮与进行中卡片设置 `aria-busy="true"`，并保留可见文字（如"发布中""证书准备中"），不只显示动画。
+- **减少动效**：`prefers-reduced-motion: reduce` 下关闭旋转与位移动画，状态即时切换；状态含义不依赖动画。
+- **窄屏**：预览与正式环境卡片在 `390px` 下单列堆叠，零整页横向溢出；长域名使用 `overflow-wrap: anywhere`。
+- **私密预览"继续"页面（`NB-5`）**：只从同源样式表加载样式，零内联 `script`、零内联 `style`、零 `style=""` 属性；"继续"为普通链接，焦点环规则同上。
+
+### 10.5 托管错误码 3 段式文案规则
+
+- `p14ErrorCopy` 扩展覆盖 `contracts.ts` `hostingErrors` 全部 36 个代码，每条均含"发生了什么 / 原因 / 下一步"三段，逐字取自 `m3-ui-copy-spec.md` 第 10 节。
+- 界面严禁显示原始 `err.message`、堆栈、内部 ID 或 HTTP 状态码文字；未知代码回退到第 8.4 节既有通用 3 段式文案，同样不显示原始 `err.message`。
+- 错误横幅使用错误阶三元组 + `alert` 图标 + `role="alert"`；表单字段错误另加 `aria-invalid="true"` 与 `aria-describedby`。
+
+### 10.6 对比度证据（WCAG AA）
+
+数值由一次性脚本按 WCAG 2 相对亮度公式从 `app/src/styles.css`（`b7b609bb`）既有变量计算，脚本不入库。全部文字对比度 `>= 4.5:1`，最低 `5.21:1`。
+
+| 三元组 | 文字在 `-soft` 底 | 文字在 `var(--surface)` | 文字在 `var(--surface-soft)` | 文字在 `var(--canvas)` |
+| --- | --- | --- | --- | --- |
+| 信息阶 `var(--blue-ink)` | 6.10:1 | 6.92:1 | 6.61:1 | 6.43:1 |
+| 成功阶 `var(--teal-ink)` | 5.59:1 | 6.24:1 | 5.96:1 | 5.80:1 |
+| 告警阶 `var(--amber-ink)` | 5.63:1 | 6.15:1 | 5.87:1 | 5.72:1 |
+| 错误阶 `var(--red-ink)` | 5.66:1 | 6.52:1 | 6.23:1 | 6.06:1 |
+| 已批准阶 `var(--purple-ink)` | 6.15:1 | 7.15:1 | 6.84:1 | 6.65:1 |
+| 中性阶 `var(--ink-600)`（底 `var(--ink-100)`） | 5.21:1 | 5.98:1 | 5.72:1 | 5.56:1 |
+
+焦点环 `var(--indigo)`（非文字，要求 `>= 3:1`）：在 `var(--surface)` 上 6.00:1，在 `var(--surface-soft)` 上 5.74:1。
+
+### 10.7 M3 增量验收补充项
+
+- [ ] M3 全部可见文案与 `m3-ui-copy-spec.md` 逐字一致，第 10.2 节 23 个状态标签无改写。
+- [ ] M3 新增样式仅引用既有 `:root` 变量，零原始十六进制色值、零新增 Token；徽标文字对比度满足第 10.6 节 `>= 4.5:1`。
+- [ ] 每个状态徽标都有图标 + 中文标签 + 三元组，无纯颜色状态；`aria-busy`、`role="status"`/`role="alert"` 按第 10.2 至 10.4 节设置。
+- [ ] 模态框焦点锁定、Esc 关闭并回焦；命中区域 `36px`/`40px`；焦点环 `2px solid var(--indigo)`；`prefers-reduced-motion` 下无旋转与位移动画。
+- [ ] 被动事件通知 `aria-live="polite"`、不抢焦点、不自动回滚或下线。
+- [ ] `p14ErrorCopy` 覆盖 36/36 个托管错误码，界面零原始 `err.message`。
+- [ ] 私密预览"继续"页面零内联脚本与样式，禁用 JS 时可完整阅读和操作。

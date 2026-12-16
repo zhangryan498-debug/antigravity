@@ -15,6 +15,7 @@
     "build:check": "tsc -b && vite build --mode m1-check",
     "test:e2e:check": "playwright test --config playwright.check.config.ts",
     "check": "node ../scripts/check.mjs",
+    "lint:md": "cd ../.. && markdownlint-cli2",
     "check:rules": "node ../scripts/rule-checks/check-rule-docs.mjs c2 && node ../scripts/rule-checks/check-rule-docs.mjs c3 && node ../scripts/rule-checks/check-rule-docs.mjs c4 && node ../scripts/rule-checks/check-rule-docs.mjs c8 && node ../scripts/rule-checks/check-rule-docs.mjs c5 && node ../scripts/rule-checks/check-rule-docs.mjs c6 && node ../scripts/rule-checks/check-rule-docs.mjs c9 && node --test ../scripts/rule-checks/check-rule-docs.c9.test.mjs",
     "format": "prettier --write src"
   },
@@ -32,6 +33,7 @@
     "@vitejs/plugin-react": "^4.3.4",
     "eslint": "9.39.1",
     "eslint-plugin-react-hooks": "5.2.0",
+    "markdownlint-cli2": "0.24.2",
     "prettier": "^3.5.0",
     "typescript": "^5.6.3",
     "vite": "^6.4.1",

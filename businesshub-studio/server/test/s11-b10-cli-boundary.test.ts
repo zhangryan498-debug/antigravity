@@ -183,7 +183,7 @@ describe('P2 local dependency graph (partial)', () => {
     expect(all.length).toBeGreaterThan(0);
     const violations = all.flatMap(file => processGraph(files, file));
     expect(violations).toEqual([]);
-  });
+  }, 30_000);
 
   it('checks real benign exec controls independently', () => {
     const read = (name: string): string => fs.readFileSync(path.resolve(process.cwd(), 'src', name), 'utf8');

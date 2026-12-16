@@ -35,5 +35,6 @@ jobs:
       # Rule-doc consistency checks (zero-install; see scripts/rule-checks).
       - name: Rule-doc checks
         run: npm --prefix app run check:rules
+      - run: npm --prefix app run lint:md
       - run: npm --prefix app exec -- playwright install --with-deps chromium
       - run: npm --prefix app run check

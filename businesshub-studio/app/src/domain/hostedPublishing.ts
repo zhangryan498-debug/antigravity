@@ -146,8 +146,8 @@ export const unpublishSchema = z.strictObject({
 });
 
 export const jobAcceptedSchema = z.strictObject({ jobId: id, targetId: id, statusPath: id });
-export const rollbackAcceptedSchema = jobAcceptedSchema.extend({
-  releaseId: id, releaseNumber: positive, version: z.literal(1),
+export const rollbackAcceptedSchema = z.strictObject({
+  releaseId: id, releaseNumber: positive, version: z.literal(1), jobId: id, statusPath: id,
 });
 
 // Strict scalar projections only, pending the nested response contracts (r8:851-852).

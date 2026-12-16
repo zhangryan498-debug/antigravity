@@ -138,7 +138,7 @@ const valid = {
   rollbackSchema: rollback,
   unpublishSchema: { expectedGeneration: 1, expectedPreviousReleaseId: "r", reason },
   jobAcceptedSchema: accepted,
-  rollbackAcceptedSchema: { ...accepted, releaseId: "r", releaseNumber: 2, version: 1 },
+  rollbackAcceptedSchema: { releaseId: "r", releaseNumber: 2, version: 1, jobId: "j", statusPath: "/jobs/j" },
   captureFieldsSchema: capture,
   releaseFieldsSchema: {
     ...capture, sourceWorkspaceRevision: 1, sourceSiteRevision: 1, approvedDomainBindingId: null,
@@ -175,6 +175,14 @@ it("rejects invalid enums, nulls, omissions and nested extras", () => {
   expect(h.releaseQuerySchema.safeParse({ limit: 0 }).success).toBe(false);
 });
 
+it("rejects targetId in the rollback receipt", () => {
+  expect(h.rollbackAcceptedSchema.safeParse({ ...valid.rollbackAcceptedSchema, targetId: "t" }).success).toBe(false);
+});
+
+it("rejects a rollback receipt with version 2", () => {
+  expect(h.rollbackAcceptedSchema.safeParse({ ...valid.rollbackAcceptedSchema, version: 2 }).success).toBe(false);
+});
+
 it("requires a sorted withdrawal disclosure and a 64-hex digest", () => {
   expect(h.rollbackSchema.safeParse({ ...rollback, confirmedWithdrawnProductIds: ["b", "a"] }).success).toBe(false);
   for (const rollbackPreviewDigest of [sha.slice(1), sha + "0", "g".repeat(64)]) {
@@ -202,5 +210,5 @@ it("keeps hosted DTOs free of browser storage and network calls", async () => {
   const fsModule = "node:fs";
   const { readFileSync } = await import(fsModule);
   const source: string = readFileSync(new URL("./hostedPublishing.ts", import.meta.url), "utf8");
-  expect(source).not.toMatch(/localStorage|sessionStorage|indexedDB|\bfetch\b/);
+  expect(source).not.toMatch(/(?:local|session)storage|indexeddb|\bfetch\b/i);
 });

@@ -68,7 +68,7 @@ Source: the 7 values come from `server/sql/migrations/sqlite/010-hosted-publishi
 | --- | --- | --- | --- | --- |
 | `pending_ownership` | 待验证所有权 | Ownership pending | 请在你的域名服务商处添加下方 TXT 记录。 | Add the TXT record below at your DNS provider. |
 | `verified_ownership` | 所有权已验证 | Ownership verified | 所有权已确认，正在准备 HTTPS 证书。 | Ownership confirmed; preparing the HTTPS certificate. |
-| `tls_pending` | 证书准备中 | Certificate pending | HTTPS 证书正在签发，通常需要几分钟。 | The HTTPS certificate is being issued; this usually takes a few minutes. |
+| `tls_pending` | 证书准备中 | Certificate pending | HTTPS 证书正在签发，完成后状态会自动更新。 | The HTTPS certificate is being issued; the status updates automatically when it's done. |
 | `ready` | 已就绪 | Ready | 域名可以用于此环境。 | The domain can be used for this environment. |
 | `failed` | 验证失败 | Verification failed | 验证未通过，请查看原因后重试。 | Verification failed; check the reason and try again. |
 | `suspended` | 已暂停 | Suspended | 所有权证明不再有效，域名暂停使用。 | Ownership proof is no longer valid; the domain is paused. |
@@ -181,7 +181,12 @@ Source: r8 L853 (diff returns omissions, warnings and blocking codes).
 ### 5.7 更换域名（Domain replacement）
 
 - 标题：更换{environmentName}域名 EN: Replace {environmentName} domain
-- 正文：新域名验证就绪后才会替换 {oldHostname}。替换前，{oldHostname} 继续正常使用。EN: {oldHostname} is replaced only after the new domain is ready. Until then it keeps working.
+- 正文：更换域名分 4 步。EN: Replacing the domain takes 4 steps.
+  1. 添加并验证新域名。此步骤期间 {oldHostname} 继续正常使用。EN: Add and verify the new domain. {oldHostname} keeps working during this step.
+  2. 下线{environmentName}。从此步骤起，{oldHostname} 停止提供页面。EN: Unpublish {environmentName}. {oldHostname} stops serving pages from this step.
+  3. 切换到新域名，旧域名随之停用。EN: Switch to the new domain. The old one is retired.
+  4. 为新域名提交并批准一个新版本。EN: Submit and approve a new release for the new domain.
+- 中断说明：从第 2 步到第 4 步完成之前，此环境的页面无法访问。EN: Pages are unavailable from step 2 until step 4 is done.
 - 需先下线时：此环境仍有线上版本，需要先下线才能更换域名。EN: This environment still has a live version; unpublish it before replacing the domain.
 - 按钮：开始更换 EN: Start replacement
 
@@ -198,7 +203,7 @@ Source: r8 L973 and `M3-OQ-2 = 2-R1`. Show this block in the domain setup panel.
 
 | 方式 | 标题 | 说明 | EN gloss |
 | --- | --- | --- | --- |
-| (a) 第三方平台上线 | 在第三方平台上开店 | 像 `*.myshopify.com` 这样的地址属于平台，店铺内容留在平台上，由平台托管。Studio 不能在这类地址上发布；若填入，系统会拒绝（422）。 | Addresses like `*.myshopify.com` belong to the platform and the store stays there. Studio cannot publish to them; entering one is rejected (422). |
+| (a) 第三方平台上线 | 在第三方平台上开店 | 像 `*.myshopify.com` 这样的地址属于平台，店铺内容留在平台上，由平台托管。Studio 不能在这类地址上发布；若填入，系统会提示不支持此类地址。 | Addresses like `*.myshopify.com` belong to the platform and the store stays there. Studio cannot publish to them. Entering one shows that this kind of address isn't supported. |
 | (b) 自定义域名 | 使用你自己的域名 | 你需要准备两个自己拥有的域名：一个用于预览环境，一个用于正式环境。Studio 不提供域名，DNS 记录由你在自己的域名服务商处设置。 | You need two domains you own: one for preview, one for production. Studio provides no domains; you set DNS at your own provider. |
 | (c) 私密预览 | 登录后查看预览 | 预览环境只对已登录并通过验证的站点成员开放，不对公众开放。 | Preview is open only to signed-in, verified site members, not to the public. |
 
@@ -274,8 +279,8 @@ Source: `contracts.ts` L775-787. Every row has three parts; no row shows or poin
 | ★ `DOMAIN_ALREADY_RETIRED` | 409 | 此域名已停用。EN: Domain already retired. | 之前已停用，无需重复操作。EN: It was retired earlier. | 刷新域名列表；如需使用请重新添加。EN: Refresh the list; add it again if you need it. |
 | `HOSTNAME_IN_USE` | 409 | 该域名已被使用。EN: Domain already in use. | 它已绑定到其他站点或环境。EN: It is bound to another site or environment. | 换一个域名，或先在原处停用它。EN: Use another domain, or retire it where it is used. |
 | `DOMAIN_SLOT_OCCUPIED` | 409 | 该环境已有待处理的域名。EN: This environment already has a pending domain. | 每个环境同一时间只能有一个候选域名。EN: Each environment allows one candidate domain at a time. | 完成或停用现有候选域名后再添加。EN: Finish or retire the current candidate first. |
-| `LIVE_RELEASE_HOST_MISMATCH` | 409 | 线上版本与域名不一致。EN: Live release and domain don't match. | 线上版本使用的域名与本次操作的域名不同。EN: The live release uses a different domain from this action. | 刷新后核对线上版本和主域名。EN: Refresh and check the live release and primary domain. |
-| `SITE_HOSTING_ACTIVE` | 409 | 站点仍在托管发布中。EN: Site hosting is still active. | 环境仍有线上版本，此操作需要先下线。EN: An environment is still live; this needs unpublishing first. | 先下线对应环境，再执行此操作。EN: Unpublish that environment, then retry. |
+| `LIVE_RELEASE_HOST_MISMATCH` | 409 | 线上版本与域名不一致。EN: Live release and domain don't match. | 此环境仍有线上版本（包括运行异常状态），不能直接切换域名。EN: This environment still has a live version, including a degraded one, so the domain can't be switched directly. | 先下线此环境，再切换域名。EN: Unpublish this environment first, then switch the domain. |
+| `SITE_HOSTING_ACTIVE` | 409 | 站点仍在托管发布中。EN: Site hosting is still active. | 环境仍有线上版本，或有发布任务正在排队或进行中，此操作需要先下线。EN: An environment is still live, or a publish job is queued or running; this needs unpublishing first. | 先下线对应环境，再执行此操作。EN: Unpublish that environment, then retry. |
 | ★ `ROLLBACK_WITHDRAWAL_DISCLOSURE_STALE` | 409 | 回滚说明已过期。EN: Rollback disclosure is out of date. | 查看后，线上版本或撤回内容已变化。EN: The live version or revoked content changed after you looked. | 重新打开回滚对话框，确认最新影响。EN: Reopen the rollback dialog and review the latest impact. |
 | `INVALID_STATE` | 409 | 当前状态下无法执行此操作。EN: Not possible in the current state. | 版本或环境状态已改变，例如已在发布中。EN: The release or environment state changed, for example it is already publishing. | 刷新后查看当前状态。EN: Refresh to see the current state. |
 | `PAYLOAD_TOO_LARGE` | 413 | 上传内容过大。EN: Upload too large. | 超出限制：每张图片 5 MiB，每个商品 5 张，每个版本 100 MiB，每个租户 1 GiB。EN: Over limits: 5 MiB per image, 5 per product, 100 MiB per release, 1 GiB per tenant. | 压缩或减少图片后重试。EN: Compress or remove images and retry. |

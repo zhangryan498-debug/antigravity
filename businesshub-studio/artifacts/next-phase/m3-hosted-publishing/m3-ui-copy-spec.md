@@ -157,9 +157,10 @@ Source: r8 L853 (diff returns omissions, warnings and blocking codes).
 ### 5.3 审核失效后重新提交（Stale-approval re-submit）
 
 - 标题：审核已失效 EN: Approval no longer valid
-- 正文（域名变更）：批准后，此版本使用的域名已变更，原审核不再有效。需要重新审核后才能发布。EN: The domain changed after approval, so the approval no longer applies. Review again before publishing.
-- 正文（规则变更）：批准后，发布规则已更新，原审核不再有效。需要重新审核后才能发布。EN: Publishing rules changed after approval, so the approval no longer applies. Review again before publishing.
-- 按钮：重新提交审核 EN: Resubmit for review
+- 正文（域名验证续期，同一域名）：批准后，此版本所用域名的所有权验证已续期，原审核不再有效。版本内容和域名都没有变化，请重新提交同一版本审核。EN: The domain's ownership verification was renewed after approval, so the approval no longer applies. The release content and domain are unchanged; resubmit this same release for review.（按钮：重新提交审核 EN: Resubmit for review；仅在此版本仍可提交时显示。EN: shown only while this release is still eligible for submission.）
+- 正文（已更换域名）：批准后，此环境已更换为新域名，此版本不能再提交或发布。请在工作区用新域名创建新版本，在预览环境查看后再提交审核。EN: This environment switched to a new domain after approval, so this release can't be submitted or published. Create a new release on the new domain from the workspace, check it on preview, then submit it for review.（按钮：前往工作区创建新版本 EN: Create a new release in the workspace；不显示"重新提交审核"。EN: "Resubmit for review" is not shown.）
+- 正文（规则变更）：批准后，发布规则已更新，原审核不再有效。需要重新审核后才能发布。EN: Publishing rules changed after approval, so the approval no longer applies. Review again before publishing.（按钮：重新提交审核 EN: Resubmit for review）
+- 核对示例（r8 L946；§5.7）：验证续期时显示"重新提交审核"，提交的是同一版本；更换域名后只引导创建并预览新版本。EN: Renewal shows "Resubmit for review" for the same release; after a replacement, the merchant is sent to create and preview a new release.
 
 ### 5.4 回滚前确认：反向差异与撤回说明（Pre-confirmation reverse-diff rollback withdrawal disclosure）
 
@@ -198,7 +199,11 @@ Source: r8 L853 (diff returns omissions, warnings and blocking codes).
 - 输入框标签：域名 EN: Domain
 - 输入提示：只能包含字母、数字、点和连字符。EN: Letters, numbers, dots and hyphens only.
 - 下一步说明：在你的域名服务商处添加以下 TXT 记录，然后选择"检查记录"。EN: Add this TXT record at your DNS provider, then choose "Check record".
-- 按钮：添加域名 EN: Add domain；检查记录 EN: Check record
+- 设为主域名说明：验证完成后，域名显示"已就绪"，但不会自动成为主域名。选择"设为主域名"后，此环境才会使用它。EN: Once verified, the domain shows "Ready" but doesn't become primary automatically. Choose "Set as primary" so this environment uses it.
+- 已就绪但不是主域名时：{hostname} 已就绪，但还不是{environmentName}的主域名。请选择"设为主域名"。EN: {hostname} is ready but isn't the primary domain for {environmentName} yet. Choose "Set as primary".
+- 正式环境要求：创建可提交审核的新版本、暂存预览并通过验证、提交审核，都需要正式环境有一个已就绪并已设为主域名的域名。EN: Creating a release that can be submitted, staging and verifying it on preview, and submitting it for review all need a production domain that is ready and set as primary.
+- 按钮：添加域名 EN: Add domain；检查记录 EN: Check record；设为主域名 EN: Set as primary
+- 核对示例（r8 L845、L851）：域名已就绪但未设为主域名时，仍提示"设为主域名"；只有设为主域名的正式域名才允许创建可正式发布的版本。EN: A ready but non-primary domain still prompts "Set as primary"; only a production domain set as primary allows a production-bound release.
 
 ### 5.7 更换域名（Domain replacement）
 
@@ -209,7 +214,7 @@ Source: r8 L853 (diff returns omissions, warnings and blocking codes).
   3. 切换到新域名，旧域名随之停用。EN: Switch to the new domain. The old one is retired.
   4. 用新域名创建新版本：预览环境在暂存成功后恢复访问；正式环境在提交审核、获得批准并发布成功后恢复访问。EN: Create a new release on the new domain: preview is back once staging succeeds; production is back once the release is submitted, approved and published successfully.
 - 中断说明：从第 2 步起，此环境的页面无法访问，直到新版本在预览环境暂存成功，或在正式环境发布成功为止。EN: From step 2, pages are unavailable until a new release is staged on preview or published to production successfully.
-- 仅预览版本说明：正式域名就绪前创建的版本只能用于预览，不能提交审核或发布。正式域名就绪后，请在工作区重新创建版本。EN: Releases created before the production domain is ready are preview-only and can't be submitted or published. Once the production domain is ready, create a new release from the workspace.
+- 仅预览版本说明：正式域名就绪并设为主域名前创建的版本只能用于预览，不能提交审核或发布。正式域名就绪并设为主域名后，请在工作区重新创建版本。EN: Releases created before a production domain is ready and set as primary are preview-only and can't be submitted or published. Once a production domain is ready and set as primary, create a new release from the workspace.
 - 需先下线时：此环境仍有线上版本，需要先下线才能更换域名。EN: This environment still has a live version; unpublish it before replacing the domain.
 - 按钮：开始更换 EN: Start replacement
 
@@ -272,7 +277,7 @@ Source: `6A` limits, r8 L14.
   - 每个商品最多 5 张 EN: Up to 5 images per product
   - 每个发布版本合计不超过 100 MiB EN: Up to 100 MiB per release
   - 每个租户合计不超过 1 GiB EN: Up to 1 GiB per tenant
-- 保留说明：图片会随引用它们的发布版本一起保留：90 天内的发布版本、最近 10 个已发布版本和你固定的版本都会保留其图片。M3 不会自动删除已上传的图片。EN: Images are kept with the releases that reference them: releases from the last 90 days, the last 10 published releases and any pinned releases keep their images. M3 never deletes uploaded images automatically.
+- 保留说明：图片会随引用它们的发布版本一起保留：90 天内的发布版本、最近 10 个已发布版本和你固定的版本都会保留其图片。当前版本不会自动删除已上传的图片。EN: Images are kept with the releases that reference them: releases from the last 90 days, the last 10 published releases and any pinned releases keep their images. The current version never deletes uploaded images automatically.
 - 范围说明：本次同意只适用于站点 {siteName}，共 {count} 张图片，合计 {size}。EN: This consent covers site {siteName} only: {count} images, {size} in total.
 - 备份说明：上传后，图片仍不包含在 JSON 备份中。EN: After upload, images are still not in JSON backups.
 - 主按钮：同意并上传 EN: Agree and upload
@@ -295,7 +300,7 @@ Source: `contracts.ts` L775-787. Every row has three parts; no row shows or poin
 | `IDEMPOTENCY_KEY_REQUIRED` | 400 | 请求未能处理。EN: The request could not be processed. | 页面版本可能过旧，缺少防重复提交标识。EN: The page may be outdated and missing its duplicate-protection key. | 刷新页面后重试；仍失败请联系管理员。EN: Refresh and retry; contact an admin if it persists. |
 | `IDEMPOTENCY_KEY_CONFLICT` | 409 | 此操作与之前的一次提交冲突。EN: This conflicts with an earlier submission. | 同一操作已用不同内容提交过。EN: The same action was sent earlier with different content. | 刷新查看上次结果，再决定是否重新操作。EN: Refresh to see the earlier result, then decide. |
 | `VERSION_CONFLICT` | 409 | 内容已被他人更新。EN: Someone else updated this. | 打开页面后，发布或域名设置已变化。EN: Publishing or domain settings changed after you opened the page. | 刷新核对最新内容后重新操作。EN: Refresh, check the latest, and try again. |
-| ★ `APPROVAL_STALE_DOMAIN` | 409 | 审核已失效：域名已变更。EN: Approval expired: domain changed. | 批准后，此版本使用的域名发生了变化。EN: The release's domain changed after approval. | 重新提交审核。EN: Resubmit for review. |
+| ★ `APPROVAL_STALE_DOMAIN` | 409 | 审核已失效：域名已变更。EN: Approval expired: domain changed. | 批准后，此版本所用域名的验证已续期，或此环境已更换为新域名。EN: After approval, the domain's verification was renewed, or this environment switched to a new domain. | 验证续期：重新提交同一版本审核。已更换域名：在工作区用新域名创建新版本，预览后再提交审核。EN: Renewal: resubmit the same release for review. Replacement: create a new release on the new domain from the workspace, preview it, then submit it. |
 | ★ `APPROVAL_STALE_POLICY` | 409 | 审核已失效：发布规则已变更。EN: Approval expired: rules changed. | 批准后，发布规则（如强制撤回或媒体限制）已更新。EN: Publishing rules (such as hard revocations or media limits) changed after approval. | 重新提交审核。EN: Resubmit for review. |
 | ★ `DOMAIN_PROOF_EXPIRED` | 409 | 域名所有权验证已过期。EN: Domain ownership proof expired. | 验证超过有效期，需要再次确认所有权。EN: The proof passed its validity period. | 在域名设置中重新验证，按提示更新 TXT 记录。EN: Verify again in domain settings and update the TXT record. |
 | ★ `DOMAIN_PROOF_SUSPENDED` | 409 | 域名验证已暂停。EN: Domain verification suspended. | 所有权证明不再有效，例如 TXT 记录被删除。EN: The proof is no longer valid, for example the TXT record was removed. | 恢复 TXT 记录后重新验证。EN: Restore the TXT record and verify again. |
@@ -313,7 +318,7 @@ Source: `contracts.ts` L775-787. Every row has three parts; no row shows or poin
 | `PAYLOAD_TOO_LARGE` | 413 | 上传内容过大。EN: Upload too large. | 超出限制：每张图片 5 MiB，每个商品 5 张，每个版本 100 MiB，每个租户 1 GiB。EN: Over limits: 5 MiB per image, 5 per product, 100 MiB per release, 1 GiB per tenant. | 压缩或减少图片后重试。EN: Compress or remove images and retry. |
 | ★ `PLATFORM_MANAGED_DOMAIN_UNSUPPORTED_FOR_STUDIO_HOSTING` | 422 | 不支持第三方平台域名。EN: Platform-managed domains aren't supported. | `*.myshopify.com` 等地址属于平台，Studio 不能在其上发布。EN: Addresses like `*.myshopify.com` belong to the platform. | 改用你自己拥有的自定义域名。EN: Use a custom domain you own. |
 | ★ `PREVIEW_DOMAIN_NOT_READY` | 422 | 预览域名尚未就绪。EN: Preview domain not ready. | 预览环境还没有已就绪的主域名，无法创建版本或暂存预览。EN: Preview has no ready primary domain, so no release can be created or staged. | 在"预览环境"中添加、验证并切换到预览域名后再创建版本。EN: Add, verify and switch to a preview domain under Preview, then create the release. |
-| ★ `PRODUCTION_DOMAIN_NOT_READY` | 422 | 正式域名尚未就绪。EN: Production domain not ready. | 此版本创建时正式环境还没有已就绪的主域名，因此只能用于预览，不能提交审核或发布。EN: Production had no ready primary domain when this release was created, so it is preview-only and can't be submitted or published. | 在"正式环境"中添加并验证正式域名；就绪后在工作区重新创建版本并提交审核。EN: Add and verify a production domain under Production; once it's ready, create a new release from the workspace and submit it. |
+| ★ `PRODUCTION_DOMAIN_NOT_READY` | 422 | 正式域名尚未就绪。EN: Production domain not ready. | 此版本创建时正式环境还没有已就绪并设为主域名的域名，因此只能用于预览，不能提交审核或发布。EN: Production had no domain that was ready and set as primary when this release was created, so it is preview-only and can't be submitted or published. | 在"正式环境"中添加并验证正式域名，再选择"设为主域名"；完成后在工作区重新创建版本并提交审核。EN: Add and verify a production domain under Production, then choose "Set as primary"; after that, create a new release from the workspace and submit it. |
 | `RELEASE_CHECK_FAILED` | 422 | 发布前检查未通过。EN: Pre-publish checks failed. | 版本中有阻止发布的问题。EN: The release has blocking issues. | 查看"阻止发布的问题"列表，逐项修复。EN: Fix each item in the blocking issues list. |
 | `RELEASE_MEDIA_MISSING` | 422 | 版本缺少图片。EN: Release is missing images. | 商品引用的部分图片尚未上传到托管存储，例如未获上传同意。EN: Some images that products reference aren't in hosted storage, for example because upload wasn't consented. | 在上传对话框中同意上传；如不需要这些图片，请在工作区从商品中移除它们后再创建版本。EN: Consent to upload, or remove those images from the products in the workspace, then create the release. |
 | ★ `ROLLBACK_CONTAINS_REVOKED_CONTENT` | 422 | 无法回滚到该版本。EN: Can't roll back to this release. | 目标版本包含被强制撤回的内容。EN: The target release contains hard-revoked content. | 选择其他版本回滚。EN: Choose another release. |

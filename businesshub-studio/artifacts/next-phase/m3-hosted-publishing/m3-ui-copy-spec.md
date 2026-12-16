@@ -1,0 +1,315 @@
+# M3-ART-1 托管发布界面文案规范（Hosted Publishing UI Copy Spec）
+
+- Slice: M3-ART-1 Slice 1 of 3 (copy spec only; `docs/ui-design-system.md` is Slice 2)
+- Owner: Art Director (art line); review: Track A, Role 2 first position
+- Branch and base: `m3/m3-art-1-copy-spec` from `b7b609bb825fef38f84ef6602d6cfeac149340ef`
+- Language: zh-CN UI copy; every string carries an English gloss (`EN:`) for review only. The gloss is not UI text.
+- Sources (read-only):
+  - `artifacts/next-phase/m3-hosted-publishing/m3-framework-converged-r8.md` L1079 (slice row), L82 and L897 (`NB-5`), L958-961 (`measuredHealth` and incident notices), L969-973 (operator truth states and the three-way distinction), L853 (diff omissions, warnings, blocking codes), L14 (`6A` / `M3-OQ-6`)
+  - `artifacts/next-phase/m3-hosted-publishing/m3-oq-decisions-20261215.md` (`M3-OQ-2 = 2-R1`)
+  - `server/src/contracts.ts` L745 (domain status), L751 (environment status), L755-759 (`measuredHealth`), L775-787 (`hostingErrors`)
+  - `server/sql/migrations/sqlite/010-hosted-publishing.sql` L105 (release status CHECK; same list in `server/sql/postgres-schema.sql` L534)
+  - `app/src/domain/imageStorage.ts` L18-19 (`IMAGES_STAY_LOCAL_SENTENCE`)
+
+## 0. 通用约定（Conventions）
+
+### 0.1 术语表（Terminology）
+
+| 中文 | EN | 用法 |
+| --- | --- | --- |
+| 托管发布 | Hosted Publishing | 面板名称，固定写法 |
+| 预览环境 | Preview environment | 只用于审核前查看，不对公众开放 |
+| 正式环境 | Production environment | 顾客访问的线上站点 |
+| 发布版本 | Release | 一次可发布的站点内容快照，显示为 `v{n}` |
+| 线上版本 | Live version | 正式环境当前对外提供的版本 |
+| 自定义域名 | Custom domain | 商家自己拥有并在自己的域名服务商处管理的域名 |
+| 第三方平台域名 | Platform-managed domain | 例如 `*.myshopify.com`，由平台持有，Studio 不能在其上托管 |
+| 私密预览 | Private preview | 需登录并验证身份才能打开的预览 |
+| 撤回 | Revoke / withdraw | 内容被下架，不能再出现在任何新发布或回滚中 |
+| 下线 | Unpublish | 让某个环境停止对外提供页面 |
+| 停用域名 | Retire a domain | 让域名不再用于该站点，不删除商家的 DNS 记录 |
+
+### 0.2 硬性规则（Hard rules, yes/no checks）
+
+1. 界面不显示原始 `err.message`、堆栈、内部 ID 或 HTTP 状态码文本：是。
+2. 每个错误提示都有三部分：发生了什么 / 原因 / 下一步：是。
+3. 未检测到的状态不写成"正常"或"已上线"：是。
+4. 不承诺可用率、访问速度或 SEO 效果：是。
+5. 状态徽章同时有图标和中文文字，不只靠颜色：是。
+6. 占位符统一用 `{name}` 写法，例如 `{version}`、`{siteName}`、`{hostname}`：是。
+7. 按钮文字为动词开头，不超过 8 个汉字：是。
+
+## 1. 发布版本状态（Release statuses, 7）
+
+Source: the 7 values come from `server/sql/migrations/sqlite/010-hosted-publishing.sql` L105 (`hosted_releases.status` CHECK). Frozen `contracts.ts` has no release-status enum, so the table follows the frozen migration. See open question Q2.
+
+| 值 | 徽章文字 | EN | 说明文字 | EN gloss |
+| --- | --- | --- | --- | --- |
+| `draft` | 草稿 | Draft | 尚未提交审核，可以继续修改。 | Not yet submitted for review; you can keep editing. |
+| `awaiting_review` | 待审核 | Awaiting review | 已提交，等待另一位成员审核。 | Submitted; waiting for another member to review. |
+| `approved` | 已批准 | Approved | 审核已通过，尚未发布到正式环境。 | Review passed; not yet published to production. |
+| `publishing` | 发布中 | Publishing | 正在发布到正式环境，请勿重复操作。 | Publishing to production; do not repeat the action. |
+| `published` | 已发布 | Published | 该版本已发布到正式环境。 | This release has been published to production. |
+| `failed` | 发布失败 | Publish failed | 本次发布未完成。线上版本保持不变。 | This publish did not complete. The live version is unchanged. |
+| `rolled_back` | 已回滚 | Rolled back | 正式环境已回到其他版本，此版本不再对外提供。 | Production moved to another release; this one is no longer served. |
+
+### 1.1 环境状态（Environment status, `contracts.ts` L751）
+
+| 值 | 徽章文字 | EN | 说明文字 | EN gloss |
+| --- | --- | --- | --- | --- |
+| `empty` | 尚未发布 | Not published yet | 此环境还没有任何版本。 | This environment has no release yet. |
+| `live` | 已上线 | Live | 此环境正在对外提供 `v{version}`。 | This environment is serving `v{version}`. |
+| `degraded` | 运行异常 | Degraded | 线上版本仍在，但检测发现问题。 | The live version is still there, but monitoring found a problem. |
+| `unpublished` | 已下线 | Unpublished | 此环境已停止对外提供页面。 | This environment no longer serves pages. |
+
+### 1.2 域名状态（Domain status, `contracts.ts` L745）
+
+| 值 | 徽章文字 | EN | 说明文字 | EN gloss |
+| --- | --- | --- | --- | --- |
+| `pending_ownership` | 待验证所有权 | Ownership pending | 请在你的域名服务商处添加下方 TXT 记录。 | Add the TXT record below at your DNS provider. |
+| `verified_ownership` | 所有权已验证 | Ownership verified | 所有权已确认，正在准备 HTTPS 证书。 | Ownership confirmed; preparing the HTTPS certificate. |
+| `tls_pending` | 证书准备中 | Certificate pending | HTTPS 证书正在签发，通常需要几分钟。 | The HTTPS certificate is being issued; this usually takes a few minutes. |
+| `ready` | 已就绪 | Ready | 域名可以用于此环境。 | The domain can be used for this environment. |
+| `failed` | 验证失败 | Verification failed | 验证未通过，请查看原因后重试。 | Verification failed; check the reason and try again. |
+| `suspended` | 已暂停 | Suspended | 所有权证明不再有效，域名暂停使用。 | Ownership proof is no longer valid; the domain is paused. |
+| `retired` | 已停用 | Retired | 此域名不再用于该站点。 | This domain is no longer used for this site. |
+
+## 2. 运行状况（measuredHealth）
+
+Source: `contracts.ts` L756. L1079 names 4 values; the frozen contract has a fifth value, `unknown`, so copy for it is included too.
+
+| 值 | 徽章文字 | EN | 说明文字 | EN gloss | 语气 |
+| --- | --- | --- | --- | --- | --- |
+| `healthy` | 运行正常 | Healthy | 最近一次检测（{checkedAt}）正常。 | Last check ({checkedAt}) passed. | 成功 |
+| `stale` | 检测已过期 | Check out of date | 检测结果已超过有效期，当前状况未确认。 | The check result has expired; current health is unconfirmed. | 警告 |
+| `unobserved` | 尚未检测 | Not checked yet | 此环境没有线上版本，或还没有检测记录。 | This environment has no live version or no check yet. | 警告 |
+| `degraded` | 运行异常 | Degraded | 检测发现问题：{detail}。线上版本未被自动撤下。 | A check found a problem: {detail}. The live version was not taken down automatically. | 错误 |
+| `unknown` | 状况未知 | Unknown | 暂时无法判断运行状况，请稍后刷新。 | Health cannot be determined right now; refresh later. | 警告 |
+
+检测来源标签（`source`, L757）：`none` 无检测 (EN: no check)；`pre_commit_probe` 发布前检测 (EN: pre-publish check)；`post_commit_monitor` 发布后监测 (EN: post-publish monitor)；`domain_monitor` 域名监测 (EN: domain monitor)。
+
+## 3. 运营真实状态与事件通知（Operator truth states and incident notices）
+
+Source: r8 L972. The production card always shows the last known live version separately from `measuredHealth`.
+
+| 编号 | 状态 | 卡片主文字 | EN | 辅助文字 | EN gloss |
+| --- | --- | --- | --- | --- | --- |
+| T1 | 线上版本已知 | 线上版本 `v{M}` | Live version `v{M}` | 运行状况见下方徽章。 | Health is shown in the badge below. |
+| T2 | 首次发布失败 | 尚未上线（无线上版本） | Not live yet (no live version) | 首次发布未完成，正式环境没有对外提供任何页面。 | The first publish did not complete; production serves no pages. |
+| T3 | 候选版本失败 | `v{N}` 发布失败，线上仍为 `v{M}` | `v{N}` failed; `v{M}` is still live | 顾客看到的仍是 `v{M}`。修复后可重新提交。 | Customers still see `v{M}`. Fix the issue and resubmit. |
+| T4 | 提交结果未确认 | 发布结果尚未确认 | Publish result not confirmed yet | 请先刷新状态，确认结果后再决定是否重试。 | Refresh the status first, then decide whether to retry. |
+
+T4 的主按钮只能是"刷新状态"（EN: Refresh status）；刷新完成前不显示"重试"。
+
+### 3.1 被动站点事件通知（Passive site-scoped incident notices）
+
+- 只向该站点的授权成员显示；使用 `aria-live="polite"`；不抢焦点；不自动回滚或下线：是。
+- 发布后异常：`{siteName}` 正式环境检测到异常：{detail}。线上版本 `v{M}` 未被自动撤下。 EN: `{siteName}` production found a problem: {detail}. Live version `v{M}` was not taken down automatically.
+- 域名证明异常：`{hostname}` 的所有权证明不再有效，访问可能受影响。 EN: Ownership proof for `{hostname}` is no longer valid; access may be affected.
+- 链接文字：查看托管发布 EN: View Hosted Publishing
+- 关闭按钮：知道了 EN: Got it（只隐藏通知，不改变状态）
+
+## 4. 未包含与阻止发布列表（Omission and blocker lists）
+
+Source: r8 L853 (diff returns omissions, warnings and blocking codes).
+
+| 列表 | 标题 | EN | 空状态 | EN gloss |
+| --- | --- | --- | --- | --- |
+| 阻止发布 | 阻止发布的问题（{count}） | Issues blocking publish ({count}) | 没有阻止发布的问题。 | No issues block publishing. |
+| 未包含 | 未包含在此版本中的内容（{count}） | Not included in this release ({count}) | 所有内容都已包含。 | Everything is included. |
+| 提醒 | 发布前请留意（{count}） | Check before publishing ({count}) | 没有需要留意的事项。 | Nothing to check. |
+
+- 阻止项格式：{itemName} — 使用第 10 节中该错误代码的"发生了什么"文字，附"查看修复方法"链接。EN: {itemName} — the "what happened" text for that code in section 10, with a "See how to fix" link.
+- 未包含项格式：{itemName}：{reason}。EN: {itemName}: {reason}.
+- 未包含原因：已撤回 (EN: revoked)；图片未获上传同意 (EN: image upload not consented)；超出媒体限制 (EN: over media limits)；商品未分配到此站点 (EN: product not assigned to this site)。
+- 列表存在阻止项时，"提交审核"和"发布"按钮禁用，并显示：请先处理 {count} 个阻止发布的问题。EN: Resolve {count} blocking issues first.
+
+## 5. 对话框（Dialogs）
+
+所有对话框：焦点锁定、Esc 关闭、关闭后焦点回到触发按钮；取消按钮统一为"取消"（EN: Cancel）。
+
+### 5.1 提交审核与审核（Review）
+
+- 提交标题：提交 `v{N}` 审核 EN: Submit `v{N}` for review
+- 提交正文：提交后内容将锁定，需由另一位有审核权限的成员批准才能发布。EN: Content locks after submission; another member with review rights must approve before publishing.
+- 提交按钮：提交审核 EN: Submit for review
+- 审核标题：审核 `v{N}` EN: Review `v{N}`
+- 审核正文：请在预览环境中查看此版本，并核对下方变更与阻止发布列表。EN: View this release in the preview environment and check the changes and blocker list below.
+- 审核按钮：批准 EN: Approve；退回 EN: Reject
+
+### 5.2 退回（Rejection）
+
+- 标题：退回 `v{N}` EN: Reject `v{N}`
+- 正文：请写明需要修改的内容，提交人会看到这段说明。EN: Say what needs to change; the submitter will see this note.
+- 输入框标签：退回原因（必填） EN: Reason (required)
+- 空值提示：请填写退回原因。EN: Enter a reason.
+- 按钮：确认退回 EN: Confirm rejection
+
+### 5.3 审核失效后重新提交（Stale-approval re-submit）
+
+- 标题：审核已失效 EN: Approval no longer valid
+- 正文（域名变更）：批准后，此版本使用的域名已变更，原审核不再有效。需要重新审核后才能发布。EN: The domain changed after approval, so the approval no longer applies. Review again before publishing.
+- 正文（规则变更）：批准后，发布规则已更新，原审核不再有效。需要重新审核后才能发布。EN: Publishing rules changed after approval, so the approval no longer applies. Review again before publishing.
+- 按钮：重新提交审核 EN: Resubmit for review
+
+### 5.4 回滚前确认：反向差异与撤回说明（Pre-confirmation reverse-diff rollback withdrawal disclosure）
+
+- 标题：回滚到 `v{target}`？ EN: Roll back to `v{target}`?
+- 正文：正式环境将从 `v{current}` 回到 `v{target}`。确认前请查看顾客将看到的变化。EN: Production will go from `v{current}` back to `v{target}`. Check what customers will see before confirming.
+- 差异分组：将新增（{count}） EN: Will be added；将变更（{count}） EN: Will change；将移除（{count}） EN: Will be removed；不变（{count}） EN: Unchanged
+- 撤回说明：以下 {count} 个商品已被撤回，回滚后不会重新出现：{list}。EN: These {count} products were revoked and will not come back after rollback: {list}.
+- 不可回滚时：此版本包含已撤回内容，无法回滚。请选择其他版本。EN: This release contains revoked content and cannot be restored. Choose another release.
+- 按钮：确认回滚 EN: Confirm rollback
+- 说明过期时：线上内容已变化，请重新查看回滚影响。EN: Live content changed; review the rollback impact again.（按钮：重新加载 EN: Reload）
+
+### 5.5 下线（Unpublish）
+
+- 标题：下线{environmentName}？ EN: Unpublish {environmentName}?
+- 正文：下线后，{hostname} 将不再显示站点页面。发布历史会保留，你可以稍后重新发布。EN: After unpublishing, {hostname} stops showing site pages. Release history is kept, and you can publish again later.
+- 确认输入：请输入站点名称 {siteName} 以确认。EN: Type the site name {siteName} to confirm.
+- 按钮：确认下线 EN: Confirm unpublish
+
+### 5.6 设置域名（Domain setup）
+
+- 标题：添加{environmentName}域名 EN: Add {environmentName} domain
+- 正文：请输入你自己拥有的域名。预览环境和正式环境需要使用两个不同的域名。EN: Enter a domain you own. Preview and production need two different domains.
+- 输入框标签：域名 EN: Domain
+- 输入提示：只能包含字母、数字、点和连字符。EN: Letters, numbers, dots and hyphens only.
+- 下一步说明：在你的域名服务商处添加以下 TXT 记录，然后选择"检查记录"。EN: Add this TXT record at your DNS provider, then choose "Check record".
+- 按钮：添加域名 EN: Add domain；检查记录 EN: Check record
+
+### 5.7 更换域名（Domain replacement）
+
+- 标题：更换{environmentName}域名 EN: Replace {environmentName} domain
+- 正文：新域名验证就绪后才会替换 {oldHostname}。替换前，{oldHostname} 继续正常使用。EN: {oldHostname} is replaced only after the new domain is ready. Until then it keeps working.
+- 需先下线时：此环境仍有线上版本，需要先下线才能更换域名。EN: This environment still has a live version; unpublish it before replacing the domain.
+- 按钮：开始更换 EN: Start replacement
+
+### 5.8 停用域名（Domain retirement）
+
+- 标题：停用 {hostname}？ EN: Retire {hostname}?
+- 正文：停用后，Studio 不再在此域名上提供页面。你在域名服务商处的 DNS 记录不会被修改，请自行清理。EN: After retiring, Studio stops serving pages on this domain. Your DNS records at the provider are not changed; clean them up yourself.
+- 不可停用时：这是当前主域名或正在使用的域名，请先完成更换。EN: This is the primary or active domain; finish replacing it first.
+- 按钮：确认停用 EN: Confirm retirement
+
+## 6. 三种上线方式的区别（Platform launch vs custom DNS vs private preview）
+
+Source: r8 L973 and `M3-OQ-2 = 2-R1`. Show this block in the domain setup panel.
+
+| 方式 | 标题 | 说明 | EN gloss |
+| --- | --- | --- | --- |
+| (a) 第三方平台上线 | 在第三方平台上开店 | 像 `*.myshopify.com` 这样的地址属于平台，店铺内容留在平台上，由平台托管。Studio 不能在这类地址上发布；若填入，系统会拒绝（422）。 | Addresses like `*.myshopify.com` belong to the platform and the store stays there. Studio cannot publish to them; entering one is rejected (422). |
+| (b) 自定义域名 | 使用你自己的域名 | 你需要准备两个自己拥有的域名：一个用于预览环境，一个用于正式环境。Studio 不提供域名，DNS 记录由你在自己的域名服务商处设置。 | You need two domains you own: one for preview, one for production. Studio provides no domains; you set DNS at your own provider. |
+| (c) 私密预览 | 登录后查看预览 | 预览环境只对已登录并通过验证的站点成员开放，不对公众开放。 | Preview is open only to signed-in, verified site members, not to the public. |
+
+## 7. 私密预览"继续"页面（Inert `200` `POST /__preview-access` Continue page, `NB-5`）
+
+Constraints (yes/no): zero inline `script`; zero inline `style`; zero `style=""` attributes; copy readable with JS disabled; page `lang` is `zh-CN`; the continue control is a plain link because `form-action 'none'` blocks form submission.
+
+| 元素 | 中文 | EN gloss |
+| --- | --- | --- |
+| 页面标题（title） | 私密预览验证成功 · BusinessHub Studio | Private preview verified · BusinessHub Studio |
+| 主标题（h1） | 验证成功 | Verified |
+| 正文 | 你已通过私密预览验证。选择下方链接打开预览页面。 | You passed private preview verification. Use the link below to open the preview. |
+| 链接文字 | 继续打开 {siteName} 的私密预览 | Continue to the private preview of {siteName} |
+| 补充说明 | 此预览只供站点成员查看，请勿分享链接。 | This preview is for site members only; do not share the link. |
+| 失效提示 | 若页面提示验证已过期，请回到 Studio 重新打开预览。 | If the page says verification expired, return to Studio and open the preview again. |
+
+Accessibility notes: one `h1`; link text names its destination (no bare "点击这里"); body text meets 4.5:1 through the same-origin stylesheet tokens defined in Slice 2.
+
+## 8. 图片本地保存说明替换文案（`IMAGES_STAY_LOCAL_SENTENCE`, `6A`）
+
+Current (`imageStorage.ts` L18-19): "Images are not uploaded to the cloud workspace, synced to other devices, or in JSON backups. Keep originals to re-upload on another device."
+
+Art-approved replacement (spec text only; `M3-FE-2` changes the code):
+
+```text
+Images are not included in JSON backups. Keep your original image files so you can add them again after restoring a backup on another device.
+```
+
+中文版本：图片不包含在 JSON 备份中。请保留原始图片文件，以便在其他设备上恢复备份后重新添加。
+
+Checks: keeps backup-only meaning (yes); drops the cloud-workspace clause, because hosted upload now exists behind consent (yes); contains neither of the two `6A` forbidden phrases (yes, see grep in the report); length 141 characters, two sentences.
+
+## 9. 托管媒体上传同意对话框（Hosted media upload consent modal）
+
+Source: `6A` limits, r8 L14.
+
+- 标题：上传图片用于托管发布？ EN: Upload images for hosted publishing?
+- 正文：发布到预览或正式环境时，此站点商品中的图片需要上传到 Studio 托管存储，供访客查看。只有本站点会使用这些图片。EN: To publish to preview or production, this site's product images must be uploaded to Studio hosted storage so visitors can see them. Only this site uses them.
+- 限制列表标题：上传限制 EN: Upload limits
+  - 每张图片不超过 5 MiB EN: Up to 5 MiB per image
+  - 每个商品最多 5 张 EN: Up to 5 images per product
+  - 每个发布版本合计不超过 100 MiB EN: Up to 100 MiB per release
+  - 每个租户合计不超过 1 GiB EN: Up to 1 GiB per tenant
+- 范围说明：本次同意只适用于站点 {siteName}，共 {count} 张图片，合计 {size}。EN: This consent covers site {siteName} only: {count} images, {size} in total.
+- 备份说明：上传后，图片仍不包含在 JSON 备份中。EN: After upload, images are still not in JSON backups.
+- 主按钮：同意并上传 EN: Agree and upload
+- 次按钮：暂不上传 EN: Not now（选择后，相关图片列入"未包含"列表，原因为"图片未获上传同意"。EN: those images go to the "not included" list with the reason "image upload not consented".）
+
+## 10. p14ErrorCopy 三段式错误文案（hostingErrors, 36 codes）
+
+Source: `contracts.ts` L775-787. Every row has three parts; no row shows or points to a raw `err.message`. Mandatory L1079 codes are marked ★.
+
+| 代码 | HTTP | 发生了什么 | 原因 | 下一步 |
+| --- | --- | --- | --- | --- |
+| `SITE_NOT_FOUND` | 404 | 找不到该站点。EN: Site not found. | 站点可能已删除，或你没有访问权限。EN: It may be deleted, or you lack access. | 返回站点列表重新选择。EN: Go back to the site list and choose again. |
+| `JOB_NOT_FOUND` | 404 | 找不到该发布任务。EN: Publishing job not found. | 任务记录可能已过期。EN: The job record may have expired. | 刷新托管发布面板查看最新状态。EN: Refresh Hosted Publishing to see the latest status. |
+| `DOMAIN_NOT_FOUND` | 404 | 找不到该域名。EN: Domain not found. | 它可能已被移除，或属于其他站点。EN: It may be removed or belong to another site. | 刷新域名列表后重试。EN: Refresh the domain list and retry. |
+| `RELEASE_NOT_FOUND` | 404 | 找不到该发布版本。EN: Release not found. | 该版本不属于此站点，或已不可用。EN: It is not in this site or no longer available. | 在发布历史中重新选择版本。EN: Pick a release again from history. |
+| `ASSET_NOT_FOUND` | 404 | 找不到该图片素材。EN: Image asset not found. | 素材可能已删除或撤回。EN: It may be deleted or revoked. | 重新上传图片，或从商品中移除它。EN: Upload it again or remove it from the product. |
+| `PERMISSION_DENIED` | 403 | 你没有执行此操作的权限。EN: You can't do this. | 你在此站点的角色不含该托管发布权限。EN: Your site role lacks this hosted publishing right. | 请站点管理员为你分配相应角色。EN: Ask a site admin for the right role. |
+| `SEPARATION_OF_DUTIES_REQUIRED` | 403 | 不能审核自己提交的版本。EN: You can't review your own submission. | 提交人与审核人必须是不同成员。EN: Submitter and reviewer must be different members. | 请另一位有审核权限的成员审核。EN: Ask another member with review rights. |
+| `IDEMPOTENCY_KEY_REQUIRED` | 400 | 请求未能处理。EN: The request could not be processed. | 页面版本可能过旧，缺少防重复提交标识。EN: The page may be outdated and missing its duplicate-protection key. | 刷新页面后重试；仍失败请联系管理员。EN: Refresh and retry; contact an admin if it persists. |
+| `IDEMPOTENCY_KEY_CONFLICT` | 409 | 此操作与之前的一次提交冲突。EN: This conflicts with an earlier submission. | 同一操作已用不同内容提交过。EN: The same action was sent earlier with different content. | 刷新查看上次结果，再决定是否重新操作。EN: Refresh to see the earlier result, then decide. |
+| `VERSION_CONFLICT` | 409 | 内容已被他人更新。EN: Someone else updated this. | 打开页面后，发布或域名设置已变化。EN: Publishing or domain settings changed after you opened the page. | 刷新核对最新内容后重新操作。EN: Refresh, check the latest, and try again. |
+| ★ `APPROVAL_STALE_DOMAIN` | 409 | 审核已失效：域名已变更。EN: Approval expired: domain changed. | 批准后，此版本使用的域名发生了变化。EN: The release's domain changed after approval. | 重新提交审核。EN: Resubmit for review. |
+| ★ `APPROVAL_STALE_POLICY` | 409 | 审核已失效：发布规则已变更。EN: Approval expired: rules changed. | 批准后，发布规则（如撤回或媒体限制）已更新。EN: Publishing rules (such as revocations or media limits) changed after approval. | 重新提交审核。EN: Resubmit for review. |
+| ★ `DOMAIN_PROOF_EXPIRED` | 409 | 域名所有权验证已过期。EN: Domain ownership proof expired. | 验证超过有效期，需要再次确认所有权。EN: The proof passed its validity period. | 在域名设置中重新验证，按提示更新 TXT 记录。EN: Verify again in domain settings and update the TXT record. |
+| ★ `DOMAIN_PROOF_SUSPENDED` | 409 | 域名验证已暂停。EN: Domain verification suspended. | 所有权证明不再有效，例如 TXT 记录被删除。EN: The proof is no longer valid, for example the TXT record was removed. | 恢复 TXT 记录后重新验证。EN: Restore the TXT record and verify again. |
+| ★ `DOMAIN_NOT_READY` | 409 | 域名尚未就绪。EN: Domain not ready. | 所有权验证或 HTTPS 证书尚未完成。EN: Ownership or the HTTPS certificate is not finished. | 等待状态变为"已就绪"后再操作。EN: Wait until the status is "Ready". |
+| ★ `DOMAIN_DNS_MISMATCH` | 409 | 域名的 DNS 设置不正确。EN: DNS settings don't match. | DNS 记录未按要求设置，或 TXT 值不一致。EN: DNS records aren't set as required, or the TXT value differs. | 对照域名设置中的说明修改记录，再选"检查记录"。EN: Fix the records per the instructions, then choose "Check record". |
+| ★ `DOMAIN_ENVIRONMENT_MISMATCH` | 409 | 域名与环境不匹配。EN: Domain doesn't match the environment. | 预览域名不能用于正式环境，反之亦然。EN: A preview domain can't serve production, and vice versa. | 为该环境选择对应的域名。EN: Choose the domain set up for this environment. |
+| ★ `DOMAIN_RETIRE_FORBIDDEN_PRIMARY_OR_ACTIVE` | 409 | 无法停用此域名。EN: This domain can't be retired. | 它是当前主域名，或正在为线上版本提供访问。EN: It is the primary domain or is serving the live version. | 先完成域名更换，再停用。EN: Finish replacing it first, then retire it. |
+| ★ `DOMAIN_ALREADY_RETIRED` | 409 | 此域名已停用。EN: Domain already retired. | 之前已停用，无需重复操作。EN: It was retired earlier. | 刷新域名列表；如需使用请重新添加。EN: Refresh the list; add it again if you need it. |
+| `HOSTNAME_IN_USE` | 409 | 该域名已被使用。EN: Domain already in use. | 它已绑定到其他站点或环境。EN: It is bound to another site or environment. | 换一个域名，或先在原处停用它。EN: Use another domain, or retire it where it is used. |
+| `DOMAIN_SLOT_OCCUPIED` | 409 | 该环境已有待处理的域名。EN: This environment already has a pending domain. | 每个环境同一时间只能有一个候选域名。EN: Each environment allows one candidate domain at a time. | 完成或停用现有候选域名后再添加。EN: Finish or retire the current candidate first. |
+| `LIVE_RELEASE_HOST_MISMATCH` | 409 | 线上版本与域名不一致。EN: Live release and domain don't match. | 线上版本使用的域名与本次操作的域名不同。EN: The live release uses a different domain from this action. | 刷新后核对线上版本和主域名。EN: Refresh and check the live release and primary domain. |
+| `SITE_HOSTING_ACTIVE` | 409 | 站点仍在托管发布中。EN: Site hosting is still active. | 环境仍有线上版本，此操作需要先下线。EN: An environment is still live; this needs unpublishing first. | 先下线对应环境，再执行此操作。EN: Unpublish that environment, then retry. |
+| ★ `ROLLBACK_WITHDRAWAL_DISCLOSURE_STALE` | 409 | 回滚说明已过期。EN: Rollback disclosure is out of date. | 查看后，线上版本或撤回内容已变化。EN: The live version or revoked content changed after you looked. | 重新打开回滚对话框，确认最新影响。EN: Reopen the rollback dialog and review the latest impact. |
+| `INVALID_STATE` | 409 | 当前状态下无法执行此操作。EN: Not possible in the current state. | 版本或环境状态已改变，例如已在发布中。EN: The release or environment state changed, for example it is already publishing. | 刷新后查看当前状态。EN: Refresh to see the current state. |
+| `PAYLOAD_TOO_LARGE` | 413 | 上传内容过大。EN: Upload too large. | 超出限制：每张图片 5 MiB，每个商品 5 张，每个版本 100 MiB，每个租户 1 GiB。EN: Over limits: 5 MiB per image, 5 per product, 100 MiB per release, 1 GiB per tenant. | 压缩或减少图片后重试。EN: Compress or remove images and retry. |
+| ★ `PLATFORM_MANAGED_DOMAIN_UNSUPPORTED_FOR_STUDIO_HOSTING` | 422 | 不支持第三方平台域名。EN: Platform-managed domains aren't supported. | `*.myshopify.com` 等地址属于平台，Studio 不能在其上发布。EN: Addresses like `*.myshopify.com` belong to the platform. | 改用你自己拥有的自定义域名。EN: Use a custom domain you own. |
+| ★ `PREVIEW_DOMAIN_NOT_READY` | 422 | 预览域名尚未就绪。EN: Preview domain not ready. | 预览环境还没有验证完成的自定义域名。EN: Preview has no verified custom domain yet. | 在"预览环境"中添加并验证预览域名。EN: Add and verify a preview domain under Preview. |
+| ★ `PRODUCTION_DOMAIN_NOT_READY` | 422 | 正式域名尚未就绪。EN: Production domain not ready. | 正式环境还没有验证完成的自定义域名。EN: Production has no verified custom domain yet. | 在"正式环境"中添加并验证正式域名。EN: Add and verify a production domain under Production. |
+| `RELEASE_CHECK_FAILED` | 422 | 发布前检查未通过。EN: Pre-publish checks failed. | 版本中有阻止发布的问题。EN: The release has blocking issues. | 查看"阻止发布的问题"列表，逐项修复。EN: Fix each item in the blocking issues list. |
+| `RELEASE_MEDIA_MISSING` | 422 | 版本缺少图片。EN: Release is missing images. | 部分图片未上传到托管存储，或未获上传同意。EN: Some images aren't uploaded or lack upload consent. | 在上传对话框中同意上传，或移除这些图片。EN: Consent to upload, or remove those images. |
+| ★ `ROLLBACK_CONTAINS_REVOKED_CONTENT` | 422 | 无法回滚到该版本。EN: Can't roll back to this release. | 目标版本包含已撤回的内容。EN: The target release contains revoked content. | 选择其他版本回滚。EN: Choose another release. |
+| ★ `RELEASE_CONTAINS_REVOKED_CONTENT` | 422 | 版本包含已撤回内容。EN: Release contains revoked content. | 部分商品或素材在提交后被撤回。EN: Some products or assets were revoked after submission. | 移除这些内容后重新提交审核。EN: Remove them and resubmit for review. |
+| `VALIDATION_FAILED` | 422 | 填写的信息有误。EN: Some details are invalid. | 有字段格式不正确，例如域名只能含字母、数字、点和连字符。EN: A field has the wrong format, for example domains allow letters, numbers, dots and hyphens only. | 按字段下方提示修改后重试。EN: Fix the field as shown and retry. |
+| `RATE_LIMITED` | 429 | 操作过于频繁。EN: Too many requests. | 短时间内请求次数过多。EN: Too many requests in a short time. | 稍等片刻后再试。EN: Wait a moment and retry. |
+| `ADAPTER_UNAVAILABLE` | 503 | 托管服务暂时不可用。EN: Hosting service temporarily unavailable. | 暂时无法连接托管服务，本次操作未执行。EN: The hosting service can't be reached; this action did not run. | 稍后重试；持续出现请联系管理员。EN: Retry later; contact an admin if it persists. |
+
+Count: 36 of 36 `hostingErrors` keys; 15 of 15 mandatory ★ codes.
+
+## 11. 完整性核对（Completeness checklist）
+
+| # | L1079 item | Covered by | Result |
+| --- | --- | --- | --- |
+| 1 | 7 release statuses | Section 1 (plus 1.1 environment, 1.2 domain) | 7/7 |
+| 2 | `measuredHealth` healthy/stale/unobserved/degraded | Section 2 | 4/4, plus `unknown` |
+| 3 | 4 operator truth states and passive site-scoped incident notices | Section 3 and 3.1 | 4/4 |
+| 4 | Omission and blocker lists | Section 4 | yes |
+| 5 | Dialogs: review, rejection, stale re-submit, rollback disclosure, unpublish, domain setup, replacement, retirement | Sections 5.1-5.8 | 8/8 |
+| 6 | Platform launch vs custom DNS vs private preview | Section 6 | 3/3 |
+| 7 | Inert `200` Continue page copy (`NB-5`) | Section 7 | yes |
+| 8 | `IMAGES_STAY_LOCAL_SENTENCE` replacement (`6A`) | Section 8 | yes |
+| 9 | Hosted media upload consent modal | Section 9 | yes, 4 limits |
+| 10 | 3-part `p14ErrorCopy` for every hosted error code | Section 10 | 36/36 codes, 15/15 mandatory |
+| 11 | Completeness checklist | Section 11 | yes |
+
+Open questions for Role 2:
+
+- Q1: The brief expects 34 codes at L775-786; frozen `contracts.ts` has 36 keys at L775-787. The spec covers all 36.
+- Q2: Frozen `contracts.ts` has no release-status enum. The 7 values come from `010-hosted-publishing.sql` L105.
+- Q3: The 4 operator truth states are taken from r8 L972 as T1-T4. Confirm this reading.

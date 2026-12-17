@@ -9,6 +9,7 @@ description: Owner's statement of what BusinessHub Studio is, its purpose, form 
 BusinessHub Studio is an e-commerce operations workspace for a merchant team. One product record drives everything downstream: product data, detail pages and storefront pages, channel listings, short video, and the operating work after launch (live streams, ads, competitors, trends). AI does the repetitive production work; a team member with the right role accepts it before it goes out.
 
 ## 2. Core purpose
+
 - Shorten the path from a new product to selling on every channel by generating pages, listings, copy and video from one record.
 - Keep people in control: AI output is a suggestion until a permitted member accepts it; roles, budgets and an audit trail apply.
 - Give the operator one place to watch performance and act on it.

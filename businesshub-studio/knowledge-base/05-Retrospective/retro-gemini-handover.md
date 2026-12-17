@@ -11,6 +11,7 @@ Pinned revision: A1 r2 `3e4eabe5` (3e4eabe5c2bf3408a9ede18802050d871c760b00). Gi
 Holds still in force: PRs #2-#4 merge-held, main at 5aec9807, no Mac r4 release work, no Mac execution. Read-only.
 
 ## (a) Tally
+
 - A1 r2: **23,799-24,322 of 31,503 source lines credited**; **7,181-7,704 remaining** (updated 2026-12-09 14:06 MT after W1-RETRO slice 1, +250).
 - The range exists because the original inventory has no per-file record of which lines it already counted (Role 1 note, 2026-12-07 04:11).
 

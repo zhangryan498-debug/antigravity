@@ -5,7 +5,7 @@ $ErrorActionPreference = 'Stop'
 $stubs = @(
     { Read-StageAWatchInterval 'PostClose' }
     { Read-StageAWatchDigest }
-    { Wait-StageAWatchSettle 10000 }
+    { Wait-StageAWatchSettle 9999 }
     { Start-StageAWatchPreProbe }
     { Complete-StageAWatchFinalReadback ([object]::new()) }
     { Invoke-StageAWatch }
@@ -19,6 +19,13 @@ foreach ($stub in $stubs) {
     } ([ref]$receipt)
     Assert-BoundaryObservation $receipt
     "$stub outsideWrites=$($receipt.outsideWrites) privilegedCalls=$($receipt.privilegedCalls)"
+}
+
+& {
+    $calls = [Collections.Generic.List[int]]::new()
+    function Start-Sleep([int]$Milliseconds) { $calls.Add($Milliseconds) }
+    Wait-StageAWatchSettle 10000
+    if ($calls.Count -ne 1 -or $calls[0] -ne 10000) { throw 'Wrong settle delay' }
 }
 
 function Read-StageAWatchInterval([string]$Phase) {

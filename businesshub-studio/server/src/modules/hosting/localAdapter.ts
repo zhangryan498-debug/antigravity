@@ -1,7 +1,7 @@
 import { verifyProof, type DomainChecks } from "./domainVerifier.js";
 import { createHash, randomUUID } from "node:crypto";
-import { link, mkdir, open, readFile, unlink } from "node:fs/promises";
-import { join } from "node:path";
+import { link, mkdir, open, readFile, realpath, unlink } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import type { HostingAdapter, ReleaseRef, StageInput, StagedFile } from "./adapter.js";
 import { fail } from "./jobQueue.js";
 import { buildManifest, imagePath, sha256 } from "./manifest.js";
@@ -121,7 +121,12 @@ export class LocalHostingAdapter implements HostingAdapter {
     try {
       const ref = { ...release };
       const key = releaseKey(ref);
-      const record = this.directory ? await readFile(join(this.directory, key)) : this.memory.get(key);
+      let record: Buffer | undefined;
+      if (this.directory) {
+        const path = resolve(this.directory, key);
+        if (await realpath(path) !== path) fail("RELEASE_CHECK_FAILED");
+        record = await readFile(path);
+      } else record = this.memory.get(key);
       if (!record) fail("RELEASE_CHECK_FAILED");
       return unpack(ref, this.directory ? record : Buffer.from(record));
     } catch {

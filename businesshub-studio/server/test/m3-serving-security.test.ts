@@ -16,6 +16,9 @@ import { createDefaultStudioSeed } from "../src/contracts.js";
 import { LocalHostingAdapter } from "../src/modules/hosting/localAdapter.js";
 import { buildManifest, imagePath, sha256 } from "../src/modules/hosting/manifest.js";
 import { deriveVerifiedAssetObjectKey, privateMediaStorage } from "../src/modules/hosting/mediaIntake.js";
+import { generateKeyPairSync, sign } from "node:crypto";
+import { createServer as createHttpsServer, request as httpsRequest } from "node:https";
+import { storefront } from "../src/modules/hosting/serving.js";
 
 vi.mock("node:fs/promises", { spy: true });
 
@@ -74,6 +77,11 @@ it("reopens every staged file after restart, isolates scopes and rejects disk co
     await expect(restarted.stageRelease(fixture("Different"))).rejects.toMatchObject(rejected);
     expect((await restarted.resolveServingMap(ref)).size).toBe(files.size);
     const dir = join(root, "releases");
+    const alias = join(root, "alias");
+    await fs.mkdir(alias);
+    await fs.symlink(dir, join(alias, "releases"), "junction");
+    const linked = new LocalHostingAdapter({ ...config, hostedDataDir: alias }, storage);
+    await expect(linked.resolveServingMap(ref)).rejects.toMatchObject(rejected);
     const entries = await readdir(dir);
     expect(entries).toHaveLength(1);
     const path = join(dir, entries[0]);
@@ -559,3 +567,201 @@ it.each(["ownership_verified_at","tls_verified_at"])("rejects incomplete ready p
   expect(f.job(j.jobId).safe_error_code).toBe("DOMAIN_NOT_READY");
   expect([f.effects(),f.domain()]).toEqual(before);
 });
+
+// Small self-signed Ed25519 fixture. No persisted private key, subprocess or trust-store changes.
+function credentials() {
+  const {publicKey, privateKey} = generateKeyPairSync("ed25519");
+  function der(tag: number, ...parts: Buffer[]) {
+    const body = Buffer.concat(parts);
+    const n = body.length;
+    return Buffer.concat([Buffer.from([tag,...(n < 128 ? [n] : n < 256 ? [129,n] : [130,n >> 8,n])]),body]);
+  }
+  const seq = (...parts: Buffer[]) => der(48,...parts);
+  const alg = seq(der(6,Buffer.from("2b6570","hex")));
+  const name = seq(der(49,seq(der(6,Buffer.from("550403","hex")),der(12,Buffer.from(production)))));
+  const names = seq(...[production,preview].map(host => der(130,Buffer.from(host))));
+  const san = seq(der(6,Buffer.from("551d11","hex")),der(4,names));
+  const tbs = seq(der(160,der(2,Buffer.from([2]))),der(2,Buffer.from([1])),alg,name,
+    seq(der(23,Buffer.from("240101000000Z")),der(23,Buffer.from("491231235959Z"))),name,
+    publicKey.export({format:"der",type:"spki"}),der(163,seq(san)));
+  const cert = seq(tbs,alg,der(3,Buffer.from([0]),sign(null,tbs,privateKey)));
+  return {key: privateKey.export({format:"pem",type:"pkcs8"}),
+    cert: "-----BEGIN CERTIFICATE-----\n"+cert.toString("base64")+"\n-----END CERTIFICATE-----\n"};
+}
+
+async function liveFixture() {
+  vi.stubEnv("HOSTED_EXTERNAL_ENABLED","false");
+  const {db,site,actor} = await domainFixture("production");
+  const {tenantId:t,siteId:s} = site;
+  const adapter = new LocalHostingAdapter(memory,media);
+  const retired = vi.spyOn(adapter,"retireCaches");
+  const current = {...fixture(),...site,releaseId:"current"};
+  const prior = {...fixture("Prior"),...site,releaseId:"prior"};
+  const hash = binding.sanitizedSha256;
+  db.prepare("UPDATE hosted_domains SET hostname=? WHERE environment='production'").run(production);
+  db.exec("UPDATE hosted_domains SET expires_at='2027-01-01T00:00:00.000Z'");
+  db.prepare(`INSERT INTO hosted_asset_objects VALUES (?,?,?,'image/png',1,1,4,'tier1_structural',0,'tier1_double_pass','now')`).run(t,s,hash);
+  db.prepare(`INSERT INTO hosted_media_uploads(tenant_id,site_id,upload_id,product_id,media_ref_id,source_revision,input_sha256,
+    consent_recorded,validation_state,sanitized_sha256,uploaded_by,created_at,updated_at)
+    VALUES (?,?,'upload','sku','photo',1,?,1,'verified',?,'device-one','now','now')`).run(t,s,hash,hash);
+  for (const r of [prior,current]) {
+    await adapter.stageRelease(r);
+    db.prepare(`INSERT INTO hosted_releases(tenant_id,site_id,id,release_number,kind,status,version,base_generation,
+      source_workspace_revision,source_site_revision,renderer_version,canonical_host,canonical_domain_environment,
+      canonical_domain_binding_id,preview_only_host,frozen_input_json,frozen_input_sha256,bundle_key,content_manifest_json,
+      content_manifest_sha256,artifact_count,artifact_total_bytes,diff_summary_json,preflight_json,created_by,created_at,updated_at)
+      VALUES (?,?,?,?,'standard','draft',1,0,1,1,'1',?,'production','production',0,
+      ?,?,?,?,?,?,?,'{}','{}',?,?,?)`).run(t,s,r.releaseId,r===prior?2:3,production,r.frozenInputJson,
+      r.frozenInputSha256,r.bundleKey,r.manifestJson,r.contentManifestSha256,r.files.length,r.total,actor.actorId,instant,instant);
+    const pdp = r.files.find(file => file.path.startsWith("products/"))!;
+    db.prepare(`INSERT INTO hosted_release_items(tenant_id,site_id,release_id,item_kind,stable_item_id,ordinal,
+      source_version,change_type,public_snapshot_json,output_path,content_sha256) VALUES (?,?,?,'product','sku',1,'1','added','{}',?,?)`).run(t,s,r.releaseId,pdp.path,pdp.sha256);
+    db.prepare("INSERT INTO hosted_release_assets VALUES (?,?,?,'sku','photo','upload',?)").run(t,s,r.releaseId,hash);
+  }
+  db.prepare(`UPDATE site_environments SET current_release_id='current',active_bundle_key=?,
+    active_content_manifest_sha256=?`).run(current.bundleKey,current.contentManifestSha256);
+  db.prepare(`INSERT INTO hosted_jobs(tenant_id,site_id,job_id,operation,target_id,status,stage,expected_release_version,
+    expected_generation,initiating_actor_id,max_attempts,next_run_at,trace_id,created_at,updated_at)
+    VALUES (?,?,'job','production_publish','current','succeeded','done',1,6,?,1,'now','trace','now','now')`).run(t,s,actor.actorId);
+  db.prepare(`INSERT INTO hosted_activations(tenant_id,site_id,environment,generation,base_generation,operation,job_id,
+    previous_release_id,new_release_id,domain_binding_id,domain_generation,policy_version,frozen_input_sha256,bundle_key,
+    content_manifest_sha256,actor_id,approved_by,approved_domain_environment,approved_domain_binding_id,
+    approved_domain_generation,approved_policy_version,approval_digest,occurred_at)
+    SELECT tenant_id,site_id,'production',7,6,'publish','job','prior',id,'production',1,'v1',frozen_input_sha256,bundle_key,
+    content_manifest_sha256,created_by,'reviewer','production','production',1,'v1',bundle_key,?
+    FROM hosted_releases WHERE id='current'`).run(instant);
+  const revoke = (kind:string,id:string,scope:string|null) => db.prepare(`INSERT INTO hosted_content_revocations
+    (tenant_id,revocation_id,site_id,target_kind,target_id,reason,revoked_by,revoked_at)
+    VALUES (?,?,?,?,?,'withdrawn',?,?)`).run(t,randomUUID(),scope,kind,id,actor.actorId,instant);
+  const asset = (r:typeof current) => "/v/"+r.bundleKey.slice(0,16)+"/"+imagePath(binding);
+  return {db,adapter,retired,revoke,current,prior,active:asset(current),grace:asset(prior),site};
+}
+
+async function withHttps(check: (get: (host:string,path:string,method?:string,headers?:Record<string,string>) =>
+    Promise<Reply>, f: Awaited<ReturnType<typeof liveFixture>>, authorize: ReturnType<typeof vi.fn>) => Promise<void>,
+    limit = 600) {
+  const before = socketCounts();
+  const f = await liveFixture();
+  expect(socketCounts()).toEqual(before);
+  const authorize = vi.fn(async (_access: unknown, cookie:string) => cookie === "preview=fixture");
+  const tls = credentials();
+  const server = createHttpsServer(tls,storefront(f.db,f.adapter,{authorize},"studio.example",limit));
+  server.listen(0,"127.0.0.1");
+  await once(server,"listening");
+  try {
+    const addr = server.address();
+    if (!addr || typeof addr === "string") throw new Error("No fixture address");
+    const {port} = addr;
+    expect([4173,4180,43178,43179,43180,43181]).not.toContain(port);
+    const origin = format({protocol:"https:",hostname:addr.address,port});
+    setHarnessOrigin(origin);
+    await check((host,path,method="GET",headers={}) => harnessIngress(origin,() => new Promise<Reply>((resolve,reject) => {
+      httpsRequest({host:"127.0.0.1",port,servername:host,ca:tls.cert,agent:false,path,method,headers:{host,...headers}},res => {
+        const chunks: Buffer[] = [];
+        res.on("data",chunk => chunks.push(chunk));
+        res.on("error",reject);
+        res.on("end",() => resolve({status:res.statusCode!,headers:res.headers as Record<string,string>,body:Buffer.concat(chunks)}));
+      }).on("error",reject).end();
+    })),f,authorize);
+  } finally {
+    setHarnessOrigin(undefined);
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+}
+
+it("serves only the bound HTTPS host and rechecks preview access on every resource", () =>
+  withHttps(async (request,f,authorize) => {
+    const page = await request(production,"/");
+    expect(page.status).toBe(200);
+    expect(page.headers["cache-control"]).toBe("no-cache");
+    expect(page.headers["set-cookie"]).toBeUndefined();
+    expect(page.headers["access-control-allow-credentials"]).toBeUndefined();
+    const cookie = {cookie:"preview=fixture"};
+    for (const [path,method,status] of [["/","GET",200],[f.active,"HEAD",200],[f.active,"GET",403],["/","POST",405]] as const) {
+      const reply = await request(preview,path,method,status===403 ? {cookie:"studio=fixture"} : cookie);
+      expect(reply.status).toBe(status);
+      expect(reply.headers).toMatchObject({"cache-control":"no-store","x-robots-tag":"noindex, nofollow",
+        "referrer-policy":"no-referrer","cross-origin-resource-policy":"same-origin","x-content-type-options":"nosniff",
+        "content-security-policy":page.headers["content-security-policy"]});
+      if (method==="HEAD" || status!==200) expect(reply.body.length).toBe(0);
+    }
+    expect(authorize).toHaveBeenCalledTimes(3);
+    expect(authorize.mock.calls[0][0]).toMatchObject({...f.site,hostname:preview,domainBindingId:"preview",
+      domainGeneration:1,previewGeneration:7,bundleKey:f.current.bundleKey,releaseId:"current"});
+    for (const headers of [{host:preview},{host:"unknown.example"},{"x-forwarded-host":preview}])
+      expect((await request(production,"/","GET",headers)).status).toBe(404);
+    for (const path of ["/%2e%2e/","/%252f","/manifest.json","/workspace.json","/assets/","/%00","/%5c","/api/"])
+      expect((await request(production,path)).status).toBe(404);
+    expect((await request(production,"/%69ndex.html")).status).toBe(200);
+    f.db.exec("UPDATE hosted_domains SET domain_generation=2 WHERE environment='preview'");
+    expect((await request(preview,"/","GET",cookie)).status).toBe(410);
+    expect((await request(production,"/")).status).toBe(200);
+  }));
+
+it("limits storefront requests without weakening denial headers", () => withHttps(async request => {
+  expect((await request(production,"/")).status).toBe(200);
+  const limited = await request(preview,"/");
+  expect(limited.status).toBe(429);
+  expect(limited.headers["cache-control"]).toBe("no-store");
+},1));
+
+it("ends asset-only grace at exactly 24h independently of the downstream 300s lifetime", () =>
+  withHttps(async (request,f) => {
+    vi.setSystemTime(Date.parse(later)-1);
+    for (const path of [f.active,f.grace,f.grace.replace(imagePath(binding),"assets/site.css")]) {
+      const response = await request(production,path);
+      expect(response.status).toBe(200);
+      expect(response.headers["cache-control"]).toBe("public, max-age=300, immutable");
+      if (path.endsWith(".png")) expect(response.body).toEqual(bytes);
+    }
+    expect((await request(production,f.grace.replace(imagePath(binding),"index.html"))).status).toBe(404);
+    expect(f.retired).not.toHaveBeenCalled();
+    vi.setSystemTime(Date.parse(later));
+    expect((await request(production,f.grace)).status).toBe(410);
+    expect(f.retired).toHaveBeenCalledWith(expect.objectContaining({releaseId:"prior"}));
+    expect((await request(production,f.active)).status).toBe(200);
+  }));
+
+it("retires active and grace assets immediately after unpublish", () => withHttps(async (request,f) => {
+  for (const path of [f.active,f.grace]) expect((await request(production,path)).status).toBe(200);
+  f.db.exec(`INSERT INTO hosted_activations(tenant_id,site_id,environment,generation,base_generation,
+    operation,previous_release_id,policy_version,actor_id,occurred_at)
+    SELECT tenant_id,site_id,environment,8,7,'unpublish',new_release_id,policy_version,actor_id,occurred_at
+    FROM hosted_activations WHERE generation=7;
+    UPDATE site_environments SET generation=8,current_release_id=NULL,status='unpublished',active_domain_binding_id=NULL,
+      active_domain_generation=NULL,active_bundle_key=NULL,active_content_manifest_sha256=NULL,health_status='unobserved',
+      health_source='none',activated_at=NULL WHERE environment='production'`);
+  for (const path of [f.active,f.grace,"/"]) expect((await request(production,path)).status).toBe(410);
+  for (const releaseId of ["current","prior"]) expect(f.retired).toHaveBeenCalledWith(expect.objectContaining({releaseId}));
+}));
+
+for (const kind of ["release","product","asset"]) {
+  it.each(["site","tenant"])("checks fresh "+kind+" revocation for %s on active and grace reads", level =>
+    withHttps(async (request,f) => {
+      const scopeId = level==="site" ? f.site.siteId : null;
+      f.revoke(kind,"unrelated",scopeId);
+      for (const path of [f.active,f.grace]) expect((await request(production,path)).status).toBe(200);
+      if (kind==="release") {
+        f.revoke(kind,"prior",scopeId);
+        expect((await request(production,f.active)).status).toBe(200);
+        f.revoke(kind,"current",scopeId);
+      } else f.revoke(kind,kind==="product"?"sku":binding.sanitizedSha256,scopeId);
+      for (const path of [f.active,f.grace,"/"]) {
+        const reply = await request(production,path);
+        expect([reply.status,reply.body.length,reply.headers["cache-control"]]).toEqual([410,0,"no-store"]);
+      }
+      expect((await request(preview,f.active,"HEAD",{cookie:"preview=fixture"})).status).toBe(410);
+      for (const releaseId of ["current","prior"]) expect(f.retired).toHaveBeenCalledWith(expect.objectContaining({releaseId}));
+    }));
+}
+
+it("denies a revocation committed during the staged read", () => withHttps(async (request,f) => {
+  const read = f.adapter.resolveServingMap.bind(f.adapter);
+  vi.spyOn(f.adapter,"resolveServingMap").mockImplementationOnce(async ref => {
+    const files = await read(ref);
+    f.revoke("release",ref.releaseId,null);
+    return files;
+  });
+  expect((await request(production,"/")).status).toBe(410);
+  expect(f.retired).toHaveBeenCalledOnce();
+}));

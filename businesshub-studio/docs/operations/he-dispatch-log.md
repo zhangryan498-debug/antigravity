@@ -102,6 +102,7 @@ From 2026-12-10 12:13 on, He writes each row in the same turn as the dispatch, u
 | WS3 step 4a-alt3 (Track A R2 APPROVED, report <id>) | ~18:57 | WS3 step 4a-alt4, <id> | ~19:00, same He turn | 0 turns |
 
 ## Table 3 - Rounds
+
 | Round (MT) | He cap hit (25 / 12 min)? | 5-new-jobs limit held back | Ready-but-unsent at round end |
 |---|---|---|---|
 | ~10:25 | unmeasured | yes: PR #14 SIGTERM check; PR #8 live PostgreSQL; PR #19 live PostgreSQL; shared PR-opening script | 4 |

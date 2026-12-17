@@ -22,6 +22,7 @@ BusinessHub Studio is an e-commerce operations workspace for a merchant team. On
 - Outputs: exported storefront and detail pages, listings pushed to sales channels, video files, and reports; Douyin operations also through a command-line tool.
 
 ## 4. Core function list (status at main 5aec9807)
+
 | Function | Status |
 |---|---|
 | Product catalog and SKUs | in code |

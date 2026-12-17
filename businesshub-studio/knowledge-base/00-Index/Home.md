@@ -16,7 +16,6 @@ description: Structured project knowledge for businesshub-studio. Owner He. Tidi
 
 Rules: no tokens, secrets or .env content anywhere in this vault (credentials are on the server, see deployment documentation). Superseded facts move to 99-Archive with a dated line in tidy-log; nothing is deleted without a log line.
 
-
 ## Added & linked pages (2026-12-11)
 | Folder | Added / newly linked pages |
 |---|---|

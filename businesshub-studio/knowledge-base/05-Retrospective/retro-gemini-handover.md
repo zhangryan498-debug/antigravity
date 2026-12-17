@@ -147,7 +147,6 @@ No ID'd findings register with severities exists in He's records; Role 1 receipt
 - 05:37 MT: double quotes replaced with single quotes; relaunched in lane retro (tab 911F87FE, existing chat), PID 37712, log .mcp-trash\w1-retro-slice9b.log. Tally unchanged at 29,355-29,878 of 31,503.
 - Rule: before each launch, check the task file has zero double quotes, and read the log ~30 s after launch.
 
-
 ## Slice 9 result (2026-12-10 05:41 MT)
 - Report task_20261210_123712_707404.json: status completed, exit 0, no changed files, read-only. Launched with -Lane retro (W1-RETRO tab reused, no new tab).
 - Summary: 11 test/harness files at 3e4eabe5, "971 lines read in full". Findings W1-S9-F01..F07 (F01 a1-model-preferences.test.ts:108 sync SQLite hides interleaving; F02 postgres removeMembership keeps ai_model_preferences; F03 list-defaults uses test-only aiModelContexts, masks W1-S5-F01; F04 v1-egress.cjs:27 options without .host; F05 v3-wire-stub.mjs:33 config never resets, leaks across tests; F06 v3-harness.mjs:7 uses prebuilt dist and non-official route; F07 a1-provider-identity.test.ts:5 coverage gaps).

@@ -19,6 +19,7 @@ Rules: no tokens, secrets or .env content anywhere in this vault (credentials ar
 
 
 ## Added & linked pages (2026-12-11)
+
 | Folder | Added / newly linked pages |
 |---|---|
 | 00-Index | [[project-overview]], [[glossary]] |

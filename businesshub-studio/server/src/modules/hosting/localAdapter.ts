@@ -1,3 +1,4 @@
+import { verifyProof, type DomainChecks } from "./domainVerifier.js";
 import { createHash, randomUUID } from "node:crypto";
 import { link, mkdir, open, readFile, unlink } from "node:fs/promises";
 import { join } from "node:path";
@@ -75,7 +76,8 @@ export class LocalHostingAdapter implements HostingAdapter {
 
   constructor(config: { sqlitePath: string; hostedDataDir: string },
               private readonly media: Pick<PrivateStorage, "read">,
-              private readonly target?: ProbeTarget) {
+              private readonly target?: ProbeTarget,
+              private readonly checks?: DomainChecks) {
     if (target) this.target = { ...target };
     if (config.sqlitePath !== ":memory:") {
       if (!config.hostedDataDir) fail("RELEASE_CHECK_FAILED");
@@ -138,8 +140,9 @@ export class LocalHostingAdapter implements HostingAdapter {
     }
   }
 
-  async verifyDomain(_domain: Parameters<HostingAdapter["verifyDomain"]>[0]): Promise<void> {
-    fail("DOMAIN_NOT_READY");
+  async verifyDomain(domain: Parameters<HostingAdapter["verifyDomain"]>[0]): Promise<void> {
+    if (!this.checks) fail("DOMAIN_NOT_READY");
+    await verifyProof(domain, this.checks);
   }
 
   async retireCaches(_release: ReleaseRef) {

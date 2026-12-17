@@ -1,3 +1,7 @@
+import { SqliteRepository } from "../src/db/repository.js";
+import { enqueueVerification } from "../src/modules/hosting/jobQueue.js";
+import { mutateDomain } from "../src/modules/hosting/domainService.js";
+import { executeDomainVerifyJob, suspendDomain, type DomainChecks } from "../src/modules/hosting/domainVerifier.js";
 import { createHash, randomUUID } from "node:crypto";
 import { createServer, get } from "node:http";
 import { once } from "node:events";
@@ -252,4 +256,306 @@ it.each(["preview", "production"] as const)("checks every private %s response be
     setHarnessOrigin(undefined);
     await new Promise<void>(resolve => server.close(() => resolve()));
   }
+});
+
+const instant = "2026-12-17T12:00:00.000Z";
+const later = "2026-12-18T12:00:00.000Z";
+const environments = ["preview","production"] as const;
+type Env = typeof environments[number];
+const owners: SqliteRepository[] = [];
+afterEach(() => {
+  vi.useRealTimers();
+  for (const repo of owners.splice(0)) repo.db.close();
+});
+
+async function domainFixture(environment: Env) {
+  vi.useFakeTimers({toFake:["Date"]});
+  vi.setSystemTime(new Date(instant));
+  const repo = new SqliteRepository();
+  owners.push(repo);
+  const {db} = repo;
+  const {tenant,user} = await repo.registerUserWithTenant({email:"domain@example.invalid",displayName:"Owner",
+    password:randomUUID(),tenantName:"Shop"});
+  const site = {tenantId:tenant.id,siteId:"site-default"};
+  const actor = {...site,actorId:user.id,email:"domain@example.invalid",role:"owner" as const,traceId:"trace",now:instant};
+  const old = "2026-12-16T12:00:00.000Z";
+  const add = (id:string,env:Env,primary:number) => db.prepare(`INSERT INTO hosted_domains(tenant_id,site_id,id,
+    environment,kind,hostname,is_primary,status,domain_generation,ownership_verified_at,tls_verified_at,expires_at,
+    created_by,created_at,updated_at) VALUES (?,?,?,?,'custom',?,?,'ready',1,?,?,?,?,?,?)`)
+    .run(tenant.id,site.siteId,id,env,id+".merchant.example",primary,old,old,"2026-12-17T13:00:00.000Z",user.id,old,old);
+  for (const env of environments) add(env,env,1);
+  const hash = "a".repeat(64);
+  db.prepare(`INSERT INTO hosted_releases(tenant_id,site_id,id,release_number,kind,status,version,base_generation,
+    source_workspace_revision,source_site_revision,renderer_version,canonical_host,canonical_domain_environment,
+    canonical_domain_binding_id,preview_only_host,frozen_input_json,frozen_input_sha256,bundle_key,content_manifest_json,
+    content_manifest_sha256,artifact_count,artifact_total_bytes,diff_summary_json,preflight_json,created_by,created_at,updated_at)
+    VALUES (?,?,'fixed',1,'standard','draft',1,0,1,1,'1','production.merchant.example','production','production',0,
+    '{}',?,?,'{}',?,1,1,'{}','{}',?,?,?)`).run(tenant.id,site.siteId,hash,hash,hash,user.id,old,old);
+  db.prepare(`UPDATE site_environments SET current_release_id='fixed',generation=7,status='live',
+    active_domain_binding_id=environment,active_domain_generation=1,active_bundle_key=?,active_content_manifest_sha256=?,
+    health_status='healthy',health_source='pre_commit_probe',activated_at=?,updated_at=?`).run(hash,hash,old,old);
+  const sibling = environment === "preview" ? "production" : "preview";
+  const domain = (id:string=environment) => db.prepare("SELECT * FROM hosted_domains WHERE id=?").get(id)!;
+  const env = (name:Env=environment) => db.prepare("SELECT * FROM site_environments WHERE environment=?").get(name)!;
+  const rows = (table:string) => db.prepare("SELECT * FROM "+table).all();
+  const fixed = () => [env(sibling),domain(sibling),...["hosted_releases","hosted_release_checks","hosted_activations",
+    "hosted_failure_tasks"].map(rows)];
+  const effects = () => [fixed(),env(),rows("audit_logs"),rows("outbox_events"),rows("hosted_site_event_streams")];
+  const snapshot = () => [effects(),rows("hosted_domains"),rows("hosted_jobs")];
+  const stable = fixed();
+  const enqueue = async (id:string=environment) => ({...site,...await repo.mediaTransaction(site,
+    enqueueVerification(actor,id,Number(domain(id).domain_generation)))});
+  const job = (id:string) => db.prepare("SELECT * FROM hosted_jobs WHERE job_id=?").get(id)!;
+  const host = environment+".merchant.example";
+  const checks: DomainChecks = {
+    expected: target => ({ownership:target.environment,addresses:["192.0.2.1","2001:db8::1"],cname:target.environment+".edge.example"}),
+    txt: async name => name==="_businesshub."+host ? [environment] : [],
+    ingress: async () => ({addresses:["192.0.2.1","2001:db8::1"]}),
+    tls: async name => name===host,
+  };
+  const adapter = new LocalHostingAdapter({sqlitePath:":memory:",hostedDataDir:""},media,undefined,checks);
+  const run = (j:{jobId:string}) => executeDomainVerifyJob(repo,{...site,jobId:j.jobId},adapter);
+  const suspend = (cause:Parameters<typeof suspendDomain>[3],gen=1) =>
+    repo.mediaTransaction(site,suspendDomain(actor,environment,gen,cause));
+  function writer() {
+    const before = env(), binding = domain();
+    const audits = rows("audit_logs").length, events = rows("outbox_events").length;
+    const seq = Number(rows("hosted_site_event_streams")[0].last_site_seq)+1;
+    return (code:string|null,jobId?:string) => {
+      const generation = Number(binding.domain_generation)+1;
+      const status = !jobId ? "suspended" : code ? "failed" : "ready";
+      expect(domain()).toEqual({...binding,status,domain_generation:generation,last_checked_at:instant,updated_at:instant,
+        last_error_code:code,last_job_id:jobId ?? binding.last_job_id,
+        ...(!code && {ownership_verified_at:instant,tls_verified_at:instant,expires_at:later})});
+      const preserve = before.status==="degraded" && before.health_source!=="domain_monitor";
+      expect(env()).toEqual({...before,active_domain_generation:generation,updated_at:instant,...(!preserve && {
+        status:code ? "degraded" : "live",health_status:code ? "degraded" : "healthy",health_source:"domain_monitor",
+        health_checked_at:instant,health_checked_generation:7,health_fresh_until:"2026-12-17T12:05:00.000Z",health_detail_code:code})});
+      expect(fixed()).toEqual(stable);
+      expect(rows("audit_logs")).toHaveLength(audits+1);
+      expect(rows("outbox_events")).toHaveLength(events+1);
+      expect(rows("hosted_site_event_streams")[0].last_site_seq).toBe(seq);
+      const event = db.prepare("SELECT * FROM outbox_events ORDER BY rowid DESC LIMIT 1").get()!;
+      expect(event.event_type).toBe("domain.v1.state_changed");
+      expect(JSON.parse(String(event.payload_json))).toMatchObject({stream_seq:seq,data:{environment,
+        domain_binding_id:environment,domain_generation:generation,is_primary:true,domain_status:status,reason_code:code}});
+    };
+  }
+  return {repo,db,site,actor,add,domain,env,effects,snapshot,enqueue,job,checks,run,suspend,writer};
+}
+
+for (const env of environments) {
+  it.each(["failed","dead_letter","missing audit"])(env+" handles admin removal during TLS for %s",async outcome => {
+    const f = await domainFixture(env);
+    const {tenantId,siteId} = f.site;
+    const {userId,email} = await f.repo.upsertMemberRole({tenantId,email:"admin@example.invalid",role:"admin",password:randomUUID()});
+    const traceId = randomUUID();
+    const request = await f.repo.hosting({...f.site,actorId:userId,traceId,method:"POST",action:"verify",id:env,
+      subPath:`/sites/${siteId}/hosting/domains/${env}/verify`,idemKey:randomUUID(),query:new URLSearchParams(),
+      reserved:[],body:{environment:env,expectedDomainGeneration:1}});
+    expect(request.status).toBe(202);
+    const jobId = String(request.body.jobId);
+    const attribution = {tenant_id:tenantId,actor_id:userId,actor_email:email,actor_role:"admin",
+      resource_type:"domain",resource_id:env,trace_id:traceId};
+    const audit = (action:string) => f.db.prepare("SELECT * FROM audit_logs WHERE action=?").all(action);
+    expect(audit("hosting.verify")).toEqual([expect.objectContaining(attribution)]);
+    if (outcome==="dead_letter") f.db.prepare("UPDATE hosted_jobs SET attempt=2 WHERE job_id=?").run(jobId);
+    if (outcome==="missing audit") f.db.prepare("UPDATE hosted_jobs SET trace_id=? WHERE job_id=?").run(randomUUID(),jobId);
+    const verify = f.writer();
+    let claimed;
+    f.checks.tls = async () => {
+      await f.repo.removeMembership(tenantId,userId);
+      claimed = f.snapshot();
+      if (outcome==="dead_letter") throw Error("offline");
+      return false;
+    };
+    if (outcome==="missing audit") {
+      await expect(f.run({jobId})).rejects.toMatchObject({code:"INVALID_STATE"});
+      expect(f.snapshot()).toEqual(claimed);
+      return;
+    }
+    const code = outcome==="failed" ? "DOMAIN_NOT_READY" : "ADAPTER_UNAVAILABLE";
+    expect(await f.run({jobId})).toBe(outcome);
+    expect(f.job(jobId)).toMatchObject({status:outcome,safe_error_code:code,lease_expires_at:null});
+    verify(code,jobId);
+    expect(audit("hosting.domain_verify")).toEqual([expect.objectContaining(attribution)]);
+    expect(f.db.prepare("SELECT actor_id,trace_id FROM outbox_events WHERE event_type='domain.v1.state_changed'").all())
+      .toEqual([{actor_id:userId,trace_id:traceId}]);
+    const done = f.snapshot();
+    expect(await f.run({jobId})).toBe(outcome);
+    expect(f.snapshot()).toEqual(done);
+  });
+
+  it.each(["TXT","ingress","TLS","A","AAAA","CNAME"])(env+" verifies %s independently",async kind => {
+    const f = await domainFixture(env);
+    const j = await f.enqueue(), verify = f.writer();
+    if (kind==="TXT") f.checks.txt = async () => ["wrong"];
+    if (kind==="TLS") f.checks.tls = async () => false;
+    if (kind==="ingress") f.checks.ingress = async () => ({addresses:["192.0.2.1","192.0.2.2"]});
+    if (kind==="CNAME") f.checks.ingress = async () => ({addresses:[],cname:env+".edge.example."});
+    if (kind==="A" || kind==="AAAA") f.checks.ingress = async () => ({addresses:[kind==="A"?"192.0.2.1":"2001:db8::1"]});
+    const error = kind==="ingress" ? "DOMAIN_DNS_MISMATCH" : ["TXT","TLS"].includes(kind) ? "DOMAIN_NOT_READY" : null;
+    expect(await f.run(j)).toBe(error ? "failed" : "succeeded");
+    verify(error,j.jobId);
+    const done = f.snapshot();
+    vi.setSystemTime(new Date(later));
+    await f.run(j);
+    expect(f.snapshot()).toEqual(done);
+  });
+
+  for (const cause of ["DOMAIN_PROOF_EXPIRED","DOMAIN_PROOF_SUSPENDED"] as const) {
+    it.each([true,false])(env+" "+cause+" then retry and recover, unrelated alert %s",async alert => {
+      const f = await domainFixture(env);
+      if (alert) f.db.prepare(`UPDATE site_environments SET status='degraded',health_status='degraded',
+        health_source='post_commit_monitor',health_detail_code='OTHER' WHERE environment=?`).run(env);
+      expect(await f.suspend("DOMAIN_PROOF_EXPIRED")).toEqual({changed:false});
+      if (cause==="DOMAIN_PROOF_EXPIRED") f.db.prepare("UPDATE hosted_domains SET expires_at=? WHERE id=?").run(instant,env);
+      const verify = f.writer();
+      await f.suspend(cause);
+      verify(cause);
+      const saved = f.snapshot();
+      await f.suspend(cause);
+      await f.suspend(cause,2);
+      expect(f.snapshot()).toEqual(saved);
+      const j = await f.enqueue(), before = f.domain(), effects = f.effects();
+      const tls = f.checks.tls;
+      f.checks.tls = async () => {throw Error("private diagnostic");};
+      expect(await f.run(j)).toBe("queued");
+      expect(f.job(j.jobId)).toMatchObject({safe_error_code:"ADAPTER_UNAVAILABLE",lease_epoch:1,attempt:1,
+        next_run_at:"2026-12-17T12:00:01.000Z",progress_json:JSON.stringify({attempt:1,code:"ADAPTER_UNAVAILABLE"})});
+      expect(f.domain()).toEqual({...before,retry_count:1,last_checked_at:instant});
+      expect(f.effects()).toEqual(effects);
+      const waiting = f.snapshot();
+      await f.run(j);
+      expect(f.snapshot()).toEqual(waiting);
+      f.db.prepare("UPDATE hosted_jobs SET next_run_at=?").run(instant);
+      f.checks.tls = tls;
+      const recovered = f.writer();
+      expect(await f.run(j)).toBe("succeeded");
+      expect(f.job(j.jobId).lease_epoch).toBe(2);
+      recovered(null,j.jobId);
+    });
+  }
+
+  it.each(["live","degraded"])(env+" rejects active replacement while %s",async status => {
+    const f = await domainFixture(env);
+    f.add("candidate",env,0);
+    f.db.prepare("UPDATE site_environments SET status=? WHERE environment=?").run(status,env);
+    const before = f.snapshot();
+    await expect(f.repo.mediaTransaction(f.site,mutateDomain(f.actor,"candidate",{action:"promote",environment:env,
+      expectedDomainGeneration:1,expectedEnvironmentGeneration:7,expectedIncumbentPrimaryId:env,
+      expectedIncumbentPrimaryGeneration:1}))).rejects.toMatchObject({code:"LIVE_RELEASE_HOST_MISMATCH",statusCode:409});
+    expect(f.snapshot()).toEqual(before);
+  });
+
+  it.each(["running","queued"])(env+" exhausts %s work once",async status => {
+    const f = await domainFixture(env);
+    const j = await f.enqueue(), verify = f.writer();
+    f.db.prepare("UPDATE hosted_jobs SET status=?,attempt=?,lease_epoch=2,lease_expires_at=?")
+      .run(status,status==="running"?3:2,instant);
+    f.checks.txt = async () => {throw Error("offline");};
+    expect(await f.run(j)).toBe("dead_letter");
+    verify("ADAPTER_UNAVAILABLE",j.jobId);
+    const done = f.snapshot();
+    expect(await f.run(j)).toBe("dead_letter");
+    expect(f.snapshot()).toEqual(done);
+  });
+}
+
+it("discards stale worker results at lease equality and on epoch change",async () => {
+  const f = await domainFixture("preview");
+  const j = await f.enqueue();
+  for (const sql of ["lease_expires_at='"+instant+"'","lease_epoch=lease_epoch+1"]) {
+    let saved;
+    f.checks.tls = async () => {
+      f.db.exec("UPDATE hosted_jobs SET "+sql);
+      saved = f.snapshot();
+      return true;
+    };
+    expect(await f.run(j)).toBe("running");
+    expect(f.snapshot()).toEqual(saved);
+  }
+});
+
+it("rolls back the entire completion on outbox failure",async () => {
+  const f = await domainFixture("production");
+  const j = await f.enqueue();
+  f.db.exec("CREATE TRIGGER reject_event BEFORE INSERT ON outbox_events BEGIN SELECT RAISE(ABORT,'blocked'); END");
+  let claimed;
+  f.checks.tls = async () => {claimed=f.snapshot(); return true;};
+  await expect(f.run(j)).rejects.toThrow(/blocked/);
+  expect(f.snapshot()).toEqual(claimed);
+});
+
+it.each([
+  ["ready",later,1,"succeeded",null],
+  ["ready",instant,1,"failed","DOMAIN_PROOF_EXPIRED"],
+  ["ready",null,1,"failed","DOMAIN_NOT_READY"],
+  ["tls_pending",later,1,"failed","DOMAIN_NOT_READY"],
+  ["failed",later,1,"failed","DOMAIN_DNS_MISMATCH"],
+  ["suspended",later,3,"dead_letter","DOMAIN_PROOF_SUSPENDED"],
+  ["retired",later,1,"failed","VERSION_CONFLICT"],
+  ["competitor",later,1,"failed","VERSION_CONFLICT"],
+] as const)("reconciles %s with expiry %s without replay",async (state,expiry,attempt,status,code) => {
+  const f = await domainFixture("preview");
+  const j = await f.enqueue();
+  f.db.prepare("UPDATE hosted_jobs SET status='running',lease_expires_at=?,attempt=?,lease_epoch=4").run(instant,attempt);
+  f.db.prepare(`UPDATE hosted_domains SET domain_generation=2,status=?,expires_at=?,last_job_id=?,last_error_code=?,
+    is_primary=? WHERE id='preview'`).run(state==="competitor"?"ready":state,expiry,state==="competitor"?null:j.jobId,
+      state==="failed" || state==="suspended" ? code : null,state==="retired"?0:1);
+  const before = [f.effects(),f.domain()];
+  const probe = vi.fn(f.checks.txt);
+  f.checks.txt = probe;
+  expect(await f.run(j)).toBe(status);
+  expect(f.job(j.jobId)).toMatchObject({status,safe_error_code:code});
+  expect(probe).not.toHaveBeenCalled();
+  expect([f.effects(),f.domain()]).toEqual(before);
+});
+
+for (const env of environments) {
+  it(env+" verifies a pending candidate without changing either active binding",async () => {
+    const f = await domainFixture(env);
+    f.add("candidate",env,0);
+    f.db.exec(`UPDATE hosted_domains SET status='pending_ownership',ownership_verified_at=NULL,tls_verified_at=NULL,
+      expires_at=NULL WHERE id='candidate'`);
+    const before = [f.env(),f.domain(),f.env("preview"),f.env("production")];
+    const j = await f.enqueue("candidate");
+    f.checks.txt = async name => name==="_businesshub.candidate.merchant.example" ? [env] : [];
+    f.checks.tls = async name => name==="candidate.merchant.example";
+    expect(await f.run(j)).toBe("succeeded");
+    expect(f.domain("candidate")).toMatchObject({status:"ready",domain_generation:2,is_primary:0,last_job_id:j.jobId});
+    expect([f.env(),f.domain(),f.env("preview"),f.env("production")]).toEqual(before);
+  });
+
+  it.each(["failed","dead_letter"])(env+" retains unrelated degradation on %s",async status => {
+    const f = await domainFixture(env);
+    f.db.prepare(`UPDATE site_environments SET status='degraded',health_status='degraded',health_source='post_commit_monitor',
+      health_detail_code='OTHER' WHERE environment=?`).run(env);
+    const j = await f.enqueue(), verify = f.writer();
+    if (status==="dead_letter") f.db.exec("UPDATE hosted_jobs SET attempt=2");
+    f.checks.ingress = async () => ({addresses:[],cname:"wrong.edge.example"});
+    expect(await f.run(j)).toBe(status);
+    verify("DOMAIN_DNS_MISMATCH",j.jobId);
+  });
+
+  it(env+" preserves null lifecycle error and reacquires expired work",async () => {
+    const f = await domainFixture(env);
+    const j = await f.enqueue(), before = f.domain(), effects = f.effects();
+    f.db.prepare("UPDATE hosted_jobs SET status='running',lease_epoch=1,attempt=1,lease_expires_at=?").run(instant);
+    f.checks.txt = async () => {throw Error("offline");};
+    expect(await f.run(j)).toBe("queued");
+    expect(f.job(j.jobId)).toMatchObject({lease_epoch:2,attempt:2});
+    expect(f.domain()).toEqual({...before,retry_count:1,last_checked_at:instant,last_error_code:null});
+    expect(f.effects()).toEqual(effects);
+  });
+}
+
+it.each(["ownership_verified_at","tls_verified_at"])("rejects incomplete ready proof missing %s",async column => {
+  const f = await domainFixture("production");
+  const j = await f.enqueue();
+  f.db.prepare(`UPDATE hosted_domains SET domain_generation=2,last_job_id=?,${column}=NULL WHERE id='production'`).run(j.jobId);
+  const before = [f.effects(),f.domain()];
+  expect(await f.run(j)).toBe("failed");
+  expect(f.job(j.jobId).safe_error_code).toBe("DOMAIN_NOT_READY");
+  expect([f.effects(),f.domain()]).toEqual(before);
 });

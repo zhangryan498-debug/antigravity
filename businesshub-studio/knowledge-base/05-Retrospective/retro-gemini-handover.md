@@ -35,6 +35,7 @@ Holds still in force: PRs #2-#4 merge-held, main at 5aec9807, no Mac r4 release 
 - Everything credited before 2026-12-06 under the original A1 r2 inventory (not itemized per file - see (a)).
 
 ## (c) Evidence-artifact inventory
+
 - All **34** inventoried A1 r2 evidence artifacts reviewed (closed 2026-12-07 04:03). **Open: 0.**
 
 ## (d) Findings recorded so far

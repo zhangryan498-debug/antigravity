@@ -114,6 +114,7 @@ From 2026-12-10 12:13 on, He writes each row in the same turn as the dispatch, u
 | 12:13 (this brief) | no | no (0 jobs) | same as 12:10 |
 
 ## Trigger to revisit a dedicated assistant
+
 - On 3 or more days in one week, at least 2 rounds per day pushed ready items to a later round (Table 3), or
 - any measured idle gap of 15 minutes or more between a slice finishing and its successor being sent (Table 2).
 - If met: He reports the measured rows. He creates no bot; creating one is a separately approved team-setup step.

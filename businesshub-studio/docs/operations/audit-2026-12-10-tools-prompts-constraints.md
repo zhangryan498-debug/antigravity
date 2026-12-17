@@ -41,6 +41,7 @@ Disposition key: keep / optimize / remove. Reason key: NI = negative impact, CC 
 | Stray review and probe folders in the repo root (.review-*, .verify-*, .ws1-*, cardbd-r18, cardbd-r26, write-probe, debug.log) | not yet audited | may hold review evidence | pass 2: check each before any removal |
 
 ## Memory system check (item 1)
+
 - Store: memory_update supersede on MEMORY.md succeeded.
 - Retrieve: search found the new entry by its words. Pass.
 - Team notes: two new decisions saved (rules G1, T1); found by title words. Deficiency: a search using alias or body words (tool admission development mature) found nothing; only title words match. Mitigation applied: titles carry the key words. Not fixable from the bot side.

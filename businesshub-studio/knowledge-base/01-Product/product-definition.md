@@ -15,6 +15,7 @@ BusinessHub Studio is an e-commerce operations workspace for a merchant team. On
 - Give the operator one place to watch performance and act on it.
 
 ## 3. Final presentation form
+
 - A web app (React) with a Node server, started with one click on Windows (start-businesshub.cmd) or macOS (start-businesshub.command), or run as a multi-tenant team service on SQLite or PostgreSQL.
 - Local-first: the workspace keeps working in the browser and syncs to the team server.
 - Chinese (zh-CN) interface first.

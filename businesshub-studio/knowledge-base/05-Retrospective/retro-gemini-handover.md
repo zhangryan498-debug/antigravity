@@ -54,6 +54,7 @@ No ID'd findings register with severities exists in He's records; Role 1 receipt
 - Evidence-level (not defects): historical logs omit executed commit/host/network isolation; one V1 run had a Node preload exit 1 before a later pass; original lint wrapper exit 1 before corrected run exit 0.
 
 ## (e) Remaining slice queue (~250 lines each)
+
 1. DONE 2026-12-09: `businesshub-studio/app/src/domain/modelSelectorWiring.ts` 1-250 @ 3e4eabe5 (blob 5c54b453). Correction: the file is 600 lines (the earlier 554 count skipped blank lines).
 2. NEXT: same file 251-500
 3. same file 501-600

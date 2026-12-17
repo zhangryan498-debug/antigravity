@@ -6,6 +6,7 @@ Backfilled 2026-12-10 rows: the time source is He's own memory notes, written wi
 From 2026-12-10 12:13 on, He writes each row in the same turn as the dispatch, using the turn's own clock.
 
 ## Table 1 - Dispatches (one row per new or rework thread He sends)
+
 | Sent (MT) | Time source | Task | Owner bot | Thread id | Track / reviewer |
 |---|---|---|---|---|---|
 | ~09:50 | memory note | WS3 design r8 same-round review | Role 1 | <thread-id> | A |

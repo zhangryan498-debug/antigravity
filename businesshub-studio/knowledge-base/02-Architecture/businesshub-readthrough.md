@@ -17,6 +17,7 @@ Repo: D:\work\antigravity\businesshub-studio, main @ 5aec980. No CI (.github abs
 - Versions: README v0.3.0, packages 0.2.0, AI user agent 0.3.0. app/README says pnpm but lockfile is npm.
 
 ## Issues found (evidence in code)
+
 Security/RBAC:
 - PUT /workspace guarded only by workspace:write + count heuristics (fewer products -> catalog:delete; more releases -> release:publish): editor/operator can set ready without catalog:approve, change prices/site, swap products at same count; release:rollback unused (restore adds a release -> needs publish).
 - UI enforces permissions only in cloudFeatures; Catalog/Builder/Flows/Board never read permissions.

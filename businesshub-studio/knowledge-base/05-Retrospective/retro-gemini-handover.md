@@ -39,6 +39,7 @@ Holds still in force: PRs #2-#4 merge-held, main at 5aec9807, no Mac r4 release 
 - All **34** inventoried A1 r2 evidence artifacts reviewed (closed 2026-12-07 04:03). **Open: 0.**
 
 ## (d) Findings recorded so far
+
 No ID'd findings register with severities exists in He's records; Role 1 receipts are summarized in He's log only. The lines below quote those summaries. `HO-nn` are handover labels (added 2026-12-09 for de-duplication), not original IDs. Severity: not recorded for any of them.
 - HO-01 `DefaultModelSettings.tsx`: "Collapsing the panel during a save can hide a save error and discard the pending selection."
 - HO-02 `ModelSelector.tsx`: "The selector can show the default-model hint even after an explicit model is selected."

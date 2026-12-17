@@ -29,6 +29,7 @@ Disposition key: keep / optimize / remove. Reason key: NI = negative impact, CC 
 | Other 10 bots' SOUL.md files (5-13 KB each) | not yet audited | - | pass 2 |
 
 ## Running constraints
+
 | Name | Disposition | Reason | Change made |
 |---|---|---|---|
 | No host install outside He's remit (2026-12-09) | optimize | CC: blocked free mature tools | replaced for free mature tools by rule T1 (applied) |

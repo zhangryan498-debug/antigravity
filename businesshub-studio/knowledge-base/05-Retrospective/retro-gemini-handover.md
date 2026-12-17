@@ -16,6 +16,7 @@ Holds still in force: PRs #2-#4 merge-held, main at 5aec9807, no Mac r4 release 
 - The range exists because the original inventory has no per-file record of which lines it already counted (Role 1 note, 2026-12-07 04:11).
 
 ## (b) Already credited at 3e4eabe5 - do NOT re-read
+
 (From He's work log 2026-12-06/07. Paths under `businesshub-studio/app/src/...` unless noted.)
 - `App.tsx` 1-3,265 (all)
 - `DefaultModelSettings.tsx` (all)

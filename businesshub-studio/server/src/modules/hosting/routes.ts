@@ -1,3 +1,4 @@
+import { capture, parseCapture, readReleases } from "./releaseService.js";
 import type { IncomingMessage } from "node:http";
 import { intakeAsset, privateMediaStorage, readAsset, reserveAsset } from "./mediaIntake.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -35,11 +36,13 @@ export function* saveRetirementProgress(progress:RetirementProgress):Operation<R
 export async function handleHostingRoute(repo:Repository, upload:IncomingMessage|undefined, request:Request, authenticate:()=>Promise<string>,
   read:()=>Promise<unknown>, retireCaches?:RetireCaches) {
   const {method,subPath} = request;
-  const site = /^\/sites\/([^/]+)\/hosting\/(environments|domains|jobs|assets)(?:\/([^/]+)(?:\/(verify|promote|retire))?)?$/.exec(subPath);
+  const site = /^\/sites\/([^/]+)\/hosting\/(environments|domains|jobs|assets|releases)(?:\/([^/]+)(?:\/(verify|promote|retire|diff|rollback-preview))?)?$/.exec(subPath);
   let action:string;
   if (subPath==="/hosting/revocations" && ["GET","POST"].includes(method)) action="revocations";
+  else if (site?.[2]==="releases" && method==="GET" && (!site[4] || ["diff","rollback-preview"].includes(site[4]))) action=site[4]??"releases";
+  else if (site?.[2]==="releases" && method==="POST" && !site[3]) action="releases";
   else if (site && method==="GET" && !site[4] && (["jobs","assets"].includes(site[2]))===!!site[3]) action=site[2];
-  else if (site && method==="POST" && site[2]==="domains" && (!site[3] || site[4])) action=site[4]??"register";
+  else if (site && method==="POST" && site[2]==="domains" && (!site[3] || ["verify","promote","retire"].includes(site[4]))) action=site[4]??"register";
   else if (site && method==="POST" && site[2]==="assets" && !site[3]) {
     action="assets";
   }
@@ -83,13 +86,14 @@ export function* hostingOperation(input:HostingInput, rolesSql:string, project:(
   const roles = project(yield [rolesSql,tenantId,actorId]);
   const role = siteId===null ? member.role as Role : roles.find(r=>r.siteId===siteId)?.role;
   if (!role) fail("SITE_NOT_FOUND");
-  const permission = method==="GET"?"hosting:read":action==="assets"?"hosting:upload":siteId===null?"hosting:revoke":"hosting:domain_manage";
+  const permission = method==="GET"?"hosting:read":action==="releases"?"hosting:stage":action==="assets"?"hosting:upload":siteId===null?"hosting:revoke":"hosting:domain_manage";
   if (!hostedPermissions[role].includes(permission)) fail("PERMISSION_DENIED");
   const now = new Date().toISOString();
   const actor = {tenantId,actorId,role,traceId,now,email:String(member.email)};
   const scope = {...actor,siteId:siteId??""};
   const visible = roles.map(r=>r.siteId);
   if (method==="GET") {
+    if (["releases","diff","rollback-preview"].includes(action)) return {status:200,body:yield* readReleases(scope,id,action,query)};
     if (action==="assets") return {status:200,body:yield* readAsset(scope,id)};
     if (action==="revocations") return {status:200,body:yield* listRevocations(tenantId,visible,query)};
     if (action==="domains") return {status:200,body:{domains:yield* listDomains(scope)}};
@@ -98,7 +102,7 @@ export function* hostingOperation(input:HostingInput, rolesSql:string, project:(
   }
   if (!idemKey) fail("IDEMPOTENCY_KEY_REQUIRED");
   if (action==="assets") return yield* reserveAsset(scope,input);
-  const command = siteId===null ? hostingRevocationSchema.parse(input.body) : domainCommand(action,input.body,input.match,input.reserved);
+  const command = action==="releases" ? parseCapture(input.body) : siteId===null ? hostingRevocationSchema.parse(input.body) : domainCommand(action,input.body,input.match,input.reserved);
   if ("siteId" in command && command.siteId!==null && !visible.includes(command.siteId)) fail("SITE_NOT_FOUND");
   const path = "/api/v1/tenants/"+encodeURIComponent(tenantId)+input.subPath.split("/").map(p=>encodeURIComponent(decodeURIComponent(p))).join("/");
   const digest = createHash("sha256").update(JSON.stringify(command)).digest("hex");
@@ -116,10 +120,11 @@ export function* hostingOperation(input:HostingInput, rolesSql:string, project:(
       return stored.pending ? {status,body:stored.body,caches:stored.pending} : {status,body:stored};
     }
   }
-  const result:HostingResult = "siteId" in command ? {status:201,...yield* appendRevocation(actor,command)} :
+  const result:HostingResult = "assetUploadIds" in command ? {status:201,body:yield* capture(scope,command)} :
+    "siteId" in command ? {status:201,...yield* appendRevocation(actor,command)} :
     {status:action==="register"?201:action==="verify"?202:200,...yield* mutateDomain(scope,id,command)};
   yield [`INSERT INTO audit_logs(id,tenant_id,actor_id,actor_email,actor_role,action,resource_type,resource_id,reason,trace_id,metadata_json,created_at)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,randomUUID(),tenantId,actorId,actor.email,role,"hosting."+action,siteId?"domain":"revocation",
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,randomUUID(),tenantId,actorId,actor.email,role,"hosting."+action,action==="releases"?"release":siteId?"domain":"revocation",
     String(result.body.revocationId??result.body.id??id),result.body.reason as string??null,traceId,
     JSON.stringify({siteId:siteId??result.body.siteId}),now];
   yield [`INSERT INTO idempotency_keys(tenant_id,idem_key,method,path,status_code,response_json,created_at,actor_id,request_digest,site_id)

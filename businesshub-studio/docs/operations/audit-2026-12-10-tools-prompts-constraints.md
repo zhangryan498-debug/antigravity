@@ -7,6 +7,7 @@ description: He, 2026-12-10 08:3x MT. Pass 1 of 2. Every disposition below marke
 Disposition key: keep / optimize / remove. Reason key: NI = negative impact, CC = compresses model capability, OUT = outdated for the current AI stage, OK = still needed.
 
 ## Tools on worker1
+
 | Name | Disposition | Reason | Change made |
 |---|---|---|---|
 | ffmpeg 9.1 (user scope) | keep | OK: video assembly lane | none |

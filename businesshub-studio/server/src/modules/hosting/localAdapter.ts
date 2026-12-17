@@ -6,6 +6,7 @@ import { fail } from "./jobQueue.js";
 import { buildManifest, imagePath, sha256 } from "./manifest.js";
 import { deriveVerifiedAssetObjectKey, maxBytes, type PrivateStorage } from "./mediaIntake.js";
 import { render } from "./renderer.js";
+import { probeFixedTarget, type ProbeTarget } from "./serving.js";
 
 function releaseKey({tenantId, siteId, releaseId}: ReleaseRef) {
   if (!tenantId || !siteId || !releaseId) fail("RELEASE_CHECK_FAILED");
@@ -73,7 +74,9 @@ export class LocalHostingAdapter implements HostingAdapter {
   private readonly directory?: string;
 
   constructor(config: { sqlitePath: string; hostedDataDir: string },
-              private readonly media: Pick<PrivateStorage, "read">) {
+              private readonly media: Pick<PrivateStorage, "read">,
+              private readonly target?: ProbeTarget) {
+    if (target) this.target = { ...target };
     if (config.sqlitePath !== ":memory:") {
       if (!config.hostedDataDir) fail("RELEASE_CHECK_FAILED");
       this.directory = join(config.hostedDataDir, "releases");
@@ -124,8 +127,15 @@ export class LocalHostingAdapter implements HostingAdapter {
     }
   }
 
-  async probeStagedRelease(_release: ReleaseRef): Promise<void> {
-    fail("RELEASE_CHECK_FAILED");
+  async probeStagedRelease(release: ReleaseRef): Promise<void> {
+    try {
+      if (!this.target) fail("RELEASE_CHECK_FAILED");
+      const ref = { ...release };
+      const files = await this.resolveServingMap(ref);
+      await probeFixedTarget(this.target, JSON.parse(ref.manifestJson), files);
+    } catch {
+      fail("RELEASE_CHECK_FAILED");
+    }
   }
 
   async verifyDomain(_domain: Parameters<HostingAdapter["verifyDomain"]>[0]): Promise<void> {

@@ -5,6 +5,7 @@ description: Owner's statement of what BusinessHub Studio is, its purpose, form 
 # BusinessHub Studio: product definition (owner statement v1, 2026-12-10)
 
 ## 1. What the product is
+
 BusinessHub Studio is an e-commerce operations workspace for a merchant team. One product record drives everything downstream: product data, detail pages and storefront pages, channel listings, short video, and the operating work after launch (live streams, ads, competitors, trends). AI does the repetitive production work; a team member with the right role accepts it before it goes out.
 
 ## 2. Core purpose

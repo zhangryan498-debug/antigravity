@@ -29,6 +29,7 @@ Rules: no tokens, secrets or .env content anywhere in this vault (credentials ar
 | 99-Archive | [[archive]] |
 
 ## Added & linked pages (2026-12-14)
+
 | Folder | Added / newly linked pages |
 |---|---|
 | 07-Reviews-and-PRs | [[pr-register-addendum-2026-12-14]] |

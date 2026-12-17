@@ -369,6 +369,7 @@ description: Independent read-only audit by Role 2 of Role 1, Backend Lead, and 
   - File:path — what changed (3–8 items)
 
   ## Interface / data changes
+
   - If any: signatures, data migration, compatibility impact; otherwise "none"
 
   ## Verification

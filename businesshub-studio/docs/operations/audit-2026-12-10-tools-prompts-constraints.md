@@ -18,6 +18,7 @@ Disposition key: keep / optimize / remove. Reason key: NI = negative impact, CC 
 | Obsidian desktop app | not installed | the vault is plain Markdown and works without it | none; optional install listed as pending |
 
 ## Prompt assets
+
 | Name | Disposition | Reason | Change made |
 |---|---|---|---|
 | He MEMORY.md WS3 entry (said r3 pending) | optimize | OUT | superseded with r6 status (applied, read back) |

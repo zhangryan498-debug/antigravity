@@ -377,6 +377,7 @@ description: Independent read-only audit by Role 2 of Role 1, Backend Lead, and 
   - Command `xxx` → result (pass / fail+reason / not run+reason)
 
   ## Assumptions and risks
+
   - Points needing confirmation, or "none"
 
   Round status: complete | partial

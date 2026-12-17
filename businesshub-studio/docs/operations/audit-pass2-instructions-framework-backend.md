@@ -373,6 +373,7 @@ description: Independent read-only audit by Role 2 of Role 1, Backend Lead, and 
   - If any: signatures, data migration, compatibility impact; otherwise "none"
 
   ## Verification
+
   - Command `xxx` → result (pass / fail+reason / not run+reason)
 
   ## Assumptions and risks

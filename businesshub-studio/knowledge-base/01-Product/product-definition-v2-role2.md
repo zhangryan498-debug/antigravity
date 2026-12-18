@@ -8,7 +8,7 @@ supersedes_candidate_for: knowledge-base/01-Product/product-definition.md
 status: draft-for-cross-review
 ---
 
-# BusinessHub Studio: Product Definition (v2 Draft — Role 2)
+## BusinessHub Studio: Product Definition (v2 Draft — Role 2)
 
 > **Evidence baseline**: `main` at `5454f1317d8af61d18c32b9260600a198b4c6444` (`2026-12-11`, `v0.2.0`, after merging PR #2 M1 candidate `d412180`, PR #4 A1r2 F2-S1 model selector `f3ce739`, and PR #3 WS1 visual redesign `5454f13`).  
 > **Reproducibility note**: In the git repository (`D:\work\antigravity`), this project sits under prefix `businesshub-studio/`. Every `path@5454f131` below resolves via `git show 5454f131:./<path>` from `businesshub-studio/` (or `git show 5454f131:businesshub-studio/<path>` from repo root).

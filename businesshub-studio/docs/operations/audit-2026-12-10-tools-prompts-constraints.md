@@ -2,7 +2,7 @@
 title: Audit of tools, prompt assets and running constraints (pass 1)
 description: He, 2026-12-10 08:3x MT. Pass 1 of 2. Every disposition below marked applied was made and read back; pass 2 entries are not yet audited.
 ---
-# Audit 2026-12-10, pass 1
+## Audit 2026-12-10, pass 1
 
 Disposition key: keep / optimize / remove. Reason key: NI = negative impact, CC = compresses model capability, OUT = outdated for the current AI stage, OK = still needed.
 

@@ -2,7 +2,7 @@
 title: BusinessHub Studio product definition
 description: Owner's statement of what BusinessHub Studio is, its purpose, form and functions. He (Project Owner), 2026-12-10, v1.
 ---
-# BusinessHub Studio: product definition (owner statement v1, 2026-12-10)
+## BusinessHub Studio: product definition (owner statement v1, 2026-12-10)
 
 ## 1. What the product is
 

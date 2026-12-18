@@ -116,6 +116,7 @@ No ID'd findings register with severities exists in He's records; Role 1 receipt
 - Next, slice 5: app.ts (AI routes only) + modules/ai/providers.ts, to decide C1-C3.
 
 ## Slice 5 result (task_20261209_214259_4545f0, exit 0, 273 s, tab 911F87FE before/after)
+
 - Station read in full at 3e4eabe5: server/src/app.ts 1-2570 and modules/ai/providers.ts 1-806. He verified quotes app.ts:1332/1358/1471/1580/2500 and providers.ts:756 exactly; the providers.ts identity check is at :329, not :330 (off by one, substance correct).
 - C1 CONFIRMED (app.ts:1358, plus 2499-2501). C2 CONFIRMED: preference committed BEFORE the upstream call (app.ts:1471 beforeGenerate; providers.ts:756 before adapter.generate). C3 CONFIRMED: the full pre-acceptance refusal list is in the station report.
 - New: F01 app.ts:1332 high (settings saved but models/settings reads 409 when aiModelConfiguration is unset); F02 providers.ts:329 high (exact model-id equality rejects dated snapshot IDs after billing); F03 app.ts:1353 medium (route switch keeps the old default; no audit; 422 vs 409); F04 providers.ts:38 medium (synthetic price evidence accepted in production); F05 app.ts:1580 medium (batch: empty-candidate commit with no budget, no idempotency, missing summary audit); F06 app.ts:2501 medium (raw codes and messages, no retryable flag); F07 providers.ts:756 medium (preference committed before the size check); F08 providers.ts:526 low (says retryable on non-retryable 4xx; Gemini thinking tokens not priced).

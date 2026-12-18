@@ -7,7 +7,7 @@
     // Re-enable each rule when its dfb45db3 findings are cleared.
     "MD012": false, // 2 on dfb45db3
     "MD013": false, // 1376 on dfb45db3
-    "MD022": false, // 47 on dfb45db3
+    "MD022": true, // 47 on dfb45db3
     "MD025": false, // 17 on dfb45db3
     "MD031": false, // 17 on dfb45db3
     "MD032": false, // 30 on dfb45db3

@@ -108,6 +108,7 @@ No ID'd findings register with severities exists in He's records; Role 1 receipt
 - Next: recon of remaining files (git ls-tree 3e4eabe5 minus section (b)).
 
 ## Slice 4 result (task_20261209_213526_19fd83, exit 0, 200 s, tab 911F87FE before/after)
+
 - Read in full at 3e4eabe5: server/src/modules/ai/acceptance.ts 1-46, settings.ts 1-45, models.ts 1-46, configuration.ts 1-77. He verified the line counts and the quotes (settings.ts:39, configuration.ts:70, acceptance.ts:21).
 - C1/C2/C3 (W1-S1-F02/F03/F04): NOT DECIDABLE from these files. The HTTP 409 mapping, the preference-commit ordering and the full refusal list live in app.ts and providers.ts. Carried to slice 5.
 - New findings: F01 configuration.ts:23 high (empty production catalog); F02 configuration.ts:70 high (unsupported tenant route fails open to legacy); F03 acceptance.ts:33 high (optional aiConfiguredRoutes always gives UNSUPPORTED); F04 configuration.ts:11 medium (Bailian route vs acceptance provider list); F05 acceptance.ts:29 medium (non-transactional reads, TOCTOU); F06 models.ts:40 medium (effectiveDefault null); F07 settings.ts:17 low (apiKey not trimmed).

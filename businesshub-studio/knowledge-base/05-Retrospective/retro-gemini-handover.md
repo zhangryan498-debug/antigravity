@@ -171,6 +171,7 @@ No ID'd findings register with severities exists in He's records; Role 1 receipt
 - DISCREPANCY (05:5x MT): matching git diff --numstat de6f10b 3e4eabe5 file names against this handover leaves 7,360 added lines in files never named here (largest: 3 e2e specs 789/656/634, 3 server logs ~1,455, v2-settings-isolation.test.ts 253, v3-wire-stub.test.ts 232). Either earlier slices covered files without naming them, or the tally overstates coverage. A per-file reconciliation is required before the final six-question report states a line count.
 
 ## Reconciliation and slice 10 launch (2026-12-10 05:5x MT)
+
 - Rechecked against the handover plus all station reports: of 14,179 A1 r2 added lines (git diff --numstat de6f10b 3e4eabe5), 3,491 sit in files never named. 2,679 of those are generated logs and evidence artifacts; 812 are source/test/script lines in 28 files.
 - Open question: the 31,503 denominator does not equal the 14,179 numstat added-line total. Before the final report states a line count, it must say which measure 31,503 is.
 - Slice 10 (final source slice): 26 files, about 650 lines (dropped model-selector-keyboard.spec.ts, already read in slice 9 N4, and v1-report.md, a generated artifact). The task file has 0 double quotes. Launched 05:5x MT, PID 4964, log .mcp-trash\w1-retro-slice10.log, -Lane retro. At +30 s the log reached === delegate === with no error.

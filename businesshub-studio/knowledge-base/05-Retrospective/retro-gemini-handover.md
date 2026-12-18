@@ -157,6 +157,7 @@ No ID'd findings register with severities exists in He's records; Role 1 receipt
 - Slice 9 launched: 11 files, +971 (a1-model-preferences 123, a1-model-list-defaults 119, a1-model-preferences-postgres 116, a1-model-preferences-remediation 109, a1-provider-identity 102, model-selector-keyboard.spec 99, v1-egress.cjs 70, v3-wire-transport.mjs 69, modelSelectorHarness.tsx 58, v3-wire-stub.mjs 55, v3-harness.mjs 51). Log .mcp-trash\w1-retro-slice9.log.
 
 ## Slice 9 (2026-12-10)
+
 - 05:15 MT attempt 1 FAILED locally before reaching Gemini, exit 2: gemlatch.exe error unexpected argument 'read:' (double quotes around Lines read: N in task file split the argument in PS 5.1, same cause as slice 1). Not noticed until Ryan checked at 05:36.
 - 05:37 MT: double quotes replaced with single quotes; relaunched in lane retro (tab 911F87FE, existing chat), PID 37712, log .mcp-trash\w1-retro-slice9b.log. Tally unchanged at 29,355-29,878 of 31,503.
 - Rule: before each launch, check the task file has zero double quotes, and read the log ~30 s after launch.

@@ -99,6 +99,7 @@ No ID'd findings register with severities exists in He's records; Role 1 receipt
 - Window log: slices done = 1 (1-250). Next W1-RETRO call reuses this chat with -ContinueChat.
 
 ## Slices 2-3 result (W1-RETRO, 2026-12-09)
+
 - Slice 2: task task_20261209_211228_894632, same chat (tab 911F87FE), completed 21:17:32Z, lines 251-500 credited 250. Findings W1-S2-F01 (:462 high, 409 legacy on reread -> loadFailed, stale default submittable via D4-12), F02 (:305 med, setIdentity early return never re-probes), F03 (:444 med, reprobe discards fresh reads via isCurrentLatest), F04 (:496 med, inline select writes shared draft), F05 (:365 low, withSettled drops extra when ids empty), F06 (:423 low, lastContext null for HTTP failures).
 - Slice 3: task task_20261209_212945_080145, same chat, tab 911F87FE before and after, exit 0, 175 s, report .mcp-trash\reports\task_20261209_212945_080145.json. He verified quotes at :512 :519 :536 :558 :563 :568 :570-574 via git show 3e4eabe5; recordSettled occurs twice in the file (definition + one call). Credited 501-600 = 100.
 - W1-S1-F01 final: CONFIRMED (:571-573, recordSettled only when failure.reconcileNow; reopen :519 / submit :563 reconcile only settledUnknown).

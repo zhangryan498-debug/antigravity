@@ -7,6 +7,7 @@ description: He, 2026-12-10 08:3x MT. Pass 1 of 2. Every disposition below marke
 Disposition key: keep / optimize / remove. Reason key: NI = negative impact, CC = compresses model capability, OUT = outdated for the current AI stage, OK = still needed.
 
 ## Tools on worker1
+
 | Name | Disposition | Reason | Change made |
 |---|---|---|---|
 | ffmpeg 9.1 (user scope) | keep | OK: video assembly lane | none |
@@ -17,6 +18,7 @@ Disposition key: keep / optimize / remove. Reason key: NI = negative impact, CC 
 | Obsidian desktop app | not installed | the vault is plain Markdown and works without it | none; optional install listed as pending |
 
 ## Prompt assets
+
 | Name | Disposition | Reason | Change made |
 |---|---|---|---|
 | He MEMORY.md WS3 entry (said r3 pending) | optimize | OUT | superseded with r6 status (applied, read back) |
@@ -27,6 +29,7 @@ Disposition key: keep / optimize / remove. Reason key: NI = negative impact, CC 
 | Other 10 bots' SOUL.md files (5-13 KB each) | not yet audited | - | pass 2 |
 
 ## Running constraints
+
 | Name | Disposition | Reason | Change made |
 |---|---|---|---|
 | No host install outside He's remit (2026-12-09) | optimize | CC: blocked free mature tools | replaced for free mature tools by rule T1 (applied) |
@@ -38,6 +41,7 @@ Disposition key: keep / optimize / remove. Reason key: NI = negative impact, CC 
 | Stray review and probe folders in the repo root (.review-*, .verify-*, .ws1-*, cardbd-r18, cardbd-r26, write-probe, debug.log) | not yet audited | may hold review evidence | pass 2: check each before any removal |
 
 ## Memory system check (item 1)
+
 - Store: memory_update supersede on MEMORY.md succeeded.
 - Retrieve: search found the new entry by its words. Pass.
 - Team notes: two new decisions saved (rules G1, T1); found by title words. Deficiency: a search using alias or body words (tool admission development mature) found nothing; only title words match. Mitigation applied: titles carry the key words. Not fixable from the bot side.

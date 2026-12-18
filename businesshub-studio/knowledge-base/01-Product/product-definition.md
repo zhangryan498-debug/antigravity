@@ -5,20 +5,24 @@ description: Owner's statement of what BusinessHub Studio is, its purpose, form 
 # BusinessHub Studio: product definition (owner statement v1, 2026-12-10)
 
 ## 1. What the product is
+
 BusinessHub Studio is an e-commerce operations workspace for a merchant team. One product record drives everything downstream: product data, detail pages and storefront pages, channel listings, short video, and the operating work after launch (live streams, ads, competitors, trends). AI does the repetitive production work; a team member with the right role accepts it before it goes out.
 
 ## 2. Core purpose
+
 - Shorten the path from a new product to selling on every channel by generating pages, listings, copy and video from one record.
 - Keep people in control: AI output is a suggestion until a permitted member accepts it; roles, budgets and an audit trail apply.
 - Give the operator one place to watch performance and act on it.
 
 ## 3. Final presentation form
+
 - A web app (React) with a Node server, started with one click on Windows (start-businesshub.cmd) or macOS (start-businesshub.command), or run as a multi-tenant team service on SQLite or PostgreSQL.
 - Local-first: the workspace keeps working in the browser and syncs to the team server.
 - Chinese (zh-CN) interface first.
 - Outputs: exported storefront and detail pages, listings pushed to sales channels, video files, and reports; Douyin operations also through a command-line tool.
 
 ## 4. Core function list (status at main 5aec9807)
+
 | Function | Status |
 |---|---|
 | Product catalog and SKUs | in code |

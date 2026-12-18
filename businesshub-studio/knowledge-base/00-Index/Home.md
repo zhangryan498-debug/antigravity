@@ -3,6 +3,7 @@ title: BusinessHub Studio knowledge base
 description: Structured project knowledge for businesshub-studio. Owner He. Tidied daily by the automation Daily memory and knowledge base tidy.
 ---
 # BusinessHub Studio knowledge base
+
 | Folder | Holds |
 |---|---|
 | 01-Product | [[product-definition]], mature-product scope |
@@ -17,6 +18,7 @@ description: Structured project knowledge for businesshub-studio. Owner He. Tidi
 Rules: no tokens, secrets or .env content anywhere in this vault (credentials are on the server, see deployment documentation). Superseded facts move to 99-Archive with a dated line in tidy-log; nothing is deleted without a log line.
 
 ## Added & linked pages (2026-12-11)
+
 | Folder | Added / newly linked pages |
 |---|---|
 | 00-Index | [[project-overview]], [[glossary]] |
@@ -26,6 +28,7 @@ Rules: no tokens, secrets or .env content anywhere in this vault (credentials ar
 | 99-Archive | [[archive]] |
 
 ## Added & linked pages (2026-12-14)
+
 | Folder | Added / newly linked pages |
 |---|---|
 | 07-Reviews-and-PRs | [[pr-register-addendum-2026-12-14]] |

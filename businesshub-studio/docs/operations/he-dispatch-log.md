@@ -6,6 +6,7 @@ Backfilled 2026-12-10 rows: the time source is He's own memory notes, written wi
 From 2026-12-10 12:13 on, He writes each row in the same turn as the dispatch, using the turn's own clock.
 
 ## Table 1 - Dispatches (one row per new or rework thread He sends)
+
 | Sent (MT) | Time source | Task | Owner bot | Thread id | Track / reviewer |
 |---|---|---|---|---|---|
 | ~09:50 | memory note | WS3 design r8 same-round review | Role 1 | <thread-id> | A |
@@ -83,6 +84,7 @@ From 2026-12-10 12:13 on, He writes each row in the same turn as the dispatch, u
 | 2026-12-11 ~20:30 | | WS3 commit/push r3 Track B ACCEPTED (report <id>). He verified: origin/ws3/slice4b-publication = <id> = local HEAD (commits <id> + <id> on <id>); 192 paths in <id>..<id>, all under businesshub-studio/artifacts/ws3-bot-memory-2026-12-02/; origin/main <id> unchanged; no PR. Receipt commit-push-r1.md <id>; Role 1 verdict review-commit-push-r1-role1.md <id>, line 5 APPROVED, cites the :263/:336 fixtures only. Live: Disabled/<task-id>/<account-id> Limited, versions 0, runs.log absent, bin <id>/<id>/<id>, pin <id>. Line closed; next WS3 live steps wait on the project owner's shared-<account-id> risk decision | Backend Lead | <id> | Track B (Role 1) APPROVED |
 
 ## Table 2 - Finished slices and successor dispatch
+
 | Slice | Finish (report received, MT) | Successor | Successor sent (MT) | Finish-to-next gap |
 |---|---|---|---|---|
 | WS3 slice 1 (r4 dual APPROVED) | ~11:15 (memory note) | WS3 slice 2 reconcile, <id> | ~11:15, same He turn | 0 turns; minutes unmeasured |
@@ -100,6 +102,7 @@ From 2026-12-10 12:13 on, He writes each row in the same turn as the dispatch, u
 | WS3 step 4a-alt3 (Track A R2 APPROVED, report <id>) | ~18:57 | WS3 step 4a-alt4, <id> | ~19:00, same He turn | 0 turns |
 
 ## Table 3 - Rounds
+
 | Round (MT) | He cap hit (25 / 12 min)? | 5-new-jobs limit held back | Ready-but-unsent at round end |
 |---|---|---|---|
 | ~10:25 | unmeasured | yes: PR #14 SIGTERM check; PR #8 live PostgreSQL; PR #19 live PostgreSQL; shared PR-opening script | 4 |
@@ -111,6 +114,7 @@ From 2026-12-10 12:13 on, He writes each row in the same turn as the dispatch, u
 | 12:13 (this brief) | no | no (0 jobs) | same as 12:10 |
 
 ## Trigger to revisit a dedicated assistant
+
 - On 3 or more days in one week, at least 2 rounds per day pushed ready items to a later round (Table 3), or
 - any measured idle gap of 15 minutes or more between a slice finishing and its successor being sent (Table 2).
 - If met: He reports the measured rows. He creates no bot; creating one is a separately approved team-setup step.

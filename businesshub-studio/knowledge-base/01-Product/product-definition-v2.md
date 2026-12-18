@@ -29,6 +29,7 @@ The operator interface declares `zh-CN`. Price display hardcodes `en-US` and `US
 The operator uses Overview, Catalog, Storefront, Automations, Tasks and Cloud. The pinned app produces deployable static storefront and product detail page (PDP) ZIPs, supports Shopify product sync and CSV exchange, and prepares draft AI copy. A ZIP can come from a draft. This delivery requires hosted publishing, hosted preview and hosted production (F04), automatic site-list maintenance and site listing (F24), and site frontend visual beautification (F25). The gflow and ffmpeg pipelines stay external. Self-media short video and Douyin CLI (F19) are outside the application delivery. Other independent-site platforms follow the Shopify pilot (F10–F11). `app/src/domain/model.ts@5454f131:152-159`, `app/src/domain/staticExport.ts@5454f131:121-139`, `app/src/domain/staticExport.ts@5454f131:733-786`
 
 ## 4. Functions
+
 The status column describes the pinned implementation. Delivery requirements are identified in the findings and §6.
 - **in code** means the stated capability has an application path at the pin.
 - **partial** means a material subset or component exists and the stated capability has an identified gap.

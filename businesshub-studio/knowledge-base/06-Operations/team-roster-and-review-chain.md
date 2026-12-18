@@ -28,12 +28,15 @@ Operational roster, review routing, and thread conventions for the BusinessHub S
 ## Track B and Track A review chains
 
 ### Track B (small tasks)
+
 Track B governs bounded, small requirements dispatched directly by He to Backend Lead, Frontend Lead, or Art Director. When an assistant executes a slice, the corresponding Lead or Art Director reviews and accepts the work first. Once accepted at line level, the deliverable moves to the line's sole independent Reviewer — Role 1 for backend, or Role 2 for frontend and art — with no alternating cross-review. After the Reviewer issues `APPROVED`, He consolidates the result and posts the record to `Businesshub`.
 
 ### Track A (milestone and complex work)
+
 Track A governs milestone deliverables (`M0–M4`) and cross-cutting architecture or feature work. Role 1 and Role 2 converge the shared framework in parallel and dispatch bounded slices to their lines simultaneously. After assistant-to-lead or assistant-to-Art-Director acceptance, deliverables enter alternating cross-review between Role 1 and Role 2: backend routes through Role 1 then Role 2 and back to Role 1 for confirmation, while frontend and art route through Role 2 then Role 1 and back to Role 2 for confirmation. Both Role 1 and Role 2 must issue `APPROVED` on the same frozen revision in the same round before He consolidates.
 
 ### Verdict meanings
+
 - `APPROVED`: The audited revision passes all specification, verification, and scope checks with no remaining blockers.
 - `REJECTED`: The revision fails acceptance; the producer resolves every listed remediation item, resubmits on the assigned thread, and attaches a remediation cross-reference.
 - `APPROVED_WITH_CONDITIONS`: The revision passes core scope subject to explicit, bounded conditions that must be fulfilled and verified before final integration or closure.

@@ -7,6 +7,7 @@ aliases: [businesshub audit, businesshub findings, read-through, next-phase revi
 Repo: D:\work\antigravity\businesshub-studio, main @ 5aec980. No CI (.github absent). Read in full: docs, server (index, app.ts, contracts, repository SQLite+Postgres, ai/providers, shopify/connector, test list), app domain layer, configs, launchers; UI files (App.tsx, features.tsx, cloudFeatures.tsx, styles.css, ui-design-system.md) read in full by He's fork.
 
 ## Architecture facts
+
 - app: React 18 + Vite 6 + TS + zod; local-first, state in localStorage `businesshub-studio:v1`, images in IndexedDB `businesshub-media:v1` (never synced to server; backup excludes images).
 - server: Node>=22.5 raw node:http monolith, one ~2400-line if-chain router in app.ts; SQLite (node:sqlite) default, Postgres if DATABASE_URL; DDL re-applied on each start, no migration tool.
 - Whole workspace stored as one JSON blob per tenant (tenant_workspaces.state_json) — diverges from normalized model in docs/product-architecture.md.
@@ -16,6 +17,7 @@ Repo: D:\work\antigravity\businesshub-studio, main @ 5aec980. No CI (.github abs
 - Versions: README v0.3.0, packages 0.2.0, AI user agent 0.3.0. app/README says pnpm but lockfile is npm.
 
 ## Issues found (evidence in code)
+
 Security/RBAC:
 - PUT /workspace guarded only by workspace:write + count heuristics (fewer products -> catalog:delete; more releases -> release:publish): editor/operator can set ready without catalog:approve, change prices/site, swap products at same count; release:rollback unused (restore adds a release -> needs publish).
 - UI enforces permissions only in cloudFeatures; Catalog/Builder/Flows/Board never read permissions.

@@ -359,19 +359,25 @@ description: Independent read-only audit by Role 2 of Role 1, Backend Lead, and 
   ## Delivery format
 
   ```
+
   ## Conclusion
+
   - One line: what was done, and whether it is deliverable
 
   ## Changes
+
   - File:path — what changed (3–8 items)
 
   ## Interface / data changes
+
   - If any: signatures, data migration, compatibility impact; otherwise "none"
 
   ## Verification
+
   - Command `xxx` → result (pass / fail+reason / not run+reason)
 
   ## Assumptions and risks
+
   - Points needing confirmation, or "none"
 
   Round status: complete | partial

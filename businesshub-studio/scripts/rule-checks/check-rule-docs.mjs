@@ -20,9 +20,9 @@ import { fileURLToPath } from 'node:url';
 
 const DEFAULT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 
-// Canonical G1 lane table: docs/operations/project-operating-rules.md L8 (segment O3).
+// Canonical G1 lane table: docs/operations/project-operating-rules.md L9 (segment O3).
 const CANONICAL_FILE = 'docs/operations/project-operating-rules.md';
-const CANONICAL_LINE = 8;
+const CANONICAL_LINE = 9;
 const EXPECTED_LANES = ['W1-SEARCH', 'W1-RETRO', 'W1-PROG'];
 const EXPECTED_TAB_COUNT = 3;
 
@@ -192,11 +192,11 @@ function runC3(root) {
 
 // ---------------------------------------------------------------------------
 // C2: round-cap tuple. Canonical: knowledge-base/06-Operations/team-roster-and-review-chain.md
-// L43 (segment T5). Every "N tool calls" cap (an optional legacy "/ M minutes" suffix is
+// L46 (segment T5). Every "N tool calls" cap (an optional legacy "/ M minutes" suffix is
 // accepted and ignored; Ryan 2026-12-11: no time limits) in a live file must bind to the roles
 // named just before it, and each role must carry the canonical call count.
 const C2_CANONICAL_FILE = 'knowledge-base/06-Operations/team-roster-and-review-chain.md';
-const C2_CANONICAL_LINE = 43;
+const C2_CANONICAL_LINE = 46;
 const C2_ROLES = ['He', 'Backend Lead', 'Frontend Lead', 'Role 1', 'Role 2', 'Art Director', 'Assistants'];
 const CAP_RE = /`?(\d+)`?\s+tool\s+calls\b(?:\s*\/\s*`?\d+`?\s+min(?:ute)?s?\b)?/gi;
 const CAP_KEYWORD_RE = /\b(?:round|turn)\s+caps?\b/i;

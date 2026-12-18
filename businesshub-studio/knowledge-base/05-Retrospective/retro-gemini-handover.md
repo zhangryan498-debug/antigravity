@@ -72,6 +72,7 @@ No ID'd findings register with severities exists in He's records; Role 1 receipt
 (Against the full mature-product scope: detail pages, listing publishing, UI/UX-skill full-site generation, mall campaign registration, batch short video, live-stream monitoring, ad placement, competitor analysis, short-video analysis, Douyin CLI operations, trending product + supply-chain search.)
 
 ## (g) Window log
+
 - WINDOW=W1-RETRO
 - chat_lane=W1-RETRO
 - Slices done: none yet

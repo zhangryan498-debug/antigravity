@@ -1236,7 +1236,91 @@ class CustomSettlements extends TestSettlements {
   }
 }
 
+export type EnvironmentSwitch = {
+  tenantId: string;
+  siteId: string;
+  expectedGeneration: number;
+  expectedPreviousReleaseId: string | null;
+  now: string;
+} & (
+  | { operation: "unpublish"; environment: "preview" | "production" }
+  | {
+      operation: "preview_stage" | "production_publish" | "production_rollback";
+      jobId: string;
+      leaseEpoch: number;
+      releaseId: string;
+      domainBindingId: string;
+      domainGeneration: number;
+      bundleKey: string;
+      contentManifestSha256: string;
+      healthCheckedAt: string;
+      healthFreshUntil: string;
+    }
+);
+
+// Use yield* to include the switch in the caller's ledger, job and event transaction.
+export function* commitEnvironmentSwitch(input: EnvironmentSwitch): Generator<Statement, { generation: number }, Row[]> {
+  const { tenantId, siteId, expectedGeneration, expectedPreviousReleaseId, now } = input;
+  const conflict = () => new WorkspaceChangeError(409, "VERSION_CONFLICT", "Environment switch conflict");
+  const preview = input.operation === "preview_stage";
+  const environment = input.operation === "unpublish" ? input.environment : preview ? "preview" : "production";
+  const where = `WHERE tenant_id=? AND site_id=? AND environment=? AND generation=?
+    AND ((CAST(? AS TEXT) IS NULL AND current_release_id IS NULL) OR current_release_id=?)`;
+  const pair = [tenantId, siteId, environment, expectedGeneration, expectedPreviousReleaseId, expectedPreviousReleaseId];
+  let rows: Row[];
+  if (input.operation === "unpublish") {
+    rows = yield [`UPDATE site_environments SET current_release_id=NULL, generation=generation+1, status='unpublished',
+      active_domain_binding_id=NULL, active_domain_generation=NULL, active_bundle_key=NULL, active_content_manifest_sha256=NULL,
+      health_status='unobserved', health_source='none', health_checked_at=NULL, health_fresh_until=NULL,
+      health_checked_generation=NULL, health_detail_code=NULL, activated_at=NULL, updated_at=? ${where} RETURNING generation`, now, ...pair];
+  } else {
+    const { releaseId, domainBindingId, domainGeneration, bundleKey, contentManifestSha256,
+      healthCheckedAt, healthFreshUntil } = input;
+    const [release] = yield [`SELECT r.kind, r.status, r.version, r.base_generation, r.base_release_id,
+        r.canonical_host, r.canonical_domain_binding_id, r.approved_domain_generation, r.rollback_fast_path,
+        r.fast_path_domain_generation, d.hostname, j.expected_previous_release_id
+      FROM hosted_jobs j JOIN hosted_releases r
+        ON r.tenant_id=j.tenant_id AND r.site_id=j.site_id AND r.id=j.target_id
+      JOIN hosted_domains d ON d.tenant_id=j.tenant_id AND d.site_id=j.site_id AND d.environment=?
+      WHERE j.tenant_id=? AND j.site_id=? AND j.job_id=? AND j.operation=? AND j.target_id=?
+        AND j.status='running' AND j.lease_epoch=? AND j.lease_expires_at>?
+        AND j.expected_generation=? AND j.expected_release_version=r.version
+        AND r.bundle_key=? AND r.content_manifest_sha256=?
+        AND d.id=? AND d.domain_generation=? AND d.is_primary=1 AND d.status='ready'
+        AND d.ownership_verified_at IS NOT NULL AND d.tls_verified_at IS NOT NULL AND d.expires_at>?`,
+      environment, tenantId, siteId, input.jobId, input.operation, releaseId, input.leaseEpoch, now,
+      expectedGeneration, bundleKey, contentManifestSha256, domainBindingId, domainGeneration, now];
+    if (!release || release.expected_previous_release_id !== expectedPreviousReleaseId ||
+        !(Date.parse(healthCheckedAt) <= Date.parse(now) && Date.parse(now) <= Date.parse(healthFreshUntil)))
+      throw conflict();
+    if (preview) {
+      if (release.status !== "draft") throw conflict();
+    } else {
+      if (release.status !== "publishing" || Number(release.base_generation) !== expectedGeneration ||
+          release.base_release_id !== expectedPreviousReleaseId || release.canonical_host !== release.hostname ||
+          release.canonical_domain_binding_id !== domainBindingId) throw conflict();
+      if (input.operation === "production_publish") {
+        if (release.kind !== "standard" || Number(release.approved_domain_generation) !== domainGeneration)
+          throw conflict();
+      } else if (release.kind !== "rollback" || Number(release.rollback_fast_path) !== 1 ||
+                 Number(release.version) !== 1 || Number(release.fast_path_domain_generation) !== domainGeneration)
+        throw conflict();
+    }
+    rows = yield [`UPDATE site_environments SET current_release_id=?, generation=generation+1, status='live',
+      active_domain_binding_id=?, active_domain_generation=?, active_bundle_key=?, active_content_manifest_sha256=?,
+      health_status='healthy', health_source='pre_commit_probe', health_checked_at=?, health_fresh_until=?,
+      health_checked_generation=generation+1, health_detail_code=NULL, activated_at=?, updated_at=? ${where}
+      AND EXISTS (SELECT 1 FROM hosted_jobs WHERE tenant_id=? AND site_id=? AND job_id=?
+        AND status='running' AND lease_epoch=? AND lease_expires_at>?) RETURNING generation`,
+      releaseId, domainBindingId, domainGeneration, bundleKey, contentManifestSha256, healthCheckedAt,
+      healthFreshUntil, now, now, ...pair, tenantId, siteId, input.jobId, input.leaseEpoch, now];
+  }
+  if (rows.length !== 1) throw conflict();
+  return { generation: Number(rows[0].generation) };
+}
+
 export interface Repository {
+  commitEnvironmentSwitch(input: EnvironmentSwitch): Promise<{ generation: number }>;
   readonly mediaRoot?:string;
   mediaTransaction<T extends Row>(site:{tenantId:string}, operation:Generator<Statement,T,Row[]>):Promise<T>;
   hosting(input: HostingInput): Promise<HostingResult>;
@@ -1553,6 +1637,10 @@ export class SqliteRepository implements Repository {
   async mediaTransaction<T extends Row>(site:{tenantId:string}, operation:Generator<Statement,T,Row[]>) {
     return this.runSiteOperation(site,operation);
   }
+  async commitEnvironmentSwitch(input: EnvironmentSwitch) {
+    return this.runSiteOperation(input, commitEnvironmentSwitch(input));
+  }
+
   async hosting(input: HostingInput) {
     return this.runSiteOperation(input, hostingOperation(input,visibleRolesSql,visibleRoles), input.method === "GET");
   }
@@ -2714,6 +2802,10 @@ export class PostgresRepository implements Repository {
   async mediaTransaction<T extends Row>(site:{tenantId:string}, operation:Generator<Statement,T,Row[]>) {
     return this.runSiteOperation(site,operation);
   }
+  async commitEnvironmentSwitch(input: EnvironmentSwitch) {
+    return this.runSiteOperation(input, commitEnvironmentSwitch(input));
+  }
+
   async hosting(input: HostingInput) {
     return this.runSiteOperation(input, hostingOperation(input,visibleRolesSql,visibleRoles), input.method === "GET", undefined, input.action==="releases" && input.method==="POST");
   }

@@ -177,6 +177,7 @@ No ID'd findings register with severities exists in He's records; Role 1 receipt
 - Slice 10 (final source slice): 26 files, about 650 lines (dropped model-selector-keyboard.spec.ts, already read in slice 9 N4, and v1-report.md, a generated artifact). The task file has 0 double quotes. Launched 05:5x MT, PID 4964, log .mcp-trash\w1-retro-slice10.log, -Lane retro. At +30 s the log reached === delegate === with no error.
 
 ## Slice 10 result and final count (2026-12-10 ~06:00 MT)
+
 - task_20261210_125357_6fa63c: completed, exit 0, no changed files. 26 files read in full at 3e4eabe5, 9,131 lines. Findings W1-S10-F01..F07.
 - Denominator settled. 31,503 is the earlier count of every line in the files A1 r2 changed (107 files, re-measured today at 32,037). The lines A1 r2 actually added (numstat de6f10b..3e4eabe5) are 14,179.
 - Final credit on the added-lines measure: 11,500 of 14,179 (81%). That is 100% of source and test lines. The other 2,679 are generated logs and evidence, left out on purpose.

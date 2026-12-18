@@ -6,7 +6,7 @@ aliases:
   - Knowledge Base Gap Audit
   - Architecture Task 1 Slice 1
 ---
-# Knowledge Base Gap Audit & Team Memory Retrieval Report (2026-12-11)
+## Knowledge Base Gap Audit & Team Memory Retrieval Report (2026-12-11)
 
 - **Scope & track**: Architecture Task 1, Slice 1 — Track B small task (`Art Director` + `Copy Assistant`; sole independent acceptor `Framework Builder & Reviewer (Role 2)`, no cross-review).
 - **Baseline verified**: `knowledge-base\` started with 17 Markdown pages across `00-Index` through `99-Archive`, excluded via `D:\work\antigravity\.git\info\exclude` line 9 (`businesshub-studio/knowledge-base/`); `docs\operations\` is untracked in Git; the existing daily tidy automation runs at 05:30 Mountain time (no duplicate created).

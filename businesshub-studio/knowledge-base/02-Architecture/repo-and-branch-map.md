@@ -6,7 +6,7 @@ aliases:
   - Branch Map
   - Worktree Map
 ---
-# BusinessHub Studio — Repository and Branch Map
+## BusinessHub Studio — Repository and Branch Map
 
 Verified local and remote repository topology for BusinessHub Studio (`businesshub-studio`) on `worker1` as of `2026-12-14`.
 

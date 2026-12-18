@@ -6,7 +6,7 @@ aliases:
   - PR Register 2026-12-11
   - Current PR Register
 ---
-# BusinessHub Studio — PR Register Addendum (2026-12-11)
+## BusinessHub Studio — PR Register Addendum (2026-12-11)
 
 ## Baseline and drift notice
 

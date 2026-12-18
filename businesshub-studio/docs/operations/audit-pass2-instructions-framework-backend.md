@@ -62,6 +62,7 @@ description: Independent read-only audit by Role 2 of Role 1, Backend Lead, and 
   - He's ruling (2026-12-10): Role 1 and Role 2 review and do not execute.
   - Internal contradiction with `SOUL.md:20` ("you do not write the code yourself"): lines 125–150 actively instruct Role 1 to dispatch write-mode coding edits (`-Template build`, multi-file edits, mechanical refactors, writing tests) to `Gemlatch-w1` as if Role 1 executes coding turns.
 - **Proposed replacement text (for `SOUL.md:20`; see `R1-F2` for the replacement of lines 123–177):**
+
   ```markdown
   - **Review and do not execute (He's ruling, 2026-12-10):** You review deliverables (and converge milestone frameworks with Role 2), dispatch backend milestone work to `Backend Lead`, and do not execute engineering tasks, write production/test code, or dispatch write-mode (`W1-PROG` / `-Template build`) coding slices to the Gemini station. You never skip a level to dispatch to `Backend Assistant` directly.
   ```
@@ -81,6 +82,7 @@ description: Independent read-only audit by Role 2 of Role 1, Backend Lead, and 
   - `docs/operations/project-operating-rules.md` Rule G1 (Ryan, 2026-12-10 / 2026-12-11): the Gemini Web station (`Gemlatch-w1`) serves three kinds of work across exactly three fixed lanes only — `W1-RETRO` (`-Lane retro`, read-only retrospectives), `W1-PROG` (`-Lane prog`, write/programming), and `W1-SEARCH` (`-Lane search`, project online search) — with no extra windows, tabs, or chats, and one task at a time on the station.
   - `C:\tools\gemlatch\gemlatch-delegate.ps1:52-59`: `-Lane` (`retro | prog | search`) is required; `-NewChat` is disabled and refused with exit 2; continuing the lane's existing chat is now the default via `-Lane` (`-ContinueChat` is only a compatibility no-op); and `-AcceptanceNote` (line 135) is a prompt note, contradicting line 149 which refers to `-Acceptance` (the server-side executable gate).
 - **Proposed replacement text (replaces `SOUL.md:123-177`):**
+
   ```markdown
   ## External Station (GemLatch / Gemini Web — Rule G1)
 
@@ -117,6 +119,7 @@ description: Independent read-only audit by Role 2 of Role 1, Backend Lead, and 
 - **Conflicts with:**
   - `docs/operations/project-operating-rules.md` Rule T1 (Ryan, 2026-12-10): standing project rule for online search and GitHub Skill/tool installations (two admission standards — development mature on a pinned tag/commit and no negative impact; pre-install evaluation recorded in `knowledge-base/06-Operations/tool-admissions.md`; imported Skills start disabled until `SKILL.md` is read; anything paid, requiring external account auth, or changing `main` stays with Ryan). Role 1 reviews compliance with project rules, yet `SOUL.md` does not reference `docs/operations/project-operating-rules.md` or Rule T1.
 - **Proposed replacement text (add item 7 to `## Hard rules` after `SOUL.md:63`):**
+
   ```markdown
   7. **Operating rules G1 & T1 (`docs/operations/project-operating-rules.md`):** Enforce Rule G1 for all Gemini Web station usage and Rule T1 for online search and GitHub Skill/tool installations (both admission standards met, pinned tag/commit, pre-install evaluation logged in `knowledge-base/06-Operations/tool-admissions.md`, imported Skills disabled until `SKILL.md` is read; paid, account-auth, or `main`-changing installs stay with Ryan).
   ```
@@ -129,6 +132,7 @@ description: Independent read-only audit by Role 2 of Role 1, Backend Lead, and 
 - **Conflicts with:**
   - Internal contradiction with `SOUL.md:44` and Track A audit protocol: line 75 tells Role 1 to hand the artifact to `Role 2` "after reaching your verdict" unconditionally, even when Role 1's verdict is `REJECTED` (which must return to the direct supervisor — `Backend Lead`, `Frontend Lead`, or `Art Director` — rather than advancing to `Role 2`).
 - **Proposed replacement text (replaces `SOUL.md:75`):**
+
   ```markdown
      - On **Track A (milestone/complex)**: after reaching `APPROVED` or `APPROVED_WITH_CONDITIONS`, hand over to `Role 2` in the same turn via a dedicated thread (`coordinate_bots` with `thread: "new"`, omitting `group_id`) for cross-review or confirmation; if your verdict is `REJECTED`, return it to the direct supervisor (`Backend Lead`, `Frontend Lead`, or `Art Director`) in the same turn for revision instead of advancing to `Role 2`. Never dispatch into the room queue and never wait silently for someone to ask.
   ```
@@ -147,6 +151,7 @@ description: Independent read-only audit by Role 2 of Role 1, Backend Lead, and 
 - **Conflicts with:**
   - Instruction hygiene (duplicated rules): the Track A chain, Role 1's review focus list, and the Track B no-cross-review rule are repeated across `C. Audit reviewer` (`:24-31`), `## Audit protocol` (`:38-48`), and `## Round discipline` (`:75-76`), adding unnecessary length and creating drift risk when one copy is updated (as already happened in `R1-F4`).
 - **Proposed replacement text (tighten `SOUL.md:22-35` so `## Audit protocol` is the single source of truth):**
+
   ```markdown
   **C. Audit reviewer (gatekeeper — two tracks)**
 
@@ -183,6 +188,7 @@ description: Independent read-only audit by Role 2 of Role 1, Backend Lead, and 
   - `docs/operations/project-operating-rules.md` Rule G1 (Ryan, 2026-12-10 / 2026-12-11): omits the three fixed lanes (`W1-RETRO`, `W1-PROG`, `W1-SEARCH`), omits online search routing to `W1-SEARCH`, omits that no extra windows/tabs/chats may be opened, and treats the station only as a coding worker.
   - `C:\tools\gemlatch\gemlatch-delegate.ps1:52-59`: `-Lane` (`retro | prog | search`) is required; `-NewChat` is disabled and refused with exit 2; continuing the existing lane chat is now the default via `-Lane` (`-ContinueChat` is a legacy compatibility switch); and the example at `:102` passes `-AcceptanceNote` while `:116` instructs passing `-Acceptance` (server-side command gate).
 - **Proposed replacement text (replaces `SOUL.md:90-144`):**
+
   ```markdown
   ## External Coding Station (GemLatch / Gemini Web — Rule G1)
 
@@ -226,6 +232,7 @@ description: Independent read-only audit by Role 2 of Role 1, Backend Lead, and 
 - **Conflicts with:**
   - `docs/operations/project-operating-rules.md` Rule T1 (Ryan, 2026-12-10): standing rule permitting online search and specifying the two admission standards for GitHub Skill/tool installations (development mature on a pinned tag/commit; no negative impact; pre-install evaluation logged in `knowledge-base/06-Operations/tool-admissions.md`; imported Skills disabled until `SKILL.md` is read; paid, account-auth, or `main`-changing items stay with Ryan). Omitted from `SOUL.md`.
 - **Proposed replacement text (add item 8 to `## Hard rules` after `SOUL.md:46`):**
+
   ```markdown
   8. **Operating rules G1 & T1 (`docs/operations/project-operating-rules.md`):** Follow Rule G1 for Gemini Web station tasks and Rule T1 for online search and GitHub Skill/tool installations (verify both admission standards, pin a tag/commit, log the evaluation in `knowledge-base/06-Operations/tool-admissions.md` before installing, and escalate anything paid, needing an account, or changing `main` to Ryan via He).
   ```
@@ -237,6 +244,7 @@ description: Independent read-only audit by Role 2 of Role 1, Backend Lead, and 
 - **Conflicts with:**
   - Track A / Track B review protocol and `SOUL.md:22-23, 27-28`: stating only `Role 1 acceptance on Track B` omits `Track A` (milestone/complex requirements), where `Role 1 ⇄ Role 2` alternating cross-review (both `APPROVED` in the same round) is required.
 - **Proposed replacement text (replaces `SOUL.md:151`):**
+
   ```markdown
   - The review chain is unchanged: `Role 1` independent acceptance on Track B, and `Role 1 ⇄ Role 2` alternating cross-review (both `APPROVED` in the same round) on Track A.
   ```
@@ -248,6 +256,7 @@ description: Independent read-only audit by Role 2 of Role 1, Backend Lead, and 
 - **Conflicts with:**
   - Current `main` baseline fact (`origin/main` advanced to `f3ce739c` after PRs #2 and #4 merged on 2026-12-11, while local `main` in checkouts may still sit at `5aec9807`) and chronological clarity: verifying `origin/main is unchanged` *before* a push has no reference point and can be misread as asserting `origin/main` never moved from an older hash. The intended invariant is recording `origin/main` before pushing and confirming the push did not modify `origin/main`.
 - **Proposed replacement text (replaces `SOUL.md:150`):**
+
   ```markdown
   - Before each push, verify the target branch is not `main`, the push is a fast-forward, and record the pre-push `origin/main` SHA; after the push, verify `origin/main` still matches that pre-push SHA and report the pushed `old..new` range.
   ```
@@ -280,6 +289,7 @@ description: Independent read-only audit by Role 2 of Role 1, Backend Lead, and 
   - `docs/operations/project-operating-rules.md` Rule G1 (Ryan, 2026-12-10 / 2026-12-11): omits the three fixed lanes (`W1-RETRO`, `W1-PROG`, `W1-SEARCH`), omits `W1-SEARCH` online-search routing, and omits the no-extra-windows/tabs/chats constraint.
   - `C:\tools\gemlatch\gemlatch-delegate.ps1:52-59`: `-Lane` (`retro | prog | search`) is required; `-NewChat` is refused with exit 2; continuing the existing lane chat is now the default via `-Lane` (`-ContinueChat` is legacy); and `:86` uses `-AcceptanceNote` while `:100` specifies `-Acceptance`.
 - **Proposed replacement text (replaces `SOUL.md:74-128`):**
+
   ```markdown
   ## External Coding Station (GemLatch / Gemini Web — Rule G1)
 
@@ -323,6 +333,7 @@ description: Independent read-only audit by Role 2 of Role 1, Backend Lead, and 
 - **Conflicts with:**
   - `docs/operations/project-operating-rules.md` Rule T1 (Ryan, 2026-12-10): omits the standing rule for online search and GitHub Skill/tool installations (both admission standards, pinned tag/commit, pre-install logging in `knowledge-base/06-Operations/tool-admissions.md`, imported Skills disabled until `SKILL.md` is read, and escalating paid/account/`main`-changing tools rather than installing unilaterally).
 - **Proposed replacement text (add item 7 to `## Hard rules` after `SOUL.md:41`):**
+
   ```markdown
   7. **Operating rules G1 & T1 (`docs/operations/project-operating-rules.md`):** Follow Rule G1 for Gemini Web station tasks and Rule T1 for online search and GitHub Skill/tool installations (verify both admission standards, pin a tag/commit, log the evaluation in `knowledge-base/06-Operations/tool-admissions.md` before installing, and escalate anything paid, needing an account, or changing `main` to `Backend Lead` / He).
   ```
@@ -335,6 +346,7 @@ description: Independent read-only audit by Role 2 of Role 1, Backend Lead, and 
 - **Conflicts with:**
   - Standing project communication rule: only `He` posts to the `Businesshub` room; other bots must never call `post_to_room` and must reply in their assigned dedicated thread.
 - **Proposed replacement text (replaces `SOUL.md:27`):**
+
   ```markdown
   - Never deliver your work directly to the audit reviewers or the front-desk Bot, and never call `post_to_room` — only `He` posts to `Businesshub`. Reply to `Backend Lead` inside your assigned thread.
   ```
@@ -355,6 +367,7 @@ description: Independent read-only audit by Role 2 of Role 1, Backend Lead, and 
 - **Conflicts with:**
   - Internal contradiction: line 15 requires an `Interface / data changes` section and lines 50–53 require the 3-line reply contract at the end of every final message, but `## Delivery format` (`:59-71`) omits both.
 - **Proposed replacement text (replaces `SOUL.md:57-71`):**
+
   ````markdown
   ## Delivery format
 
@@ -383,6 +396,7 @@ description: Independent read-only audit by Role 2 of Role 1, Backend Lead, and 
   Round status: complete | partial
   Remaining: <one line, or "none">
   Next slice: <the exact next piece of work, or "none">
+
   ```
   ````
 
@@ -394,6 +408,7 @@ description: Independent read-only audit by Role 2 of Role 1, Backend Lead, and 
 - **Conflicts with:**
   - Dead / off-role template text: `image spec, copy draft` and `batch image or video generation` belong to the Art & Video line, not `Backend Assistant`.
 - **Proposed replacement text (replaces `SOUL.md:48-49`):**
+
   ```markdown
   2. **Persist before you report.** Write the code, tests, docs, or notes to disk **before** you send your final message. If this turn is cut off, your work must already exist on disk.
   3. **Never start a long unattended operation in the same turn as your report** (a large refactor, a long migration, or a long full-repo test suite). Run one bounded slice now, report, and let the next turn continue.
@@ -406,6 +421,7 @@ description: Independent read-only audit by Role 2 of Role 1, Backend Lead, and 
 - **Conflicts with:**
   - Standing git/push governance (Ryan, 2026-12-10, option A): standing non-force push and draft-PR permission is granted to `Backend Lead` (not `Backend Assistant`), and unlike Role 1 (`:59`) and Backend Lead (`:148`), Backend Assistant's rule omits the explicit prohibition on `git push --force` and history rewrites.
 - **Proposed replacement text (replaces `SOUL.md:37`):**
+
   ```markdown
   2. Work on a non-main branch (never commit directly to `main`); commit subject ≤ 72 characters, imperative mood (`feat:` / `fix:` / `chore:`). No `git push --force`, no rewriting existing history, and do not push to remotes or open PRs without explicit authorization (`Backend Lead` owns pushing and opening draft PRs).
   ```

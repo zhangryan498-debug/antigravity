@@ -355,7 +355,7 @@ description: Independent read-only audit by Role 2 of Role 1, Backend Lead, and 
 - **Conflicts with:**
   - Internal contradiction: line 15 requires an `Interface / data changes` section and lines 50–53 require the 3-line reply contract at the end of every final message, but `## Delivery format` (`:59-71`) omits both.
 - **Proposed replacement text (replaces `SOUL.md:57-71`):**
-  ```markdown
+  ````markdown
   ## Delivery format
 
   ```
@@ -378,7 +378,7 @@ description: Independent read-only audit by Role 2 of Role 1, Backend Lead, and 
   Remaining: <one line, or "none">
   Next slice: <the exact next piece of work, or "none">
   ```
-  ```
+  ````
 
 ### BA-F5 — Off-role / dead art-and-video template wording in `## Round discipline`
 

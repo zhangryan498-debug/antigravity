@@ -148,6 +148,7 @@ No ID'd findings register with severities exists in He's records; Role 1 receipt
 - Next: slice 8 = eight unit/contract test files, +1,601.
 
 ## Slice 8 result (verified by He 2026-12-10 05:2x MT)
+
 - task_20261210_120505_c48e94, status completed, exit 0, 451.7 s, tab 911F87FE (delegate-session target confirmed), changed_files 0.
 - M1: all six IDs (S5-F01, S5-F02, S5-F07, S6-F01, S6-F02, S7-F01) NOT COVERED. M2: CONFIRMED (mock-only asserts in v2-settings-isolation, v3-wire-stub, v1-adapter-contract). M3: no live calls, sealed Bailian key unused.
 - Findings W1-S8-F01 (modelSelector.test.ts:157), F02 (v1-adapter-contract:66), F03 (a1-bailian-contract:144), F04 (v1:117 / bailian:27 timeouts), F05 (a1-generation-route-boundaries:34), F06 (a1-model-startup:43).

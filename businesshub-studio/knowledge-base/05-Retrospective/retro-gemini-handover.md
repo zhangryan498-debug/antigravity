@@ -124,6 +124,7 @@ No ID'd findings register with severities exists in He's records; Role 1 receipt
 - Next, slice 6: server/src/db/repository.ts (+310) and server/test/a1-generation-acceptance.test.ts (+670).
 
 ## Slice 6 result (verified 2026-12-10 04:4x MT)
+
 - task_20261209_215501_0934a5, exit 0, 218 s, tab 911F87FE (delegate-session target checked).
 - Read repository.ts 1-2320 and a1-generation-acceptance.test.ts 1-670.
 - K1: no route compare-and-set in acceptAiModelPreference / saveTenantAiSettings / getTenantDefaultModel (only setTenantDefaultModel has it).

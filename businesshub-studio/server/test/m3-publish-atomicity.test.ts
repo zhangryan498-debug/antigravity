@@ -580,11 +580,18 @@ it("rechecks the ledger after uncertain I/O", async () => {
   expect(rows("outbox_events")).toEqual([]);
 });
 
-it("leaves production_rollback undiscovered", async () => {
-  const { repo, db } = await releaseFixture("production_publish");
+it("dispatches production_rollback and queues one retry without switching traffic", async () => {
+  const { repo, db, rows } = await releaseFixture("production_publish");
   db.exec("UPDATE hosted_jobs SET operation='production_rollback'");
-  expect(await worker(repo, {}).poll()).toBeUndefined();
-  expect(jobRow(db)).toMatchObject({ status: "queued", attempt: 0 });
+  const before = rows("site_environments");
+  const release = vi.fn(async () => "ADAPTER_UNAVAILABLE" as const);
+  expect(await worker(repo, { release }).poll()).toBe("queued");
+  expect(release).toHaveBeenCalledTimes(1);
+  expect(release).toHaveBeenCalledWith(expect.objectContaining({ operation: "production_rollback", attempt: 1 }));
+  expect(jobRow(db)).toMatchObject({
+    status: "queued", attempt: 1, safe_error_code: "ADAPTER_UNAVAILABLE", lease_expires_at: null,
+  });
+  expect(rows("site_environments")).toEqual(before);
 });
 
 it("records a fresh terminal receipt when a competitor wins during backoff", async () => {

@@ -302,7 +302,15 @@ function* contentError(r: Row, site: Row): Operation<"RELEASE_CONTAINS_REVOKED_C
   return null;
 }
 
-function* emitRelease(tenantId: string, siteId: string, id: string, actorId: string, trace: string,
+export function* failureTasks({tenantId, siteId}: Scope): Operation<Row[]> {
+  const rows = yield [`SELECT release_id,failed_at_production_generation,safe_error_code,created_at
+    FROM hosted_failure_tasks WHERE tenant_id=? AND site_id=? AND status='open'
+    ORDER BY created_at DESC,release_id`,tenantId,siteId];
+  return rows.map(r => ({siteId, releaseId:r.release_id, status:"open",
+    failedAtProductionGeneration:r.failed_at_production_generation, safeErrorCode:r.safe_error_code, createdAt:r.created_at}));
+}
+
+export function* emitRelease(tenantId: string, siteId: string, id: string, actorId: string, trace: string,
   now: string, action: string, data: Row): Operation<void> {
   const [stream] = yield [`UPDATE hosted_site_event_streams SET last_site_seq=last_site_seq+1,updated_at=?
     WHERE tenant_id=? AND site_id=? RETURNING last_site_seq`, now, tenantId, siteId];
@@ -331,6 +339,7 @@ function strictCommand<T extends Row>(body: object, command: T): T {
 
 type Submit = { expectedReleaseVersion: number; bundleKey: string; contentManifestSha256: string };
 type Command =
+  | { expectedReleaseVersion: number; reason: string }
   | { expectedReleaseVersion: number; expectedPreviewGeneration: number; expectedPreviewReleaseId: string | null }
   | { expectedReleaseVersion: number; expectedProductionGeneration: number; expectedPreviousReleaseId: string | null;
       approvalDigest: string; reason: string }
@@ -339,11 +348,15 @@ type Command =
       expectedDomainGeneration: number; expectedPolicyVersion: string; comment?: string });
 
 export function parseTransition(action: string, body: unknown): Command | undefined {
-  if (!["preview", "submit", "approve", "publish"].includes(action)) return;
+  if (!["preview", "submit", "reject", "approve", "publish"].includes(action)) return;
   if (!body || typeof body !== "object" || Array.isArray(body)) fail("VALIDATION_FAILED");
   const input = body as Row;
   const { expectedReleaseVersion } = input;
   if (!generation(expectedReleaseVersion) || !expectedReleaseVersion) fail("VALIDATION_FAILED");
+  if (action === "reject") {
+    if (typeof input.reason !== "string" || !/\S/.test(input.reason)) fail("VALIDATION_FAILED");
+    return strictCommand(body, { expectedReleaseVersion, reason: input.reason });
+  }
   if (action === "preview") {
     const { expectedPreviewGeneration, expectedPreviewReleaseId } = input;
     if (!generation(expectedPreviewGeneration) || !predecessor(expectedPreviewReleaseId)) fail("VALIDATION_FAILED");
@@ -379,6 +392,23 @@ export function* transition(scope: Scope, id: string, command: Command, policyVe
   if (!r) fail("RELEASE_NOT_FOUND");
   if (r.version !== command.expectedReleaseVersion) fail("VERSION_CONFLICT");
   if (r.kind !== "standard" || r.rollback_fast_path) fail("INVALID_STATE");
+  if ("reason" in command && !("expectedProductionGeneration" in command)) {
+    if (r.status !== "awaiting_review") fail("INVALID_STATE");
+    const rows = yield [`UPDATE hosted_releases SET status='draft',version=version+1,
+      approved_by=NULL,approved_at=NULL,approved_domain_environment=NULL,approved_domain_binding_id=NULL,
+      approved_domain_generation=NULL,approved_policy_version=NULL,approval_digest=NULL,self_approved=FALSE,
+      rejected_by=?,rejected_at=?,updated_at=?
+      WHERE tenant_id=? AND site_id=? AND id=? AND status='awaiting_review' AND version=? RETURNING *`,
+      actorId, now, now, ...key, id, command.expectedReleaseVersion];
+    if (rows.length !== 1) fail("VERSION_CONFLICT");
+    const [draft] = rows;
+    yield* emitRelease(tenantId, siteId, id, actorId, traceId, now, "rejected", {
+      release_id:id, release_number:draft.release_number, release_version:draft.version, status:draft.status,
+      kind:draft.kind, environment:draft.canonical_domain_environment, generation:draft.base_generation,
+      previous_release_id:draft.base_release_id, bundle_key:draft.bundle_key,
+      content_manifest_sha256:draft.content_manifest_sha256, approval_digest:null });
+    return {status:200, body:{id, version:draft.version, status:"draft", selfApproved:false, approvalDigest:null}};
+  }
   const preview = "expectedPreviewGeneration" in command;
   if (!preview && (r.preview_only_host || r.canonical_domain_environment !== "production")) fail("PRODUCTION_DOMAIN_NOT_READY");
   const environment = preview ? "preview" : "production";

@@ -5,6 +5,8 @@ import { SqliteRepository, type Row } from "../src/db/repository.js";
 import { LocalHostingAdapter } from "../src/modules/hosting/localAdapter.js";
 import { handleHostingRoute } from "../src/modules/hosting/routes.js";
 import { createJobWorker } from "../src/modules/hosting/jobWorker.js";
+import { createOutboxConsumer } from "../src/modules/hosting/outboxConsumer.js";
+import { executeDomainVerifyJob,suspendDomain } from "../src/modules/hosting/domainVerifier.js";
 import { enqueueVerification } from "../src/modules/hosting/jobQueue.js";
 import { previewStorefront } from "../src/modules/hosting/previewAccess.js";
 import { intakeAsset,deriveVerifiedAssetObjectKey } from "../src/modules/hosting/mediaIntake.js";
@@ -95,8 +97,8 @@ async function fixture(count=2,race?:'preview'|'publish',pair=false) {
   expect(one("SELECT * FROM hosted_media_uploads WHERE upload_id=?",uploadId))
     .toMatchObject({validation_state:"verified",sanitized_sha256:asset});
   expect(blobs.get(deriveVerifiedAssetObjectKey(scope,asset))).toEqual(png);
-  const capture=()=>call("releases",{expectedWorkspaceRevision:1,expectedSiteRevision:1,
-    expectedBaseGeneration:env().generation,expectedBaseReleaseId:env().current_release_id,assetUploadIds:[uploadId]});
+  const capture=(key?:string)=>call("releases",{expectedWorkspaceRevision:1,expectedSiteRevision:1,
+    expectedBaseGeneration:env().generation,expectedBaseReleaseId:env().current_release_id,assetUploadIds:[uploadId]},key);
   const ids:string[]=[];
   for(let i=0;i<count;i++){
     state.site.headline="Shop "+i;
@@ -159,7 +161,7 @@ async function fixture(count=2,race?:'preview'|'publish',pair=false) {
   async function serve(path="/",name="production",cookie=""){
     return (await request(path,name,cookie)).status;
   }
-  return {repo,db,scope,product,env,row,job,one,call,post,preview,remove,poll,archive,capture,save,control,adapter,retire,
+  return {repo,db,storage,scope,product,env,row,job,one,call,post,preview,remove,poll,archive,capture,save,control,adapter,retire,
     request,grant,uploadId,role,events,body,target,live,serve};
 }
 
@@ -587,4 +589,304 @@ it("rejects missing fields and unparseable persisted progress before CAS",async(
     expect(f.job(j).safe_error_code).toBe(stale);
     expect(f.env()).toEqual(before);
   }
+});
+
+// 51CE13CA §5.2.1–6 — B6 capture, rejection, replay and transaction boundaries.
+async function review(f:Fixture) {
+  const result=await f.capture("create");
+  expect(await f.capture("create")).toEqual(result);
+  const {id,bundleKey,contentManifestSha256}=result.body;
+  const path="releases/"+id+"/";
+  await f.call(path+"preview",{expectedReleaseVersion:1,expectedPreviewGeneration:f.env("preview").generation,
+    expectedPreviewReleaseId:f.env("preview").current_release_id});
+  expect(await f.poll()).toBe("succeeded");
+  await f.call(path+"submit",{expectedReleaseVersion:2,bundleKey,contentManifestSha256});
+  return path+"reject";
+}
+
+const rejectBody={expectedReleaseVersion:3,reason:"fix spelling"};
+it("B6 rejects with review permission alone, no ready domain, one event and unchanged frozen bytes",async()=>{
+  const f=await fixture(0);
+  const path=await review(f);
+  const id=path.split("/")[1], before=f.row(id);
+  f.role("operator");
+  await expect(f.call(path,rejectBody)).rejects.toMatchObject({statusCode:403,code:"PERMISSION_DENIED"});
+  f.role("reviewer");
+  await expect(f.call(path,rejectBody,"")).rejects.toMatchObject({code:"IDEMPOTENCY_KEY_REQUIRED"});
+  for(const body of [{},{expectedReleaseVersion:3},{...rejectBody,reason:" \t"},{...rejectBody,reason:1},
+    {...rejectBody,extra:true},...[0,-1,1.5,2**53,"3"].map(expectedReleaseVersion=>({...rejectBody,expectedReleaseVersion}))])
+    await expect(f.call(path,body)).rejects.toMatchObject({statusCode:422,code:"VALIDATION_FAILED"});
+  await expect(f.call(path,{...rejectBody,expectedReleaseVersion:2})).rejects.toMatchObject({statusCode:409,code:conflict});
+  f.db.exec("UPDATE hosted_domains SET expires_at=created_at WHERE environment='production'");
+  const result=await f.call(path,rejectBody,"reject");
+  expect(result).toEqual({status:200,body:{id,version:4,status:"draft",selfApproved:false,approvalDigest:null}});
+  expect(await f.call(path,rejectBody,"reject")).toEqual(result);
+  await expect(f.call(path,{...rejectBody,reason:"new"},"reject"))
+    .rejects.toMatchObject({statusCode:409,code:"IDEMPOTENCY_KEY_CONFLICT"});
+  await expect(f.call(path,{...rejectBody,expectedReleaseVersion:4})).rejects.toMatchObject({statusCode:409,code:"INVALID_STATE"});
+  const after=f.row(id);
+  for(const key of ["frozen_input_json","frozen_input_sha256","bundle_key","content_manifest_json","content_manifest_sha256"])
+    expect(after[key]).toBe(before[key]);
+  expect(after).toMatchObject({rejected_by:f.scope.actorId,rejected_at:expect.any(String),approved_by:null,approved_at:null,
+    approved_domain_environment:null,approved_domain_binding_id:null,approved_domain_generation:null,approved_policy_version:null,
+    approval_digest:null,self_approved:0});
+  expect(f.db.prepare("SELECT resource_id,reason FROM audit_logs WHERE action='hosting.reject'").all())
+    .toEqual([{resource_id:id,reason:rejectBody.reason}]);
+  expect(envelopes(f)).toMatchObject(["created","preview_ready","submitted","rejected"].map((name,i)=>({
+    type:"release.v1."+name,stream_seq:i+1,data:{release_id:id,release_version:i+1,generation:i===1?1:0}})));
+  expect(f.events()[0].data).toMatchObject({status:"draft",previous_release_id:null,bundle_key:before.bundle_key});
+  expect(f.events()[3].data).toMatchObject({status:"draft",approval_digest:null});
+  const p=await ordered(f,"rejection");
+  expect(p.state().projection.releases[id]).toMatchObject({status:"draft",release_version:4});
+});
+
+it.each(["capture","reject"])("B6 rolls back %s through final receipt failure",async action=>{
+  const f=await fixture(0);
+  const path=action==="reject"?await review(f):"";
+  const snapshot=()=>["hosted_releases","hosted_release_items","hosted_site_event_streams","audit_logs","outbox_events",
+    "idempotency_keys"].map(t=>f.db.prepare("SELECT * FROM "+t).all());
+  const before=snapshot();
+  f.db.exec("CREATE TEMP TRIGGER abort_save BEFORE INSERT ON idempotency_keys BEGIN SELECT RAISE(ABORT,'abort_save'); END");
+  await expect(path?f.call(path,rejectBody):f.capture()).rejects.toThrow(/abort_save/);
+  expect(snapshot()).toEqual(before);
+});
+
+// r8 L949–957 — check actual outbox rows, including the producer's sequence before fixture seeding.
+type Fixture=Awaited<ReturnType<typeof fixture>>;
+function envelopes(f:Fixture) {
+  return f.db.prepare("SELECT * FROM outbox_events WHERE event_type LIKE '%.v1.%' ORDER BY rowid").all().map((row,i)=>{
+    const e=JSON.parse(String(row.payload_json));
+    expect(e).toMatchObject({event_id:row.event_id,stream_seq:i+1,version:1,type:row.event_type,occurred_at:row.occurred_at,
+      tenant_id:f.scope.tenantId,site_id:f.scope.siteId,actor_id:row.actor_id,trace_id:row.trace_id});
+    if(e.type==="domain.v1.state_changed"){
+      expect(e.resource).toEqual({type:"domain",id:e.data.domain_binding_id});
+      expect(e.data).toMatchObject({environment:expect.any(String),hostname:expect.any(String),is_primary:expect.any(Boolean),
+        domain_status:expect.any(String),domain_generation:expect.any(Number),reason_code:expect.toSatisfy((x:unknown)=>x===null||typeof x==="string")});
+    }else{
+      expect(e.resource).toEqual({type:"release",id:e.data.release_id});
+      expect(e.data).toMatchObject({release_number:expect.any(Number),release_version:expect.any(Number),status:expect.any(String),
+        kind:expect.any(String),generation:expect.any(Number),bundle_key:expect.any(String),content_manifest_sha256:expect.any(String)});
+      expect(e.data).toHaveProperty("previous_release_id");
+    }
+    return e;
+  });
+}
+
+function projection(f:Fixture,name:string) {
+  const deliver=createOutboxConsumer(f.repo,name);
+  const cursor=()=>f.one("SELECT * FROM hosted_event_consumer_cursors WHERE consumer_id=?",name);
+  const state=()=>JSON.parse(String(cursor().resource_watermarks_json));
+  const gap=async(event:ReturnType<typeof envelopes>[number])=>{
+    const other=projection(f,randomUUID());
+    expect(await other.deliver(event)).toEqual({outcome:"gap"});
+    expect(other.cursor().last_applied_site_seq).toBe(event.stream_seq);
+    expect(cursor().last_applied_site_seq).toBe(event.stream_seq);
+    expect(state().projection).toEqual(other.state().projection);
+  };
+  return {deliver,cursor,state,gap};
+}
+
+// The fixture inserts two ready bindings before capture. Deliver their initial state first.
+async function ordered(f:Fixture,name:string) {
+  const p=projection(f,name);
+  for(const [i,environment] of ["preview","production"].entries())
+    await p.deliver({...f.events()[0],event_id:randomUUID(),stream_seq:i+1,type:"domain.v1.state_changed",
+      data:{environment,domain_binding_id:environment,domain_generation:3,hostname:environment+".example",
+        domain_status:"ready",is_primary:true,reason_code:null}});
+  const events=envelopes(f).map(e=>({...e,stream_seq:e.stream_seq+2}));
+  for(const event of events) expect(await p.deliver(event)).toEqual({outcome:"contiguous"});
+  return p;
+}
+
+async function pair(f:Fixture,p:ReturnType<typeof projection>) {
+  const [a,b]=envelopes(f).slice(-2).map(e=>({...e,stream_seq:e.stream_seq+2}));
+  expect(b.stream_seq).toBe(a.stream_seq+1);
+  for(const e of [a,b]) expect(await p.deliver(e)).toEqual({outcome:"contiguous"});
+  await p.gap(b);
+  const reverse=projection(f,"reverse");
+  expect(await reverse.deliver(b)).toEqual({outcome:"gap"});
+  const before=reverse.state();
+  expect(await reverse.deliver(a)).toEqual({outcome:"late"});
+  expect(reverse.state()).toEqual(before);
+  expect(reverse.cursor().last_applied_site_seq).toBe(b.stream_seq);
+  expect(before.projection).toEqual(p.state().projection);
+  const saved=reverse.cursor();
+  expect(await reverse.deliver(b)).toEqual({outcome:"duplicate"});
+  expect(reverse.cursor()).toEqual(saved);
+  return [a,b];
+}
+
+// #9(b) — rollback pair, with and without the incumbent.
+it.each([false,true])("recovers reversed rollback after unpublish %s",async removed=>{
+  const f=await fixture();
+  const p=await ordered(f,"ordered");
+  if(removed){
+    await f.remove("production");
+    const e=envelopes(f).at(-1);
+    await p.deliver({...e,stream_seq:e.stream_seq+2});
+    await p.gap({...e,stream_seq:e.stream_seq+2});
+  }
+  const old=p.state().releases[f.live];
+  const {body}=await f.post(await f.preview());
+  expect(await f.poll()).toBe("succeeded");
+  const [first,last]=await pair(f,p);
+  const saved=p.state();
+  expect(await p.deliver({...last,event_id:randomUUID(),stream_seq:first.stream_seq})).toEqual({outcome:"late"});
+  expect(p.state()).toEqual(saved);
+  expect(first.type).toBe("release.v1.published");
+  expect(last).toMatchObject({type:"release.v1.rolled_back",data:{release_version:2,rollback_of_release_id:f.target,
+    displaced_release_id:removed?null:f.live,displaced_release_version:removed?null:f.row(f.live).version}});
+  expect(p.state().releases[String(body.releaseId)]).toEqual([2,last.stream_seq]);
+  expect(p.state().releases[f.live]).toEqual(removed?old:[f.row(f.live).version,last.stream_seq]);
+});
+
+// r8 L863 / #9 — open tasks survive preview and resolve on successful production activation.
+it("isolates failure tasks and projects terminal failure and resolution",async()=>{
+  const f=await fixture();
+  const p=await ordered(f,"tasks");
+  f.control.bad="/assets/site.css";
+  const {body}=await f.post();
+  expect(await f.poll()).toBe("failed");
+  const e=envelopes(f).at(-1);
+  expect(e.type).toBe("release.v1.failed");
+  const failed={...e,stream_seq:e.stream_seq+2};
+  await p.deliver(failed);
+  await p.gap(failed);
+  const get=()=>f.call("failure-tasks");
+  expect(await get()).toMatchObject({status:200,body:{tasks:[{siteId:f.scope.siteId,releaseId:body.releaseId,
+    status:"open",safeErrorCode:e.data.safe_error_code,failedAtProductionGeneration:2}]}});
+  const other=await f.repo.registerUserWithTenant({email:"other@example.invalid",displayName:"Other",password:randomUUID(),tenantName:"Else"});
+  const read=(tenantId:string,actorId:string,siteId:string)=>handleHostingRoute(f.repo,undefined,{
+    tenantId,traceId:"read",method:"GET",query:new URLSearchParams(),reserved:[],idemKey:"",
+    subPath:"/sites/"+siteId+"/hosting/failure-tasks"},async()=>actorId,async()=>undefined);
+  expect((await read(other.tenant.id,other.user.id,"site-default"))?.body).toEqual({tasks:[]});
+  await expect(read(f.scope.tenantId,other.user.id,"site-default")).rejects.toMatchObject({code:"SITE_NOT_FOUND"});
+  f.db.exec(`INSERT INTO sites(tenant_id,id,slug,name,lifecycle_status,draft_json,releases_json,created_at,updated_at)
+    SELECT tenant_id,'sibling','sibling','Sibling','active',draft_json,'[]',created_at,updated_at FROM sites
+    WHERE tenant_id=(SELECT tenant_id FROM hosted_failure_tasks)`);
+  expect((await read(f.scope.tenantId,f.scope.actorId,"sibling"))?.body).toEqual({tasks:[]});
+  f.control.bad="";
+  const path=await review(f);
+  await f.call(path,rejectBody);
+  expect((await get()).body.tasks).toHaveLength(1);
+  await f.post(await f.preview());
+  expect(await f.poll()).toBe("succeeded");
+  expect((await get()).body).toEqual({tasks:[]});
+  for(const row of envelopes(f).slice(e.stream_seq)) await p.deliver({...row,stream_seq:row.stream_seq+2});
+  await p.gap({...envelopes(f).at(-1),stream_seq:envelopes(f).length+2});
+});
+
+// NB-4 / #9(a) — real retire and replacement emissions.
+it("advances unused binding on retire and recovers reversed primary replacement",async()=>{
+  const f=await fixture(1);
+  await f.remove("production");
+  const p=await ordered(f,"domains");
+  const base={environment:"production",expectedEnvironmentGeneration:2,expectedIncumbentPrimaryId:"production",
+    expectedIncumbentPrimaryGeneration:3};
+  const add=async(hostname:string)=>String((await f.call("domains",{...base,hostname})).body.id);
+  async function next(){
+    const e=envelopes(f).at(-1);
+    const event={...e,stream_seq:e.stream_seq+2};
+    expect(await p.deliver(event)).toEqual({outcome:"contiguous"});
+    await p.gap(event);
+  }
+  const unused=await add("unused.shop.org");
+  await next();
+  await f.call("domains/"+unused+"/retire",{environment:"production",expectedDomainGeneration:1});
+  await next();
+  expect(p.state().domains[unused]).toBe(2);
+  expect(p.state().projection.domains[unused].domain_status).toBe("retired");
+  const candidate=await add("new.shop.org");
+  await next();
+  f.db.prepare("UPDATE hosted_domains SET status='ready',ownership_verified_at=?,tls_verified_at=?,expires_at=? WHERE id=?")
+    .run(f.scope.now,f.scope.now,"2099-01-01T00:00:00.000Z",candidate);
+  await f.call("domains/"+candidate+"/promote",{...base,expectedDomainGeneration:1});
+  const [old,current]=await pair(f,p);
+  expect(old.data).toMatchObject({domain_binding_id:"production",is_primary:false,domain_status:"retired"});
+  expect(current.data).toMatchObject({domain_binding_id:candidate,is_primary:true,domain_status:"ready"});
+});
+
+// R3/R4 — independently perturb stored health and the consumer image before each fixed-pointer change.
+for(const environment of ["production","preview"] as const){
+  for(const cause of ["DOMAIN_PROOF_EXPIRED","DOMAIN_PROOF_SUSPENDED","DOMAIN_NOT_READY"] as const){
+    it.each(["storage","projection","both","neither"])(environment+" "+cause+" and renewal with %s alert",async mode=>{
+      const f=await fixture(1);
+      const p=await ordered(f,"health");
+      const sibling=environment==="production"?"preview":"production";
+      const before=f.env(sibling);
+      function alerts(){
+        if(mode==="storage"||mode==="both") f.db.prepare(`UPDATE site_environments SET status='degraded',
+          health_status='degraded',health_source='post_commit_monitor',health_detail_code='OTHER' WHERE environment=?`).run(environment);
+        const state=p.state();
+        if(mode==="projection"||mode==="both") Object.assign(state.projection.environments[environment],{
+          status:"degraded",health_status:"degraded",health_source:"post_commit_monitor",health_detail_code:"PROJECTED"});
+        else Object.assign(state.projection.environments[environment],{status:"live",health_status:"healthy",
+          health_source:"pre_commit_probe",health_detail_code:null});
+        f.db.prepare("UPDATE hosted_event_consumer_cursors SET resource_watermarks_json=? WHERE consumer_id='health'")
+          .run(JSON.stringify(state));
+      }
+      async function verify(expectedDomainGeneration:number,ok:boolean){
+        const {body}=await f.call("domains/"+environment+"/verify",{environment,expectedDomainGeneration});
+        const checks={expected:()=>({ownership:"ok",addresses:["192.0.2.1"],cname:""}),txt:async()=>["ok"],
+          ingress:async()=>({addresses:["192.0.2.1"]}),tls:async()=>ok};
+        const adapter=new LocalHostingAdapter({sqlitePath:":memory:",hostedDataDir:""},f.storage,undefined,checks);
+        const job={...f.scope,jobId:String(body.jobId)};
+        if(ok){
+          const beforeRetry=envelopes(f);
+          const tls=checks.tls;
+          checks.tls=async()=>{throw Error("offline");};
+          expect(await executeDomainVerifyJob(f.repo,job,adapter)).toBe("queued");
+          expect(envelopes(f)).toEqual(beforeRetry);
+          expect(f.one("SELECT last_error_code FROM hosted_domains WHERE id=?",environment).last_error_code).toBe(cause);
+          f.db.prepare("UPDATE hosted_jobs SET next_run_at=? WHERE job_id=?").run(f.scope.now,job.jobId);
+          checks.tls=tls;
+        }
+        expect(await executeDomainVerifyJob(f.repo,job,adapter)).toBe(ok?"succeeded":"failed");
+      }
+      async function compare(generation:number,reason:string|null){
+        const e=envelopes(f).at(-1);
+        const event={...e,stream_seq:e.stream_seq+2};
+        expect(e.data).toMatchObject({environment,domain_generation:generation,reason_code:reason,
+          domain_status:reason===null?"ready":reason==="DOMAIN_NOT_READY"?"failed":"suspended"});
+        expect(await p.deliver(event)).toEqual({outcome:"contiguous"});
+        await p.gap(event);
+        expect(f.env(sibling)).toEqual(before);
+        expect(f.env(environment)).toMatchObject({generation:1,active_domain_generation:generation});
+        if(mode==="storage"||mode==="both") expect(f.env(environment).health_detail_code).toBe("OTHER");
+      }
+      alerts();
+      if(cause==="DOMAIN_NOT_READY") await verify(3,false);
+      else {
+        if(cause==="DOMAIN_PROOF_EXPIRED") f.db.prepare("UPDATE hosted_domains SET expires_at=created_at WHERE id=?").run(environment);
+        const suspend=()=>f.repo.mediaTransaction(f.scope,suspendDomain(f.scope,environment,3,cause));
+        expect(await suspend()).toEqual({changed:true});
+        expect(await suspend()).toEqual({changed:false});
+      }
+      await compare(4,cause);
+      alerts();
+      await verify(4,true);
+      await compare(5,null);
+    });
+  }
+}
+
+// INV-07 / F24 — GET /sites/manifest serialization in all four snapshot/traffic combinations.
+it.each([true,false])("keeps sites-index.json v1 byte-identical with snapshot %s",async snapshot=>{
+  const f=await fixture(1);
+  const {name,slug}=f.one("SELECT name,slug FROM sites");
+  const workspace=JSON.parse(String(f.one("SELECT state_json FROM tenant_workspaces").state_json));
+  const site={...workspace.site,generated:true};
+  const history=[{siteId:f.scope.siteId,id:"static",version:7,createdAt:f.scope.now,site,products:[f.product]}];
+  f.db.prepare("UPDATE tenant_workspaces SET state_json=?").run(JSON.stringify({...workspace,site,releases:snapshot?history:[]}));
+  f.db.exec("UPDATE sites SET listing_state='listed',listing_delist_source=NULL,auto_maintain_listing=1");
+  const bytes=async()=>Buffer.from(JSON.stringify(await f.repo.siteRegistry({...f.scope,action:{kind:"manifest"}}))+"\n");
+  const expected=Buffer.from(JSON.stringify({schemaVersion:1,sites:snapshot?
+    [{siteId:f.scope.siteId,slug,name,releaseId:"static",releaseVersion:7}]:[]})+"\n");
+  expect(await bytes()).toEqual(expected);
+  f.db.exec("UPDATE sites SET listing_state='delisted',listing_delist_source='manual',auto_maintain_listing=0");
+  expect(await bytes()).toEqual(Buffer.from('{"schemaVersion":1,"sites":[]}\n'));
+  expect(f.env().status).toBe("live");
+  f.db.exec("UPDATE sites SET listing_state='listed',listing_delist_source=NULL,auto_maintain_listing=1");
+  await f.remove("production");
+  expect(await bytes()).toEqual(expected);
 });

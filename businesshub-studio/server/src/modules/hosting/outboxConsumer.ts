@@ -38,7 +38,7 @@ function environment(value: unknown) {
   return value;
 }
 
-const releaseTypes = new Set(["created", "submitted", "approved", "rejected", "failed", "preview_ready", "published"]
+const releaseTypes = new Set(["created", "submitted", "approved", "rejected", "failed", "preview_ready", "published", "rolled_back", "unpublished"]
   .map(action => "release.v1." + action));
 
 function put<T>(map: Record<string, T>, key: string, value: NoInfer<T>) {
@@ -126,12 +126,30 @@ function* rebuild(keys: string[], seq: number): Operation<State> {
 
 function* applyEvent(state: State, keys: string[], event: Delivery): Operation<void> {
   if (event.type === "domain.v1.state_changed") return yield* refreshDomain(state, keys, event.data);
-  const changed = applyRelease(state, event.data, event.stream_seq);
-  if (event.type === "release.v1.failed" && changed) yield* failures(state, keys);
-  if (event.type !== "release.v1.preview_ready" && event.type !== "release.v1.published") return;
   const data = fields(event.data);
+  const removed = event.type === "release.v1.unpublished";
+  // Unpublish clears the pointer only. The previous release keeps its status and version.
+  const changed = !removed && applyRelease(state, data, event.stream_seq);
+  if (event.type === "release.v1.rolled_back") {
+    const { displaced_release_id: old, displaced_release_version: version } = data;
+    if (old === null && version === null) return;
+    const key = id(old);
+    if (key === data.release_id || key !== data.previous_release_id) fail("INVALID_STATE");
+    const prior = Object.hasOwn(state.projection.releases, key) ? state.projection.releases[key] : undefined;
+    // A consumer may have started after the incumbent was published.
+    const immutable = prior ?? (yield [`SELECT id AS release_id,release_number,kind,bundle_key,
+      content_manifest_sha256,approval_digest,safe_error_code FROM hosted_releases` + scope + " AND id=?", ...keys, key])[0];
+    if (!immutable) fail("INVALID_STATE");
+    applyRelease(state, { ...immutable, release_version: integer(version), status: "rolled_back" }, event.stream_seq);
+    return;
+  }
+  if (event.type === "release.v1.failed" && changed) yield* failures(state, keys);
+  if (!removed && event.type !== "release.v1.preview_ready" && event.type !== "release.v1.published") return;
   const name = environment(data.environment);
-  const p = {
+  const p = removed ? {
+    generation: integer(data.generation), domain_binding_id: null, domain_generation: null,
+    release_id: null, bundle_key: null, content_manifest_sha256: null,
+  } : {
     generation: integer(data.generation, 0), domain_binding_id: id(data.domain_binding_id),
     domain_generation: integer(data.domain_generation), release_id: id(data.release_id),
     bundle_key: id(data.bundle_key), content_manifest_sha256: id(data.content_manifest_sha256),
@@ -143,10 +161,10 @@ function* applyEvent(state: State, keys: string[], event: Delivery): Operation<v
     auth.active_domain_binding_id === p.domain_binding_id && auth.active_domain_generation === p.domain_generation;
   state.projection.environments[name] = matches ? auth : {
     tenant_id: event.tenant_id, site_id: event.site_id, environment: name, generation: p.generation,
-    current_release_id: p.release_id, status: "live", active_domain_binding_id: p.domain_binding_id,
+    current_release_id: p.release_id, status: removed ? "unpublished" : "live", active_domain_binding_id: p.domain_binding_id,
     active_domain_generation: p.domain_generation, active_bundle_key: p.bundle_key,
-    active_content_manifest_sha256: p.content_manifest_sha256, activated_at: event.occurred_at, updated_at: event.occurred_at,
-    health_status: "unknown", health_source: "none", health_checked_at: null,
+    active_content_manifest_sha256: p.content_manifest_sha256, activated_at: removed ? null : event.occurred_at, updated_at: event.occurred_at,
+    health_status: removed ? "unobserved" : "unknown", health_source: "none", health_checked_at: null,
     health_checked_generation: null, health_detail_code: null, health_fresh_until: null,
   };
   state.environments[name] = p.generation;

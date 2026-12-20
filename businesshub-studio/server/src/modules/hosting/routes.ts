@@ -1,4 +1,4 @@
-import { removalCommand, removeOrRollback, parseTransition, transition } from "./publishService.js";
+import { emitRelease, failureTasks, removalCommand, removeOrRollback, parseTransition, transition } from "./publishService.js";
 import { capture, parseCapture, readReleases } from "./releaseService.js";
 import type { IncomingMessage } from "node:http";
 import { intakeAsset, privateMediaStorage, readAsset, reserveAsset } from "./mediaIntake.js";
@@ -39,10 +39,10 @@ export async function handleHostingRoute(repo:Repository, upload:IncomingMessage
   read:()=>Promise<unknown>, retireCaches?:RetireCaches, policyVersion?:()=>string, storage?:Pick<import("./adapter.js").HostingAdapter,"resolveServingMap">) {
   const {method,subPath} = request;
   limitManagement(repo,request.reserved.at(-1) ?? "",request.tenantId);
-  const site = /^\/sites\/([^/]+)\/hosting\/(environments|domains|jobs|assets|releases)(?:\/([^/]+)(?:\/(verify|promote|retire|diff|rollback-preview|preview-access|preview|submit|approve|publish|rollback|unpublish))?)?$/.exec(subPath);
+  const site = /^\/sites\/([^/]+)\/hosting\/(environments|domains|failure-tasks|jobs|assets|releases)(?:\/([^/]+)(?:\/(verify|promote|retire|diff|rollback-preview|preview-access|preview|submit|reject|approve|publish|rollback|unpublish))?)?$/.exec(subPath);
   let action:string;
   if (subPath==="/hosting/revocations" && ["GET","POST"].includes(method)) action="revocations";
-  else if (site?.[2]==="releases" && method==="POST" && ["preview-access","preview","submit","approve","publish","rollback"].includes(site[4])) action=site[4];
+  else if (site?.[2]==="releases" && method==="POST" && ["preview-access","preview","submit","reject","approve","publish","rollback"].includes(site[4])) action=site[4];
   else if (site?.[2]==="environments" && method==="POST" && site[4]==="unpublish" && ["production","preview"].includes(site[3])) action="unpublish";
   else if (site?.[2]==="releases" && method==="GET" && (!site[4] || ["diff","rollback-preview"].includes(site[4]))) action=site[4]??"releases";
   else if (site?.[2]==="releases" && method==="POST" && !site[3]) action="releases";
@@ -104,7 +104,7 @@ export function* hostingOperation(input:HostingInput, rolesSql:string, project:(
   const roles = project(yield [rolesSql,tenantId,actorId]);
   const role = siteId===null ? member.role as Role : roles.find(r=>r.siteId===siteId)?.role;
   if (!role) fail("SITE_NOT_FOUND");
-  const permission = action==="rollback" ? "hosting:rollback" : action==="unpublish" ? "hosting:unpublish" : action==="publish"?"hosting:publish":action==="approve"?"hosting:approve":action==="submit"?"hosting:submit":action==="preview"?"hosting:stage":
+  const permission = action==="rollback" ? "hosting:rollback" : action==="unpublish" ? "hosting:unpublish" : action==="publish"?"hosting:publish":(action==="approve" || action==="reject")?"hosting:approve":action==="submit"?"hosting:submit":action==="preview"?"hosting:stage":
     action==="preview-access"?"hosting:preview":method==="GET"?"hosting:read":action==="releases"?"hosting:stage":action==="assets"?"hosting:upload":siteId===null?"hosting:revoke":"hosting:domain_manage";
   if (!hostedPermissions[role].includes(permission)) fail("PERMISSION_DENIED");
   const now = new Date().toISOString();
@@ -125,6 +125,7 @@ export function* hostingOperation(input:HostingInput, rolesSql:string, project:(
       }
       return {status:200,body};
     }
+    if (action==="failure-tasks") return {status:200,body:{tasks:yield* failureTasks(scope)}};
     if (action==="assets") return {status:200,body:yield* readAsset(scope,id)};
     if (action==="revocations") return {status:200,body:yield* listRevocations(tenantId,visible,query)};
     if (action==="domains") return {status:200,body:{domains:yield* listDomains(scope)}};
@@ -158,6 +159,14 @@ export function* hostingOperation(input:HostingInput, rolesSql:string, project:(
     "siteId" in command ? {status:201,...yield* appendRevocation(actor,command)} :
     {status:action==="register"?201:action==="verify"?202:200,...yield* mutateDomain(scope,id,command)};
   if (result.check) return result;
+  if (action==="releases") {
+    const r = result.body;
+    yield* emitRelease(tenantId,scope.siteId,String(r.id),actorId,traceId,now,"created",{
+      release_id:r.id,release_number:r.releaseNumber,release_version:r.version,status:"draft",kind:"standard",
+      environment:r.canonicalDomainEnvironment,generation:r.baseGeneration,previous_release_id:r.baseReleaseId,
+      bundle_key:r.bundleKey,content_manifest_sha256:r.contentManifestSha256,approval_digest:null,
+      domain_binding_id:r.canonicalDomainBindingId,hostname:r.canonicalHost });
+  }
   const [audit] = yield [`INSERT INTO audit_logs(id,tenant_id,actor_id,actor_email,actor_role,action,resource_type,resource_id,reason,trace_id,metadata_json,created_at)
     VALUES (?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`,randomUUID(),tenantId,actorId,actor.email,role,"hosting."+action,change || action==="releases"?"release":siteId?"domain":"revocation",
     String(result.body.releaseId??result.body.revocationId??result.body.id??id),change && "reason" in change ? change.reason : result.body.reason as string??null,traceId,

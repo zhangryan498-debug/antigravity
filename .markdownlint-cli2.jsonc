@@ -11,7 +11,7 @@
     "MD031": false, // 17 on dfb45db3
     "MD032": false, // 30 on dfb45db3
     "MD033": false, // 490 on dfb45db3
-    "MD036": false, // 2 on dfb45db3
+    "MD036": true, // 2 on dfb45db3
     "MD038": false, // 7 on dfb45db3
     "MD041": false, // 2 on dfb45db3
     "MD047": true, // 4 on dfb45db3

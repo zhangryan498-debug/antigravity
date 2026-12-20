@@ -6,7 +6,7 @@ aliases:
   - Rules G1 T1 2026-12-11
   - Standing Guardrails
 ---
-# BusinessHub Studio — Operating Rules Addendum (2026-12-11)
+## BusinessHub Studio — Operating Rules Addendum (2026-12-11)
 
 ## Drift notice
 

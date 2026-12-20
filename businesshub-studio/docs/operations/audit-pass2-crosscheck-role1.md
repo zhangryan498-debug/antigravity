@@ -64,7 +64,7 @@ CONFIRMED means the finding and proposed fix are usable. NEEDS-CHANGE means the 
 
 ## Shared replacement wording
 
-**G1 station section**
+### G1 station section
 
 > For project station work, use `-Lane retro -Template recon` for read-only retrospectives, `-Lane prog -Template build` for eligible write work, and `-Lane search` for project online search. Reuse the existing lane chat. Run one task at a time across the station. Keep the three existing tabs and chats. `-NewChat` is forbidden, and `-ContinueChat` is unnecessary. Preserve the running task. Use one station call per turn.
 >
@@ -72,7 +72,7 @@ CONFIRMED means the finding and proposed fix are usable. NEEDS-CHANGE means the 
 >
 > Determine status from the exit code and available report. Verify results against the primary sources or diff. Exit 4 requires a person to handle the pending approval. Report exit 2 and its blocker. On exit 7, read available evidence and report the unresolved result. Retry at most once in a later turn, on the same lane, after verifying the previous call has ended and a replay would avoid duplicate changes. If the result remains unresolved, report the blocker. Keep credentials and private connection details out of outputs.
 
-**T1 hard rule**
+### T1 hard rule
 
 > Follow G1 for project online search and T1 for GitHub Skill and tool admissions in `docs/operations/project-operating-rules.md`. Before installation, verify both full admission standards, pin a tag or commit, and record the assessment in `knowledge-base/06-Operations/tool-admissions.md`. Keep imported Skills disabled until you have read their `SKILL.md`. Escalate when either standard is unclear. Ryan decides on anything paid, requiring an external account, or changing main.
 

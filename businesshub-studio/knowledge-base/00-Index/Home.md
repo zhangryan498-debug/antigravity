@@ -2,7 +2,7 @@
 title: BusinessHub Studio knowledge base
 description: Structured project knowledge for businesshub-studio. Owner He. Tidied daily by the automation Daily memory and knowledge base tidy.
 ---
-# BusinessHub Studio knowledge base
+## BusinessHub Studio knowledge base
 
 | Folder | Holds |
 |---|---|

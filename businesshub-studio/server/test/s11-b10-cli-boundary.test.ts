@@ -423,6 +423,12 @@ const reviewedBaselines = [
   { commit: '03c451915ce904709674034be27536b5c4bf309c', app: 'fa9902a925e8d366306b66c59fd1db0e92f03564',
     src: 'a341cdc43915607ab6f16edb3656006695f97493', sql: '019a19da2a41116e5324f9a4e1593dfe8f7added', expectsPin: true,
     predicates: 51, rows: 57, digest: 'f027c624678eb23c4a53f70504b272462f5d88569f35b92c231d9e81dfa0fb13' },
+  { commit: '0e245a1548574a3282a39485f42acfebcf6394b3', app: 'fa9902a925e8d366306b66c59fd1db0e92f03564',
+    src: '3cba5114a748f0fa1307afb12cd437ec95024bbe', sql: '019a19da2a41116e5324f9a4e1593dfe8f7added', expectsPin: true,
+    predicates: 51, rows: 57, digest: 'f027c624678eb23c4a53f70504b272462f5d88569f35b92c231d9e81dfa0fb13' },
+  { commit: '42e94cf321d7eb27c7930fe90815d4ee0041eea7', app: '70fcb233fd2ff7bad65fcbff3018d3d077e7a192',
+    src: '34d7d2d9a2b53bd47187e23e769b79c4510da135', sql: '019a19da2a41116e5324f9a4e1593dfe8f7added', expectsPin: true,
+    predicates: 51, rows: 57, digest: '2dd43af1daa52b0a5185e3727579fce60c5f5b17f9496b1311b3a45cdf6976bd' },
 ] as const;
 
 type Tuple = { app: string; src: string; sql: string; digest: string };

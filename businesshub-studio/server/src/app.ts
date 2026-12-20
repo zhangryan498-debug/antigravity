@@ -1152,7 +1152,11 @@ export function createBusinessHubServer(options: ServerOptions) {
             tenantId,method,subPath,traceId,idemKey,query:url.searchParams,match:req.headers["if-match"],reserved,
           }, async () => (await requireAuth(req)).session.user.id, () => readJsonBody(req,true), options.retireCaches);
           if (hosted) {
-            sendJson(req,res,hosted.status,hosted.body,traceId,{"Cache-Control":"private, no-store"});
+            sendJson(req,res,hosted.status,hosted.body,traceId,
+              method === "POST" && hosted.status === 201 &&
+              /^\/sites\/[^/]+\/hosting\/releases\/[^/]+\/preview-access$/.test(subPath)
+                ? { "Cache-Control": "no-store", "Pragma": "no-cache", "Referrer-Policy": "no-referrer" }
+                : { "Cache-Control": "private, no-store" });
             return;
           }
         }

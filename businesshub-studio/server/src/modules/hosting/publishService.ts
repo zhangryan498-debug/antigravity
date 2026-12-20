@@ -134,7 +134,7 @@ export function* publish(j: Row, proof: Proof, production: Production, now: stri
   if (!site) return "SITE_NOT_FOUND";
   const live = yield* liveMembers(tenantId, siteId);
   const actor = live.find(m => m.id === actorId && m.permissions.includes(rollback ? "hosting:rollback" : preview ? "hosting:stage" : "hosting:publish"));
-  if (!actor) return "PERMISSION_DENIED";
+  if (!actor) return rollback ? "PERMISSION_REVOKED" : "PERMISSION_DENIED";
   if (!preview && !rollback) {
     const denied = activatorError(live, actorId, r.approved_by);
     if (denied) return denied;
@@ -153,7 +153,7 @@ export function* publish(j: Row, proof: Proof, production: Production, now: stri
     try {
       accepted = parse(j.progress_json)?.accepted?.rollbackPreviewDigest;
       ids = parse(r.confirmed_withdrawn_products_json);
-    } catch { return staleDisclosure; }
+    } catch { accepted = undefined; } // Check Class 4 before reporting corrupt disclosure.
     try {
       const target = yield* disclosure({tenantId,siteId,actorId,now,traceId:trace,email:actor.email,role:actor.role},
         String(r.rollback_of_release_id),Number(j.expected_generation),j.expected_previous_release_id as string|null,ids,accepted);
@@ -222,15 +222,15 @@ export function* publish(j: Row, proof: Proof, production: Production, now: stri
         Number(previous !== null),String(r.rollback_fast_path_digest),String(r.reason),now];
     } else {
       const [activation] = yield [`INSERT INTO hosted_activations(tenant_id,site_id,environment,generation,base_generation,
-      operation,job_id,previous_release_id,new_release_id,domain_binding_id,domain_generation,policy_version,
-      frozen_input_sha256,bundle_key,content_manifest_sha256,actor_id,approved_by,approved_domain_environment,
-      approved_domain_binding_id,approved_domain_generation,approved_policy_version,approval_digest,occurred_at)
-      SELECT tenant_id,site_id,'production',?,base_generation,'publish',?,base_release_id,id,approved_domain_binding_id,
-      approved_domain_generation,approved_policy_version,frozen_input_sha256,bundle_key,content_manifest_sha256,?,
-      approved_by,approved_domain_environment,approved_domain_binding_id,approved_domain_generation,approved_policy_version,
-      approval_digest,? FROM hosted_releases WHERE tenant_id=? AND site_id=? AND id=? RETURNING generation`,
-      generation, jobId, actorId, now, ...key, id];
-    if (!activation) fail("INVALID_STATE");
+        operation,job_id,previous_release_id,new_release_id,domain_binding_id,domain_generation,policy_version,
+        frozen_input_sha256,bundle_key,content_manifest_sha256,actor_id,approved_by,approved_domain_environment,
+        approved_domain_binding_id,approved_domain_generation,approved_policy_version,approval_digest,occurred_at)
+        SELECT tenant_id,site_id,'production',?,base_generation,'publish',?,base_release_id,id,approved_domain_binding_id,
+        approved_domain_generation,approved_policy_version,frozen_input_sha256,bundle_key,content_manifest_sha256,?,
+        approved_by,approved_domain_environment,approved_domain_binding_id,approved_domain_generation,approved_policy_version,
+        approval_digest,? FROM hosted_releases WHERE tenant_id=? AND site_id=? AND id=? RETURNING generation`,
+        generation, jobId, actorId, now, ...key, id];
+      if (!activation) fail("INVALID_STATE");
     }
     yield [`UPDATE hosted_failure_tasks SET status='resolved',resolved_by_release_id=?,resolved_at_production_generation=?,
       resolved_at=? WHERE tenant_id=? AND site_id=? AND status='open' AND failed_at_production_generation<=?`,
@@ -512,11 +512,12 @@ const staleDisclosure = "ROLLBACK_WITHDRAWAL_DISCLOSURE_STALE";
 function* disclosure(scope: Scope, targetId: string, base: number, previous: string | null,
   ids: unknown, accepted: unknown): Operation<Row> {
   const [target] = yield [`SELECT r.*,a.bundle_key AS ledger_bundle,a.content_manifest_sha256 AS ledger_manifest,
-    a.frozen_input_sha256 AS ledger_input FROM hosted_releases r JOIN hosted_activations a
+    a.frozen_input_sha256 AS ledger_input FROM hosted_releases r LEFT JOIN hosted_activations a
     ON a.tenant_id=r.tenant_id AND a.site_id=r.site_id AND a.new_release_id=r.id
-    WHERE r.tenant_id=? AND r.site_id=? AND r.id=? AND a.environment='production' AND a.operation IN ('publish','rollback')`,
+    AND a.environment='production' AND a.operation IN ('publish','rollback') WHERE r.tenant_id=? AND r.site_id=? AND r.id=?`,
     scope.tenantId,scope.siteId,targetId];
-  if (!target || target.preview_only_host || target.canonical_domain_environment !== "production") fail("INVALID_STATE");
+  if (!target) fail("RELEASE_NOT_FOUND");
+  if (!target.ledger_bundle || target.preview_only_host || target.canonical_domain_environment !== "production") fail("INVALID_STATE");
   const view = yield* rollbackPreview(scope,target);
   if (view.revokedTargets.length) fail("ROLLBACK_CONTAINS_REVOKED_CONTENT");
   if (view.currentProductionGeneration !== base || view.incumbentReleaseId !== previous) fail("VERSION_CONFLICT");

@@ -104,7 +104,7 @@ export function* hostingOperation(input:HostingInput, rolesSql:string, project:(
   const roles = project(yield [rolesSql,tenantId,actorId]);
   const role = siteId===null ? member.role as Role : roles.find(r=>r.siteId===siteId)?.role;
   if (!role) fail("SITE_NOT_FOUND");
-  const permission = action==="rollback" || action==="rollback-preview" ? "hosting:rollback" : action==="unpublish" ? "hosting:unpublish" : action==="publish"?"hosting:publish":action==="approve"?"hosting:approve":action==="submit"?"hosting:submit":action==="preview"?"hosting:stage":
+  const permission = action==="rollback" ? "hosting:rollback" : action==="unpublish" ? "hosting:unpublish" : action==="publish"?"hosting:publish":action==="approve"?"hosting:approve":action==="submit"?"hosting:submit":action==="preview"?"hosting:stage":
     action==="preview-access"?"hosting:preview":method==="GET"?"hosting:read":action==="releases"?"hosting:stage":action==="assets"?"hosting:upload":siteId===null?"hosting:revoke":"hosting:domain_manage";
   if (!hostedPermissions[role].includes(permission)) fail("PERMISSION_DENIED");
   const now = new Date().toISOString();

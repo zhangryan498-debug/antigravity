@@ -1,3 +1,5 @@
+import { HostedPublishingPanel } from "../HostedPublishingPanel";
+import { Icon, type IconName } from "../Icon";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, vi } from "vitest";
@@ -355,4 +357,92 @@ it.each(["cancel", "timeout"])("bounds job polling and clears timers on %s", asy
     expect(h.view().slots[0].domain).toEqual(failedDomain);
   }
   expect(vi.getTimerCount()).toBe(0);
+});
+
+type CardEnvironment = Parameters<typeof HostedPublishingPanel>[0]["environments"][number];
+const production: CardEnvironment = { ...env, environment: "production", currentReleaseId: "private-release" };
+
+function cards(overrides: Partial<CardEnvironment> = {}) {
+  return renderToStaticMarkup(createElement(HostedPublishingPanel, {
+    environments: [{ ...production, ...overrides }, env],
+    releases: [{ id: "private-release", releaseNumber: 42 }],
+  }));
+}
+
+function expectChip(html: string, label: string, name: IconName, tone: string) {
+  const icon = renderToStaticMarkup(createElement(Icon, { name, size: 12 }));
+  expect(icon).toContain('aria-hidden="true"');
+  expect(html).toContain('class="status-chip status-' + tone + '" role="status">' + icon + label + '</span>');
+}
+
+it("C1 orders reversed environments and labels both read-only regions", () => {
+  const html = cards({ status: "live" });
+  expect(html).toContain('aria-label="托管发布"');
+  expect(html).toMatch(/aria-labelledby="([^"]+)"><h3 id="\1">预览环境<\/h3>.*尚未发布.*aria-labelledby="([^"]+)"><h3 id="\2">正式环境<\/h3>.*线上版本.*已上线/);
+  expect(html.match(/role="status"/g)).toHaveLength(4);
+  expect(html).not.toMatch(/<button|<a |tabindex|role="alert"|SEO|可用率|访问速度/);
+});
+
+it.each([
+  ["empty", "尚未发布", "circle", "neutral", "此环境还没有任何版本。"],
+  ["live", "已上线", "globe", "success", "此环境正在对外提供 v42。"],
+  ["degraded", "运行异常", "alert", "danger", "线上版本仍在，但检测发现问题。"],
+  ["unpublished", "已下线", "pause", "neutral", "此环境已停止对外提供页面。"],
+] as const)("C2 environment %s", (status, label, icon, tone, explanation) => {
+  const html = cards({ status }).split("正式环境")[1];
+  expectChip(html, label, icon, tone);
+  expect(html).toContain(explanation);
+  expect(html.includes("v42")).toBe(["live", "degraded"].includes(status));
+  expect(html).not.toMatch(/private-release|v7|\{version\}/);
+});
+
+it.each([
+  ["healthy", "运行正常", "check", "success", "pre_commit_probe", "发布前检测", "最近一次检测（2026-12-20 10:00:00 协调世界时）正常。"],
+  ["stale", "检测已过期", "clock", "warning", "post_commit_monitor", "发布后监测", "检测结果已超过有效期，当前状况未确认。"],
+  ["unobserved", "尚未检测", "circle", "warning", "none", "无检测", "此环境没有线上版本，或还没有检测记录。"],
+  ["degraded", "运行异常", "alert", "danger", "domain_monitor", "域名监测", "检测发现问题：域名所有权证明已过期。线上版本未被自动撤下。"],
+  ["unknown", "状况未知", "help", "warning", "none", "无检测", "暂时无法判断运行状况，请稍后刷新。"],
+] as const)("C3 independent health %s, source and metadata", (status, label, icon, tone, source, text, copy) => {
+  const html = cards({ status: "live", measuredHealth: {
+    status, source, generationChecked: 0, checkedAt: "2026-12-20T10:00:00Z",
+    freshUntil: "2026-12-20T10:05:00.000Z", detailCode: "DOMAIN_PROOF_EXPIRED",
+  } }).split("正式环境")[1].split(">运行状况<")[1];
+  expectChip(html, label, icon, tone);
+  expect(html).toContain(copy);
+  expect(html).toContain(text);
+  expect(html).toContain("2026-12-20 10:05:00 协调世界时");
+  expect(html).toContain("检测代次</dt><dd>0</dd>");
+  expect(html).not.toMatch(/DOMAIN_PROOF|已上线|\{detail\}|\{checkedAt\}/);
+  if (status !== "healthy") expect(html).not.toContain("正常");
+});
+
+it("C4 suppresses diagnostics, unmatched releases, malformed dates and missing metadata", () => {
+  const unsafe = "HTTP 503 raw message private stack internal-id";
+  const html = cards({ status: "degraded", currentReleaseId: unsafe, activeDomainBindingId: unsafe,
+    measuredHealth: { ...env.measuredHealth, status: "degraded", checkedAt: unsafe, detailCode: unsafe } });
+  expect(html).toContain("请稍后刷新");
+  expect(html).toContain("检测时间</dt><dd>—</dd>");
+  expect(html).not.toMatch(/HTTP|503|raw message|private|stack|internal-id|v42|null|undefined/);
+  expect(cards({ measuredHealth: { ...env.measuredHealth, status: "healthy" } })).toContain("最近一次检测正常。");
+});
+
+it("C5 applies the desktop grid and stacks at 390px without storage or raw colors", async () => {
+  const fsModule = "node:fs";
+  const { readFileSync } = await import(/* @vite-ignore */ fsModule);
+  const css = readFileSync(new URL("../styles.css", import.meta.url), "utf8");
+  const panel = readFileSync(new URL("../HostedPublishingPanel.tsx", import.meta.url), "utf8");
+  expect(cards()).toContain('class="hosted-environments"');
+  expect(css).toMatch(/\.hosted-environments\s*\{[^}]*display: grid;[^}]*grid-template-columns: repeat\(2, minmax\(0, 1fr\)\)/);
+  expect(css).toMatch(/@media \(max-width: 720px\)\s*\{\s*\.hosted-environments\s*\{\s*grid-template-columns: minmax\(0, 1fr\)/);
+  expect(css).toMatch(/\.hosted-environment\s*\{[^}]*min-width: 0;[^}]*overflow-wrap: anywhere/);
+  expect(panel).not.toMatch(/localStorage|sessionStorage|indexedDB|#[\da-f]{3,8}\b|\.message|\.stack/i);
+});
+
+it("C6 keeps live preview private and omits unresolved release numbers", () => {
+  const html = renderToStaticMarkup(createElement(HostedPublishingPanel, {
+    environments: [{ ...env, status: "live" }, { ...production, status: "live" }],
+  }));
+  expect(html).toContain("私密预览");
+  expect(html).toContain("只用于审核前查看，不对公众开放。");
+  expect(html).not.toMatch(/对外提供|private-release|v\d|\{version\}/);
 });

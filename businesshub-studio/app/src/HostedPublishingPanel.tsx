@@ -1,3 +1,8 @@
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import type { CloudSession } from "./domain/cloudClient";
+import { hostedSite as createClient } from "./domain/cloudClient";
+import { siteRequestFence, siteScopeKey, type SiteRequestFence } from "./domain/cloudRequestGuard";
+import { formatHostedError } from "./p14ErrorCopy";
 import { useId } from "react";
 import { Icon, type IconName } from "./Icon";
 import type { hostedSite } from "./domain/cloudClient";
@@ -85,4 +90,345 @@ export function HostedPublishingPanel({ environments: [a, b], releases }: Props)
   return <section className="hosted-environments" aria-label="托管发布">
     {ordered.map(env => <EnvironmentCard key={env.environment} env={env} releases={releases} />)}
   </section>;
+}
+
+type Row = Awaited<ReturnType<Client["releases"]>>["releases"][number];
+type Detail = Awaited<ReturnType<Client["detail"]>>;
+type Diff = Awaited<ReturnType<Client["diff"]>>;
+type Job = Awaited<ReturnType<Client["job"]>>;
+type Drawer = {
+  id: string;
+  detail?: Detail;
+  detailError?: string;
+  diff?: Diff;
+  diffBusy: boolean;
+  diffError?: string;
+  job?: Job;
+  jobBusy: boolean;
+  jobError?: string;
+};
+type Inspection = {
+  rows: Row[];
+  cursor?: string | null;
+  busy: boolean;
+  error?: string;
+  current: { id: string; releaseNumber: number }[];
+  resolving: boolean;
+  lookupError?: string;
+  drawer?: Drawer;
+};
+
+const initial: Inspection = { rows: [], busy: false, current: [], resolving: false };
+
+export function inspectionSetup(
+  session: CloudSession, siteId: string, environments: Props["environments"],
+  update: (value: Inspection) => void, fence: SiteRequestFence = siteRequestFence, fetchImpl?: typeof fetch,
+) {
+  const ticket = fence.begin();
+  const list = new AbortController();
+  const client = createClient(session, siteId, { signal: list.signal, fence, fetchImpl });
+  const current = () => !list.signal.aborted && fence.isCurrent(ticket);
+  let view = initial;
+  let selection: AbortController | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  function set(patch: Partial<Inspection>) {
+    if (!current()) return;
+    view = { ...view, ...patch };
+    update(view);
+  }
+
+  async function resolveVersions() {
+    const ids = new Set(environments.map(env => env.currentReleaseId));
+    const missing = [...ids].filter((id): id is string => id !== null && !view.rows.some(row => row.id === id) && !view.current.some(row => row.id === id));
+    if (!missing.length) return set({ lookupError: undefined });
+    set({ resolving: true, lookupError: undefined });
+    await Promise.all(missing.map(async id => {
+      try {
+        const row = await client.detail(id);
+        if (row.id !== id) throw new Error();
+        set({ current: [...view.current, { id, releaseNumber: row.releaseNumber }] });
+      } catch (error) {
+        set({ lookupError: formatHostedError(error) });
+      }
+    }));
+    set({ resolving: false });
+  }
+
+  async function more() {
+    if (!current() || view.busy || view.cursor === null) return;
+    const needVersions = view.cursor === undefined || !!view.lookupError;
+    set({ busy: true, error: undefined });
+    try {
+      const page = await client.releases({ cursor: view.cursor });
+      set({ rows: [...view.rows, ...page.releases], cursor: page.nextCursor });
+    } catch (error) {
+      set({ error: formatHostedError(error) });
+    }
+    if (current() && needVersions) await resolveVersions();
+    set({ busy: false });
+  }
+
+  function stop() {
+    selection?.abort();
+    clearTimeout(timer);
+  }
+
+  function close() {
+    stop();
+    set({ drawer: undefined });
+  }
+
+  function patchDrawer(signal: AbortSignal, patch: Partial<Drawer>) {
+    if (!signal.aborted && view.drawer) set({ drawer: { ...view.drawer, ...patch } });
+  }
+
+  function selectedClient(signal: AbortSignal) {
+    return createClient(session, siteId, { signal, fence, fetchImpl });
+  }
+
+  async function changes() {
+    const drawer = view.drawer;
+    const signal = selection?.signal;
+    if (!current() || !signal || signal.aborted || !drawer || drawer.diffBusy || drawer.diff?.nextCursor === null) return;
+    patchDrawer(signal, { diffBusy: true, diffError: undefined });
+    try {
+      const page = await selectedClient(signal).diff(drawer.id, { cursor: drawer.diff?.nextCursor });
+      const items = [...(drawer.diff?.items ?? []), ...page.items];
+      patchDrawer(signal, { diffBusy: false, diff: { ...page, items } });
+    } catch (error) {
+      patchDrawer(signal, { diffBusy: false, diffError: formatHostedError(error) });
+    }
+  }
+
+  async function poll(signal: AbortSignal, id: string, jobId: string) {
+    if (!current() || signal.aborted) return;
+    try {
+      const job = await selectedClient(signal).job(jobId);
+      if (!current() || signal.aborted) return;
+      if (job.jobId !== jobId || job.targetId !== id) throw new Error();
+      const jobBusy = job.status === "queued" || job.status === "running";
+      patchDrawer(signal, { job, jobBusy });
+      if (jobBusy && current() && !signal.aborted) timer = setTimeout(() => void poll(signal, id, jobId), 2000);
+    } catch (error) {
+      patchDrawer(signal, { job: undefined, jobBusy: false, jobError: formatHostedError(error) });
+    }
+  }
+
+  async function open(id: string) {
+    if (!current()) return;
+    stop();
+    selection = new AbortController();
+    const { signal } = selection;
+    set({ drawer: { id, diffBusy: false, jobBusy: false } });
+    const diff = changes();
+    try {
+      const detail = await selectedClient(signal).detail(id);
+      if (detail.id !== id) throw new Error();
+      patchDrawer(signal, { detail, jobBusy: !!detail.jobId });
+      if (detail.jobId) await poll(signal, id, detail.jobId);
+    } catch (error) {
+      patchDrawer(signal, { detailError: formatHostedError(error) });
+    }
+    await diff;
+  }
+
+  return { more, open, changes, close, cancel() { list.abort(); stop(); } };
+}
+
+type Actions = Pick<ReturnType<typeof inspectionSetup>, "open" | "more" | "close" | "changes">;
+type Labels = {
+  member?: (id: string) => string | undefined;
+  item?: (id: string) => string | undefined;
+  omissionReason?: (id: string) => string | undefined;
+};
+
+const statuses = {
+  draft: ["草稿", "pen", "neutral"], awaiting_review: ["待审核", "clock", "blue"],
+  approved: ["已批准", "check-square", "purple"], publishing: ["发布中", "repeat", "blue"],
+  published: ["已发布", "check", "teal"], failed: ["发布失败", "alert", "red"],
+  rolled_back: ["已回滚", "undo", "amber"],
+  queued: ["排队中", "clock", "blue"], running: ["进行中", "repeat", "blue"],
+  succeeded: ["已完成", "check", "teal"], dead_letter: ["重试已耗尽", "alert", "red"],
+} as const;
+const stages = { preflight: "预检", stage: "准备", health_probe: "健康检测", commit: "提交", cache_retire: "清理缓存" };
+const kinds = { site_config: "站点配置", theme: "主题", page: "页面", product: "商品", asset: "素材", sitemap: "站点地图", robots: "抓取规则" };
+const changes = { added: "新增", modified: "修改", removed: "移除", unchanged: "未变" };
+
+function Status({ value }: { value: keyof typeof statuses }) {
+  const [label, icon, tone] = statuses[value];
+  return <span className="status-chip" data-tone={tone} role="status">
+    <Icon name={icon} size={12} />{label}
+  </span>;
+}
+
+function Summary({ row }: { row: Row }) {
+  const counts = row.diffSummary;
+  const checks = row.preflight;
+  return <>
+    <div className="hosted-summary" aria-busy={row.status === "publishing"}>
+      <strong>v{row.releaseNumber} · {row.kind === "standard" ? "常规版本" : "回滚版本"}</strong>
+      <Status value={row.status} />
+    </div>
+    <p>{row.previewOnlyHost ? "仅限预览域名" : "正式域名"} · 新增 {counts.added} · 修改 {counts.modified} · 移除 {counts.removed} · 未变 {counts.unchanged}</p>
+    <p>预检 · 阻止发布 {checks.blockingCodes.length} · 未包含 {checks.omissions.length} · 提醒 {checks.warnings.length}</p>
+  </>;
+}
+
+function Details({ row, labels }: { row: Detail; labels: Labels }) {
+  const actors = [
+    ["创建人", row.createdBy], ["提交人", row.submittedBy], ["批准人", row.approvedBy],
+    ["退回人", row.rejectedBy], ["发布人", row.publishedBy],
+  ] as const;
+  return <>
+    <Summary row={row} />
+    <p>规范域名：{row.canonicalHost}</p>
+    {row.status === "approved" && row.approvalDigest && <p>批准摘要：{row.approvalDigest}</p>}
+    <dl>{actors.map(([role, id]) => <div key={role}>
+      <dt>{role}</dt><dd>{id ? labels.member?.(id) ?? "成员姓名未提供" : "—"}</dd>
+    </div>)}</dl>
+    <h4>检查记录</h4>
+    {!row.checks.length && <p>暂无检查记录。</p>}
+    {row.checks.map((check, index) => <p key={index}>
+      {stages[check.checkStage]} · 第 {check.attempt} 次 · {check.passed ? "通过" : "未通过"}
+      {check.detailCode && ("：" + formatHostedError(check.detailCode))}
+    </p>)}
+  </>;
+}
+
+function Preflight({ diff, labels }: { diff: Diff; labels: Labels }) {
+  return <>
+    <h4>阻止发布的问题（{diff.blockingCodes.length}）</h4>
+    {!diff.blockingCodes.length && <p>没有阻止发布的问题。</p>}
+    {diff.blockingCodes.map((code, index) => {
+      const copy = formatHostedError(code);
+      const split = copy.indexOf("。") + 1;
+      return <div key={index}>问题 {index + 1} — {copy.slice(0, split)}
+        <details><summary>查看修复方法</summary>{copy.slice(split)}</details>
+      </div>;
+    })}
+    <h4>未包含在此版本中的内容（{diff.omissions.length}）</h4>
+    {!diff.omissions.length && <p>所有内容都已包含。</p>}
+    {diff.omissions.map((id, index) => <p key={id}>
+      {labels.item?.(id) ?? "商品 " + (index + 1)}：{labels.omissionReason?.(id) ?? "未提供原因"}。
+    </p>)}
+    <h4>发布前请留意（{diff.warnings.length}）</h4>
+    {!diff.warnings.length && <p>没有需要留意的事项。</p>}
+    {diff.warnings.map((code, index) => <p key={index}>
+      {code === "EMPTY_CATALOG" ? "此版本没有商品。" : formatHostedError(code)}
+    </p>)}
+  </>;
+}
+
+function PageControl({ busy, error, more, load }: {
+  busy: boolean; error?: string; more: boolean; load: () => void;
+}) {
+  return <>
+    {error && <p role="alert">{error}</p>}
+    {busy && <p role="status">正在加载…</p>}
+    {(more || error) && <button type="button" disabled={busy} aria-busy={busy} onClick={load}>
+      {error ? "重新加载" : "加载更多"}
+    </button>}
+  </>;
+}
+
+function ReleaseDrawer({ drawer, actions, labels, rows, opener }: {
+  drawer: Drawer; actions: Actions; labels: Labels; rows: Row[]; opener: HTMLButtonElement | null;
+}) {
+  const heading = useId();
+  const ref = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const dialog = ref.current!;
+    dialog.showModal();
+    return () => {
+      dialog.close();
+      if (opener?.isConnected) opener.focus();
+    };
+  }, [opener]);
+  const { detail, diff, job } = drawer;
+  const pending = !detail && !drawer.detailError;
+  const base = rows.find(row => row.id === diff?.baseReleaseId);
+  return <dialog ref={ref} aria-modal="true" aria-labelledby={heading} onCancel={event => {
+    event.preventDefault();
+    actions.close();
+  }}>
+    <header><h3 id={heading}>版本详情</h3><button type="button" onClick={actions.close}>关闭</button></header>
+    <section aria-label="版本信息" aria-busy={pending}>
+      {pending && <p role="status">正在加载版本详情…</p>}
+      {drawer.detailError && <p role="alert">{drawer.detailError}</p>}
+      {detail && <Details row={detail} labels={labels} />}
+    </section>
+    {detail?.jobId && <section aria-label="发布任务" aria-busy={drawer.jobBusy} aria-live="polite">
+      <h4>发布任务</h4>
+      {drawer.jobBusy && !job && <p>正在查询任务…</p>}
+      {job && <Status value={job.status} />}
+      {drawer.jobError && <p>{drawer.jobError}</p>}
+      {(job?.status === "failed" || job?.status === "dead_letter") && <p>{formatHostedError(job.safeErrorCode)}</p>}
+    </section>}
+    <section aria-label="版本差异" aria-busy={drawer.diffBusy}>
+      <h4>版本差异</h4>
+      {diff && <>
+        <p>对比基准：{base ? "v" + base.releaseNumber : diff.baseReleaseId ? "未加载的版本" : "无基础版本"}</p>
+        {!diff.items.length && !diff.nextCursor && <p>没有差异。</p>}
+        <ol>{diff.items.map(item => <li key={item.ordinal}>
+          {kinds[item.itemKind]} · {labels.item?.(item.stableItemId) ?? "第 " + (item.ordinal + 1) + " 项"}
+          {" · "}{changes[item.changeType]} · {item.outputPath ?? "—"}
+        </li>)}</ol>
+      </>}
+      <PageControl busy={drawer.diffBusy} error={drawer.diffError} more={!!diff?.nextCursor} load={actions.changes} />
+      {diff && <Preflight diff={diff} labels={labels} />}
+    </section>
+  </dialog>;
+}
+
+export function InspectionView({ environments, view, actions, labels = {} }: {
+  environments: Props["environments"]; view: Inspection; actions: Actions; labels?: Labels;
+}) {
+  const [opener, setOpener] = useState<HTMLButtonElement | null>(null);
+  return <>
+    <div aria-busy={view.resolving}>
+      <HostedPublishingPanel environments={environments} releases={[...view.rows, ...view.current]} />
+      {view.resolving && <p role="status">正在查询当前版本…</p>}
+      {view.lookupError && <p role="status">{view.lookupError}</p>}
+    </div>
+    <section className="hosted-inspection" aria-label="发布历史">
+      <h3>发布历史</h3>
+      <div aria-busy={view.busy}>
+        {!view.busy && !view.error && !view.rows.length && <p>暂无发布版本。</p>}
+        {view.rows.map(row => <article key={row.id}>
+          <Summary row={row} />
+          <button type="button" aria-haspopup="dialog" aria-label={"查看详情 v" + row.releaseNumber}
+            onClick={event => { setOpener(event.currentTarget); void actions.open(row.id); }}>查看详情</button>
+        </article>)}
+        <PageControl busy={view.busy} error={view.error} more={!!view.cursor} load={actions.more} />
+      </div>
+      {view.drawer && <ReleaseDrawer drawer={view.drawer} actions={actions} labels={labels} rows={view.rows} opener={opener} />}
+    </section>
+  </>;
+}
+
+type Scope = { session: CloudSession; siteId: string; environments: Props["environments"]; labels?: Labels };
+
+function ScopedInspection({ session, siteId, environments, labels }: Scope) {
+  const [view, setView] = useState(initial);
+  const setup = useRef<ReturnType<typeof inspectionSetup>>();
+  useLayoutEffect(() => {
+    const active = inspectionSetup(session, siteId, environments, setView);
+    setup.current = active;
+    void active.more();
+    return active.cancel;
+  }, [session, siteId, environments]);
+  return <InspectionView environments={environments} labels={labels} view={view} actions={{
+    more: () => setup.current!.more(), changes: () => setup.current!.changes(),
+    open: id => setup.current!.open(id), close: () => setup.current!.close(),
+  }} />;
+}
+
+// The parent owns the authoritative environment snapshot. A job result never implies activation.
+export function HostedReleaseInspection(props: Omit<Scope, "session"> & { session: CloudSession | null }) {
+  const { session, siteId } = props;
+  if (!session || !siteId) return null;
+  const scope = siteScopeKey({ accountId: session.user.id, tenantId: session.tenant.id, siteId });
+  const ticket = siteRequestFence.begin();
+  return <ScopedInspection {...props} session={session} key={[scope, ticket.generation, ticket.siteGeneration].join(":")} />;
 }

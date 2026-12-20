@@ -2869,3 +2869,76 @@ textarea {
 @media (max-width: 720px) {
   .hosted-environments { grid-template-columns: minmax(0, 1fr); }
 }
+
+.hosted-inspection {
+  min-width: 0;
+  margin-top: var(--space-4);
+  padding: var(--space-4);
+  color: var(--ink-900);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  font-size: 14px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.hosted-inspection :is(article, section) {
+  padding-block: var(--space-3);
+  border-top: 1px solid var(--line);
+}
+.hosted-inspection :is(h3, h4, p) { margin: var(--space-2) 0; }
+.hosted-inspection :is(p, dt) { color: var(--ink-600); }
+.hosted-inspection [role="alert"] { color: var(--red-ink); }
+.hosted-inspection :is(header, dl > div) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.hosted-inspection dd { margin: 0; }
+.hosted-inspection dialog {
+  box-sizing: border-box;
+  margin: 0 0 0 auto;
+  width: min(100%, 520px);
+  max-width: 100%;
+  height: 100%;
+  max-height: 100%;
+  padding: var(--space-4);
+  color: var(--ink-900);
+  background: var(--surface);
+  border: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.hosted-inspection dialog::backdrop { background: var(--alpha-backdrop); }
+.hosted-inspection :is(button, summary) {
+  cursor: pointer;
+  min-height: 44px;
+  min-width: 44px;
+  padding: 10px 12px;
+  color: var(--indigo-deep);
+  background: var(--surface);
+  border: 1px solid var(--line-control);
+  border-radius: var(--radius-md);
+}
+.hosted-inspection :is(button, summary):hover { background: var(--indigo-soft); }
+.hosted-inspection :is(button, summary):focus-visible { outline: 2px solid var(--indigo); outline-offset: 2px; }
+.hosted-inspection button:disabled { cursor: progress; }
+.hosted-inspection .status-chip {
+  font-size: 12px;
+  color: var(--ink-600);
+  background: var(--ink-100);
+  border: 1px solid var(--line-strong);
+}
+.hosted-inspection [data-tone="blue"] { color: var(--blue-ink); background: var(--blue-soft); border-color: var(--blue-border); }
+.hosted-inspection [data-tone="purple"] { color: var(--purple-ink); background: var(--purple-soft); border-color: var(--purple-border); }
+.hosted-inspection [data-tone="teal"] { color: var(--teal-ink); background: var(--teal-soft); border-color: var(--teal-border); }
+.hosted-inspection [data-tone="amber"] { color: var(--amber-ink); background: var(--amber-soft); border-color: var(--amber-border); }
+.hosted-inspection [data-tone="red"] { color: var(--red-ink); background: var(--red-soft); border-color: var(--red-border); }
+@media (max-width: 720px) {
+  .hosted-inspection dialog { width: 100%; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .hosted-inspection :is(button, summary, dialog) { transition: none; animation: none; }
+}

@@ -446,3 +446,289 @@ it("C6 keeps live preview private and omits unresolved release numbers", () => {
   expect(html).toContain("只用于审核前查看，不对公众开放。");
   expect(html).not.toMatch(/对外提供|private-release|v\d|\{version\}/);
 });
+
+import { inspectionSetup } from "../HostedPublishingPanel";
+
+const release = {
+  id: "r", releaseNumber: 8, version: 3, kind: "standard", status: "approved", jobId: "j",
+  baseReleaseId: "base", baseGeneration: 1, sourceWorkspaceRevision: 1, sourceSiteRevision: 1,
+  canonicalHost: "shop.example", canonicalDomainEnvironment: "production", canonicalDomainBindingId: "binding",
+  previewOnlyHost: false, approvedDomainBindingId: "binding", approvedDomainGeneration: 1,
+  approvedPolicyVersion: "m3-r8", bundleKey: "aa".repeat(32), contentManifestSha256: "bb".repeat(32),
+  createdBy: "hidden-user", approvedBy: "hidden-user", submittedBy: null, rejectedBy: null, publishedBy: null,
+  checks: [{ jobId: "j", attempt: 1, checkName: "release_attempt", checkStage: "stage", passed: false,
+    detailCode: "RELEASE_CHECK_FAILED" }],
+  preflight: { omissions: ["hidden-product"], warnings: ["EMPTY_CATALOG"], blockingCodes: ["RELEASE_MEDIA_MISSING"] },
+  diffSummary: { added: 1, modified: 0, removed: 1, unchanged: 0 },
+};
+const approved = { ...release, approvalDigest: "ab".repeat(32) };
+const delta = {
+  baseReleaseId: "base", ...release.preflight,
+  items: [{ itemKind: "product", stableItemId: "hidden-product", changeType: "removed", outputPath: null, ordinal: 0 }],
+  nextCursor: "MA",
+};
+const queued = { ...job, targetId: "r", jobId: "j", status: "queued" };
+const livePair: [CardEnvironment, CardEnvironment] = [
+  { ...production, status: "live", currentReleaseId: "other" },
+  { ...env, status: "live", currentReleaseId: "other" },
+];
+
+type Snapshot = Parameters<Parameters<typeof inspectionSetup>[3]>[0];
+function inspector(pair = livePair) {
+  const guard = new CloudRequestGuard(session);
+  const fence = new SiteRequestFence(guard, scope);
+  const fetcher = vi.fn<typeof fetch>().mockRejectedValue(new Error("private stack"));
+  const update = vi.fn<(value: Snapshot) => void>();
+  const actions = inspectionSetup(session, scope.siteId, pair, update, fence, fetcher);
+  function reply(...values: unknown[]) {
+    for (const value of values) fetcher.mockImplementationOnce(async () => Response.json(value));
+  }
+  const view = () => update.mock.calls.at(-1)![0];
+  return { pair, ...actions, guard, fence, fetcher, update, reply, view };
+}
+
+it("I1 pages once per cursor and resolves a shared off-page version without caching detail", async () => {
+  const h = inspector();
+  h.reply({ releases: [release], nextCursor: "Mg" }, { ...approved, id: "other", releaseNumber: 2 },
+    { releases: [{ ...release, id: "other", releaseNumber: 2 }], nextCursor: null });
+  await Promise.all([h.more(), h.more()]);
+  expect(h.view().current).toEqual([{ id: "other", releaseNumber: 2 }]);
+  expect(JSON.stringify(h.view())).not.toContain(approved.approvalDigest);
+  await h.more();
+  await h.more();
+  expect(h.fetcher).toHaveBeenCalledTimes(3);
+  expect(String(h.fetcher.mock.calls[2][0])).toContain("cursor=Mg");
+  expect(h.view().rows).toHaveLength(2);
+});
+
+it.each(["failed", "succeeded", "dead_letter"])("I2 polls sequentially through running to %s", async status => {
+  vi.useFakeTimers();
+  const h = inspector();
+  h.reply(delta, approved, queued, { ...queued, status: "running" },
+    { ...queued, status, safeErrorCode: "RELEASE_CHECK_FAILED" });
+  await h.open("r");
+  expect(h.view().drawer?.jobBusy).toBe(true);
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(h.view().drawer?.job?.status).toBe("running");
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(h.view().drawer).toMatchObject({ jobBusy: false, job: { status } });
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+import { HostedReleaseInspection, InspectionView } from "../HostedPublishingPanel";
+
+function inspectHtml(h: ReturnType<typeof inspector>) {
+  return renderToStaticMarkup(createElement(InspectionView, {
+    environments: h.pair, view: h.view(), actions: h,
+    labels: { item: id => id === "hidden-product" ? "商品甲" : undefined, member: () => "成员甲" },
+  }));
+}
+
+it("I3 renders release and detail, approved digest, checks and localized paged diff", async () => {
+  const h = inspector();
+  h.reply({ releases: [release], nextCursor: null }, { ...release, id: "other", releaseNumber: 4 },
+    delta, approved, { ...queued, status: "failed", safeErrorCode: "RELEASE_CHECK_FAILED" });
+  const list = h.more();
+  expect(inspectHtml(h)).toContain('aria-busy="true"');
+  await list;
+  const html = inspectHtml(h);
+  expect(html.match(/v4/g)?.length).toBeGreaterThanOrEqual(2);
+  expect(html).toContain("查看详情 v8");
+  expect(html).not.toContain(approved.approvalDigest);
+  const opening = h.open("r");
+  expect(inspectHtml(h)).toContain("正在加载版本详情");
+  await opening;
+  const drawer = inspectHtml(h).replace(/&quot;/g, '"');
+  for (const label of ["<dialog", 'aria-modal="true"', "已批准", "常规版本", "成员甲", "准备", "未通过",
+    "shop.example", approved.approvalDigest, "商品甲", "移除 · —", "未加载的版本", "阻止发布的问题（1）",
+    "查看修复方法", "没有商品", "加载更多", formatHostedError("RELEASE_CHECK_FAILED")]) expect(drawer).toContain(label);
+  expect(drawer).not.toMatch(/hidden-|private stack|EMPTY_CATALOG|RELEASE_MEDIA_MISSING|RELEASE_CHECK_FAILED/);
+  h.reply({ ...delta, nextCursor: null, items: [{ ...delta.items[0], changeType: "added", ordinal: 1, outputPath: "/p" }] });
+  await Promise.all([h.changes(), h.changes()]);
+  await h.changes();
+  expect(String(h.fetcher.mock.calls.at(-1)?.[0])).toContain("cursor=MA");
+  expect(h.fetcher).toHaveBeenCalledTimes(6);
+  expect(h.view().drawer?.diff?.items).toHaveLength(2);
+  expect(inspectHtml(h)).toContain("新增 · /p");
+  expect(inspectHtml(h)).not.toContain("加载更多");
+  h.close();
+  expect(inspectHtml(h)).not.toContain(approved.approvalDigest);
+});
+
+it("I4 renders empty pages, missing digest and no checks without inventing values", async () => {
+  const h = inspector([env, { ...production, currentReleaseId: null }]);
+  h.reply({ releases: [], nextCursor: null },
+    { items: [], omissions: [], warnings: [], blockingCodes: [], baseReleaseId: null, nextCursor: null },
+    { ...release, jobId: null, checks: [] });
+  await h.more();
+  await h.open("r");
+  const html = inspectHtml(h);
+  for (const label of ["暂无发布版本", "暂无检查记录", "没有差异", "没有阻止发布的问题。", "所有内容都已包含。", "没有需要留意的事项。"]) {
+    expect(html).toContain(label);
+  }
+  expect(html).not.toMatch(/批准摘要|加载更多|正在加载/);
+  expect(h.fetcher).toHaveBeenCalledTimes(3);
+});
+
+it("I5 rejects list and non-approved digests and localizes read failures", async () => {
+  const h = inspector([env, { ...production, currentReleaseId: null }]);
+  h.reply({ releases: [approved], nextCursor: null }, {}, { ...approved, status: "published" });
+  await h.more();
+  await h.open("r");
+  expect(h.view().error).toBe(HOSTED_FALLBACK_ERROR_COPY);
+  expect(h.view().drawer).toMatchObject({ detailError: HOSTED_FALLBACK_ERROR_COPY, diffError: HOSTED_FALLBACK_ERROR_COPY });
+  expect(inspectHtml(h)).not.toContain(approved.approvalDigest);
+  expect(inspectHtml(h)).toContain("重新加载");
+});
+
+it("I6 resolves separate missing IDs independently and preserves health after one lookup fails", async () => {
+  const h = inspector([livePair[0], { ...livePair[1], currentReleaseId: "second" }]);
+  h.reply({ releases: [], nextCursor: null }, { ...release, id: "other", releaseNumber: 3 });
+  await h.more();
+  expect(h.fetcher).toHaveBeenCalledTimes(3);
+  expect(h.view().current).toEqual([{ id: "other", releaseNumber: 3 }]);
+  expect(h.view().lookupError).toBe(HOSTED_FALLBACK_ERROR_COPY);
+  expect(inspectHtml(h)).toContain("尚未检测");
+  expect(inspectHtml(h)).not.toContain("private stack");
+});
+
+it.each(["site", "tenant", "account", "logout", "token", "unmount"])(
+  "I7 %s discards late successes and failures across every request", async change => {
+    for (const request of ["list", "lookup", "detail", "diff", "job"]) {
+      for (const fail of [false, true]) {
+        const h = inspector();
+        const page = { releases: [release], nextCursor: null };
+        if (request === "lookup") h.reply(page);
+        if (request === "job") h.reply(delta, approved);
+        if (request === "detail") h.reply(delta);
+        let finish!: () => void;
+        h.fetcher.mockImplementationOnce(() => new Promise<Response>(resolve => {
+          const data = request === "job" ? queued : request === "diff" ? delta : request === "list" ? page
+            : request === "lookup" ? { ...approved, id: "other" } : approved;
+          finish = () => resolve(fail ? Response.json({ error: { code: "PERMISSION_DENIED", message: "raw" } },
+            { status: 401 }) : Response.json(data));
+        }));
+        if (request === "diff") h.reply({ ...release, jobId: null });
+        const pending = request === "list" || request === "lookup" ? h.more() : h.open("r");
+        vi.useFakeTimers();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(finish).toBeTypeOf("function");
+        const count = h.update.mock.calls.length;
+        if (change === "unmount") h.cancel();
+        else if (change === "logout") h.guard.noteSession(null);
+        else if (change === "token") h.guard.noteSession({ ...session, token: "replacement" });
+        else {
+          h.fence.noteScope({ ...scope, [change + "Id"]: "changed" });
+          h.fence.noteScope(scope);
+        }
+        finish();
+        await pending;
+        expect(h.update).toHaveBeenCalledTimes(count);
+        expect(vi.getTimerCount()).toBe(0);
+        h.cancel();
+        expect(h.fetcher.mock.calls.every(([, options]) => options?.signal?.aborted)).toBe(true);
+        vi.useRealTimers();
+      }
+    }
+  },
+);
+
+it.each(["close", "cancel"] as const)("I8 %s clears pending timer and aborts selected reads", async action => {
+  vi.useFakeTimers();
+  const h = inspector();
+  h.reply(delta, approved, queued);
+  await h.open("r");
+  expect(vi.getTimerCount()).toBe(1);
+  expect(inspectHtml(h)).toContain('aria-label="发布任务" aria-busy="true"');
+  h[action]();
+  expect(vi.getTimerCount()).toBe(0);
+  expect(h.fetcher.mock.calls.every(([, options]) => options?.signal?.aborted)).toBe(true);
+});
+
+it("I9 closes and reopens without accepting old detail or polling the wrong job", async () => {
+  const h = inspector();
+  let finish!: (value: Response) => void;
+  h.reply(delta);
+  h.fetcher.mockImplementationOnce(() => new Promise<Response>(resolve => { finish = resolve; }));
+  const stale = h.open("r");
+  h.close();
+  h.reply(delta, { ...release, id: "second" }, queued);
+  await h.open("second");
+  finish(Response.json(approved));
+  await stale;
+  expect(h.view().drawer?.detail?.id).toBe("second");
+  expect(h.view().drawer?.jobError).toBe(HOSTED_FALLBACK_ERROR_COPY);
+  expect(inspectHtml(h)).not.toContain(approved.approvalDigest);
+});
+
+it("I10 hides logged-out content and checks native dialog, focus and target rules", async () => {
+  expect(renderToStaticMarkup(createElement(HostedReleaseInspection, {
+    session: null, siteId: "site", environments: livePair,
+  }))).toBe("");
+  const fsModule = "node:fs";
+  const { readFileSync } = await import(/* @vite-ignore */ fsModule);
+  const panel = readFileSync(new URL("../HostedPublishingPanel.tsx", import.meta.url), "utf8");
+  const css = readFileSync(new URL("../styles.css", import.meta.url), "utf8").split(".hosted-inspection {")[1];
+  expect(panel).toMatch(/dialog\.showModal\(\)[\s\S]*opener\.focus\(\)[\s\S]*onCancel=[\s\S]*actions\.close\(\)/);
+  expect(css).toContain("min-height: 44px");
+  expect(css).toContain("outline: 2px solid var(--indigo)");
+  expect(css).toContain("prefers-reduced-motion: reduce");
+});
+
+it.each([null, "PRIVATE_UNKNOWN"])("I11 safely describes failed job code %s", async safeErrorCode => {
+  const h = inspector();
+  h.reply(delta, { ...release, checks: [] }, { ...queued, status: "dead_letter", safeErrorCode });
+  await h.open("r");
+  expect(inspectHtml(h)).toContain(HOSTED_FALLBACK_ERROR_COPY);
+  expect(inspectHtml(h)).not.toContain("PRIVATE_UNKNOWN");
+});
+
+it("I12 retries list without repeating successful current lookups and retries diff at the same cursor", async () => {
+  const h = inspector();
+  h.reply({}, { ...release, id: "other" }, { releases: [release], nextCursor: null },
+    delta, { ...release, jobId: null }, {}, { ...delta, items: [], nextCursor: null });
+  await h.more();
+  expect(h.view().error).toBeTruthy();
+  await h.more();
+  expect(h.view().error).toBeUndefined();
+  expect(h.view().current).toHaveLength(1);
+  await h.open("r");
+  await h.changes();
+  expect(h.view().drawer?.diffError).toBeTruthy();
+  await h.changes();
+  expect(h.view().drawer?.diffError).toBeUndefined();
+  expect(h.view().drawer?.diff?.items).toHaveLength(1);
+  expect(h.fetcher.mock.calls[5][0]).toEqual(h.fetcher.mock.calls[6][0]);
+});
+
+it("I13 suppresses timer work after logout before React cleanup", async () => {
+  vi.useFakeTimers();
+  const h = inspector();
+  h.reply(delta, approved, queued);
+  await h.open("r");
+  h.guard.noteSession(null);
+  const count = h.update.mock.calls.length;
+  await vi.advanceTimersByTimeAsync(4000);
+  expect(h.update).toHaveBeenCalledTimes(count);
+  expect(vi.getTimerCount()).toBe(0);
+  expect(h.fetcher).toHaveBeenCalledTimes(3);
+});
+
+it("I14 checks AA contrast against the actual six WS1 badge palettes", async () => {
+  const fsModule = "node:fs";
+  const { readFileSync } = await import(/* @vite-ignore */ fsModule);
+  const css: string = readFileSync(new URL("../styles.css", import.meta.url), "utf8");
+  function luminance(token: string) {
+    const hex = css.match(new RegExp("--" + token + ": #([a-f0-9]{6});"))![1];
+    const [r, g, b] = hex.match(/../g)!.map(channel => {
+      const value = parseInt(channel, 16) / 255;
+      return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  }
+  for (const tone of ["blue", "purple", "teal", "amber", "red", "neutral"]) {
+    const ink = luminance(tone === "neutral" ? "ink-600" : tone + "-ink");
+    const soft = luminance(tone === "neutral" ? "ink-100" : tone + "-soft");
+    expect((soft + 0.05) / (ink + 0.05)).toBeGreaterThanOrEqual(4.5);
+  }
+});

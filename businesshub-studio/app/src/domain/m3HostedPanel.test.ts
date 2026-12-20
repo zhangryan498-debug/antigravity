@@ -1497,24 +1497,69 @@ it.each(["account", "tenant", "site", "logout", "token", "guard", "fence", "unmo
   h.clean();
 });
 
-it.each([true, false])("P3 stale settlement cannot disturb the next launch, success=%s", async success => {
+const rotated = { ...launchScope, session: { ...session, token: "rotated" } };
+function advancePreview(h: ReturnType<typeof launcher>, change: string) {
+  if (change === "rotation") {
+    h.guard.noteSession(rotated.session);
+    return rotated;
+  }
+  if (change === "guard") h.guard.invalidate();
+  else h.fence.invalidate();
+  return launchScope;
+}
+
+it.each(["rotation", "guard", "fence"])("P3 recovers from idle %s even without a render", async change => {
   const h = launcher();
-  const old = deferred<Response>(), next = deferred<Response>();
-  h.fetcher.mockReturnValueOnce(old.promise).mockReturnValueOnce(next.promise);
-  const first = h.run();
-  const rotated = { ...launchScope, session: { ...session, token: "rotated" } };
-  h.sync(rotated);
-  expect(h.fetcher.mock.calls[0][1]?.signal?.aborted).toBe(true);
-  const second = h.run(rotated);
-  if (success) old.resolve(issued());
-  else old.reject(new Error("private stack"));
-  await first;
-  expect(h.html()).toContain('aria-busy="true"');
-  expect(h.createElement).not.toHaveBeenCalled();
-  next.resolve(issued());
-  await second;
+  h.fetcher.mockRejectedValueOnce(new Error());
+  await h.run();
+  expect(h.html()).toContain('role="alert"');
+  const scope = advancePreview(h, change);
+  const pending = h.run(scope);
+  expect(h.html()).not.toContain('role="alert"');
+  await pending;
   expect(h.submit).toHaveBeenCalledOnce();
+  expect(h.form.remove).toHaveBeenCalledOnce();
   h.clean();
+});
+
+it.each(["rotation", "guard", "fence"])("P3 recovers from in-flight %s despite stale success or failure", async change => {
+  vi.useFakeTimers();
+  for (const success of [true, false]) {
+    const h = launcher();
+    const old = deferred<Response>(), next = deferred<Response>();
+    h.fetcher.mockReturnValueOnce(old.promise).mockReturnValueOnce(next.promise);
+    const first = h.run();
+    const scope = advancePreview(h, change);
+    if (change === "rotation") h.sync(rotated);
+    else await vi.advanceTimersByTimeAsync(250);
+    expect(h.fetcher.mock.calls[0][1]?.signal?.aborted).toBe(true);
+    expect(h.html()).toContain('<button type="button" aria-busy="false">');
+    expect(h.update).toHaveBeenLastCalledWith({ busy: false });
+    expect(vi.getTimerCount()).toBe(0);
+    const second = h.run(scope);
+    h.sync(scope);
+    await h.run(scope);
+    expect(h.fetcher).toHaveBeenCalledTimes(2);
+    const init = h.fetcher.mock.calls[1][1];
+    expect(init?.method).toBe("POST");
+    expect(new Headers(init?.headers).get("Authorization")).toBe("Bearer " + scope.session.token);
+    const count = h.update.mock.calls.length;
+    if (success) old.resolve(issued());
+    else old.reject(new Error("private stack"));
+    await first;
+    expect(h.update.mock.calls).toHaveLength(count);
+    expect(h.html()).toContain('aria-busy="true"');
+    expect(h.createElement).not.toHaveBeenCalled();
+    next.resolve(issued());
+    await second;
+    expect(h.submit).toHaveBeenCalledOnce();
+    expect(h.form.method).toBe("POST");
+    expect(h.form.remove).toHaveBeenCalledOnce();
+    expect(h.html()).toContain('aria-busy="false"');
+    expect(h.html()).not.toContain('role="alert"');
+    expect(vi.getTimerCount()).toBe(0);
+    h.clean();
+  }
 });
 
 it.each(["PREVIEW_DOMAIN_NOT_READY", "DOMAIN_PROOF_EXPIRED", "VERSION_CONFLICT", "RELEASE_CONTAINS_REVOKED_CONTENT",
@@ -1564,6 +1609,9 @@ it("P6 keeps the grant out of navigation, storage, diagnostics and JSX and reuse
   const { readFileSync } = await import(/* @vite-ignore */ fsModule);
   const source = readFileSync(new URL("../HostedPublishingPanel.tsx", import.meta.url), "utf8").split("function submitPreview")[1];
   expect(source).not.toMatch(/localStorage|sessionStorage|indexedDB|cookie|console\.|location\.|window\.open|URLSearchParams|\.message|\.stack/);
+  const effect = source.split("function PrivatePreview(scope: PreviewScope)")[1];
+  expect(effect).toMatch(/useLayoutEffect\(\(\) => \{\s*setState\(\{ busy: false \}\);\s*const active = previewSetup\(setState\);/);
+  expect(effect).toContain("}, [scope.session.token, scope.session.user.id, scope.session.tenant.id, scope.siteId]);");
   expect(source.match(/grant\.token/g)).toHaveLength(1);
   expect(source).toContain("submitPreview(target.host, grant.token)");
   expect(source).toContain('form.action = "https://" + host + "/__preview-access"');

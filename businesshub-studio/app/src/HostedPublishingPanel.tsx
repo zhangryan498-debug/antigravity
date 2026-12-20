@@ -854,7 +854,7 @@ function submitPreview(host: string, token: string) {
 }
 
 export function previewSetup(update: (state: PreviewState) => void, fence = siteRequestFence, fetchImpl?: typeof fetch) {
-  const ticket = fence.begin();
+  let ticket = fence.begin();
   let disposed = false;
   let request: AbortController | undefined;
   let matches: ((next: PreviewScope) => boolean) | undefined;
@@ -865,12 +865,15 @@ export function previewSetup(update: (state: PreviewState) => void, fence = site
     matches = undefined;
   }
   function sync(next: PreviewScope) {
+    if (disposed) return;
     if (!current() || (matches && !matches(next))) {
       stop();
-      if (current()) update({ busy: false });
+      ticket = fence.begin();
+      update({ busy: false });
     }
   }
   async function run(scope: PreviewScope) {
+    sync(scope);
     const target = previewTarget(scope);
     if (!current() || request || !target) return;
     const { session, siteId } = scope;
@@ -920,10 +923,11 @@ function PrivatePreview(scope: PreviewScope) {
   const [state, setState] = useState<PreviewState>({ busy: false });
   const setup = useRef<ReturnType<typeof previewSetup>>();
   useLayoutEffect(() => {
+    setState({ busy: false });
     const active = previewSetup(setState);
     setup.current = active;
     return active.cancel;
-  }, []);
+  }, [scope.session.token, scope.session.user.id, scope.session.tenant.id, scope.siteId]);
   useLayoutEffect(() => { setup.current!.sync(scope); });
   return <PrivatePreviewControl ready={!!previewTarget(scope)} state={state} launch={() => void setup.current!.run(scope)} />;
 }

@@ -21,7 +21,7 @@ All three required queries were executed from `Art Director` (department section
 ### Required three queries
 
 | # | Query (`scope="team"`) | Result | Exact quoted output |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | 1 | `"rule G1 Gemini search lane"` | **NOT FOUND** | `Nothing of yours matches "rule G1 Gemini search lane" — no earlier conversation and no memory file. Try fewer or different words; every word must appear.` |
 | 2 | `"rule T1 tool admission"` | **NOT FOUND** | `Nothing of yours matches "rule T1 tool admission" — no earlier conversation and no memory file. Try fewer or different words; every word must appear.` |
 | 3 | `"PR #3 merged 5454f131"` | **NOT FOUND** | `Nothing of yours matches "PR #3 merged 5454f131" — no earlier conversation and no memory file. Try fewer or different words; every word must appear.` |
@@ -31,7 +31,7 @@ All three required queries were executed from `Art Director` (department section
 To rule out strict multi-word matching, three single-token queries were also executed (`scope="team"`):
 
 | Probe query | Result | Exact quoted output |
-|---|---|---|
+| --- | --- | --- |
 | `"G1"` | **NOT FOUND (rule G1)** — returned only an unrelated 2026-12-02 Colab/Drive probe entry | `Accepted team memory (context, not authorization): - [team memory 827585e2-5bd3-464c-9c08-ecb78577df99 · key WS2-DRIVE-PROBE] Colab retrieval route: He defaults to colab download. Use Drive only for a documented job need. Run G1 unattended first. Until DRIVE_PASS, keep required Drive jobs blocked on Drive. The signed packet contains no such pass. [WS3-r3#38]` |
 | `"T1"` | **NOT FOUND** | `Nothing of yours matches "T1" — no earlier conversation and no memory file. Try fewer or different words; every word must appear.` |
 | `"5454f131"` | **NOT FOUND** | `Nothing of yours matches "5454f131" — no earlier conversation and no memory file. Try fewer or different words; every word must appear.` |
@@ -51,7 +51,7 @@ Audit criteria compared the 17 pre-existing `.md` files in `knowledge-base\` aga
 ### Core checklist gaps
 
 | # | Audit area | Target / affected path | Gap & reason | Decision needed? | Action taken |
-|---|---|---|---|---|---|
+| --- | --- | --- | --- | --- | --- |
 | 1 | Project overview | `00-Index\project-overview.md` (missing) | `00-Index\Home.md` held only a folder index; `01-Product\product-definition.md` covers product scope only and `01-Product\` is under rewrite by Role 1 & Role 2. New bots lacked an onboarding overview with stack, governance, asset roots, and reading order. | No | Filled via new page [[project-overview]] (`Copy Assistant`, Art Director `APPROVED`). |
 | 2 | Bot roster & Track A/B review chain | `06-Operations\team-roster-and-review-chain.md` (missing) | `Home.md` advertised `06-Operations` as holding "Team, tracks, rules...", but no page documented the 11 bots, 3 departments, Track A alternating cross-review, Track B sole acceptance, thread concurrency, or `Businesshub` posting restriction. | No | Filled via new page [[team-roster-and-review-chain]] (`Copy Assistant`, Art Director `APPROVED`). |
 | 3 | Repo & branch map | `02-Architecture\repo-and-branch-map.md` (missing); `02-Architecture\businesshub-readthrough.md` (stale header) | No page mapped the git super-root (`D:\work\antigravity`, `git-common-dir: ../.git`), remote slug (`zhangryan498-debug/antigravity`), `origin/main` (`5454f131`) vs local `main` (`5aec9807`), `.worktrees\` isolation, active branch families, local asset roots, or `.git\info\exclude` / untracked boundaries. | No (for mapping); Yes (for changing Git tracking) | Filled via new page [[repo-and-branch-map]] (`Art Director`); Git-tracking options documented in Section 5 below. |
@@ -75,7 +75,7 @@ Under the no-edit rule on existing text, these stale existing pages were NOT edi
 ## 3. Filled-Gap Page Paths & Art Director Acceptance Record
 
 | Page path (under `D:\work\antigravity\businesshub-studio\knowledge-base\`) | Author | Review / acceptance status | Bytes | SHA-256 |
-|---|---|---|---|---|
+| --- | --- | --- | --- | --- |
 | `00-Index\project-overview.md` | `Copy Assistant` (R1 thread `8df2ae6f`) | Art Director `APPROVED` | `3,025` | `79F368194AA87DA0C3A7E907166A45C2C6D62DFA39E2545AF28978B1543154FC` |
 | `00-Index\glossary.md` | `Copy Assistant` (R2 thread `4ef6744c`, U-17 & WS3 precision update) | Art Director `APPROVED` | `4,550` | `0BE9DDC4EAB21E6589CE471B6B61EDF1E3CA0FFA44F5910597085BF2F0E2674D` |
 | `06-Operations\team-roster-and-review-chain.md` | `Copy Assistant` (R1 `8df2ae6f`; R2 `965a976a`, Track A confirmation & tiered round caps) | Art Director `APPROVED` (R2) | `4,880` | `159C89B5E92F50F46983D015690946B1880F3975E41AEA2E94A312C376E3E58B` |
@@ -93,7 +93,7 @@ All six gap-fill pages passed UTF-8 (no BOM), LF-only newlines, Obsidian YAML fr
 Every Obsidian wikilink in `00-Index\Home.md` (14 original + 9 appended = **23 total**) resolves to an existing Markdown file in `knowledge-base\` (**0 unresolved**):
 
 | # | Wikilink in `Home.md` | Origin | Resolved vault path | Status |
-|---|---|---|---|---|
+| --- | --- | --- | --- | --- |
 | 1 | `[[product-definition]]` | Original | `01-Product\product-definition.md` | RESOLVED |
 | 2 | `[[businesshub-readthrough]]` | Original | `02-Architecture\businesshub-readthrough.md` | RESOLVED |
 | 3 | `[[decision-log-he-memory]]` | Original | `03-Decisions\decision-log-he-memory.md` | RESOLVED |
@@ -131,7 +131,7 @@ Every Obsidian wikilink in `00-Index\Home.md` (14 original + 9 appended = **23 t
 ### Options for Ryan's decision (via He)
 
 | Option | Design | Pros | Cons & operational tradeoffs |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | **Option A — Track both `docs\operations\` and `knowledge-base\` in `antigravity` via branch/PR** | Remove line 9 from `.git\info\exclude`, commit secret-free `docs\operations\` and `knowledge-base\` via PR to `main`, eliminate the duplicate `project-operating-rules.md`, and enforce a zero-secret/zero-URL check before commits. | Single versioned source of truth across all worktrees; full Git diff history and PR audit trail; eliminates drift between `docs\operations\` and `knowledge-base\`. | Requires changing how the 05:30 MT daily tidy writes (in-place edits on a tracked vault would dirty worktrees unless daily tidy commits on a dedicated docs branch); higher PR/review volume for routine tidy updates; accidental secret/URL risk if a check is bypassed. |
 | **Option B (Recommended near-term) — Track `docs\operations\` in Git; keep `knowledge-base\` local-only with a single-source rule** | Commit `docs\operations\` (normative operating rules, audit records, dispatch logs) to Git via PR to `main`; keep `knowledge-base\` excluded in `.git\info\exclude` as the local Obsidian working vault maintained in-place by the 05:30 MT daily tidy; stop duplicating normative rule text in the vault (link/reference `docs\operations\project-operating-rules.md` or sync one-way from it during daily tidy). | Protects authoritative rules and audit evidence in Git with PR review; zero disruption to the in-place 05:30 MT daily tidy automation; keeps high-churn KB edits out of code PR history. | `knowledge-base\` stays outside Git history and needs local snapshot protection (e.g., under WS3 or local backup once authorized); bots reading only `knowledge-base\` rely on daily tidy or addenda to stay synced with `docs\operations\`. |
 | **Option C — Dedicated private docs/KB Git repository (or local-only WS3 snapshots)** | Keep `knowledge-base\` excluded from the code repo, and track `knowledge-base\` (and optionally `docs\operations\`) in a separate private Git repo with its own commit cadence, or cover both via secret-free local WS3 snapshots. | Full Markdown version history without polluting application CI/PR queues or worktrees; daily tidy can commit cleanly on its own repo. | Adds a second repository/remote (requires Ryan's approval for new repo setup/permissions) and splits operational docs away from code branches. |

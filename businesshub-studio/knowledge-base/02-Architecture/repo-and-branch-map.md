@@ -37,7 +37,7 @@ Verified local and remote repository topology for BusinessHub Studio (`businessh
 ## Paths excluded from or outside Git
 
 | Path | Git status | Purpose and rule |
-|---|---|---|
+| --- | --- | --- |
 | `D:\work\antigravity\businesshub-studio\.worktrees\` | Excluded locally (`.git\info\exclude`, line 8: `/businesshub-studio/.worktrees/`) | Isolated per-task git worktrees. |
 | `D:\assets\businesshub-studio\` (`images/`, `copy/`, `video/`) | Outside Git | Canonical archive for art, image, copy, and finished TVC deliverables. Media binaries never enter Git or GitHub. |
 | `C:\assets\businesshub\tvc\` | Outside Git (separate volume) | Local `gflow` render-queue staging (`queue/`, `done/`, `clips/`, `frames/`, `job.schema.json`, `run-jobs.ps1`). |
@@ -59,7 +59,7 @@ Note: `businesshub-studio/knowledge-base/` and `businesshub-studio/docs/operatio
 ## Remote branch families & active Draft PRs (verified `2026-12-14`)
 
 | Branch family | Verified status (`2026-12-14`) | Role, merges, and active holds |
-|---|---|---|
+| --- | --- | --- |
 | `main` | `origin/main` (`04687a58`) | Protected mainline; merges require review per track and Ryan's approval. |
 | `m1/*` | Merged via PR `#2` (`d412180d`) | M1 milestone complete. Mac r4 (`3135c0ca`) stays on strict HOLD for manual execution on Ryan's Mac (`worker1` excluded; see [[u-17]]). |
 | `m2/*` | `100%` merged (`#50`..`#87`) | M2 Multi-Site & Addendum A1 complete through M2-S10 Round 3 sign-off (`06aebd0f`). |

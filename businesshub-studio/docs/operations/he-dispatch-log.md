@@ -8,7 +8,7 @@ From 2026-12-10 12:13 on, He writes each row in the same turn as the dispatch, u
 ## Table 1 - Dispatches (one row per new or rework thread He sends)
 
 | Sent (MT) | Time source | Task | Owner bot | Thread id | Track / reviewer |
-|---|---|---|---|---|---|
+| --- | --- | --- | --- | --- | --- |
 | ~09:50 | memory note | WS3 design r8 same-round review | Role 1 | <thread-id> | A |
 | ~09:50 | memory note | WS3 design r8 same-round review | Role 2 | <thread-id> | A |
 | ~10:15 | memory note | WS3 step 1 slice 1, WS3-Gates.ps1 | Backend Lead | <thread-id> | A |
@@ -86,7 +86,7 @@ From 2026-12-10 12:13 on, He writes each row in the same turn as the dispatch, u
 ## Table 2 - Finished slices and successor dispatch
 
 | Slice | Finish (report received, MT) | Successor | Successor sent (MT) | Finish-to-next gap |
-|---|---|---|---|---|
+| --- | --- | --- | --- | --- |
 | WS3 slice 1 (r4 dual APPROVED) | ~11:15 (memory note) | WS3 slice 2 reconcile, <id> | ~11:15, same He turn | 0 turns; minutes unmeasured |
 | WS3 slice 2 (r3 dual APPROVED, report <id>) | unmeasured | WS3 slice 3, <id> | same He turn as the report | 0 turns; minutes unmeasured |
 | W1-RETRO r4 (split verdict) | ~11:25 (memory note) | Round 5 re-verdicts <id> / <id> | ~11:25, same He turn | 0 turns; minutes unmeasured |
@@ -104,7 +104,7 @@ From 2026-12-10 12:13 on, He writes each row in the same turn as the dispatch, u
 ## Table 3 - Rounds
 
 | Round (MT) | He cap hit (25 / 12 min)? | 5-new-jobs limit held back | Ready-but-unsent at round end |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | ~10:25 | unmeasured | yes: PR #14 SIGTERM check; PR #8 live PostgreSQL; PR #19 live PostgreSQL; shared PR-opening script | 4 |
 | ~10:35 | unmeasured | yes: shared PR-opening script | at least 1; full count unmeasured |
 | ~11:00 / ~11:05 / ~11:15 / ~11:20 / ~11:25 | unmeasured | none recorded | unmeasured |

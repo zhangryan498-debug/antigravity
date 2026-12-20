@@ -267,6 +267,8 @@ function makeIdempotencyKey(): string {
   return `idem-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
+type BinaryUpload = { payload: Blob | ArrayBuffer | Uint8Array<ArrayBuffer>; contentType: string; metadata: string };
+
 async function requestJson<T>(
   path: string,
   options: {
@@ -284,6 +286,8 @@ async function requestJson<T>(
     /** M2-S6b: resolve `{ text, data }` with the exact response bytes. */
     readText?: boolean;
     require200?: boolean;
+    expectedStatus?: number;
+    upload?: BinaryUpload;
     validateError?: (data: unknown) => void;
     parseBatch?: (data: unknown, status: number) => T | undefined;
   } = {},
@@ -291,7 +295,10 @@ async function requestJson<T>(
   const fetcher = options.fetchImpl ?? fetch;
   const prefix = (options.baseUrl ?? "").replace(/\/$/, "");
   const headers: Record<string, string> = {};
-  if (options.body !== undefined) {
+  if (options.upload) {
+    headers["Content-Type"] = options.upload.contentType;
+    headers["X-Asset-Metadata"] = options.upload.metadata;
+  } else if (options.body !== undefined) {
     headers["Content-Type"] = "application/json";
   }
   if (options.token) {
@@ -312,8 +319,7 @@ async function requestJson<T>(
     res = await fetcher(`${prefix}${path}`, {
       method: options.method ?? "GET",
       headers,
-      body:
-        options.body !== undefined ? JSON.stringify(options.body) : undefined,
+      body: options.upload?.payload ?? (options.body !== undefined ? JSON.stringify(options.body) : undefined),
       signal: options.signal,
     });
   } catch (err) {
@@ -354,7 +360,7 @@ async function requestJson<T>(
     return { text, data } as T;
   }
 
-  if (!res.ok || (options.require200 && res.status !== 200)) {
+  if (!res.ok || (options.require200 && res.status !== 200) || (options.expectedStatus && res.status !== options.expectedStatus)) {
     options.validateError?.(data);
     const errObj =
       data && typeof data === "object" && "error" in data
@@ -1890,14 +1896,19 @@ function validateHostedError(data: unknown) {
 function hostedTransport(session: CloudSession, options: HostedOptions) {
   const fence = options.fence ?? siteRequestFence;
   const ticket = fence.begin();
-  async function send<T>(path: string, schema: z.ZodType<T>, mutation?: { key: string; body: object }) {
+  async function send<T>(path: string, schema: z.ZodType<T>, mutation?:
+    | { key: string; body: object }
+    | { previewAccess: true; body: object }
+    | { key: string; upload: BinaryUpload }) {
     if (!fence.isCurrent(ticket)) throw new StaleCloudResponseError();
     const result = await runFencedResult(async () => {
       const raw = await requestJson<unknown>(path, {
         token: session.token, ...transport(options),
         validateError: validateHostedError,
         ...(mutation && {
-          method: "POST", body: mutation.body, idempotencyKey: hosted.buildIdempotencyKey(mutation.key),
+          method: "POST",
+          ...("upload" in mutation ? { upload: mutation.upload, expectedStatus: 202 } : { body: mutation.body }),
+          ...("previewAccess" in mutation ? { expectedStatus: 201 } : { idempotencyKey: hosted.buildIdempotencyKey(mutation.key) }),
         }),
       });
       return schema.parse(raw);
@@ -1931,15 +1942,15 @@ export function hostedRevocations(session: CloudSession, options: HostedOptions 
   };
 }
 
-function projectedRelease<S extends typeof hosted.captureFieldsSchema | typeof hosted.releaseFieldsSchema>(schema: S) {
-  return z.preprocess((raw) => {
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return raw;
-    return Object.fromEntries(Object.entries(raw).filter(([key]) => Object.hasOwn(schema.shape, key)));
-  }, schema);
+type ReleaseQuery = z.input<typeof hosted.releaseQuerySchema>;
+function releasePage(path: string, query: ReleaseQuery) {
+  const params = new URLSearchParams();
+  for (const [name, value] of Object.entries(hosted.releaseQuerySchema.parse(query))) {
+    if (value !== undefined) params.set(name, String(value));
+  }
+  return path + (params.size ? "?" + params : "");
 }
 
-const captureResponse = projectedRelease(hosted.captureFieldsSchema);
-const releaseResponse = projectedRelease(hosted.releaseFieldsSchema);
 const pathId = z.string().min(1).refine(value => value !== "." && value !== "..");
 const hostedId = pathId.transform(encodeURIComponent);
 
@@ -1955,8 +1966,6 @@ export function hostedSite(session: CloudSession, siteId: string, options: Hoste
     return hosted.versionedDomainSchema.parse({ ...input, ...hosted.domainPrecondition(input.expectedDomainGeneration) });
   }
 
-  // TODO M3-FE-2/3: type capture preflight/diffSummary, detail checks/actors,
-  // list envelope, forward diff, preview-access and failure-task items when frozen.
   return {
     environments: () => send(root + "/environments", hosted.environmentsSchema),
     domains: () => send(domains, hosted.domainsSchema),
@@ -1983,10 +1992,31 @@ export function hostedSite(session: CloudSession, siteId: string, options: Hoste
       return send(domain(id) + "/retire", hosted.hostedDomainSchema, { key, body: version(input) });
     },
     async capture(key: string, input: z.input<typeof hosted.captureSchema>) {
-      return send(releases, captureResponse, { key, body: hosted.captureSchema.parse(input) });
+      return send(releases, hosted.captureFieldsSchema, { key, body: hosted.captureSchema.parse(input) });
     },
     async detail(id: string) {
-      return send(release(id), releaseResponse);
+      return send(release(id), hosted.releaseDetailSchema);
+    },
+    async releases(query: ReleaseQuery = {}) {
+      return send(releasePage(releases, query), hosted.releasesSchema);
+    },
+    async diff(id: string, query: ReleaseQuery = {}) {
+      return send(releasePage(release(id) + "/diff", query), hosted.releaseDiffSchema);
+    },
+    async previewAccess(id: string, input: z.input<typeof hosted.previewAccessSchema>) {
+      return send(release(id) + "/preview-access", hosted.previewAccessTokenSchema,
+        { previewAccess: true, body: hosted.previewAccessSchema.parse(input) });
+    },
+    async uploadAsset(key: string, metadata: z.input<typeof hosted.assetConsentSchema>,
+      payload: BinaryUpload["payload"], contentType: z.input<typeof hosted.assetContentType>) {
+      return send(root + "/assets", hosted.jobAcceptedSchema, { key, upload: {
+        payload, contentType: hosted.assetContentType.parse(contentType),
+        metadata: JSON.stringify(hosted.buildAssetConsent(metadata)).replace(/[^ -~]/g,
+          char => "\\u" + char.charCodeAt(0).toString(16).padStart(4, "0")),
+      } });
+    },
+    async asset(uploadId: string) {
+      return send(root + "/assets/" + hostedId.parse(uploadId), hosted.hostedAssetStatusSchema);
     },
     async rollbackPreview(id: string) {
       return send(release(id) + "/rollback-preview", hosted.rollbackPreviewSchema);
@@ -1995,14 +2025,14 @@ export function hostedSite(session: CloudSession, siteId: string, options: Hoste
       return send(release(id) + "/preview", hosted.jobAcceptedSchema, { key, body: hosted.previewSchema.parse(input) });
     },
     async submit(id: string, key: string, input: z.input<typeof hosted.submitSchema>) {
-      return send(release(id) + "/submit", releaseResponse, { key, body: hosted.submitSchema.parse(input) });
+      return send(release(id) + "/submit", hosted.releaseTransitionSchema, { key, body: hosted.submitSchema.parse(input) });
     },
     async approve(id: string, key: string, input: z.input<typeof hosted.approveSchema>) {
       const body = hosted.approveSchema.parse({ ...input, ...hosted.domainPrecondition(input.expectedDomainGeneration) });
-      return send(release(id) + "/approve", releaseResponse, { key, body });
+      return send(release(id) + "/approve", hosted.releaseTransitionSchema, { key, body });
     },
     async reject(id: string, key: string, input: z.input<typeof hosted.rejectSchema>) {
-      return send(release(id) + "/reject", releaseResponse, { key, body: hosted.rejectSchema.parse(input) });
+      return send(release(id) + "/reject", hosted.releaseTransitionSchema, { key, body: hosted.rejectSchema.parse(input) });
     },
     async publish(id: string, key: string, input: z.input<typeof hosted.publishSchema>) {
       return send(release(id) + "/publish", hosted.jobAcceptedSchema, { key, body: hosted.publishSchema.parse(input) });

@@ -101,12 +101,32 @@ const submit = { expectedReleaseVersion: 1, ...bundle };
 const production = { expectedProductionGeneration: 1, expectedPreviousReleaseId: "previous" };
 const rollback = { ...production, confirmedWithdrawnProductIds: ["a", "b"], rollbackPreviewDigest: sha, reason };
 const accepted = { jobId: "j", targetId: "t", statusPath: "/jobs/j" };
+const preflight = { omissions: ["p"], warnings: ["EMPTY_CATALOG"], blockingCodes: [] };
 const capture = {
+  preflight, diffSummary: { added: 1, modified: 0, removed: 1, unchanged: 0 },
   id: "t", releaseNumber: 1, version: 1, baseReleaseId: null, baseGeneration: 0, canonicalHost: domain.hostname,
   canonicalDomainEnvironment: "preview", canonicalDomainBindingId: "d", previewOnlyHost: true, ...bundle,
 };
 
+const row = {
+  ...capture, sourceWorkspaceRevision: 1, sourceSiteRevision: 1, approvedDomainBindingId: null,
+  approvedDomainGeneration: null, approvedPolicyVersion: null, status: "draft", jobId: null, kind: "standard",
+  createdBy: "u", submittedBy: null, approvedBy: null, rejectedBy: null, publishedBy: null,
+  checks: [{ jobId: "j", attempt: 1, checkName: "release_attempt", checkStage: "stage", passed: true, detailCode: null }],
+};
+const submitted = { id: "t", version: 2, status: "awaiting_review", selfApproved: false, approvalDigest: null };
+const unverified = {
+  validationState: "reserved", productId: "p", mediaRefId: "m", inputSha256: sha,
+  sanitizedSha256: null, measuredMime: null, width: null, height: null, bytes: null,
+};
 const valid = {
+  hostedAssetStatusSchema: unverified,
+  releaseTransitionSchema: submitted,
+  releaseFieldsSchema: row,
+  releaseDetailSchema: row,
+  releasesSchema: { releases: [row], nextCursor: null },
+  releaseDiffSchema: { baseReleaseId: null, ...preflight, items: [], nextCursor: null },
+  previewAccessTokenSchema: { token: "x".repeat(43) },
   hostedDomainSchema: domain,
   domainsSchema: { domains: [domain] },
   hostedEnvironmentSchema: env,
@@ -135,7 +155,8 @@ const valid = {
   previewAccessSchema: { expectedPreviewGeneration: 0 },
   previewSchema: { expectedPreviewGeneration: 0, expectedPreviewReleaseId: null, expectedReleaseVersion: 1 },
   submitSchema: submit,
-  approveSchema: { ...submit, ...base, expectedDomainBindingId: "d", expectedDomainGeneration: 1, expectedPolicyVersion: "v1" },
+  approveSchema: { ...submit, ...base, expectedDomainBindingId: "d", expectedDomainGeneration: 1, expectedPolicyVersion: h.HOSTED_ACTIVE_POLICY_VERSION },
+  // Prospective /reject request per locked section 5.2, pending M3-06b Slice 2.
   rejectSchema: { expectedReleaseVersion: 1, reason },
   publishSchema: { ...production, expectedReleaseVersion: 2, reason, approvalDigest: sha },
   rollbackSchema: rollback,
@@ -143,10 +164,6 @@ const valid = {
   jobAcceptedSchema: accepted,
   rollbackAcceptedSchema: { releaseId: "r", releaseNumber: 2, version: 1, jobId: "j", statusPath: "/jobs/j" },
   captureFieldsSchema: capture,
-  releaseFieldsSchema: {
-    ...capture, sourceWorkspaceRevision: 1, sourceSiteRevision: 1, approvedDomainBindingId: null,
-    approvedDomainGeneration: null, approvedPolicyVersion: null, status: "draft", jobId: null,
-  },
 } satisfies Record<Extract<keyof typeof h, `${string}Schema`>, unknown>;
 
 it.each(Object.keys(valid) as (keyof typeof valid)[])("%s accepts its fixture and rejects extra fields", name => {
@@ -280,18 +297,62 @@ it("sends domain generations, incumbent, environment and stable keys", async () 
   retire.check(root + "/domains/d/retire", version);
 });
 
-it("selects only frozen fields before strict capture and detail parsing", async () => {
-  const raw = { ...capture, preflight: {}, diffSummary: {} };
-  expect(h.captureFieldsSchema.safeParse(raw).success).toBe(false);
-  const c = stub(raw, 201);
-  expect(await c.site.capture(key, valid.captureSchema)).toEqual(capture);
+it("preserves capture and detail fields and limits digest visibility", async () => {
+  const c = stub(capture, 201);
+  expect(await c.site.capture(key, valid.captureSchema)).toStrictEqual(capture);
   c.check(root + "/releases", valid.captureSchema);
-  const detail = { ...valid.releaseFieldsSchema, checks: [], actors: [] };
-  expect(h.releaseFieldsSchema.safeParse(detail).success).toBe(false);
-  const d = stub(detail);
-  expect(await d.site.detail("t")).toEqual(valid.releaseFieldsSchema);
-  d.check(root + "/releases/t");
-  await expect(stub({ ...detail, version: 0 }).site.detail("t")).rejects.toThrow();
+  await expect(stub({ ...capture, approvalDigest: sha }, 201).site.capture(key, valid.captureSchema)).rejects.toThrow();
+  const approved = { ...row, status: "approved", approvedBy: "u", approvedPolicyVersion: h.HOSTED_ACTIVE_POLICY_VERSION };
+  // Server omits the digest for callers without hosting:publish.
+  for (const detail of [row, approved, { ...approved, approvalDigest: sha }]) {
+    const d = stub(detail);
+    expect(await d.site.detail("t")).toStrictEqual(detail);
+    d.check(root + "/releases/t");
+  }
+  await expect(stub({ ...row, approvalDigest: sha }).site.detail("t")).rejects.toThrow();
+  await expect(stub({ ...approved, approvalDigest: sha.toUpperCase() }).site.detail("t")).rejects.toThrow();
+  await expect(stub({ ...row, version: 0 }).site.detail("t")).rejects.toThrow();
+  await expect(stub({ releases: [{ ...approved, approvalDigest: sha }], nextCursor: null }).site.releases()).rejects.toThrow();
+});
+
+it("continues release and diff cursors through terminal null", async () => {
+  const list = stub({ releases: [row], nextCursor: "Mg" });
+  const page = await list.site.releases({ limit: 1 });
+  expect(page.releases).toStrictEqual([row]);
+  list.check(root + "/releases?limit=1");
+  const last = stub(valid.releasesSchema);
+  expect((await last.site.releases({ cursor: page.nextCursor! })).nextCursor).toBeNull();
+  last.check(root + "/releases?cursor=Mg");
+  const item = { itemKind: "product", stableItemId: "p", changeType: "removed", ordinal: 0, outputPath: null };
+  const response = { ...valid.releaseDiffSchema, items: [item], nextCursor: "MA" };
+  const diff = stub(response);
+  const first = await diff.site.diff("t", { limit: 1 });
+  expect(first).toStrictEqual(response);
+  diff.check(root + "/releases/t/diff?limit=1");
+  const end = stub(valid.releaseDiffSchema);
+  expect((await end.site.diff("t", { cursor: first.nextCursor! })).nextCursor).toBeNull();
+  end.check(root + "/releases/t/diff?cursor=MA");
+  await expect(end.site.diff("t", { limit: 51 })).rejects.toThrow();
+  await expect(end.site.releases({ limit: 0 })).rejects.toThrow();
+  expect(end.fetchImpl).toHaveBeenCalledOnce();
+});
+
+it("issues preview access without an idempotency key for a distinct preview host", async () => {
+  const detail = await stub({ ...row, canonicalHost: "live.example.test", canonicalDomainEnvironment: "production",
+    previewOnlyHost: false }).site.detail("t");
+  const destination = { ...domain, hostname: "preview.example.test", environment: "preview", isPrimary: true, proofReady: true };
+  const { domains } = await stub({ domains: [destination] }).site.domains();
+  expect(domains[0].hostname).toBe("preview.example.test");
+  expect(domains[0].hostname).not.toBe(detail.canonicalHost);
+  const access = stub(valid.previewAccessTokenSchema, 201);
+  expect(await access.site.previewAccess(detail.id, { expectedPreviewGeneration: 2 })).toEqual(valid.previewAccessTokenSchema);
+  const [url, init] = access.fetchImpl.mock.calls[0];
+  expect(url).toBe(root + "/releases/t/preview-access");
+  expect(init?.method).toBe("POST");
+  expect(new Headers(init?.headers).has("Idempotency-Key")).toBe(false);
+  expect(JSON.parse(String(init?.body))).toEqual({ expectedPreviewGeneration: 2 });
+  await expect(access.site.previewAccess("t", { expectedPreviewGeneration: -1 })).rejects.toThrow();
+  expect(access.fetchImpl).toHaveBeenCalledOnce();
 });
 
 it("validates release transitions and sends exact preconditions", async () => {
@@ -299,15 +360,21 @@ it("validates release transitions and sends exact preconditions", async () => {
   const preview = stub(accepted, 202);
   await preview.site.preview("t", key, valid.previewSchema);
   preview.check(path + "preview", valid.previewSchema);
-  const s = stub(valid.releaseFieldsSchema);
-  await s.site.submit("t", key, submit);
+  const s = stub(submitted);
+  expect(await s.site.submit("t", key, submit)).toStrictEqual(submitted);
   s.check(path + "submit", submit);
-  const a = stub(valid.releaseFieldsSchema);
-  await a.site.approve("t", key, valid.approveSchema);
-  a.check(path + "approve", valid.approveSchema);
-  const r = stub(valid.releaseFieldsSchema);
-  await r.site.reject("t", key, valid.rejectSchema);
-  r.check(path + "reject", valid.rejectSchema);
+  const initial = await stub({ ...row, canonicalDomainEnvironment: "production", previewOnlyHost: false, status: submitted.status, version: submitted.version }).site.detail("t");
+  expect(initial.approvedPolicyVersion).toBeNull();
+  const input = { ...valid.approveSchema, expectedReleaseVersion: initial.version };
+  const approved = { ...submitted, version: 3, status: "approved", selfApproved: true, approvalDigest: sha };
+  const a = stub(approved);
+  expect(await a.site.approve("t", key, input)).toStrictEqual(approved);
+  a.check(path + "approve", { ...input, expectedPolicyVersion: "m3-r8" });
+  const stale = stub({ error: { code: "APPROVAL_STALE_POLICY", message: "stale" } }, 409);
+  await expect(stale.site.approve("t", key, { ...input, expectedPolicyVersion: "obsolete" }))
+    .rejects.toMatchObject({ statusCode: 409, code: "APPROVAL_STALE_POLICY" });
+  await expect(stub(row).site.submit("t", key, submit)).rejects.toThrow();
+  await expect(stub({ ...approved, approvalDigest: sha.toUpperCase() }).site.approve("t", key, input)).rejects.toThrow();
   const pub = stub(accepted, 202);
   await pub.site.publish("t", key, valid.publishSchema);
   pub.check(path + "publish", valid.publishSchema);
@@ -317,6 +384,51 @@ it("validates release transitions and sends exact preconditions", async () => {
   const u = stub(env);
   await u.site.unpublish("production", key, valid.unpublishSchema);
   u.check(root + "/environments/production/unpublish", valid.unpublishSchema);
+});
+
+it("prospective /reject parses draft transition per section 5.2 pending M3-06b Slice 2", async () => {
+  const draft = { ...submitted, version: 3, status: "draft" };
+  const r = stub(draft);
+  const input = { ...valid.rejectSchema, expectedReleaseVersion: 2 };
+  expect(await r.site.reject("t", key, input)).toStrictEqual(draft);
+  r.check(root + "/releases/t/reject", input);
+});
+
+// Same-origin only. Cross-origin X-Asset-Metadata is outside the current CORS allowlist.
+it.each(h.assetContentType.options)("uploads raw %s and follows target and job separately", async contentType => {
+  const payload = new Uint8Array([0, 255, 42]);
+  const upload = stub(accepted, 202);
+  const receipt = await upload.site.uploadAsset(key, consent, payload, contentType);
+  const [url, init] = upload.fetchImpl.mock.calls[0];
+  expect(url).toBe(root + "/assets");
+  expect(init?.method).toBe("POST");
+  expect(init?.body).toBe(payload);
+  const headers = new Headers(init?.headers);
+  expect(headers.get("Content-Type")).toBe(contentType);
+  expect(headers.get("Idempotency-Key")).toBe("hosting:intent%201");
+  expect(JSON.parse(headers.get("X-Asset-Metadata")!)).toEqual(consent);
+  for (const validationState of ["reserved", "quarantined", "rejected", "abandoned"]) {
+    const state = { ...unverified, validationState };
+    const read = stub(state);
+    expect(await read.site.asset(receipt.targetId)).toStrictEqual(state);
+    read.check(root + "/assets/t");
+  }
+  const verified = { ...unverified, validationState: "verified", sanitizedSha256: sha,
+    measuredMime: contentType, width: 1, height: 2, bytes: 3 };
+  expect(await stub(verified).site.asset(receipt.targetId)).toStrictEqual(verified);
+  const job = stub({ ...valid.hostedJobSchema, targetId: receipt.targetId });
+  expect((await job.site.job(receipt.jobId)).targetId).toBe("t");
+  job.check(root + "/jobs/j");
+  await expect(upload.site.uploadAsset(key, { ...consent, inputSha256: sha.toUpperCase() }, payload, contentType))
+    .rejects.toThrow();
+  expect(upload.fetchImpl).toHaveBeenCalledOnce();
+});
+
+it("rejects unexpected preview and upload success statuses", async () => {
+  await expect(stub(valid.previewAccessTokenSchema).site.previewAccess("t", valid.previewAccessSchema))
+    .rejects.toBeInstanceOf(CloudApiError);
+  await expect(stub(accepted).site.uploadAsset(key, consent, new Uint8Array([1]), "image/png"))
+    .rejects.toBeInstanceOf(CloudApiError);
 });
 
 it("rejects invalid inputs before sending, rejects malformed responses and preserves cloud errors", async () => {
@@ -336,25 +448,34 @@ it("rejects invalid inputs before sending, rejects malformed responses and prese
   await expect(error.site.domains()).rejects.toMatchObject({ code: "DOMAIN_NOT_READY", statusCode: 409 });
 });
 
-it.each(["siteId", "tenantId", "accountId", "logout"])("never applies a hosted result after %s changes", async change => {
-  const guard = new CloudRequestGuard(session);
-  const scope = { siteId: "s", tenantId: session.tenant.id, accountId: session.user.id };
-  const fence = new SiteRequestFence(guard, scope);
-  let finish!: (response: Response) => void;
-  const pending = new Promise<Response>(resolve => { finish = resolve; });
-  const fetchImpl = vi.fn<typeof fetch>(() => pending);
-  const client = hostedSite(session, "s", { fence, fetchImpl });
-  const apply = vi.fn();
-  const result = client.domains().then(apply);
-  expect(fetchImpl).toHaveBeenCalledOnce();
-  if (change === "logout") guard.noteSession(null);
-  else fence.noteScope({ ...scope, [change]: "next" });
-  finish(Response.json(valid.domainsSchema));
-  await expect(result).rejects.toBeInstanceOf(StaleCloudResponseError);
-  expect(apply).not.toHaveBeenCalled();
-  await expect(client.domains()).rejects.toBeInstanceOf(StaleCloudResponseError);
-  expect(fetchImpl).toHaveBeenCalledOnce();
-});
+for (const method of ["domains", "previewAccess", "uploadAsset"] as const) {
+  it.each(["siteId", "tenantId", "accountId", "logout"])(method + " discards stale responses after %s changes", async change => {
+    const guard = new CloudRequestGuard(session);
+    const scope = { siteId: "s", tenantId: session.tenant.id, accountId: session.user.id };
+    const fence = new SiteRequestFence(guard, scope);
+    let finish!: (response: Response) => void;
+    const pending = new Promise<Response>(resolve => { finish = resolve; });
+    const fetchImpl = vi.fn<typeof fetch>(() => pending);
+    const client = hostedSite(session, "s", { fence, fetchImpl });
+    const apply = vi.fn();
+    const request = () => {
+      if (method === "uploadAsset") return client.uploadAsset(key, consent, new Uint8Array([1]), "image/png");
+      if (method === "previewAccess") return client.previewAccess("t", valid.previewAccessSchema);
+      return client.domains();
+    };
+    const result = request().then(apply);
+    expect(fetchImpl).toHaveBeenCalledOnce();
+    if (change === "logout") guard.noteSession(null);
+    else fence.noteScope({ ...scope, [change]: "next" });
+    finish(method === "uploadAsset" ? Response.json(accepted, { status: 202 })
+      : method === "previewAccess" ? Response.json(valid.previewAccessTokenSchema, { status: 201 })
+      : Response.json(valid.domainsSchema));
+    await expect(result).rejects.toBeInstanceOf(StaleCloudResponseError);
+    expect(apply).not.toHaveBeenCalled();
+    await expect(request()).rejects.toBeInstanceOf(StaleCloudResponseError);
+    expect(fetchImpl).toHaveBeenCalledOnce();
+  });
+}
 
 it("keeps hosted methods independent of browser storage and saved sessions", async () => {
   const fsModule = "node:fs";

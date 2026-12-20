@@ -97,7 +97,7 @@ const D5_LABEL = "Images stay on this device";
 // Round 2 (Art Director + Role 2): backups are state-only, so the sentence must
 // not claim that a backup or an export moves images.
 const D5_SENTENCE =
-  "Images are not uploaded to the cloud workspace, synced to other devices, or in JSON backups. Keep originals to re-upload on another device.";
+  "Images are not included in JSON backups. Keep your original image files so you can add them again after restoring a backup on another device.";
 
 for (const vp of [
   { name: "desktop", width: 1440, height: 1000 },

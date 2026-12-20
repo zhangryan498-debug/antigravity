@@ -492,7 +492,8 @@ it("I1 pages once per cursor and resolves a shared off-page version without cach
   h.reply({ releases: [release], nextCursor: "Mg" }, { ...approved, id: "other", releaseNumber: 2 },
     { releases: [{ ...release, id: "other", releaseNumber: 2 }], nextCursor: null });
   await Promise.all([h.more(), h.more()]);
-  expect(h.view().current).toEqual([{ id: "other", releaseNumber: 2 }]);
+  expect(h.view().current).toEqual([{ id: "other", releaseNumber: 2, canonicalHost: release.canonicalHost,
+    previewOnlyHost: false, bundleKey: release.bundleKey, contentManifestSha256: release.contentManifestSha256 }]);
   expect(JSON.stringify(h.view())).not.toContain(approved.approvalDigest);
   await h.more();
   await h.more();
@@ -703,7 +704,8 @@ it("I6 resolves separate missing IDs independently and preserves health after on
   h.reply({ releases: [], nextCursor: null }, { ...release, id: "other", releaseNumber: 3 });
   await h.more();
   expect(h.fetcher).toHaveBeenCalledTimes(3);
-  expect(h.view().current).toEqual([{ id: "other", releaseNumber: 3 }]);
+  expect(h.view().current).toEqual([{ id: "other", releaseNumber: 3, canonicalHost: release.canonicalHost,
+    previewOnlyHost: false, bundleKey: release.bundleKey, contentManifestSha256: release.contentManifestSha256 }]);
   expect(h.view().lookupError).toBe(HOSTED_FALLBACK_ERROR_COPY);
   expect(inspectHtml(h)).toContain("尚未检测");
   expect(inspectHtml(h)).not.toContain("private stack");
@@ -1333,4 +1335,240 @@ it("M4 invalidates consent when a saved revision is replaced and then restored",
   expect(h.sync(h.workspace, session)).toBe(false);
   await h.run("accept");
   expect(h.fetcher).not.toHaveBeenCalled();
+});
+
+import { previewSetup, PrivatePreviewControl } from "../HostedPublishingPanel";
+
+const staged: CardEnvironment = {
+  ...previewReady, status: "live", currentReleaseId: targeted.id, activeHostname: previewReady.primaryHostname,
+  activeProofReady: true, activeDomainBindingId: "preview-binding", activeDomainGeneration: 3,
+  activeBundleKey: targeted.bundleKey, activeContentManifestSha256: targeted.contentManifestSha256,
+};
+const shop: CardEnvironment = { ...bothReady[0], currentReleaseId: "other" };
+type LaunchScope = Parameters<ReturnType<typeof previewSetup>["run"]>[0];
+const launchScope: LaunchScope = { session, siteId: scope.siteId, environments: [shop, staged],
+  releases: [{ ...targeted, id: "other" }, targeted] };
+const synthetic = "A".repeat(41) + "_-";
+const issued = () => Response.json({ token: synthetic }, { status: 201 });
+
+function launcher() {
+  const guard = new CloudRequestGuard(session);
+  const fence = new SiteRequestFence(guard, scope);
+  const fetcher = vi.fn<typeof fetch>().mockImplementation(async () => issued());
+  const update = vi.fn<Parameters<typeof previewSetup>[0]>();
+  const setup = previewSetup(update, fence, fetcher);
+  const access = vi.fn(() => { throw new Error("storage"); });
+  for (const key of ["localStorage", "sessionStorage", "indexedDB"]) {
+    vi.stubGlobal(key, undefined);
+    Object.defineProperty(globalThis, key, { configurable: true, get: access, set: access });
+  }
+  const nodes = new Set<unknown>();
+  const input = { name: "", type: "", value: "" };
+  const submit = vi.fn();
+  const form = {
+    action: "", method: "", enctype: "", target: "", rel: "", hidden: false,
+    append: vi.fn(), remove: vi.fn(() => nodes.delete(form)),
+    submit() { submit({ connected: nodes.has(form), ...input }); },
+  };
+  const make = vi.fn((name: string) => name === "form" ? form : input);
+  vi.stubGlobal("document", Object.defineProperty({ createElement: make, body: { append: (node: unknown) => nodes.add(node) } },
+    "cookie", { get: access, set: access }));
+  const run = (value = launchScope) => setup.run(value);
+  const html = (ready = true) => renderToStaticMarkup(createElement(PrivatePreviewControl, { ready, state: update.mock.calls.at(-1)?.[0] ?? { busy: false }, launch: () => void run() }));
+  function clean() {
+    expect(nodes.size).toBe(0);
+    expect(input.value).toBe("");
+    expect(access).not.toHaveBeenCalled();
+    expect(JSON.stringify(update.mock.calls) + html()).not.toContain(synthetic);
+  }
+  return { ...setup, run, guard, fence, update, fetcher, html, clean, form, input, submit, createElement: make };
+}
+
+it("P1 posts the staged release to the distinct preview host once and wipes the form", async () => {
+  const h = launcher();
+  const wait = deferred<Response>();
+  h.fetcher.mockReturnValueOnce(wait.promise);
+  const pending = h.run();
+  await h.run();
+  expect(h.fetcher).toHaveBeenCalledTimes(1);
+  const [url, init] = h.fetcher.mock.calls[0];
+  expect(String(url)).toMatch(/\/api\/v1\/tenants\/tenant\/sites\/site\/hosting\/releases\/r\/preview-access$/);
+  expect(init?.method).toBe("POST");
+  expect(init?.body).toBe(JSON.stringify({ expectedPreviewGeneration: 7 }));
+  expect(new Headers(init?.headers).has("Idempotency-Key")).toBe(false);
+  expect(new Headers(init?.headers).has("Authorization")).toBe(true);
+  expect(h.html()).toContain('<button type="button" disabled="" aria-busy="true">打开私密预览</button>');
+  expect(h.createElement).not.toHaveBeenCalled();
+  wait.resolve(issued());
+  await pending;
+  expect(shop.primaryHostname).toBe(targeted.canonicalHost);
+  expect(targeted.canonicalHost).not.toBe(staged.primaryHostname);
+  expect(h.createElement.mock.calls).toEqual([["form"], ["input"]]);
+  expect(h.form).toMatchObject({ action: "https://preview.example.org/__preview-access", hidden: true,
+    method: "POST", enctype: "application/x-www-form-urlencoded", target: "_blank", rel: "noopener" });
+  expect(h.form.append.mock.calls).toEqual([[h.input]]);
+  const field = h.submit.mock.calls[0][0];
+  expect(new URLSearchParams([[field.name, field.value]]).toString()).toBe("token=" + synthetic);
+  expect(h.submit.mock.calls).toEqual([[{ connected: true, name: "token", type: "hidden", value: synthetic }]]);
+  expect(h.html()).toContain('<button type="button" aria-busy="false">打开私密预览</button>');
+  h.clean();
+});
+
+it("P2 accepts preview-only staging with no production primary and generation zero", async () => {
+  const h = launcher();
+  await h.run({ ...launchScope, environments: [{ ...staged, generation: 0 }, prod], releases: [captured] });
+  expect(h.fetcher.mock.calls[0][1]?.body).toBe('{"expectedPreviewGeneration":0}');
+  expect(h.submit).toHaveBeenCalledOnce();
+  expect(h.form.action).toBe("https://preview.example.org/__preview-access");
+  h.clean();
+});
+
+it.each(["https://x.org", "x.org/", "x.org\\", "x.org:80", "x.org?", "x.org#", "x.org ", "x.org\n",
+  "a@x.org", "X.org", "%00.org", "a..org", "-x.org", "x-.org", "localhost", "127.0.0.1", "shop.example.org", null])("P2 blocks unsafe or production primary %s", async host => {
+  const h = launcher();
+  await h.run({ ...launchScope, environments: [shop, { ...staged, primaryHostname: host, activeHostname: host }] });
+  expect(h.fetcher).not.toHaveBeenCalled();
+  expect(h.createElement).not.toHaveBeenCalled();
+  h.clean();
+});
+
+it("P2 independently rejects each production host and a missing preview", async () => {
+  const h = launcher();
+  const host = staged.primaryHostname!;
+  await h.run({ ...launchScope, environments: [shop, shop] });
+  await h.run({ ...launchScope, environments: [{ ...shop, primaryHostname: host }, staged] });
+  await h.run({ ...launchScope, environments: [{ ...shop, activeHostname: host }, staged] });
+  await h.run({ ...launchScope, releases: [{ ...targeted, canonicalHost: host }] });
+  expect(h.fetcher).not.toHaveBeenCalled();
+  expect(h.createElement).not.toHaveBeenCalled();
+  h.clean();
+});
+
+const invalidStages: Partial<CardEnvironment>[] = [
+  { currentReleaseId: null }, { currentReleaseId: "missing" }, { primaryProofReady: false }, { activeProofReady: false },
+  { status: "empty" }, { status: "unpublished" }, { activeDomainBindingId: null }, { activeDomainGeneration: null },
+  { activeHostname: "other.example.org" }, { activeBundleKey: null }, { activeContentManifestSha256: null },
+  { generation: -1 }, { generation: 1.5 }, { generation: Number.MAX_SAFE_INTEGER + 1 },
+];
+it.each(invalidStages)("P2 blocks inconsistent staging %j", async change => {
+  const h = launcher();
+  await h.run({ ...launchScope, environments: [shop, { ...staged, ...change }] });
+  expect(h.fetcher).not.toHaveBeenCalled();
+  expect(h.createElement).not.toHaveBeenCalled();
+  expect(h.html(false)).toContain('disabled=""');
+  h.clean();
+});
+
+it.each(["account", "tenant", "site", "logout", "token", "guard", "fence", "unmount", "generation",
+  "release", "host", "proof", "activeProof", "binding", "bindingGeneration"])("P3 aborts stalled %s changes even after switch-back", async key => {
+  vi.useFakeTimers();
+  const h = launcher();
+  const wait = deferred<Response>();
+  h.fetcher.mockReturnValueOnce(wait.promise);
+  const pending = h.run();
+  const signal = h.fetcher.mock.calls[0][1]!.signal!;
+  const changes: Record<string, Partial<CardEnvironment>> = {
+    generation: { generation: 8 }, release: { currentReleaseId: "other" },
+    host: { primaryHostname: "new.example.org", activeHostname: "new.example.org" },
+    proof: { primaryProofReady: false }, activeProof: { activeProofReady: false },
+    binding: { activeDomainBindingId: "new" }, bindingGeneration: { activeDomainGeneration: 4 },
+  };
+  if (key === "unmount") h.cancel();
+  else if (key === "guard") h.guard.invalidate();
+  else if (key === "fence") h.fence.invalidate();
+  else if (key === "logout" || key === "token") {
+    h.guard.noteSession(key === "logout" ? null : { ...session, token: "rotated" });
+    h.guard.noteSession(session);
+  } else if (["account", "tenant", "site"].includes(key)) {
+    h.fence.noteScope({ ...scope, [key + "Id"]: "next" });
+    h.fence.noteScope(scope);
+  } else {
+    h.sync({ ...launchScope, environments: [shop, { ...staged, ...changes[key] }] });
+    h.sync(launchScope);
+  }
+  await vi.advanceTimersByTimeAsync(250);
+  expect(signal.aborted).toBe(true);
+  const count = h.update.mock.calls.length;
+  wait.resolve(issued());
+  await pending;
+  expect(h.update.mock.calls).toHaveLength(count);
+  expect(h.createElement).not.toHaveBeenCalled();
+  expect(vi.getTimerCount()).toBe(0);
+  h.clean();
+});
+
+it.each([true, false])("P3 stale settlement cannot disturb the next launch, success=%s", async success => {
+  const h = launcher();
+  const old = deferred<Response>(), next = deferred<Response>();
+  h.fetcher.mockReturnValueOnce(old.promise).mockReturnValueOnce(next.promise);
+  const first = h.run();
+  const rotated = { ...launchScope, session: { ...session, token: "rotated" } };
+  h.sync(rotated);
+  expect(h.fetcher.mock.calls[0][1]?.signal?.aborted).toBe(true);
+  const second = h.run(rotated);
+  if (success) old.resolve(issued());
+  else old.reject(new Error("private stack"));
+  await first;
+  expect(h.html()).toContain('aria-busy="true"');
+  expect(h.createElement).not.toHaveBeenCalled();
+  next.resolve(issued());
+  await second;
+  expect(h.submit).toHaveBeenCalledOnce();
+  h.clean();
+});
+
+it.each(["PREVIEW_DOMAIN_NOT_READY", "DOMAIN_PROOF_EXPIRED", "VERSION_CONFLICT", "RELEASE_CONTAINS_REVOKED_CONTENT",
+  "RELEASE_NOT_FOUND", "PERMISSION_DENIED", "RATE_LIMITED", "VALIDATION_FAILED", "ADAPTER_UNAVAILABLE"] as const)("P4 renders only localized %s", async code => {
+  const h = launcher();
+  h.fetcher.mockResolvedValueOnce(Response.json({ error: { code, message: "raw message" } }, { status: hostingErrors[code] }));
+  await h.run();
+  expect(h.html()).toContain(renderToStaticMarkup(createElement("p", { role: "alert" }, formatHostedError(code))));
+  expect(h.html()).not.toContain("raw message");
+  expect(h.createElement).not.toHaveBeenCalled();
+  h.clean();
+});
+
+it("P4 rejects non-201, malformed grants and transport failures without creating a form", async () => {
+  const h = launcher();
+  for (const response of [Response.json({ token: synthetic }), Response.json({ token: synthetic }, { status: 202 }),
+    new Response(null, { status: 204 }), new Response("{", { status: 201 }),
+    ...[{}, { token: 1 }, { token: synthetic, extra: 1 },
+      ...[synthetic.slice(1), synthetic + "A", ...["=", "+", "/", " "].map(c => synthetic.slice(1) + c)].map(token => ({ token }))]
+      .map(value => Response.json(value, { status: 201 }))]) {
+    h.fetcher.mockResolvedValueOnce(response);
+    await h.run();
+    expect(h.html()).toContain(HOSTED_FALLBACK_ERROR_COPY);
+  }
+  h.fetcher.mockRejectedValueOnce(new Error("private stack"));
+  await h.run();
+  expect(h.html()).toContain(HOSTED_FALLBACK_ERROR_COPY);
+  expect(h.createElement).not.toHaveBeenCalled();
+  h.clean();
+});
+
+it("P5 removes the form on submit failure and permits an explicit retry", async () => {
+  const h = launcher();
+  h.submit.mockImplementationOnce(() => { throw new Error(synthetic); });
+  await h.run();
+  expect(h.html()).toContain(HOSTED_FALLBACK_ERROR_COPY);
+  expect(h.fetcher).toHaveBeenCalledOnce();
+  h.clean();
+  await h.run();
+  expect(h.submit).toHaveBeenCalledTimes(2);
+  expect(h.html()).not.toContain('role="alert"');
+  h.clean();
+});
+
+it("P6 keeps the grant out of navigation, storage, diagnostics and JSX and reuses WS1 controls", async () => {
+  const fsModule = "node:fs";
+  const { readFileSync } = await import(/* @vite-ignore */ fsModule);
+  const source = readFileSync(new URL("../HostedPublishingPanel.tsx", import.meta.url), "utf8").split("function submitPreview")[1];
+  expect(source).not.toMatch(/localStorage|sessionStorage|indexedDB|cookie|console\.|location\.|window\.open|URLSearchParams|\.message|\.stack/);
+  expect(source.match(/grant\.token/g)).toHaveLength(1);
+  expect(source).toContain("submitPreview(target.host, grant.token)");
+  expect(source).toContain('form.action = "https://" + host + "/__preview-access"');
+  expect(launcher().html()).toContain('class="hosted-inspection private-preview"');
+  const css = readFileSync(new URL("../styles.css", import.meta.url), "utf8");
+  expect(css).toMatch(/\.hosted-inspection \{[^}]*min-width: 0;[^}]*overflow-wrap: anywhere/);
+  expect(css).toContain(".private-preview button { max-width: 100%; white-space: normal;");
 });

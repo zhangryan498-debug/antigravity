@@ -108,13 +108,15 @@ type Drawer = {
   jobBusy: boolean;
   jobError?: string;
 };
+type PreviewRow = Pick<Row, "id" | "releaseNumber" | "canonicalHost" | "previewOnlyHost" | "bundleKey" | "contentManifestSha256">;
+
 type Inspection = {
   rows: Row[];
   staleIds: string[];
   cursor?: string | null;
   busy: boolean;
   error?: string;
-  current: { id: string; releaseNumber: number }[];
+  current: PreviewRow[];
   resolving: boolean;
   lookupError?: string;
   drawer?: Drawer;
@@ -149,7 +151,8 @@ export function inspectionSetup(
       try {
         const row = await client.detail(id);
         if (row.id !== id) throw new Error();
-        set({ current: [...view.current, { id, releaseNumber: row.releaseNumber }] });
+        const { releaseNumber, canonicalHost, previewOnlyHost, bundleKey, contentManifestSha256 } = row;
+        set({ current: [...view.current, { id, releaseNumber, canonicalHost, previewOnlyHost, bundleKey, contentManifestSha256 }] });
       } catch (error) {
         set({ lookupError: formatHostedError(error) });
       }
@@ -458,6 +461,7 @@ function ScopedInspection({ session, siteId, environments, labels, workspace }: 
   }, [session, siteId, environments]);
   return <>
     {workspace && <ReleaseCapture session={session} siteId={siteId} environments={environments} workspace={workspace} />}
+    <PrivatePreview session={session} siteId={siteId} environments={environments} releases={[...view.rows, ...view.current]} />
     <InspectionView environments={environments} labels={labels} view={view} actions={{
       retry: () => setup.current!.retry(), more: () => setup.current!.more(), changes: () => setup.current!.changes(),
       open: id => setup.current!.open(id), close: () => setup.current!.close(),
@@ -805,4 +809,121 @@ function ReleaseCapture({ session, siteId, environments, workspace }: Scope & { 
     run: choice => void setup.current!.run(choice, workspace, environments, session),
     close: () => setup.current!.close(),
   }} />;
+}
+
+type PreviewScope = Scope & { releases: PreviewRow[] };
+type PreviewState = { busy: boolean; error?: string };
+
+function previewTarget({ environments, releases }: PreviewScope) {
+  const preview = environments.find(e => e.environment === "preview");
+  const production = environments.find(e => e.environment === "production");
+  const row = releases.find(r => r.id === preview?.currentReleaseId);
+  const host = preview?.primaryHostname;
+  if (!preview || !Number.isSafeInteger(preview.generation) || preview.generation < 0 ||
+      !production || !row || !host || preview.primaryProofReady !== true || preview.activeProofReady !== true ||
+      preview.status === "empty" || preview.status === "unpublished" ||
+      !preview.activeDomainBindingId || preview.activeDomainGeneration === null || host !== preview.activeHostname ||
+      row.bundleKey !== preview.activeBundleKey || row.contentManifestSha256 !== preview.activeContentManifestSha256 ||
+      host === production.primaryHostname || host === production.activeHostname || (!row.previewOnlyHost && host === row.canonicalHost) ||
+      host.length > 253 || !/^[a-z0-9.-]+$/.test(host) || !/\.[a-z][a-z0-9-]*$/.test(host) ||
+      host.split(".").some(label => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) return null;
+  return { host, id: row.id, generation: preview.generation, binding: preview.activeDomainBindingId,
+    domainGeneration: preview.activeDomainGeneration, bundle: row.bundleKey, manifest: row.contentManifestSha256 };
+}
+
+function submitPreview(host: string, token: string) {
+  const form = document.createElement("form");
+  const input = document.createElement("input");
+  form.hidden = true;
+  form.action = "https://" + host + "/__preview-access";
+  form.method = "POST";
+  form.enctype = "application/x-www-form-urlencoded";
+  form.target = "_blank";
+  form.rel = "noopener";
+  input.type = "hidden";
+  input.name = "token";
+  try {
+    input.value = token;
+    form.append(input);
+    document.body.append(form);
+    form.submit();
+  } finally {
+    input.value = "";
+    form.remove();
+  }
+}
+
+export function previewSetup(update: (state: PreviewState) => void, fence = siteRequestFence, fetchImpl?: typeof fetch) {
+  const ticket = fence.begin();
+  let disposed = false;
+  let request: AbortController | undefined;
+  let matches: ((next: PreviewScope) => boolean) | undefined;
+  const current = () => !disposed && fence.isCurrent(ticket);
+  function stop() {
+    request?.abort();
+    request = undefined;
+    matches = undefined;
+  }
+  function sync(next: PreviewScope) {
+    if (!current() || (matches && !matches(next))) {
+      stop();
+      if (current()) update({ busy: false });
+    }
+  }
+  async function run(scope: PreviewScope) {
+    const target = previewTarget(scope);
+    if (!current() || request || !target) return;
+    const { session, siteId } = scope;
+    const { token, user: { id: userId }, tenant: { id: tenantId } } = session;
+    matches = next => next.siteId === siteId && next.session.token === token &&
+      next.session.user.id === userId && next.session.tenant.id === tenantId &&
+      JSON.stringify(previewTarget(next)) === JSON.stringify(target);
+    const controller = new AbortController();
+    request = controller;
+    const { signal } = controller;
+    // Fence invalidation has no subscription. Check stalled requests as well as completed ones.
+    const watch = setInterval(() => sync(scope), 200);
+    signal.addEventListener("abort", () => clearInterval(watch), { once: true });
+    update({ busy: true });
+    let error: string | undefined;
+    try {
+      const client = createClient(session, siteId, { signal, fence, fetchImpl });
+      const grant = await client.previewAccess(target.id, { expectedPreviewGeneration: target.generation });
+      if (signal.aborted) return;
+      sync(scope);
+      if (!signal.aborted) submitPreview(target.host, grant.token);
+    } catch (reason) {
+      if (!signal.aborted) sync(scope);
+      error = formatHostedError(reason);
+    } finally {
+      clearInterval(watch);
+      if (request === controller) {
+        request = undefined;
+        if (current()) update({ busy: false, error });
+      }
+    }
+  }
+  return { run, sync, cancel() { disposed = true; stop(); } };
+}
+
+export function PrivatePreviewControl({ ready, state, launch }: {
+  ready: boolean; state: PreviewState; launch: () => void;
+}) {
+  return <section className="hosted-inspection private-preview" aria-label="私密预览">
+    <button type="button" disabled={!ready || state.busy} aria-busy={state.busy} onClick={launch}>打开私密预览</button>
+    <p>{ready ? "将在新标签页中打开，仅限已登录并通过验证的站点成员查看。" : "请先确认预览域名已就绪，并将版本暂存到预览环境。"}</p>
+    {state.error && <p role="alert">{state.error}</p>}
+  </section>;
+}
+
+function PrivatePreview(scope: PreviewScope) {
+  const [state, setState] = useState<PreviewState>({ busy: false });
+  const setup = useRef<ReturnType<typeof previewSetup>>();
+  useLayoutEffect(() => {
+    const active = previewSetup(setState);
+    setup.current = active;
+    return active.cancel;
+  }, []);
+  useLayoutEffect(() => { setup.current!.sync(scope); });
+  return <PrivatePreviewControl ready={!!previewTarget(scope)} state={state} launch={() => void setup.current!.run(scope)} />;
 }

@@ -2957,3 +2957,6 @@ textarea {
 @media (max-width: 720px) {
   .capture-actions { flex-direction: column; }
 }
+
+.private-preview button { max-width: 100%; white-space: normal; }
+.private-preview p { margin: var(--space-2) 0 0; }

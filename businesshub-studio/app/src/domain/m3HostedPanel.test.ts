@@ -1043,6 +1043,28 @@ it.each([captured, targeted])("G8 retains $canonicalDomainEnvironment target in 
   const html = inspectHtml(h);
   expect(html.match(/可以暂存到预览环境查看，但不能提交审核或发布，正式域名就绪后也不会改变。正式域名就绪并设为主域名后，请在工作区创建新版本，暂存到预览环境并通过预览验证后再提交审核。/g) ?? []).toHaveLength(result.previewOnlyHost ? 2 : 0);
   expect(html.match(result.previewOnlyHost ? />仅限预览域名</g : />正式域名</g)).toHaveLength(2);
+  const tone = result.previewOnlyHost ? "warning" : "neutral";
+  expect(html).toContain('<section class="hosted-inspection"');
+  for (const region of [html.match(/<article\b.*?<\/article>/s), html.match(/<dialog\b.*?<\/dialog>/s)]) {
+    expectChip(region?.[0] ?? "", result.previewOnlyHost ? "仅限预览域名" : "正式域名",
+      result.previewOnlyHost ? "alert" : "globe", tone);
+  }
+
+  // These scoped selectors outrank global chip classes and tie each other, so later declarations win.
+  const fsModule = "node:fs";
+  const { readFileSync } = await import(/* @vite-ignore */ fsModule);
+  const css: string = readFileSync(new URL("../styles.css", import.meta.url), "utf8");
+  const colors: Record<string, string> = {};
+  for (const [, selectors, body] of css.replace(/\/\*.*?\*\//gs, "").matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+    const matches = selectors.split(",").map(selector => selector.trim());
+    if (!matches.includes(".hosted-inspection .status-chip") && !matches.includes(".hosted-inspection .status-" + tone)) continue;
+    for (const [, property, value] of body.matchAll(/(?:^|;)\s*(color|background|border|border-color):\s*([^;]+)/g)) {
+      colors[property === "border" ? "border-color" : property] = value.trim().replace(/^1px solid /, "");
+    }
+  }
+  expect(colors).toEqual(result.previewOnlyHost
+    ? { color: "var(--amber-ink)", background: "var(--amber-soft)", "border-color": "var(--amber-border)" }
+    : { color: "var(--ink-600)", background: "var(--ink-100)", "border-color": "var(--line-strong)" });
 });
 
 it.each(["PREVIEW_DOMAIN_NOT_READY", "PRODUCTION_DOMAIN_NOT_READY"])("G9 localizes %s on capture", async code => {

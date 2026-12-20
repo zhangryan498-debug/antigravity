@@ -47,7 +47,7 @@ description: Read-only inventory of leftover directories and files at D:\work\an
 ## Leftover Inventory (16 items)
 
 | # | Path | Type | Size (bytes) | Last-Write Time (ISO) | Git Status | References | Proposed Action |
-|---|---|---|---|---|---|---|---|
+| --- | --- | --- | --- | --- | --- | --- | --- |
 | 1 | `D:\work\antigravity\businesshub-studio\.mcp-trash` | dir | 304838 | `2026-12-10T09:07:24.6467725-07:00` | untracked (`ls-files=0`, `check-ignore=none`, `?? businesshub-studio/.mcp-trash/`) | `git grep`: none; `worktree`: none; `branch`: none; `docs/scripts`: 6 hits — first: `knowledge-base/05-Retrospective/retro-gemini-handover.md:76`; `artifacts`: none | `archive` — Holds GemLatch task reports cited by `retro-gemini-handover.md:76`; archive referenced reports before removing. |
 | 2 | `D:\work\antigravity\businesshub-studio\.review-15b-r1-mx7qr6ww` | dir | 187083731 | `2026-12-03T09:06:51.5891074-07:00` | untracked (`ls-files=0`, `check-ignore=none`, `?? businesshub-studio/.review-15b-r1-mx7qr6ww/`, nested `!!` in `app/dist`, `app/node_modules`, `server/dist`, `server/node_modules`) | `git grep`: none; `worktree`: none; `branch`: none; `docs/scripts`: none; `artifacts`: 4, first `artifacts/ws1-visual-study-2026-12-02/impl/review-slice-15b-role1-round-1.md:33` | `archive` — `review-slice-15b-role1-round-1.md:33` cites `mobile-control.log`/`names.log`/`gate-control.log` kept in this copy; archive root logs before deleting the 187 MB clone. |
 | 3 | `D:\work\antigravity\businesshub-studio\.review-f1s2-r2-217a249b` | dir | 180099920 | `2026-12-03T04:11:31.7689801-07:00` | untracked (`ls-files=0`, `check-ignore=none`, `?? businesshub-studio/.review-f1s2-r2-217a249b/`, nested `!!` in `app/dist`, `app/node_modules`, `app/test-results`, `server/dist`, `server/node_modules`) | `git grep`: none; `worktree`: none; `branch`: none; `docs/scripts`: none; `artifacts`: 2, first `artifacts/ai-modes-feasibility-20261202/amendment-a1/r2/impl/review/acceptance-f1-s2-r3-he.md:14` | `delete-after-review` — Round 2 outcome is already captured in `round-2-outcome-f1-s2.md:8`; `acceptance-f1-s2-r3-he.md:14` left it for housekeeping review before deletion. |
@@ -114,7 +114,7 @@ Both `git -C D:\work\antigravity status --porcelain` and `git -C D:\work\antigra
 ## Round 2 Remediation Cross-Reference
 
 | Item | What Changed | Lines |
-|---|---|---|
+| --- | --- | --- |
 | R1 | Corrected total byte sum from `1,516,421,547` (~1.41 GiB) to `1,466,447,799` bytes (~1.37 GiB) while keeping `15` directories, `1` file. | L10 |
 | R2 | Documented fixed-string search scope across `artifacts\**\*.md`/`*.txt` (1,719 non-`node_modules` files + 2,550 `node_modules` doc/txt files checked separately) and `app\artifacts` (0 files); added `artifacts:` hit counts and first hits on all 16 inventory rows (reproducing #2 = 4, #3 = 2, #6 = 2); updated Proposed Action to `archive` on #2, #6, #7 and updated reasons on #3, #8, #9, #16. | L32, L51–L66 |
 | R3 | Added `businesshub-studio\.git` measurement (`3,631,864` bytes, `2,673` files, `v12-review-0ddbc4f6..v20-review`, excluded under `.git` rule); clarified `docs` holds 3 tracked files so `businesshub-studio` sums to 75 tracked files; refreshed `docs/operations` listing noting concurrent `audit-pass2-instructions-framework-backend.md` (plus `audit-pass2-crosscheck-role1.md` and `audit-pass2-instructions-frontend-art.md`). | L12, L40, L43–L44, L103–L112 |

@@ -17,7 +17,7 @@ description: Independent read-only audit by Role 2 of Role 1, Backend Lead, and 
 ## Audited Sources & Parity
 
 | Bot | Bot ID | `SOUL.md` Size | `SOUL.md` SHA-256 | `bots.json` `soulDrift` & Parity | Read Status | Findings |
-|---|---|---:|---|---|---|---|
+| --- | --- | ---: | --- | --- | --- | --- |
 | Framework Builder & Reviewer (Role 1) | `b052091b-1f57-48ee-aab4-9d074f2efeb7` | 13,091 B | `93AB0693FB8814CD2E5B9B5A96B6506BF29131866B39DAC71903D84299C62F67` | `soulDrift=False`, byte-exact match | Readable | 5 |
 | Backend Lead | `ac3fa49e-acc1-4a45-9a0b-60d72f1a460e` | 10,447 B | `62C56EF04AEF41E9BC53757194BE918271A8F3C57B8F40ABC22B61A133108267` | `soulDrift=False`, byte-exact match | Readable | 4 |
 | Backend Assistant | `77a1b8ce-0ee8-4adc-82f4-2e49e062ec56` | 7,742 B | `9C579F77255C147846D312407AD7C655DE7AA85B8DC5CB66581757C79E8023CB` | `soulDrift=False`, byte-exact match | Readable | 6 |

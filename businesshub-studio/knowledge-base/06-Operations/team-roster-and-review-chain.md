@@ -12,7 +12,7 @@ Operational roster, review routing, and thread conventions for the BusinessHub S
 ## 11-bot roster
 
 | Department | Bot | Role & Scope | Reports To / Line |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `businesshub-studio` | `He` | Chief of Staff and Project Owner; Track B dispatch, sole `Businesshub` room poster, consolidation, Ryan escalations | Ryan |
 | `businesshub-studio Framework & Backend` | `Framework Builder & Reviewer (Role 1)` | Chief of Staff, Backend Line Lead, and Audit Reviewer | Co-leads with Role 2 / He |
 | `businesshub-studio Framework & Backend` | `Backend Lead` | Core backend implementation; accepts Backend Assistant; non-force push and draft PRs on non-`main` branches | Role 1 |

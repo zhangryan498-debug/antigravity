@@ -5,7 +5,7 @@ description: Structured project knowledge for businesshub-studio. Owner He. Tidi
 ## BusinessHub Studio knowledge base
 
 | Folder | Holds |
-|---|---|
+| --- | --- |
 | 01-Product | [[product-definition]], mature-product scope |
 | 02-Architecture | Codebase facts and issues: [[businesshub-readthrough]] |
 | 03-Decisions | Ryan's and He's standing decisions: [[decision-log-he-memory]] |
@@ -20,7 +20,7 @@ Rules: no tokens, secrets or .env content anywhere in this vault (credentials ar
 ## Added & linked pages (2026-12-11)
 
 | Folder | Added / newly linked pages |
-|---|---|
+| --- | --- |
 | 00-Index | [[project-overview]], [[glossary]] |
 | 02-Architecture | [[repo-and-branch-map]] |
 | 06-Operations | [[team-roster-and-review-chain]], [[operating-rules-addendum-2026-12-11]], [[kb-gap-audit-2026-12-11]], [audit-2026-12-10-tools-prompts-constraints](../../docs/operations/audit-2026-12-10-tools-prompts-constraints.md) |
@@ -30,5 +30,5 @@ Rules: no tokens, secrets or .env content anywhere in this vault (credentials ar
 ## Added & linked pages (2026-12-14)
 
 | Folder | Added / newly linked pages |
-|---|---|
+| --- | --- |
 | 07-Reviews-and-PRs | [[pr-register-addendum-2026-12-14]] |

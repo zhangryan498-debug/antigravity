@@ -15,7 +15,7 @@ Historical snapshots [[pr-register]] (baseline `5aec9807`, PRs `#2`–`#15`) and
 ### PR count reconciliation (`#1`–`#103`)
 
 | Range | Total | MERGED | OPEN (Draft / Ready) | CLOSED (Draft / Ready) |
-|---|---:|---:|---|---|
+| --- | ---: | ---: | --- | --- |
 | `#1`–`#103` | 103 | 92 | 4 (`4` draft / `0` ready) | 7 (`6` draft / `1` ready) |
 | `#1`–`#22` | 22 | 19 | 0 (`0` draft / `0` ready) | 3 (`2` draft / `1` ready) |
 | `#23`–`#103` | 81 | 73 | 4 (`4` draft / `0` ready) | 4 (`4` draft / `0` ready) |
@@ -32,7 +32,7 @@ Historical snapshots [[pr-register]] (baseline `5aec9807`, PRs `#2`–`#15`) and
 Covers all `48` post-`2026-12-11` merges in the governance, rule-checks, KB, WS1, WS3, maintenance, and retro lines (`#5`–`#18`, `#20`, `#22`–`#29`, `#32`–`#49`, `#52`–`#55`, `#64`, `#68`, `#82`).
 
 | PR | Merged (UTC) | Branch (`head` -> `base`) | Merge Commit | Scope & verified summary |
-|---|---|---|---|---|
+| --- | --- | --- | --- | --- |
 | #5 | 2026-12-11 | `retro/f1-selector-tests` -> `retro/base-3e4eabe5` | `18247364` | Test W1-S8-F01 selector lifecycle and default-unavailable state (into retro base; on `main` via #41). |
 | #6 | 2026-12-11 | `retro/b1-model-write-tests` -> `retro/base-3e4eabe5` | `bdfdd7e3` | Test stale remembered-model writes for W1-S6-F01 (into retro base; on `main` via #41). |
 | #7 | 2026-12-11 | `retro/f2-wiring-unknown-test` -> `retro/base-3e4eabe5` | `176b3adc` | Test W1-S1-F01 unknown-outcome controller reconciliation (into retro base; on `main` via #41). |
@@ -87,7 +87,7 @@ Covers all `48` post-`2026-12-11` merges in the governance, rule-checks, KB, WS1
 Covers all `18` M2 Multi-Site & Addendum A1 PRs (`#50`, `#51`, `#56`–`#63`, `#70`, `#74`–`#77`, `#80`, `#85`, `#87`), closing with M2-S10 Round 3 zero-defect visual and `zh-CN` copy QA sign-off (`06aebd0f`).
 
 | PR | Merged (UTC) | Branch (`head` -> `base`) | Merge Commit | Scope & verified summary |
-|---|---|---|---|---|
+| --- | --- | --- | --- | --- |
 | #50 | 2026-12-12 | `m2/s6a-local-multisite` -> `main` | `fdea9285` | M2-S6a local multi-site domain support. |
 | #51 | 2026-12-12 | `m2/s2-migration-006` -> `main` | `8e645793` | M2-S2 add tenant sites migration 006 and migrate workspaces. |
 | #56 | 2026-12-12 | `m2/s1-ui-copy-spec` -> `main` | `ce6cb572` | M2-S1 multi-site UI copy, WS1 badge token, and 3-part error spec. |
@@ -112,7 +112,7 @@ Covers all `18` M2 Multi-Site & Addendum A1 PRs (`#50`, `#51`, `#56`–`#63`, `#
 Covers all `23` merged Sweep #11 PRs through PR `#102` (`04687a58`), with all merged §3.5 checkpoints accepted.
 
 | PR | Merged (UTC) | Branch (`head` -> `base`) | Merge Commit | Scope & verified summary |
-|---|---|---|---|---|
+| --- | --- | --- | --- | --- |
 | #65 | 2026-12-13 | `sweep11/s11-b1-input-contract` -> `main` | `5e077c7b` | S11-B1 custom AI input contract. |
 | #66 | 2026-12-13 | `sweep11/s11-c1-copy-spec` -> `main` | `ec24f45d` | S11-C1 Sweep #11 UI copy specification. |
 | #67 | 2026-12-13 | `sweep11/s11-b2-checked-transport` -> `main` | `3bd6faeb` | S11-B2 checked transport layer. |
@@ -142,7 +142,7 @@ Covers all `23` merged Sweep #11 PRs through PR `#102` (`04687a58`), with all me
 Pre-baseline closed PRs `#1` (`2026-12-03`) and `#21` (`2026-12-10`) remain recorded in [[pr-register-addendum-2026-12-11]]. Together with the `5` PRs below, total unmerged closed PRs across `#1`–`#103` equal `7`.
 
 | PR | State | Branch (`head` -> `base`) | Closed (UTC) | Scope & closure note |
-|---|---|---|---|---|
+| --- | --- | --- | --- | --- |
 | #19 | `CLOSED` (draft) | `retro/b6-migration-backup-tests` -> `retro/base-3e4eabe5` | 2026-12-11 | Superseded by PR #25 and PR #32 backports onto `main`. |
 | #30 | `CLOSED` (draft) | `scratch/rules-ci-violation` -> `rules/wire-checks-ci` | 2026-12-11 | Throwaway rule-step red CI verification probe. |
 | #31 | `CLOSED` (draft) | `scratch/rules-ci-violation-2` -> `rules/wire-checks-ci` | 2026-12-11 | Throwaway r2 rule-step red CI verification probe. |
@@ -152,7 +152,7 @@ Pre-baseline closed PRs `#1` (`2026-12-03`) and `#21` (`2026-12-10`) remain reco
 ## Current open / held Draft PRs (`2026-12-14`)
 
 | PR | State | Branch (`head` -> `base`) | Head SHA | Scope & hold status |
-|---|---|---|---|---|
+| --- | --- | --- | --- | --- |
 | #81 | `OPEN` (draft) | `ws3/option2-stage-a-live-adapters` -> `main` | `48ffa67a` | WS3 Option 2 Stage A live adapters (partial); held under `worker1`/`WS3` live-run HOLD. |
 | #93 | `OPEN` (draft) | `sweep11/s11-f2-custom-settings-integration` -> `sweep11/s11-b4c-consent-policy` | `15f89498` | Earlier S11-F2 draft targeting B4c branch; held open (S11-F2 R2 landed on `main` via PR #96). |
 | #100 | `OPEN` (draft) | `sweep11/s11-f3a-single-generation-ui` -> `main` | `11053449` | S11-F3a private custom single-generation UI and live Q02(d) spend alerts; paused on Codex weekly limit. |

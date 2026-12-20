@@ -15,7 +15,7 @@ The existing page [[pr-register]] lists `main` at `5aec9807`, marks PRs #2–#4 
 ## Verified PR register (#1–#22)
 
 | PR | State | Branch (`head` -> `base`) | Head SHA | Scope & latest verified status |
-|---|---|---|---|---|
+| --- | --- | --- | --- | --- |
 | #1 | `CLOSED` (ready) | `chore/env-setup` -> `main` | `e043d37d` | Environment setup config; closed per Ryan (2026-12-03). |
 | #2 | `MERGED` (ready) | `m1/candidate` -> `main` | `de6f10b1` | M1 candidate / U-17; merged into `origin/main` at `d412180` (2026-12-11). |
 | #3 | `MERGED` (ready) | `ws1/visual-redesign` -> `main` | `ee31c258` | WS1 visual redesign; merged into `origin/main` at `5454f131` (2026-12-11). |

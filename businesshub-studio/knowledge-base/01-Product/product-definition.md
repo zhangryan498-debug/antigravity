@@ -24,7 +24,7 @@ BusinessHub Studio is an e-commerce operations workspace for a merchant team. On
 ## 4. Core function list (status at main 5aec9807)
 
 | Function | Status |
-|---|---|
+| --- | --- |
 | Product catalog and SKUs | in code |
 | Detail pages and storefront builder with preview and export | in code; preview and export differ (known issue) |
 | Workflows, task board, scheduled automations | in code |

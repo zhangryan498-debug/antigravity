@@ -10,7 +10,7 @@ aliases:
 Canonical operational terms for BusinessHub Studio (`businesshub-studio`).
 
 | Term | Definition |
-|---|---|
+| --- | --- |
 | **Track A** | Milestone or complex workflow. Role 1 and Role 2 converge the framework in parallel, dispatch slices to their lines, and run alternating cross-review until both sign `APPROVED` on the same frozen revision in the same round. |
 | **Track B** | Small requirement or task workflow. He dispatches directly to Backend Lead, Frontend Lead, or Art Director; the lead or director accepts assistant work first, and the line reviewer (Role 1 for backend; Role 2 for frontend and art) is the sole independent acceptor with no cross-review. |
 | **Role 1** | `Framework Builder & Reviewer (Role 1)`: Chief of Staff, Backend Line Lead, and Audit Reviewer (`businesshub-studio Framework & Backend`); serves as Track A co-architect and cross-reviewer, and Track B sole backend acceptor. |

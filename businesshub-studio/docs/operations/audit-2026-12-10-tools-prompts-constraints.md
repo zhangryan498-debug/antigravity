@@ -9,7 +9,7 @@ Disposition key: keep / optimize / remove. Reason key: NI = negative impact, CC 
 ## Tools on worker1
 
 | Name | Disposition | Reason | Change made |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | ffmpeg 9.1 (user scope) | keep | OK: video assembly lane | none |
 | Gemini web station (gemlatch v0.5.1, delegate script, lanes retro/prog) | keep | OK; scope widened by rule G1 | rule G1 added (applied) |
 | gflow render lane (100 credits per run) | keep | OK | none |
@@ -20,7 +20,7 @@ Disposition key: keep / optimize / remove. Reason key: NI = negative impact, CC 
 ## Prompt assets
 
 | Name | Disposition | Reason | Change made |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | He MEMORY.md WS3 entry (said r3 pending) | optimize | OUT | superseded with r6 status (applied, read back) |
 | Frontend & Art shared description (said no video work) | optimize | OUT | fixed 07:51 MT, re-verified 08:1x MT (0 occurrences) |
 | Art Director, Frontend Lead, Backend Lead standing instructions | keep | updated 2026-12-10 (video, push permission), read back | none in this pass |
@@ -31,7 +31,7 @@ Disposition key: keep / optimize / remove. Reason key: NI = negative impact, CC 
 ## Running constraints
 
 | Name | Disposition | Reason | Change made |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | No host install outside He's remit (2026-12-09) | optimize | CC: blocked free mature tools | replaced for free mature tools by rule T1 (applied) |
 | Gemini web for retrospectives and programming only | optimize | OUT | widened by rule G1 to online search (applied) |
 | One tab per lane, no new chats | keep | OK: prevents lost context and duplicate runs | none |

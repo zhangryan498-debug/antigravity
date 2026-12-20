@@ -524,7 +524,7 @@ function runC9(root) {
     let header = section + 1;
     while (lines[header] === '') header++;
     if (section < 0 || admissionCells(lines[header] ?? '').join('|') !== 'Path|Git status|Purpose and rule' ||
-        !/^\|---\|---\|---\|$/.test(lines[header + 1] ?? '') || !lines[header + 2]?.startsWith('|')) {
+        !/^\|(?:[ \t]?---[ \t]?\|){3}$/.test(lines[header + 1] ?? '') || !lines[header + 2]?.startsWith('|')) {
       throw new Error('missing path-status table');
     }
     const git = (cwd, args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trimEnd();

@@ -3,7 +3,7 @@ title: PR register
 description: All BusinessHub Studio PRs, state and last verdict. Every PR is a draft; main is 5aec9807.
 ---
 | PR | Branch @ head | Content | Last verdict |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | #2 | m1 candidate | M1 / U-17 | merge-held (exact-SHA rule) |
 | #3 | ws1/visual-redesign | WS1 redesign + interim ws1-check.yml | merge-held |
 | #4 | - | merge-held | merge-held |

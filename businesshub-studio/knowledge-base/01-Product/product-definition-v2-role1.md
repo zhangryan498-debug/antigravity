@@ -34,7 +34,7 @@ git.exe grep -n -I -i -E -e '<pattern>' 5454f131 -- app/src server/src server/sq
 ```
 
 | Function | Status | Evidence at `5454f131` |
-|---|---|---|
+| --- | --- | --- |
 | Product catalog, SKUs, import and media | in code | `app/src/features.tsx@5454f131` (`Catalog`) and `app/src/domain/model.ts@5454f131` (`productInputSchema`) cover the product record, SKU, price, stock and images. `app/src/domain/csvImport.ts@5454f131` validates imports, `app/src/domain/shopifyCsv.ts@5454f131` reads and writes Shopify CSV, and `app/src/domain/imageStorage.ts@5454f131` stores images in IndexedDB. |
 | Variant families and site-specific assortment | partial | `app/src/domain/model.ts@5454f131` defines one SKU, price and stock count per product record and a single `SiteDraft` with selected product IDs. A parent/variant model and per-site publication records were not found. Search `productVariant\|variantSchema\|optionValues\|ProductSitePublication\|sitePublicationSchema`. |
 | Storefront and product detail page builder, preview and ZIP export | in code | `app/src/features.tsx@5454f131` (`Builder`, `InteractiveStorefrontCanvas`) and `app/src/domain/staticExport.ts@5454f131` (`buildStaticSite`, `packageStaticSite`) use shared theme tokens. A preview thumbnail button switches the main image. Export lays out thumbnails as static images. |

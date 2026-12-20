@@ -744,7 +744,12 @@ function* registryOperation(input: Omit<RegistryInput,"action"> & {action: Regis
     if (current.revision !== action.revision) throw new VersionConflictError(current.revision);
     const archive = action.kind === "archive";
     if (archive === (row.lifecycle_status === "archived")) return yield* project(row,true);
-    if (!archive) yield* checkCapacity(tenantId);
+    if (archive) {
+      const [blocked] = yield [`SELECT 1 FROM site_environments WHERE tenant_id=? AND site_id=? AND status IN ('live','degraded')
+        UNION ALL SELECT 1 FROM hosted_jobs WHERE tenant_id=? AND site_id=? AND status IN ('queued','running')
+        AND operation IN ('preview_stage','production_publish','production_rollback') LIMIT 1`,tenantId,siteId,tenantId,siteId];
+      if (blocked) throw new WorkspaceChangeError(409,"SITE_HOSTING_ACTIVE","Unpublish before archiving");
+    } else yield* checkCapacity(tenantId);
     revision = current.revision + 1;
     yield ["UPDATE sites SET lifecycle_status=?,archived_at=?,site_revision=?,updated_at=? WHERE tenant_id=? AND id=?",archive ? "archived" : current.releases.length ? "active" : "draft",archive ? now : null,revision,now,tenantId,siteId];
     if (siteId === "site-default") {
@@ -1319,9 +1324,9 @@ export function* commitEnvironmentSwitch(input: EnvironmentSwitch): Generator<St
   return { generation: Number(rows[0].generation) };
 }
 
-type DueJob = { tenantId: string; siteId: string; jobId: string; operation: "asset_validate" | "domain_verify" | "preview_stage" | "production_publish" };
+type DueJob = { tenantId: string; siteId: string; jobId: string; operation: "asset_validate" | "domain_verify" | "preview_stage" | "production_publish" | "production_rollback" };
 const dueJobSql = `SELECT tenant_id AS "tenantId",site_id AS "siteId",job_id AS "jobId",operation
-  FROM hosted_jobs WHERE operation IN ('asset_validate','domain_verify','preview_stage','production_publish')
+  FROM hosted_jobs WHERE operation IN ('asset_validate','domain_verify','preview_stage','production_publish','production_rollback')
   AND ((status='queued' AND next_run_at<=?) OR
        (status='running' AND (lease_expires_at IS NULL OR lease_expires_at<=?)))
   ORDER BY next_run_at,tenant_id,site_id,job_id LIMIT 1`;
@@ -2821,7 +2826,7 @@ export class PostgresRepository implements Repository {
   }
 
   async hosting(input: HostingInput) {
-    return this.runSiteOperation(input, hostingOperation(input,visibleRolesSql,visibleRoles), input.method === "GET", undefined, input.action==="releases" && input.method==="POST");
+    return this.runSiteOperation(input, hostingOperation(input,visibleRolesSql,visibleRoles), input.method === "GET", undefined, (input.action==="releases" || input.action==="rollback") && input.method==="POST");
   }
 
   async siteGrant(input: GrantInput) { return this.runSiteOperation(input,grantOperation(input)); }

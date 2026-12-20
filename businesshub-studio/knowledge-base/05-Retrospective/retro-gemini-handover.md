@@ -18,6 +18,7 @@ Holds still in force: PRs #2-#4 merge-held, main at 5aec9807, no Mac r4 release 
 ## (b) Already credited at 3e4eabe5 - do NOT re-read
 
 (From He's work log 2026-12-06/07. Paths under `businesshub-studio/app/src/...` unless noted.)
+
 - `App.tsx` 1-3,265 (all)
 - `DefaultModelSettings.tsx` (all)
 - `GenerationModelField.tsx` 1-53 (all)
@@ -41,6 +42,7 @@ Holds still in force: PRs #2-#4 merge-held, main at 5aec9807, no Mac r4 release 
 ## (d) Findings recorded so far
 
 No ID'd findings register with severities exists in He's records; Role 1 receipts are summarized in He's log only. The lines below quote those summaries. `HO-nn` are handover labels (added 2026-12-09 for de-duplication), not original IDs. Severity: not recorded for any of them.
+
 - HO-01 `DefaultModelSettings.tsx`: "Collapsing the panel during a save can hide a save error and discard the pending selection."
 - HO-02 `ModelSelector.tsx`: "The selector can show the default-model hint even after an explicit model is selected."
 - HO-03 `cloudFeatures.tsx`: "a delayed refresh can overwrite a newer workspace snapshot."
@@ -59,6 +61,7 @@ No ID'd findings register with severities exists in He's records; Role 1 receipt
 2. NEXT: same file 251-500
 3. same file 501-600
 4+. Not yet itemized: the rest of the 7,431-7,954 open lines must be derived from `git ls-tree -r 3e4eabe5` minus section (b). First job after slice 3: a recon slice that lists remaining files and line counts.
+
 - Closed slice thread e66345be ("model selector wiring source lines 1-250"): no completion receipt found in He's records; slice 1 stays first.
 
 ## (f) Six retrospective questions - final synthesis not started

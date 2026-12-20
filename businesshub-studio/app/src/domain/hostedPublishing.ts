@@ -110,9 +110,24 @@ export const hostingErrorSchema = z.strictObject({
   error: z.strictObject({ code: hostingErrorCodeSchema, message: z.string() }),
 });
 
+export const HOSTED_ACTIVE_POLICY_VERSION = "m3-r8" as const;
+const lowerDigest = z.string().regex(/^[a-f0-9]{64}$/);
+export const assetContentType = z.enum(["image/png", "image/jpeg", "image/webp"]);
+const assetFields = { productId: id, mediaRefId: id, inputSha256: lowerDigest };
+export const hostedAssetStatusSchema = z.discriminatedUnion("validationState", [
+  z.strictObject({
+    ...assetFields, validationState: z.literal("verified"), sanitizedSha256: lowerDigest,
+    measuredMime: assetContentType, width: positive, height: positive, bytes: positive,
+  }),
+  z.strictObject({
+    ...assetFields, validationState: z.enum(["reserved", "quarantined", "rejected", "abandoned"]),
+    sanitizedSha256: z.null(), measuredMime: z.null(), width: z.null(), height: z.null(), bytes: z.null(),
+  }),
+]);
+
 // r8 6A metadata only. The bounded binary stream is separate.
 export const assetConsentSchema = z.strictObject({
-  consentConfirmed: z.literal(true), productId: id, mediaRefId: id, sourceRevision: positive, inputSha256: digest,
+  consentConfirmed: z.literal(true), ...assetFields, sourceRevision: positive,
 });
 export function buildAssetConsent(input: z.input<typeof assetConsentSchema>) {
   return assetConsentSchema.parse(input);
@@ -150,9 +165,16 @@ export const rollbackAcceptedSchema = z.strictObject({
   releaseId: id, releaseNumber: positive, version: z.literal(1), jobId: id, statusPath: id,
 });
 
-// Strict scalar projections only, pending the nested response contracts (r8:851-852).
+export const previewAccessTokenSchema = z.strictObject({ token: z.string().regex(/^[A-Za-z0-9_-]{43}$/) });
+export const releaseTransitionSchema = z.strictObject({
+  id, version: positive, status: z.enum(["draft", "awaiting_review", "approved"]),
+  selfApproved: z.boolean(), approvalDigest: lowerDigest.nullable(),
+});
+
+const preflight = z.strictObject({ omissions: z.array(id), warnings: z.array(id), blockingCodes: z.array(id) });
+const diffSummary = z.strictObject({ added: generation, modified: generation, removed: generation, unchanged: generation });
 const releaseFields = {
-  id, releaseNumber: positive, baseReleaseId: id.nullable(), baseGeneration: generation,
+  preflight, diffSummary, id, releaseNumber: positive, baseReleaseId: id.nullable(), baseGeneration: generation,
   canonicalHost: id, canonicalDomainEnvironment: hostingEnvironmentSchema,
   canonicalDomainBindingId: id, previewOnlyHost: z.boolean(), ...bundle,
 };
@@ -160,9 +182,28 @@ function matchesHost(fields: { previewOnlyHost: boolean; canonicalDomainEnvironm
   return fields.previewOnlyHost === (fields.canonicalDomainEnvironment === "preview");
 }
 export const captureFieldsSchema = z.strictObject({ ...releaseFields, version: z.literal(1) }).refine(matchesHost);
-export const releaseFieldsSchema = z.strictObject({
+const readFields = {
+  kind: z.enum(["standard", "rollback"]),
+  createdBy: id, submittedBy: id.nullable(), approvedBy: id.nullable(), rejectedBy: id.nullable(), publishedBy: id.nullable(),
+  checks: z.array(z.strictObject({
+    jobId: id, attempt: positive, checkName: id, passed: z.boolean(), detailCode: id.nullable(),
+    checkStage: z.enum(["preflight", "stage", "health_probe", "commit", "cache_retire"]),
+  })),
   ...releaseFields, version: positive, sourceWorkspaceRevision: positive, sourceSiteRevision: positive,
   approvedDomainBindingId: id.nullable(), approvedDomainGeneration: domainGenerationSchema.nullable(),
   approvedPolicyVersion: id.nullable(), jobId: id.nullable(),
   status: z.enum(["draft", "awaiting_review", "approved", "publishing", "published", "failed", "rolled_back"]),
-}).refine(matchesHost);
+};
+export const releaseFieldsSchema = z.strictObject(readFields).refine(matchesHost);
+export const releaseDetailSchema = z.strictObject({ ...readFields, approvalDigest: lowerDigest.optional() })
+  .refine(matchesHost)
+  .refine(row => row.status === "approved" || !("approvalDigest" in row));
+export const releasesSchema = z.strictObject({ releases: z.array(releaseFieldsSchema), nextCursor: id.nullable() });
+export const releaseDiffSchema = z.strictObject({
+  baseReleaseId: id.nullable(), ...preflight.shape, nextCursor: id.nullable(),
+  items: z.array(z.strictObject({
+    itemKind: z.enum(["site_config", "theme", "page", "product", "asset", "sitemap", "robots"]),
+    stableItemId: id, changeType: z.enum(["added", "modified", "removed", "unchanged"]),
+    outputPath: id.nullable(), ordinal: generation,
+  })),
+});

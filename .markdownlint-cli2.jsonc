@@ -9,13 +9,13 @@
     "MD022": true, // 47 on dfb45db3
     "MD025": true, // 17 on dfb45db3
     "MD031": true, // 17 on dfb45db3
-    "MD032": false, // 30 on dfb45db3
+    "MD032": true, // 30 on dfb45db3
     "MD033": false, // 490 on dfb45db3
     "MD036": true, // 2 on dfb45db3
     "MD038": true, // 7 on dfb45db3
     "MD041": true, // 2 on dfb45db3
     "MD047": true, // 4 on dfb45db3
-    "MD058": false, // 10 on dfb45db3
+    "MD058": true, // 10 on dfb45db3
     "MD060": true // 302 on dfb45db3
   }
 }

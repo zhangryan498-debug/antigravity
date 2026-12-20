@@ -61,6 +61,7 @@ Consumers never enter the workspace; they interact only with published storefron
 ## 4. Core Function List & Evidenced Status (at `main` `5454f131`)
 
 Status legend:
+
 - **`in code`**: Core defined capability works end-to-end in `main@5454f131` (future roadmap expansions noted explicitly).
 - **`partial`**: Real implementation exists in `main@5454f131`, but material parts of the defined capability are missing, unwired, or unverified.
 - **`not yet`**: No implementation exists in `main@5454f131` (backed by `"not found"` and exact `git grep` search).

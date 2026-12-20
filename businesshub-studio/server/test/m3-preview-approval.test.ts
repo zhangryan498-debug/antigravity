@@ -349,8 +349,10 @@ it("isolates issuance headers and rejects keys before receipt access",()=>withAc
   const revoke=await api("/hosting/revocations",{targetKind:"product",targetId:"p",reason:"withdraw"},randomUUID());
   expect(revoke.status).toBe(201);
   assertHostingHeaders(revoke.raw,false);
-  for (const result of [await api(issue,null,undefined,true,"GET"),await api(issue+"/extra"),
-    await api(issue.replace("preview-access","submit"))]) expect(result.status).toBe(404);
+  for (const result of [await api(issue,null,undefined,true,"GET"),await api(issue+"/extra")]) expect(result.status).toBe(404);
+  const keylessSubmit=await api(issue.replace("preview-access","submit"));
+  expect(keylessSubmit.status).toBe(400);
+  expect(JSON.parse(keylessSubmit.text).error.code).toBe("IDEMPOTENCY_KEY_REQUIRED");
   expect((await api(issue,{expectedPreviewGeneration:4,extra:"private-fixture-marker"})).status).toBe(422);
   const denied=await api(issue,undefined,key);
   expect(denied.status).toBe(400);

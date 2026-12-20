@@ -31,6 +31,7 @@ The operator uses Overview, Catalog, Storefront, Automations, Tasks and Cloud. T
 ## 4. Functions
 
 The status column describes the pinned implementation. Delivery requirements are identified in the findings and §6.
+
 - **in code** means the stated capability has an application path at the pin.
 - **partial** means a material subset or component exists and the stated capability has an identified gap.
 - **not yet** means the stated capability had no functional match in the pinned implementation search.

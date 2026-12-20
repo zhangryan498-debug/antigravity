@@ -11,6 +11,7 @@ The Gemini web station on worker1 (Gemlatch-w1) is used for three kinds of work,
 ## T1. Online access and GitHub Skill/tool installation (Ryan, 2026-12-10)
 
 Online search for project information is allowed during project work. A bot may install a Skill or tool from GitHub that the project's development needs, without asking Ryan, only when it meets both admission standards:
+
 1. Development mature: a tagged release or a stable default branch with commits in the last 6 months, a licence that allows our use, documentation for the use we need, and visible adoption (issues answered, users beyond the author). Install a pinned tag or commit, never a moving branch.
 2. No negative impact on the project: free (no spending), no external account authorisation or credentials, no change to main, CI pipelines or other bots' permissions, no change to the repository's dependency versions, installed user-scope or in a project-local folder, install scripts read before running, reversible by an uninstall step, and no conflict with these rules. Imported Skills arrive switched off and are enabled only after their SKILL.md is read.
 Before installing, record the evaluation against both standards in D:\work\antigravity\businesshub-studio\knowledge-base\06-Operations\tool-admissions.md (canonical absolute path; use it from every worktree). If either standard is not clearly met, do not install: collect it for Ryan with what it is, why it is needed, what it blocks and the options. Anything that costs money, needs an account, or changes main stays with Ryan.

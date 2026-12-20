@@ -3,7 +3,7 @@ title: BusinessHub Studio product definition
 description: Role 1 draft of the owner's product definition for Track A convergence.
 ---
 
-# BusinessHub Studio product definition v2 · Role 1 draft
+## BusinessHub Studio product definition v2 · Role 1 draft
 
 ## 1. What the product is
 

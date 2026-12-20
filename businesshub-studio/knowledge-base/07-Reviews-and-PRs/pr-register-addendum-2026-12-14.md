@@ -6,7 +6,7 @@ aliases:
   - PR Register 2026-12-14
   - Post-M2 Sweep 11 PR Register
 ---
-# BusinessHub Studio — PR Register Addendum (2026-12-14)
+## BusinessHub Studio — PR Register Addendum (2026-12-14)
 
 ## Baseline and non-destructive notice
 

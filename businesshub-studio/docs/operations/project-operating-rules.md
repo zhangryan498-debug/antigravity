@@ -2,7 +2,7 @@
 title: BusinessHub Studio project operating rules
 description: Standing operating rules for all businesshub-studio bots. Owner He. Rules added 2026-12-10 on Ryan's brief.
 ---
-# Project operating rules (businesshub-studio)
+## Project operating rules (businesshub-studio)
 
 ## G1. Gemini web division of labour (Ryan, 2026-12-10)
 

@@ -3,7 +3,7 @@ title: Audit pass 2 — Framework & Backend standing instructions
 description: Independent read-only audit by Role 2 of Role 1, Backend Lead, and Backend Assistant standing instructions (SOUL.md and bots.json profile metadata). Uncommitted.
 ---
 
-# Audit Pass 2: Framework & Backend Bot Instructions
+## Audit Pass 2: Framework & Backend Bot Instructions
 
 - **Auditor:** Framework Builder & Reviewer (Role 2) (cross-department independent read-only audit; He accepts, Role 1 cross-checks)
 - **Date:** 2026-12-10

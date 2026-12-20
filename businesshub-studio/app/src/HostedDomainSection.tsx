@@ -59,6 +59,11 @@ export function domainSetup(
       expectedDomainGeneration: domain.domainGeneration,
     });
     if (accepted.targetId !== domain.id) throw "INVALID_STATE";
+    // Once accepted, even an unsuccessful job can advance the domain generation.
+    return pollVerification(domain, accepted.jobId).catch(formatHostedError);
+  }
+
+  async function pollVerification(domain: Domain, jobId: string): Promise<undefined> {
     for (let attempt = 0; attempt < 30 && current(); attempt++) {
       if (attempt) {
         await new Promise<void>((resolve) => {
@@ -72,9 +77,9 @@ export function domainSetup(
         });
       }
       if (!current()) return;
-      const job = await client.job(accepted.jobId);
+      const job = await client.job(jobId);
       if (!current()) return;
-      if (job.jobId !== accepted.jobId || job.targetId !== domain.id) throw "INVALID_STATE";
+      if (job.jobId !== jobId || job.targetId !== domain.id) throw "INVALID_STATE";
       if (job.status === "succeeded") return;
       if (job.status === "failed" || job.status === "dead_letter") throw job.safeErrorCode;
     }
@@ -95,7 +100,7 @@ export function domainSetup(
       if (!/^[a-z0-9.-]+$/i.test(action.hostname.trim())) throw "VALIDATION_FAILED";
       await client.register(key, { ...base, hostname: action.hostname });
     } else if (action.kind === "verify" && domain) {
-      await verify(domain, key);
+      return verify(domain, key);
     } else if (action.kind === "promote" && domain && ready(domain)) {
       await client.promote(domain.id, key, { ...base, expectedDomainGeneration: domain.domainGeneration });
     } else throw "DOMAIN_NOT_READY";
@@ -108,7 +113,7 @@ export function domainSetup(
     let error: string | undefined;
     try {
       if (action.kind !== "refresh") {
-        await mutate(action);
+        error = await mutate(action);
         // A failed refresh must not offer the pre-mutation actions again.
         if (current()) slots = [];
       }
@@ -120,7 +125,7 @@ export function domainSetup(
         return { env, domain: active.find((d) => d.isPrimary) ?? active[0] };
       });
     } catch (err) {
-      error = formatHostedError(err);
+      error ??= formatHostedError(err);
     } finally {
       busy = false;
       if (current()) update({ slots, busy, error });
@@ -174,7 +179,7 @@ export function DomainCards({ view, run }: { view: View; run: (action: Action) =
                       <input
                         name="hostname"
                         pattern="[a-zA-Z0-9.\-]+"
-                        title="?????????????"
+                        title="域名只能含字母、数字、点和连字符"
                         required
                         autoCapitalize="none"
                         spellCheck={false}

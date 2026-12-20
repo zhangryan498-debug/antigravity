@@ -235,6 +235,7 @@ it("renders localized Shopify rejection and hides diagnostics", async () => {
   expect(h.html()).toContain(
     "不支持第三方平台域名。*.myshopify.com 等地址属于平台，Studio 不能在其上发布。改用你自己拥有的自定义域名。",
   );
+  expect(h.html()).toContain('name="hostname"');
   expect(h.html()).not.toMatch(/422|private diagnostic/);
   expect(renderToStaticMarkup(createElement(HostedDomainSection, { session: null, siteId: "site" }))).toBe(
     "",
@@ -278,25 +279,80 @@ it.each(["accountId", "tenantId", "siteId", "logout", "unmount"])(
   },
 );
 
-it.each(["cancel", "timeout", "failed"])("bounds job polling and clears timers on %s", async (outcome) => {
+it("renders Chinese hostname validation guidance on both inputs", async () => {
+  const h = harness();
+  h.list();
+  await h.run({ kind: "refresh" });
+  const inputs = h.html().match(/<input\b[^>]*name="hostname"[^>]*>/g) ?? [];
+  expect(inputs).toHaveLength(2);
+  for (const input of inputs) {
+    const title = input.match(/title="([^"]*)"/)?.[1];
+    expect(title).toBe("域名只能含字母、数字、点和连字符");
+    expect(title).not.toContain("?");
+  }
+});
+
+const accepted = { jobId: job.jobId, targetId: candidate.id, statusPath: "ignored" };
+const dnsError = "DOMAIN_DNS_MISMATCH";
+const failedDomain = { ...candidate, status: "failed", lastErrorCode: dnsError, domainGeneration: 4 };
+
+it.each(["failed", "dead_letter"])("refreshes after %s and retries with the new generation", async (status) => {
+  const h = harness();
+  h.list(candidate);
+  await h.run({ kind: "refresh" });
+  h.reply(accepted, 202);
+  h.reply({ ...job, status, safeErrorCode: dnsError });
+  h.list(failedDomain);
+  await h.run({ kind: "verify", slot: h.view().slots[0] });
+  expect(h.fetcher.mock.calls.slice(4).map(([url]) => url)).toEqual([
+    expect.stringMatching(/\/environments$/),
+    expect.stringMatching(/\/domains$/),
+  ]);
+  expect(h.html()).toContain("验证失败");
+  expect(h.html()).toContain(">检查记录</button>");
+  expect(h.view().error).toBe(formatHostedError(dnsError));
+  h.reply(accepted, 202);
+  h.reply({ ...job, status: "succeeded" });
+  h.list({ ...candidate, domainGeneration: 5, status: "verified_ownership" });
+  await h.run({ kind: "verify", slot: h.view().slots[0] });
+  expect(JSON.parse(String(h.fetcher.mock.calls[6][1]?.body)).expectedDomainGeneration).toBe(4);
+  expect(h.view().error).toBeUndefined();
+});
+
+it("keeps the job error and removes stale actions if reconciliation fails", async () => {
+  const h = harness();
+  h.list(candidate);
+  await h.run({ kind: "refresh" });
+  h.reply(accepted, 202);
+  h.reply({ ...job, status: "failed", safeErrorCode: dnsError });
+  h.reply({ environments: [env] });
+  h.reply({}, 503);
+  await h.run({ kind: "verify", slot: h.view().slots[0] });
+  expect(h.fetcher).toHaveBeenCalledTimes(6);
+  expect(h.view().slots).toEqual([]);
+  expect(h.html()).not.toContain(">检查记录</button>");
+  expect(h.view().error).toBe(formatHostedError(dnsError));
+  expect(h.html()).toContain('<p role="alert">域名的 DNS 设置不正确。');
+});
+
+it.each(["cancel", "timeout"])("bounds job polling and clears timers on %s", async (outcome) => {
   vi.useFakeTimers();
   const h = harness();
   h.list(candidate);
   await h.run({ kind: "refresh" });
-  h.reply({ jobId: job.jobId, targetId: candidate.id, statusPath: "ignored" });
-  h.fetcher.mockImplementation(async () =>
-    Response.json(
-      outcome === "failed" ? { ...job, status: "dead_letter", safeErrorCode: "DOMAIN_DNS_MISMATCH" } : job,
-    ),
-  );
+  h.reply(accepted, 202);
+  for (let i = 0; i < 30; i++) h.reply(job);
+  h.list(failedDomain);
   const work = h.run({ kind: "verify", slot: h.view().slots[0] });
   await vi.advanceTimersByTimeAsync(0);
   if (outcome === "cancel") h.cancel();
   expect(vi.getTimerCount()).toBe(outcome === "timeout" ? 1 : 0);
   await vi.advanceTimersByTimeAsync(60000);
   await work;
-  expect(h.fetcher).toHaveBeenCalledTimes(outcome === "timeout" ? 33 : 4);
-  if (outcome === "failed") expect(h.view().error).toBe(formatHostedError("DOMAIN_DNS_MISMATCH"));
-  if (outcome === "timeout") expect(h.view().error).toBe(HOSTED_FALLBACK_ERROR_COPY);
+  expect(h.fetcher).toHaveBeenCalledTimes(outcome === "timeout" ? 35 : 4);
+  if (outcome === "timeout") {
+    expect(h.view().error).toBe(HOSTED_FALLBACK_ERROR_COPY);
+    expect(h.view().slots[0].domain).toEqual(failedDomain);
+  }
   expect(vi.getTimerCount()).toBe(0);
 });

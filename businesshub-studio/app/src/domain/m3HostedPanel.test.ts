@@ -524,6 +524,123 @@ function inspectHtml(h: ReturnType<typeof inspector>) {
   }));
 }
 
+const publishing = { ...release, status: "publishing" };
+const published = { ...release, status: "published", version: 4,
+  diffSummary: { ...release.diffSummary, added: 7 }, checks: [{ ...release.checks[0], attempt: 2 }] };
+
+async function runningRelease(status: string) {
+  vi.useFakeTimers();
+  const h = inspector();
+  h.reply({ releases: [publishing], nextCursor: null }, { ...release, id: "other", releaseNumber: 4 },
+    delta, publishing, queued, { ...queued, status: "running" }, { ...queued, status });
+  await h.more();
+  await h.open("r");
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(h.view().drawer?.job?.status).toBe("running");
+  return h;
+}
+
+function expectSummaries(html: string, label: string, busy: boolean, added: number) {
+  const history = html.split('aria-label="发布历史"')[1].split("</article>")[0];
+  const detail = html.split('aria-label="版本信息"')[1].split("</section>")[0];
+  for (const summary of [history, detail]) {
+    expect(summary).toContain('class="hosted-summary" aria-busy="' + busy + '"');
+    expect(summary).toContain(label);
+    expect(summary).toContain("新增 " + added);
+  }
+}
+
+it.each([
+  ["succeeded", "已完成", "published", "已发布"],
+  ["failed", "发布失败", "failed", "发布失败"],
+  ["dead_letter", "重试已耗尽", "failed", "发布失败"],
+  ["succeeded", "已完成", "approved", "已批准"],
+])("I2a reconciles %s from authoritative %s job detail (%s)", async (status, jobLabel, result, label) => {
+  const h = await runningRelease(status);
+  const before = inspectHtml(h);
+  expectSummaries(before, "发布中", true, 1);
+  expect(before).toContain('aria-label="发布任务" aria-busy="true"');
+  const row = { ...published, status: result };
+  const detail = result === "approved" ? { ...row, approvalDigest: approved.approvalDigest } : row;
+  h.reply(detail);
+  await vi.advanceTimersByTimeAsync(2000);
+  const html = inspectHtml(h);
+  expectSummaries(html, label, false, 7);
+  expect(html.split('aria-label="发布任务" aria-busy="false"')[1].split("</section>")[0]).toContain(jobLabel);
+  expect(html.split("发布历史")[0]).toBe(before.split("发布历史")[0]);
+  expect(html).toContain("私密预览 v4");
+  expect(html).toContain("线上版本 v4");
+  expect(h.view().rows).toStrictEqual([row]);
+  expect(h.view().drawer).toMatchObject({ detail, jobBusy: false, job: { status } });
+  for (const [view] of h.update.mock.calls) {
+    expect(view.rows[0]?.version === 4).toBe(view.drawer?.detail?.version === 4);
+    if (view.rows.length) expect(view.rows[0]).not.toHaveProperty("approvalDigest");
+  }
+  expect(h.fetcher.mock.calls[7][0]).toEqual(h.fetcher.mock.calls[3][0]);
+  expect(vi.getTimerCount()).toBe(0);
+  await vi.advanceTimersByTimeAsync(6000);
+  expect(h.fetcher).toHaveBeenCalledTimes(8);
+});
+
+it.each(["network", "wrong id"])("I2b retries only stale detail after %s", async failure => {
+  const h = await runningRelease("succeeded");
+  if (failure === "wrong id") h.reply({ ...published, id: "wrong-id" });
+  await vi.advanceTimersByTimeAsync(2000);
+  const html = inspectHtml(h);
+  expect(html).toContain('role="alert">版本信息可能已过期');
+  expect(html).toContain('<button type="button" aria-busy="false">刷新状态</button>');
+  expect(html).not.toMatch(/private stack|wrong-id|hidden-|RELEASE_CHECK_FAILED/);
+  expectSummaries(html, "上次状态", false, 1);
+  expect(h.view().rows).toEqual([publishing]);
+  expect(h.view().drawer).toMatchObject({ detail: publishing, jobBusy: false, job: { status: "succeeded" } });
+  expect(vi.getTimerCount()).toBe(0);
+  h.reply(published);
+  const retry = h.retry();
+  expect(inspectHtml(h)).toContain('disabled="" aria-busy="true">刷新状态');
+  await Promise.all([retry, h.retry()]);
+  expectSummaries(inspectHtml(h), "已发布", false, 7);
+  expect(inspectHtml(h)).not.toContain("可能已过期");
+  expect(h.view().drawer?.diff).toEqual(delta);
+  expect(h.fetcher.mock.calls[8][0]).toEqual(h.fetcher.mock.calls[3][0]);
+  expect(h.fetcher).toHaveBeenCalledTimes(9);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it.each(["close", "switch", "site", "tenant", "account", "logout", "token", "unmount"])(
+  "I2c ignores late terminal detail after %s", async change => {
+    for (const fail of [false, true]) {
+      const h = await runningRelease("failed");
+      let finish!: () => void;
+      h.fetcher.mockImplementationOnce(() => new Promise<Response>(resolve => {
+        finish = () => resolve(Response.json(fail ? {} : published));
+      }));
+      await vi.advanceTimersByTimeAsync(2000);
+      const signal = h.fetcher.mock.calls[7][1]?.signal;
+      if (change === "close") h.close();
+      else if (change === "switch") {
+        h.reply(delta, { ...release, id: "second", jobId: null });
+        await h.open("second");
+      } else if (change === "unmount") h.cancel();
+      else if (change === "logout") h.guard.noteSession(null);
+      else if (change === "token") h.guard.noteSession({ ...session, token: "replacement" });
+      else {
+        h.fence.noteScope({ ...scope, [change + "Id"]: "changed" });
+        h.fence.noteScope(scope);
+      }
+      if (["close", "switch", "unmount"].includes(change)) expect(signal?.aborted).toBe(true);
+      const count = h.update.mock.calls.length;
+      finish();
+      await vi.advanceTimersByTimeAsync(6000);
+      expect(h.update).toHaveBeenCalledTimes(count);
+      expect(h.view().rows).toEqual([publishing]);
+      expect(h.fetcher).toHaveBeenCalledTimes(change === "switch" ? 10 : 8);
+      expect(vi.getTimerCount()).toBe(0);
+      h.cancel();
+      vi.useRealTimers();
+    }
+  },
+);
+
 it("I3 renders release and detail, approved digest, checks and localized paged diff", async () => {
   const h = inspector();
   h.reply({ releases: [release], nextCursor: null }, { ...release, id: "other", releaseNumber: 4 },

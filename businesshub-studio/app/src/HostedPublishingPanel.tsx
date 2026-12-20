@@ -100,6 +100,7 @@ type Drawer = {
   id: string;
   detail?: Detail;
   detailError?: string;
+  refresh?: "loading" | "stale" | "retrying";
   diff?: Diff;
   diffBusy: boolean;
   diffError?: string;
@@ -109,6 +110,7 @@ type Drawer = {
 };
 type Inspection = {
   rows: Row[];
+  staleIds: string[];
   cursor?: string | null;
   busy: boolean;
   error?: string;
@@ -118,7 +120,7 @@ type Inspection = {
   drawer?: Drawer;
 };
 
-const initial: Inspection = { rows: [], busy: false, current: [], resolving: false };
+const initial: Inspection = { rows: [], staleIds: [], busy: false, current: [], resolving: false };
 
 export function inspectionSetup(
   session: CloudSession, siteId: string, environments: Props["environments"],
@@ -201,6 +203,35 @@ export function inspectionSetup(
     }
   }
 
+  function applyDetail(signal: AbortSignal, detail: Detail, jobBusy: boolean) {
+    if (!current() || signal.aborted || view.drawer?.id !== detail.id) return;
+    const { approvalDigest, ...row } = detail;
+    void approvalDigest;
+    set({
+      staleIds: view.staleIds.filter(id => id !== detail.id),
+      rows: view.rows.map(previous => previous.id === detail.id ? row : previous),
+      drawer: { ...view.drawer, detail, jobBusy, refresh: undefined },
+    });
+  }
+
+  async function refresh(signal: AbortSignal, id: string) {
+    if (!current() || signal.aborted || view.drawer?.id !== id) return;
+    patchDrawer(signal, { refresh: view.drawer.refresh === "stale" ? "retrying" : "loading" });
+    try {
+      const detail = await selectedClient(signal).detail(id);
+      if (detail.id !== id) throw new Error();
+      applyDetail(signal, detail, false);
+    } catch {
+      if (signal.aborted || view.drawer?.id !== id) return;
+      set({ staleIds: [...view.staleIds.filter(previous => previous !== id), id],
+        drawer: { ...view.drawer, refresh: "stale" } });
+    }
+  }
+
+  function retry() {
+    if (selection && view.drawer?.refresh === "stale") return refresh(selection.signal, view.drawer.id);
+  }
+
   async function poll(signal: AbortSignal, id: string, jobId: string) {
     if (!current() || signal.aborted) return;
     try {
@@ -209,6 +240,7 @@ export function inspectionSetup(
       if (job.jobId !== jobId || job.targetId !== id) throw new Error();
       const jobBusy = job.status === "queued" || job.status === "running";
       patchDrawer(signal, { job, jobBusy });
+      if (!jobBusy && view.drawer?.detail?.status === "publishing") return refresh(signal, id);
       if (jobBusy && current() && !signal.aborted) timer = setTimeout(() => void poll(signal, id, jobId), 2000);
     } catch (error) {
       patchDrawer(signal, { job: undefined, jobBusy: false, jobError: formatHostedError(error) });
@@ -225,7 +257,7 @@ export function inspectionSetup(
     try {
       const detail = await selectedClient(signal).detail(id);
       if (detail.id !== id) throw new Error();
-      patchDrawer(signal, { detail, jobBusy: !!detail.jobId });
+      applyDetail(signal, detail, !!detail.jobId);
       if (detail.jobId) await poll(signal, id, detail.jobId);
     } catch (error) {
       patchDrawer(signal, { detailError: formatHostedError(error) });
@@ -233,10 +265,10 @@ export function inspectionSetup(
     await diff;
   }
 
-  return { more, open, changes, close, cancel() { list.abort(); stop(); } };
+  return { more, open, changes, close, retry, cancel() { list.abort(); stop(); } };
 }
 
-type Actions = Pick<ReturnType<typeof inspectionSetup>, "open" | "more" | "close" | "changes">;
+type Actions = Pick<ReturnType<typeof inspectionSetup>, "open" | "more" | "close" | "changes" | "retry">;
 type Labels = {
   member?: (id: string) => string | undefined;
   item?: (id: string) => string | undefined;
@@ -262,26 +294,26 @@ function Status({ value }: { value: keyof typeof statuses }) {
   </span>;
 }
 
-function Summary({ row }: { row: Row }) {
+function Summary({ row, stale }: { row: Row; stale: boolean }) {
   const counts = row.diffSummary;
   const checks = row.preflight;
   return <>
-    <div className="hosted-summary" aria-busy={row.status === "publishing"}>
+    <div className="hosted-summary" aria-busy={!stale && row.status === "publishing"}>
       <strong>v{row.releaseNumber} · {row.kind === "standard" ? "常规版本" : "回滚版本"}</strong>
-      <Status value={row.status} />
+      {stale && <span>上次状态：</span>}<Status value={row.status} />
     </div>
     <p>{row.previewOnlyHost ? "仅限预览域名" : "正式域名"} · 新增 {counts.added} · 修改 {counts.modified} · 移除 {counts.removed} · 未变 {counts.unchanged}</p>
     <p>预检 · 阻止发布 {checks.blockingCodes.length} · 未包含 {checks.omissions.length} · 提醒 {checks.warnings.length}</p>
   </>;
 }
 
-function Details({ row, labels }: { row: Detail; labels: Labels }) {
+function Details({ row, labels, stale }: { row: Detail; labels: Labels; stale: boolean }) {
   const actors = [
     ["创建人", row.createdBy], ["提交人", row.submittedBy], ["批准人", row.approvedBy],
     ["退回人", row.rejectedBy], ["发布人", row.publishedBy],
   ] as const;
   return <>
-    <Summary row={row} />
+    <Summary row={row} stale={stale} />
     <p>规范域名：{row.canonicalHost}</p>
     {row.status === "approved" && row.approvalDigest && <p>批准摘要：{row.approvalDigest}</p>}
     <dl>{actors.map(([role, id]) => <div key={role}>
@@ -347,16 +379,21 @@ function ReleaseDrawer({ drawer, actions, labels, rows, opener }: {
   }, [opener]);
   const { detail, diff, job } = drawer;
   const pending = !detail && !drawer.detailError;
+  const refreshing = drawer.refresh === "loading" || drawer.refresh === "retrying";
   const base = rows.find(row => row.id === diff?.baseReleaseId);
   return <dialog ref={ref} aria-modal="true" aria-labelledby={heading} onCancel={event => {
     event.preventDefault();
     actions.close();
   }}>
     <header><h3 id={heading}>版本详情</h3><button type="button" onClick={actions.close}>关闭</button></header>
-    <section aria-label="版本信息" aria-busy={pending}>
+    <section aria-label="版本信息" aria-busy={pending || refreshing}>
       {pending && <p role="status">正在加载版本详情…</p>}
       {drawer.detailError && <p role="alert">{drawer.detailError}</p>}
-      {detail && <Details row={detail} labels={labels} />}
+      {refreshing && <p role="status">正在刷新版本信息…</p>}
+      {drawer.refresh === "stale" && <p role="alert">版本信息可能已过期，请刷新状态。</p>}
+      {(drawer.refresh === "stale" || drawer.refresh === "retrying") &&
+        <button type="button" disabled={refreshing} aria-busy={refreshing} onClick={actions.retry}>刷新状态</button>}
+      {detail && <Details row={detail} labels={labels} stale={drawer.refresh === "stale" || drawer.refresh === "retrying"} />}
     </section>
     {detail?.jobId && <section aria-label="发布任务" aria-busy={drawer.jobBusy} aria-live="polite">
       <h4>发布任务</h4>
@@ -396,7 +433,7 @@ export function InspectionView({ environments, view, actions, labels = {} }: {
       <div aria-busy={view.busy}>
         {!view.busy && !view.error && !view.rows.length && <p>暂无发布版本。</p>}
         {view.rows.map(row => <article key={row.id}>
-          <Summary row={row} />
+          <Summary row={row} stale={view.staleIds.includes(row.id)} />
           <button type="button" aria-haspopup="dialog" aria-label={"查看详情 v" + row.releaseNumber}
             onClick={event => { setOpener(event.currentTarget); void actions.open(row.id); }}>查看详情</button>
         </article>)}
@@ -419,7 +456,7 @@ function ScopedInspection({ session, siteId, environments, labels }: Scope) {
     return active.cancel;
   }, [session, siteId, environments]);
   return <InspectionView environments={environments} labels={labels} view={view} actions={{
-    more: () => setup.current!.more(), changes: () => setup.current!.changes(),
+    retry: () => setup.current!.retry(), more: () => setup.current!.more(), changes: () => setup.current!.changes(),
     open: id => setup.current!.open(id), close: () => setup.current!.close(),
   }} />;
 }

@@ -4,7 +4,8 @@ import { intakeAsset, privateMediaStorage, readAsset, reserveAsset } from "./med
 import { createHash, randomUUID } from "node:crypto";
 import type { Repository, Row } from "../../db/repository.js";
 import { hostingRevocationSchema, type Role } from "../../contracts.js";
-import { hostedPermissions } from "../workspace/permissions.js";
+import { previewBinding, issuePreview, limitManagement } from "./previewAccess.js";
+import { hostedPermissions, WorkspaceChangeError } from "../workspace/permissions.js";
 import { fail, getJob, type Operation } from "./jobQueue.js";
 import { domainCommand, environments, listDomains, mutateDomain } from "./domainService.js";
 import { appendRevocation, listRevocations, type CacheTarget, type RetireCaches } from "./revocationService.js";
@@ -36,9 +37,11 @@ export function* saveRetirementProgress(progress:RetirementProgress):Operation<R
 export async function handleHostingRoute(repo:Repository, upload:IncomingMessage|undefined, request:Request, authenticate:()=>Promise<string>,
   read:()=>Promise<unknown>, retireCaches?:RetireCaches) {
   const {method,subPath} = request;
-  const site = /^\/sites\/([^/]+)\/hosting\/(environments|domains|jobs|assets|releases)(?:\/([^/]+)(?:\/(verify|promote|retire|diff|rollback-preview))?)?$/.exec(subPath);
+  limitManagement(repo,request.reserved.at(-1) ?? "",request.tenantId);
+  const site = /^\/sites\/([^/]+)\/hosting\/(environments|domains|jobs|assets|releases)(?:\/([^/]+)(?:\/(verify|promote|retire|diff|rollback-preview|preview-access))?)?$/.exec(subPath);
   let action:string;
   if (subPath==="/hosting/revocations" && ["GET","POST"].includes(method)) action="revocations";
+  else if (site?.[2]==="releases" && method==="POST" && site[4]==="preview-access") action="preview-access";
   else if (site?.[2]==="releases" && method==="GET" && (!site[4] || ["diff","rollback-preview"].includes(site[4]))) action=site[4]??"releases";
   else if (site?.[2]==="releases" && method==="POST" && !site[3]) action="releases";
   else if (site && method==="GET" && !site[4] && (["jobs","assets"].includes(site[2]))===!!site[3]) action=site[2];
@@ -58,8 +61,9 @@ export async function handleHostingRoute(repo:Repository, upload:IncomingMessage
     return intakeAsset(repo,{...request,actorId,action,siteId:decodeURIComponent(site[1]),id:"",body},
       upload.iterator({destroyOnReturn:false}),privateMediaStorage(repo.mediaRoot));
   }
-  const result = await repo.hosting({...request,actorId,action,siteId:site?decodeURIComponent(site[1]):null,
+  const result:HostingResult = await repo.hosting({...request,actorId,action,siteId:site?decodeURIComponent(site[1]):null,
     id:decodeURIComponent(site?.[3]??""),body:method==="POST"?await read():undefined});
+  if (action==="preview-access") return issuePreview(repo,result.body);
   if (result.caches?.length) {
     if (!retireCaches) fail("ADAPTER_UNAVAILABLE");
     const pending:CacheTarget[] = [];
@@ -86,11 +90,15 @@ export function* hostingOperation(input:HostingInput, rolesSql:string, project:(
   const roles = project(yield [rolesSql,tenantId,actorId]);
   const role = siteId===null ? member.role as Role : roles.find(r=>r.siteId===siteId)?.role;
   if (!role) fail("SITE_NOT_FOUND");
-  const permission = method==="GET"?"hosting:read":action==="releases"?"hosting:stage":action==="assets"?"hosting:upload":siteId===null?"hosting:revoke":"hosting:domain_manage";
+  const permission = action==="preview-access"?"hosting:preview":method==="GET"?"hosting:read":action==="releases"?"hosting:stage":action==="assets"?"hosting:upload":siteId===null?"hosting:revoke":"hosting:domain_manage";
   if (!hostedPermissions[role].includes(permission)) fail("PERMISSION_DENIED");
   const now = new Date().toISOString();
   const actor = {tenantId,actorId,role,traceId,now,email:String(member.email)};
   const scope = {...actor,siteId:siteId??""};
+  if (action==="preview-access") {
+    if (idemKey) throw new WorkspaceChangeError(400,"VALIDATION_FAILED","VALIDATION_FAILED");
+    return {status:200,body:yield* previewBinding(scope,id,input.body)};
+  }
   const visible = roles.map(r=>r.siteId);
   if (method==="GET") {
     if (["releases","diff","rollback-preview"].includes(action)) return {status:200,body:yield* readReleases(scope,id,action,query)};

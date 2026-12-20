@@ -3,7 +3,7 @@ title: Audit pass 2 — root leftovers inventory
 description: Read-only inventory of leftover directories and files at D:\work\antigravity and D:\work\antigravity\businesshub-studio (2026-12-10, Round 2 remediated).
 ---
 
-# Audit Pass 2: Root Leftovers Inventory
+## Audit Pass 2: Root Leftovers Inventory
 
 - **Audit date (local)**: 2026-12-10 (America/Denver, UTC-07:00)
 - **Roots audited**: `D:\work\antigravity` (0 leftover items) and `D:\work\antigravity\businesshub-studio` (16 leftover items)

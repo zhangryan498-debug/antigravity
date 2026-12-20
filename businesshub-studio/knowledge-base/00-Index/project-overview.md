@@ -5,7 +5,7 @@ aliases:
   - Project Overview
   - businesshub-studio overview
 ---
-# BusinessHub Studio — Project Overview
+## BusinessHub Studio — Project Overview
 
 ## What this project is
 

@@ -4,7 +4,7 @@ description: Handover state for the BusinessHub read-only deep retrospective, mo
 aliases: [retrospective handover, W1-RETRO, Gemini retrospective, Role 1 Solo Codebase Deep Review, A1 r2 tally]
 ---
 
-# Retrospective handover (built 2026-12-09 by He)
+## Retrospective handover (built 2026-12-09 by He)
 
 Source task: thread <thread-id>, "Role 1 Solo Codebase Deep Review" (brief msg 912f1bf7, last status msg 2a064e1b, 2026-12-07 09:10).
 Pinned revision: A1 r2 `3e4eabe5` (3e4eabe5c2bf3408a9ede18802050d871c760b00). Git toplevel is `<repo>`; repo paths start `businesshub-studio/...`.

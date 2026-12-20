@@ -5,7 +5,7 @@ aliases:
   - Glossary
   - businesshub-studio glossary
 ---
-# BusinessHub Studio — Glossary
+## BusinessHub Studio — Glossary
 
 Canonical operational terms for BusinessHub Studio (`businesshub-studio`).
 

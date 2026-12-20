@@ -1,3 +1,4 @@
+import { parseTransition, transition } from "./publishService.js";
 import { capture, parseCapture, readReleases } from "./releaseService.js";
 import type { IncomingMessage } from "node:http";
 import { intakeAsset, privateMediaStorage, readAsset, reserveAsset } from "./mediaIntake.js";
@@ -14,7 +15,7 @@ type Request = {
   tenantId:string; method:string; subPath:string; traceId:string; idemKey:string; query:URLSearchParams;
   match?:string; reserved:string[];
 };
-export type HostingInput = Request & {actorId:string; siteId:string|null; action:string; id:string; body:unknown};
+export type HostingInput = Request & {actorId:string; siteId:string|null; action:string; id:string; body:unknown; policyVersion?:()=>string};
 export type HostingResult = {status:number;body:Row;caches?:CacheTarget[]};
 
 // Keep unfinished work private and durable in the same transaction as the mutation.
@@ -35,17 +36,17 @@ export function* saveRetirementProgress(progress:RetirementProgress):Operation<R
 }
 
 export async function handleHostingRoute(repo:Repository, upload:IncomingMessage|undefined, request:Request, authenticate:()=>Promise<string>,
-  read:()=>Promise<unknown>, retireCaches?:RetireCaches) {
+  read:()=>Promise<unknown>, retireCaches?:RetireCaches, policyVersion?:()=>string) {
   const {method,subPath} = request;
   limitManagement(repo,request.reserved.at(-1) ?? "",request.tenantId);
-  const site = /^\/sites\/([^/]+)\/hosting\/(environments|domains|jobs|assets|releases)(?:\/([^/]+)(?:\/(verify|promote|retire|diff|rollback-preview|preview-access))?)?$/.exec(subPath);
+  const site = /^\/sites\/([^/]+)\/hosting\/(environments|domains|jobs|assets|releases)(?:\/([^/]+)(?:\/(verify|promote|retire|diff|rollback-preview|preview-access|preview|submit|approve|publish))?)?$/.exec(subPath);
   let action:string;
   if (subPath==="/hosting/revocations" && ["GET","POST"].includes(method)) action="revocations";
-  else if (site?.[2]==="releases" && method==="POST" && site[4]==="preview-access") action="preview-access";
+  else if (site?.[2]==="releases" && method==="POST" && ["preview-access","preview","submit","approve","publish"].includes(site[4])) action=site[4];
   else if (site?.[2]==="releases" && method==="GET" && (!site[4] || ["diff","rollback-preview"].includes(site[4]))) action=site[4]??"releases";
   else if (site?.[2]==="releases" && method==="POST" && !site[3]) action="releases";
   else if (site && method==="GET" && !site[4] && (["jobs","assets"].includes(site[2]))===!!site[3]) action=site[2];
-  else if (site && method==="POST" && site[2]==="domains" && (!site[3] || ["verify","promote","retire"].includes(site[4]))) action=site[4]??"register";
+  else if (site && method==="POST" && site[2]==="domains" && site[4]!=="publish" && (!site[3] || ["verify","promote","retire"].includes(site[4]))) action=site[4]??"register";
   else if (site && method==="POST" && site[2]==="assets" && !site[3]) {
     action="assets";
   }
@@ -61,7 +62,7 @@ export async function handleHostingRoute(repo:Repository, upload:IncomingMessage
     return intakeAsset(repo,{...request,actorId,action,siteId:decodeURIComponent(site[1]),id:"",body},
       upload.iterator({destroyOnReturn:false}),privateMediaStorage(repo.mediaRoot));
   }
-  const result:HostingResult = await repo.hosting({...request,actorId,action,siteId:site?decodeURIComponent(site[1]):null,
+  const result:HostingResult = await repo.hosting({...request,policyVersion,actorId,action,siteId:site?decodeURIComponent(site[1]):null,
     id:decodeURIComponent(site?.[3]??""),body:method==="POST"?await read():undefined});
   if (action==="preview-access") return issuePreview(repo,result.body);
   if (result.caches?.length) {
@@ -90,7 +91,8 @@ export function* hostingOperation(input:HostingInput, rolesSql:string, project:(
   const roles = project(yield [rolesSql,tenantId,actorId]);
   const role = siteId===null ? member.role as Role : roles.find(r=>r.siteId===siteId)?.role;
   if (!role) fail("SITE_NOT_FOUND");
-  const permission = action==="preview-access"?"hosting:preview":method==="GET"?"hosting:read":action==="releases"?"hosting:stage":action==="assets"?"hosting:upload":siteId===null?"hosting:revoke":"hosting:domain_manage";
+  const permission = action==="publish"?"hosting:publish":action==="approve"?"hosting:approve":action==="submit"?"hosting:submit":action==="preview"?"hosting:stage":
+    action==="preview-access"?"hosting:preview":method==="GET"?"hosting:read":action==="releases"?"hosting:stage":action==="assets"?"hosting:upload":siteId===null?"hosting:revoke":"hosting:domain_manage";
   if (!hostedPermissions[role].includes(permission)) fail("PERMISSION_DENIED");
   const now = new Date().toISOString();
   const actor = {tenantId,actorId,role,traceId,now,email:String(member.email)};
@@ -101,7 +103,15 @@ export function* hostingOperation(input:HostingInput, rolesSql:string, project:(
   }
   const visible = roles.map(r=>r.siteId);
   if (method==="GET") {
-    if (["releases","diff","rollback-preview"].includes(action)) return {status:200,body:yield* readReleases(scope,id,action,query)};
+    if (["releases","diff","rollback-preview"].includes(action)) {
+      const body = yield* readReleases(scope,id,action,query);
+      if (action==="releases" && id && body.status==="approved" && hostedPermissions[role].includes("hosting:publish")) {
+        const [approval] = yield [`SELECT approval_digest FROM hosted_releases
+          WHERE tenant_id=? AND site_id=? AND id=? AND status='approved' AND version=?`,tenantId,scope.siteId,id,Number(body.version)];
+        if (approval?.approval_digest) body.approvalDigest = approval.approval_digest;
+      }
+      return {status:200,body};
+    }
     if (action==="assets") return {status:200,body:yield* readAsset(scope,id)};
     if (action==="revocations") return {status:200,body:yield* listRevocations(tenantId,visible,query)};
     if (action==="domains") return {status:200,body:{domains:yield* listDomains(scope)}};
@@ -110,7 +120,8 @@ export function* hostingOperation(input:HostingInput, rolesSql:string, project:(
   }
   if (!idemKey) fail("IDEMPOTENCY_KEY_REQUIRED");
   if (action==="assets") return yield* reserveAsset(scope,input);
-  const command = action==="releases" ? parseCapture(input.body) : siteId===null ? hostingRevocationSchema.parse(input.body) : domainCommand(action,input.body,input.match,input.reserved);
+  const change = parseTransition(action,input.body);
+  const command = change ?? (action==="releases" ? parseCapture(input.body) : siteId===null ? hostingRevocationSchema.parse(input.body) : domainCommand(action,input.body,input.match,input.reserved));
   if ("siteId" in command && command.siteId!==null && !visible.includes(command.siteId)) fail("SITE_NOT_FOUND");
   const path = "/api/v1/tenants/"+encodeURIComponent(tenantId)+input.subPath.split("/").map(p=>encodeURIComponent(decodeURIComponent(p))).join("/");
   const digest = createHash("sha256").update(JSON.stringify(command)).digest("hex");
@@ -128,14 +139,18 @@ export function* hostingOperation(input:HostingInput, rolesSql:string, project:(
       return stored.pending ? {status,body:stored.body,caches:stored.pending} : {status,body:stored};
     }
   }
-  const result:HostingResult = "assetUploadIds" in command ? {status:201,body:yield* capture(scope,command)} :
+  const result:HostingResult = "expectedReleaseVersion" in command ? yield* transition(scope,id,command,input.policyVersion) :
+    "assetUploadIds" in command ? {status:201,body:yield* capture(scope,command)} :
     "siteId" in command ? {status:201,...yield* appendRevocation(actor,command)} :
     {status:action==="register"?201:action==="verify"?202:200,...yield* mutateDomain(scope,id,command)};
-  yield [`INSERT INTO audit_logs(id,tenant_id,actor_id,actor_email,actor_role,action,resource_type,resource_id,reason,trace_id,metadata_json,created_at)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,randomUUID(),tenantId,actorId,actor.email,role,"hosting."+action,action==="releases"?"release":siteId?"domain":"revocation",
-    String(result.body.revocationId??result.body.id??id),result.body.reason as string??null,traceId,
-    JSON.stringify({siteId:siteId??result.body.siteId}),now];
-  yield [`INSERT INTO idempotency_keys(tenant_id,idem_key,method,path,status_code,response_json,created_at,actor_id,request_digest,site_id)
-    VALUES (?,?,?,?,?,?,?,?,?,?)`,tenantId,idemKey,method,path,result.status,receipt(result.body,result.caches),now,actorId,digest,siteId];
+  const [audit] = yield [`INSERT INTO audit_logs(id,tenant_id,actor_id,actor_email,actor_role,action,resource_type,resource_id,reason,trace_id,metadata_json,created_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`,randomUUID(),tenantId,actorId,actor.email,role,"hosting."+action,change || action==="releases"?"release":siteId?"domain":"revocation",
+    String(result.body.revocationId??result.body.id??id),change && "reason" in change ? change.reason : result.body.reason as string??null,traceId,
+    JSON.stringify({siteId:siteId??result.body.siteId,...(change ? {jobId:result.body.jobId,
+      version:result.body.version,self_approved:result.body.selfApproved} : {})}),now];
+  if (!audit) fail("INVALID_STATE");
+  const [saved] = yield [`INSERT INTO idempotency_keys(tenant_id,idem_key,method,path,status_code,response_json,created_at,actor_id,request_digest,site_id)
+    VALUES (?,?,?,?,?,?,?,?,?,?) RETURNING idem_key`,tenantId,idemKey,method,path,result.status,receipt(result.body,result.caches),now,actorId,digest,siteId];
+  if (!saved) fail("INVALID_STATE");
   return result;
 }

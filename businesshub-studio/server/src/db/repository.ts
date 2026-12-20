@@ -1319,7 +1319,15 @@ export function* commitEnvironmentSwitch(input: EnvironmentSwitch): Generator<St
   return { generation: Number(rows[0].generation) };
 }
 
+type DueJob = { tenantId: string; siteId: string; jobId: string; operation: "asset_validate" | "domain_verify" | "preview_stage" | "production_publish" };
+const dueJobSql = `SELECT tenant_id AS "tenantId",site_id AS "siteId",job_id AS "jobId",operation
+  FROM hosted_jobs WHERE operation IN ('asset_validate','domain_verify','preview_stage','production_publish')
+  AND ((status='queued' AND next_run_at<=?) OR
+       (status='running' AND (lease_expires_at IS NULL OR lease_expires_at<=?)))
+  ORDER BY next_run_at,tenant_id,site_id,job_id LIMIT 1`;
+
 export interface Repository {
+  nextHostedJob(now: string): Promise<DueJob | undefined>;
   commitEnvironmentSwitch(input: EnvironmentSwitch): Promise<{ generation: number }>;
   readonly mediaRoot?:string;
   mediaTransaction<T extends Row>(site:{tenantId:string}, operation:Generator<Statement,T,Row[]>):Promise<T>;
@@ -1634,6 +1642,9 @@ export class SqliteRepository implements Repository {
     await this.runSiteOperation(progress, saveRetirementProgress(progress));
   }
 
+  async nextHostedJob(now: string) {
+    return this.db.prepare(dueJobSql).get(now, now) as DueJob | undefined;
+  }
   async mediaTransaction<T extends Row>(site:{tenantId:string}, operation:Generator<Statement,T,Row[]>) {
     return this.runSiteOperation(site,operation);
   }
@@ -2799,6 +2810,9 @@ export class PostgresRepository implements Repository {
     await this.runSiteOperation(progress, saveRetirementProgress(progress));
   }
 
+  async nextHostedJob(now: string) {
+    return (await this.pool.query<DueJob>(pgSql(dueJobSql), [now, now])).rows[0];
+  }
   async mediaTransaction<T extends Row>(site:{tenantId:string}, operation:Generator<Statement,T,Row[]>) {
     return this.runSiteOperation(site,operation);
   }

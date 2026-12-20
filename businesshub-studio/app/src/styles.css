@@ -2942,3 +2942,15 @@ textarea {
 @media (prefers-reduced-motion: reduce) {
   .hosted-inspection :is(button, summary, dialog) { transition: none; animation: none; }
 }
+
+.hosted-inspection dialog.release-unsaved {
+  margin: auto;
+  width: min(480px, calc(100% - 2 * var(--space-4)));
+  height: auto;
+  max-height: calc(100% - 2 * var(--space-4));
+  border-radius: var(--radius-md);
+}
+.capture-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-top: var(--space-4); }
+@media (max-width: 720px) {
+  .capture-actions { flex-direction: column; }
+}

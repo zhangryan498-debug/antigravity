@@ -849,3 +849,206 @@ it("I14 checks AA contrast against the actual six WS1 badge palettes", async () 
     expect((soft + 0.05) / (ink + 0.05)).toBeGreaterThanOrEqual(4.5);
   }
 });
+
+import { captureSetup, CaptureView } from "../HostedPublishingPanel";
+
+const saved = { expectedWorkspaceRevision: 11, expectedSiteRevision: 7 };
+const nextSaved = { expectedWorkspaceRevision: 12, expectedSiteRevision: 8 };
+const previewReady = { ...env, primaryHostname: "preview.example.org", primaryProofReady: true };
+const prod = { ...production, currentReleaseId: null, generation: 8 };
+const bothReady: [CardEnvironment, CardEnvironment] = [
+  { ...prod, primaryHostname: "shop.example.org", primaryProofReady: true }, previewReady,
+];
+const captured = {
+  id: "r", releaseNumber: 9, version: 1, baseReleaseId: null, baseGeneration: 8,
+  canonicalHost: previewReady.primaryHostname, canonicalDomainEnvironment: "preview",
+  canonicalDomainBindingId: "preview-binding", previewOnlyHost: true, bundleKey: release.bundleKey,
+  contentManifestSha256: release.contentManifestSha256, preflight: release.preflight, diffSummary: release.diffSummary,
+};
+const targeted = { ...captured, canonicalHost: "shop.example.org", canonicalDomainBindingId: "prod-binding",
+  canonicalDomainEnvironment: "production", previewOnlyHost: false };
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; });
+  return { promise, resolve, reject };
+}
+
+function captureHarness(dirty = true, pair: [CardEnvironment, CardEnvironment] = [previewReady, prod]) {
+  const guard = new CloudRequestGuard(session);
+  const fence = new SiteRequestFence(guard, scope);
+  const update = vi.fn<Parameters<typeof captureSetup>[1]>();
+  const fetcher = vi.fn<typeof fetch>().mockImplementation(async () => Response.json(captured, { status: 201 }));
+  const save = vi.fn<(signal: AbortSignal) => Promise<typeof saved | false>>().mockResolvedValue(nextSaved);
+  const discard = vi.fn<(signal: AbortSignal) => Promise<boolean>>().mockResolvedValue(true);
+  const setup = captureSetup(scope.siteId, update, fence, fetcher);
+  const workspace: Parameters<typeof setup.run>[1] = { dirty, saved, save, discard };
+  const run = (choice: "start" | "save" | "discard") => setup.run(choice, workspace, pair, session);
+  const state = () => update.mock.calls.at(-1)?.[0] ?? { modal: false, busy: false };
+  const html = () => renderToStaticMarkup(createElement(CaptureView, {
+    environments: pair, actions: { run, close: setup.close }, state: state(),
+  }));
+  return { ...setup, run, state, html, guard, fence, update, fetcher, save, discard, workspace };
+}
+
+it.each(["start", "save", "discard"] as const)("G1 %s captures once with the correct revisions", async choice => {
+  const h = captureHarness(choice !== "start");
+  const gate = deferred<void>();
+  h.save.mockImplementationOnce(async () => { await gate.promise; return nextSaved; });
+  h.discard.mockImplementationOnce(async () => { await gate.promise; return true; });
+  if (choice !== "start") await h.run("start");
+  const pending = h.run(choice);
+  expect(h.state().busy).toBe(true);
+  if (choice === "start") {
+    expect(h.html()).not.toContain("<dialog");
+    expect(h.fetcher).toHaveBeenCalledTimes(1);
+  } else {
+    expect(h.fetcher).not.toHaveBeenCalled();
+    expect(h.html()).toMatch(/<dialog[^>]+aria-busy="true".*disabled=""[^>]*>保存并创建.*disabled=""[^>]*>放弃更改并创建/);
+  }
+  await h.run(choice);
+  gate.resolve();
+  await pending;
+  expect(h.save).toHaveBeenCalledTimes(Number(choice === "save"));
+  expect(h.discard).toHaveBeenCalledTimes(Number(choice === "discard"));
+  expect(h.fetcher).toHaveBeenCalledTimes(1);
+  const [url, init] = h.fetcher.mock.calls[0];
+  expect(String(url)).toMatch(/\/sites\/site\/hosting\/releases$/);
+  expect(init?.method).toBe("POST");
+  expect(JSON.parse(String(init?.body))).toEqual({
+    ...(choice === "save" ? nextSaved : saved), expectedBaseGeneration: 8, expectedBaseReleaseId: null, assetUploadIds: [],
+  });
+  expect(h.state()).toEqual({ modal: false, busy: false, result: { releaseNumber: 9, previewOnlyHost: true } });
+  expectChip(h.html(), "仅限预览域名", "alert", "warning");
+  expect(h.html()).toContain("可以暂存到预览环境查看，但不能提交审核或发布，正式域名就绪后也不会改变");
+});
+
+it("G2 cancel and Esc share a non-mutating close with focus return", async () => {
+  const h = captureHarness();
+  await h.run("start");
+  expect(h.html()).toMatch(/<dialog[^>]*aria-modal="true" aria-labelledby="([^"]+)"[^>]*><h3 id="\1">.*>取消<\/button>/);
+  for (const [, label] of h.html().matchAll(/<button[^>]*>([^<]+)<\/button>/g)) expect(label.length).toBeLessThanOrEqual(8);
+  h.close();
+  expect(h.html()).not.toContain("<dialog");
+  expect(h.save).not.toHaveBeenCalled();
+  expect(h.discard).not.toHaveBeenCalled();
+  expect(h.fetcher).not.toHaveBeenCalled();
+  const fsModule = "node:fs";
+  const { readFileSync } = await import(/* @vite-ignore */ fsModule);
+  const modal = readFileSync(new URL("../HostedPublishingPanel.tsx", import.meta.url), "utf8").split("function ReleaseUnsavedModal")[1].split("export function CaptureView")[0];
+  expect(modal).toMatch(/dialog\.showModal\(\)[\s\S]*dialog\.close\(\)[\s\S]*opener\?\.isConnected\) opener\.focus\(\)/);
+  expect(modal).toMatch(/onCancel=[\s\S]*event\.preventDefault\(\);\s*actions\.close\(\)/);
+  expect(modal).toContain("onClick={actions.close}>取消");
+  for (const choice of ["save", "discard"]) expect(modal).toContain('onClick={() => actions.run("' + choice + '")}');
+  const css = readFileSync(new URL("../styles.css", import.meta.url), "utf8");
+  expect(css).toMatch(/@media \(max-width: 720px\)\s*\{\s*\.capture-actions \{ flex-direction: column/);
+});
+
+it.each(["save", "discard"] as const)("G3 %s failure allows retry and hides diagnostics", async choice => {
+  for (const reject of [true, false]) {
+    const h = captureHarness();
+    if (reject) h[choice].mockRejectedValueOnce(new Error("private diagnostic 503"));
+    else h[choice].mockResolvedValueOnce(false);
+    await h.run("start");
+    await h.run(choice);
+    expect(h.fetcher).not.toHaveBeenCalled();
+    expect(h.state()).toMatchObject({ busy: false, modal: true });
+    expect(h.html()).toMatch(/role="alert">([^。<]+。){3}<\/p>.*保存并创建.*放弃更改并创建.*取消/);
+    expect(h.html()).not.toMatch(/private diagnostic|503|disabled=/);
+    await h.run(choice);
+    expect(h.fetcher).toHaveBeenCalledTimes(1);
+  }
+});
+
+it("G4 discard without a handler uses persisted revisions", async () => {
+  const h = captureHarness();
+  delete h.workspace.discard;
+  await h.run("start");
+  await h.run("discard");
+  expect(h.save).not.toHaveBeenCalled();
+  expect(h.fetcher).toHaveBeenCalledTimes(1);
+});
+
+it.each(["close", "siteId", "tenantId", "accountId", "logout", "token", "unmount"])(
+  "G5 %s drops stale successes and errors in every capture phase", async change => {
+    for (const phase of ["save", "discard", "capture"] as const) {
+      for (const fail of [false, true]) {
+        const h = captureHarness(phase !== "capture");
+        const gate = deferred<void>();
+        h.save.mockImplementationOnce(async () => { await gate.promise; return nextSaved; });
+        h.discard.mockImplementationOnce(async () => { await gate.promise; return true; });
+        h.fetcher.mockImplementationOnce(async () => { await gate.promise; return Response.json(captured, { status: 201 }); });
+        if (phase !== "capture") await h.run("start");
+        const pending = h.run(phase === "capture" ? "start" : phase);
+        const signal = phase === "capture" ? h.fetcher.mock.calls[0][1]?.signal : h[phase].mock.calls[0][0];
+        if (change === "close" || change === "unmount") {
+          if (change === "close") h.close();
+          else h.cancel();
+          expect(signal?.aborted).toBe(true);
+        } else if (change === "logout" || change === "token") {
+          h.guard.noteSession(change === "logout" ? null : { ...session, token: "replacement" });
+          h.guard.noteSession(session);
+        } else {
+          h.fence.noteScope({ ...scope, [change]: "changed" });
+          h.fence.noteScope(scope);
+        }
+        const before = h.update.mock.calls.length;
+        if (fail) gate.reject(new Error("private diagnostic"));
+        else gate.resolve();
+        await pending;
+        expect(h.update).toHaveBeenCalledTimes(before);
+        expect(h.fetcher).toHaveBeenCalledTimes(Number(phase === "capture"));
+      }
+    }
+  });
+
+it("G6 closed operation cannot overwrite a new capture", async () => {
+  const h = captureHarness(false, bothReady);
+  const old = deferred<Response>();
+  h.fetcher.mockReturnValueOnce(old.promise).mockResolvedValueOnce(Response.json(targeted, { status: 201 }));
+  const pending = h.run("start");
+  h.close();
+  await h.run("start");
+  const before = h.update.mock.calls.length;
+  old.resolve(Response.json(captured, { status: 201 }));
+  await pending;
+  expect(h.update).toHaveBeenCalledTimes(before);
+  expectChip(h.html(), "正式域名", "globe", "neutral");
+  expect(h.html()).not.toMatch(/仅限预览|只能用于预览|已批准|已发布/);
+});
+
+it("G7 requires a verified primary preview and explains preview-first capture", async () => {
+  for (const preview of [env, { ...previewReady, primaryProofReady: false }, { ...previewReady, primaryHostname: null }]) {
+    const h = captureHarness(false, [prod, preview]);
+    await h.run("start");
+    expect(h.fetcher).not.toHaveBeenCalled();
+    expect(h.html()).toMatch(/预览域名尚未就绪.*设为主域名.*disabled=/);
+  }
+  for (const production of [prod, { ...prod, primaryHostname: "shop.example.org" }]) {
+    const h = captureHarness(false, [production, previewReady]);
+    expect(h.html()).toMatch(/不需要正式域名.*只能用于预览，之后也不能提交审核或发布.*创建新版本.*通过预览验证/);
+    await h.run("start");
+    expect(h.fetcher).toHaveBeenCalledTimes(1);
+  }
+});
+
+it.each([captured, targeted])("G8 retains $canonicalDomainEnvironment target in history and detail after promotion", async result => {
+  const h = inspector(bothReady);
+  const draft = { ...release, ...result, status: "draft", jobId: null, approvedBy: null, approvedDomainBindingId: null,
+    approvedDomainGeneration: null, approvedPolicyVersion: null, checks: [] };
+  h.reply({ releases: [draft], nextCursor: null }, { ...delta, baseReleaseId: null }, draft);
+  await h.more();
+  await h.open("r");
+  const html = inspectHtml(h);
+  expect(html.match(/可以暂存到预览环境查看，但不能提交审核或发布，正式域名就绪后也不会改变。正式域名就绪并设为主域名后，请在工作区创建新版本，暂存到预览环境并通过预览验证后再提交审核。/g) ?? []).toHaveLength(result.previewOnlyHost ? 2 : 0);
+  expect(html.match(result.previewOnlyHost ? />仅限预览域名</g : />正式域名</g)).toHaveLength(2);
+});
+
+it.each(["PREVIEW_DOMAIN_NOT_READY", "PRODUCTION_DOMAIN_NOT_READY"])("G9 localizes %s on capture", async code => {
+  const h = captureHarness(false);
+  h.fetcher.mockResolvedValueOnce(Response.json({ error: { code, message: "private diagnostic" } }, { status: 422 }));
+  await h.run("start");
+  expect(h.state().error).toBe(formatHostedError(code));
+  expect(h.html()).not.toMatch(/private diagnostic|422/);
+});

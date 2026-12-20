@@ -302,7 +302,8 @@ function Summary({ row, stale }: { row: Row; stale: boolean }) {
       <strong>v{row.releaseNumber} · {row.kind === "standard" ? "常规版本" : "回滚版本"}</strong>
       {stale && <span>上次状态：</span>}<Status value={row.status} />
     </div>
-    <p>{row.previewOnlyHost ? "仅限预览域名" : "正式域名"} · 新增 {counts.added} · 修改 {counts.modified} · 移除 {counts.removed} · 未变 {counts.unchanged}</p>
+    <ReleaseTarget previewOnly={row.previewOnlyHost} />
+    <p>新增 {counts.added} · 修改 {counts.modified} · 移除 {counts.removed} · 未变 {counts.unchanged}</p>
     <p>预检 · 阻止发布 {checks.blockingCodes.length} · 未包含 {checks.omissions.length} · 提醒 {checks.warnings.length}</p>
   </>;
 }
@@ -444,9 +445,9 @@ export function InspectionView({ environments, view, actions, labels = {} }: {
   </>;
 }
 
-type Scope = { session: CloudSession; siteId: string; environments: Props["environments"]; labels?: Labels };
+type Scope = { session: CloudSession; siteId: string; environments: Props["environments"]; labels?: Labels; workspace?: Workspace };
 
-function ScopedInspection({ session, siteId, environments, labels }: Scope) {
+function ScopedInspection({ session, siteId, environments, labels, workspace }: Scope) {
   const [view, setView] = useState(initial);
   const setup = useRef<ReturnType<typeof inspectionSetup>>();
   useLayoutEffect(() => {
@@ -455,10 +456,13 @@ function ScopedInspection({ session, siteId, environments, labels }: Scope) {
     void active.more();
     return active.cancel;
   }, [session, siteId, environments]);
-  return <InspectionView environments={environments} labels={labels} view={view} actions={{
-    retry: () => setup.current!.retry(), more: () => setup.current!.more(), changes: () => setup.current!.changes(),
-    open: id => setup.current!.open(id), close: () => setup.current!.close(),
-  }} />;
+  return <>
+    {workspace && <ReleaseCapture session={session} siteId={siteId} environments={environments} workspace={workspace} />}
+    <InspectionView environments={environments} labels={labels} view={view} actions={{
+      retry: () => setup.current!.retry(), more: () => setup.current!.more(), changes: () => setup.current!.changes(),
+      open: id => setup.current!.open(id), close: () => setup.current!.close(),
+    }} />
+  </>;
 }
 
 // The parent owns the authoritative environment snapshot. A job result never implies activation.
@@ -468,4 +472,166 @@ export function HostedReleaseInspection(props: Omit<Scope, "session"> & { sessio
   const scope = siteScopeKey({ accountId: session.user.id, tenantId: session.tenant.id, siteId });
   const ticket = siteRequestFence.begin();
   return <ScopedInspection {...props} session={session} key={[scope, ticket.generation, ticket.siteGeneration].join(":")} />;
+}
+
+type Revisions = Pick<Parameters<Client["capture"]>[1], "expectedWorkspaceRevision" | "expectedSiteRevision">;
+type Workspace = {
+  dirty: boolean;
+  saved: Revisions;
+  save: (signal: AbortSignal) => Promise<Revisions | false>;
+  discard?: (signal: AbortSignal) => void | boolean | Promise<void | boolean>;
+};
+type CaptureState = {
+  modal: boolean;
+  busy: boolean;
+  error?: string;
+  result?: Pick<Awaited<ReturnType<Client["capture"]>>, "releaseNumber" | "previewOnlyHost">;
+};
+const idleCapture: CaptureState = { modal: false, busy: false };
+
+function targets(environments: Props["environments"]) {
+  const [a, b] = environments;
+  const [preview, production] = a.environment === "preview" ? [a, b] : [b, a];
+  return {
+    ready: !!preview.primaryHostname && preview.primaryProofReady,
+    previewOnly: !production.primaryHostname || !production.primaryProofReady,
+    production,
+  };
+}
+
+function ReleaseTarget({ previewOnly }: { previewOnly: boolean }) {
+  return <>
+    {previewOnly ? badge("仅限预览域名", "alert", "warning") : badge("正式域名", "globe", "neutral")}
+    {previewOnly && <p>正式域名就绪并设为主域名前创建的版本只能用于预览：可以暂存到预览环境查看，但不能提交审核或发布，正式域名就绪后也不会改变。正式域名就绪并设为主域名后，请在工作区创建新版本，暂存到预览环境并通过预览验证后再提交审核。</p>}
+  </>;
+}
+
+export function captureSetup(
+  siteId: string, update: (state: CaptureState) => void,
+  fence: SiteRequestFence = siteRequestFence, fetchImpl?: typeof fetch,
+) {
+  const ticket = fence.begin();
+  let disposed = false;
+  let state = idleCapture;
+  let request: AbortController | undefined;
+  const current = () => !disposed && fence.isCurrent(ticket);
+  function set(next: CaptureState) {
+    state = next;
+    update(next);
+  }
+  function close() {
+    request?.abort();
+    if (current()) set(idleCapture);
+  }
+
+  async function run(
+    choice: "start" | "save" | "discard", workspace: Workspace,
+    environments: Props["environments"], session: CloudSession,
+  ) {
+    const { ready, production } = targets(environments);
+    if (!current() || state.busy || !ready || state.modal !== (choice !== "start")) return;
+    if (choice === "start" && workspace.dirty) {
+      set({ modal: true, busy: false });
+      return;
+    }
+    request = new AbortController();
+    const { signal } = request;
+    const active = () => current() && !signal.aborted;
+    set({ modal: state.modal, busy: true });
+    let revisions = workspace.saved;
+    try {
+      if (choice === "save") {
+        const saved = await workspace.save(signal);
+        if (!saved) throw new Error();
+        revisions = saved;
+      } else if (choice === "discard" && await workspace.discard?.(signal) === false) {
+        throw new Error();
+      }
+    } catch {
+      if (active()) set({ modal: true, busy: false, error: choice === "save"
+        ? "保存失败。更改尚未保存。请重试、放弃更改或取消。"
+        : "未能放弃更改。工作区尚未恢复到已保存的版本。请重试、保存更改或取消。" });
+      return;
+    }
+    if (!active()) return;
+    try {
+      const client = createClient(session, siteId, { signal, fence, fetchImpl });
+      const { releaseNumber, previewOnlyHost } = await client.capture(crypto.randomUUID(), {
+        expectedWorkspaceRevision: revisions.expectedWorkspaceRevision,
+        expectedSiteRevision: revisions.expectedSiteRevision,
+        expectedBaseGeneration: production.generation,
+        expectedBaseReleaseId: production.currentReleaseId,
+        assetUploadIds: [],
+      });
+      if (active()) set({ ...idleCapture, result: { releaseNumber, previewOnlyHost } });
+    } catch (error) {
+      if (active()) set({ ...idleCapture, error: formatHostedError(error) });
+    }
+  }
+  return { run, close, cancel() { disposed = true; request?.abort(); } };
+}
+
+type CaptureActions = { run: (choice: "start" | "save" | "discard") => void; close: () => void };
+
+function ReleaseUnsavedModal({ state, actions, opener, ready }: {
+  state: CaptureState; actions: CaptureActions; opener: HTMLButtonElement | null; ready: boolean;
+}) {
+  const heading = useId();
+  const ref = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const dialog = ref.current!;
+    dialog.showModal();
+    return () => {
+      dialog.close();
+      if (opener?.isConnected) opener.focus();
+    };
+  }, [opener]);
+  return <dialog ref={ref} className="release-unsaved" aria-modal="true" aria-labelledby={heading}
+    aria-busy={state.busy} onCancel={event => {
+      event.preventDefault();
+      actions.close();
+    }} onClose={event => { if (!event.currentTarget.open) actions.close(); }}>
+    <h3 id={heading}>工作区有未保存的更改</h3>
+    <p>保存后创建版本，或放弃更改并使用上次保存的内容创建版本。</p>
+    {state.error && <p role="alert">{state.error}</p>}
+    {!ready && <p role="alert">{formatHostedError("PREVIEW_DOMAIN_NOT_READY")}</p>}
+    <div className="capture-actions">
+      <button type="button" disabled={state.busy || !ready} onClick={() => actions.run("save")}>保存并创建</button>
+      <button type="button" disabled={state.busy || !ready} onClick={() => actions.run("discard")}>放弃更改并创建</button>
+      <button type="button" onClick={actions.close}>取消</button>
+    </div>
+  </dialog>;
+}
+
+export function CaptureView({ environments, state, actions }: {
+  environments: Props["environments"]; state: CaptureState; actions: CaptureActions;
+}) {
+  const [opener, setOpener] = useState<HTMLButtonElement | null>(null);
+  const { ready, previewOnly } = targets(environments);
+  return <section className="hosted-inspection" aria-label="创建发布版本">
+    <h3>创建发布版本</h3>
+    {!ready ? <p>{formatHostedError("PREVIEW_DOMAIN_NOT_READY")}</p> : previewOnly && <>
+      <p>预览环境有已就绪并设为主域名的域名后，即可创建版本并暂存到预览环境，不需要正式域名。</p>
+      <p>正式环境还没有已就绪并设为主域名的域名时，创建的版本只能用于预览，之后也不能提交审核或发布。正式域名就绪并设为主域名后，请在工作区创建新版本，暂存到预览环境并通过预览验证，再提交审核。提交时正式域名也需要仍处于已就绪状态。</p>
+    </>}
+    <button type="button" disabled={state.busy || !ready} aria-busy={state.busy}
+      onClick={event => { setOpener(event.currentTarget); actions.run("start"); }}>创建版本</button>
+    {state.modal ? <ReleaseUnsavedModal state={state} opener={opener} actions={actions} ready={ready} />
+      : state.error && <p role="alert">{state.error}</p>}
+    {state.result && <div aria-live="polite">已创建版本 v{state.result.releaseNumber} <ReleaseTarget previewOnly={state.result.previewOnlyHost} /></div>}
+  </section>;
+}
+
+function ReleaseCapture({ session, siteId, environments, workspace }: Scope & { workspace: Workspace }) {
+  const [state, setState] = useState(idleCapture);
+  const setup = useRef<ReturnType<typeof captureSetup>>();
+  useLayoutEffect(() => {
+    const active = captureSetup(siteId, setState);
+    setup.current = active;
+    return active.cancel;
+  }, [siteId]);
+  return <CaptureView environments={environments} state={state} actions={{
+    run: choice => void setup.current!.run(choice, workspace, environments, session),
+    close: () => setup.current!.close(),
+  }} />;
 }

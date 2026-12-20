@@ -1,3 +1,4 @@
+import { rollbackPreview } from "./releaseService.js";
 import { randomUUID } from "node:crypto";
 import type { Role, StudioState } from "../../contracts.js";
 import { commitEnvironmentSwitch, type Repository, type Row } from "../../db/repository.js";
@@ -43,7 +44,7 @@ function* primaryDomain(tenantId: string, siteId: string, environment: string): 
   return { domain };
 }
 
-export async function probeRelease(repo: Repository, target: Target & { operation: "preview_stage" | "production_publish" }, production: Production) {
+export async function probeRelease(repo: Repository, target: Target & { operation: "preview_stage" | "production_publish" | "production_rollback" }, production: Production) {
   const stage = await repo.mediaTransaction(target, loadStage(target));
   const manifest = JSON.parse(stage.manifestJson);
   const environment = target.operation === "preview_stage" ? "preview" : "production";
@@ -54,6 +55,14 @@ export async function probeRelease(repo: Repository, target: Target & { operatio
     host: domain ? String(domain.hostname) : manifest.canonicalHost,
     binding: domain?.id, domainGeneration: domain?.domain_generation,
     manifest: stage.contentManifestSha256, frozen: sha256(canonical(stage.input)) };
+  if (target.operation === "production_rollback") {
+    const { source } = await repo.mediaTransaction(target,(function* (): Operation<{source:string}> {
+      const [row] = yield ["SELECT rollback_of_release_id FROM hosted_releases WHERE tenant_id=? AND site_id=? AND id=?",
+        target.tenantId,target.siteId,target.releaseId];
+      return {source:String(row.rollback_of_release_id)};
+    })());
+    await production.adapter.resolveServingMap({...stage,releaseId:source});
+  }
   await production.adapter.stageRelease(stage);
   const files = await production.adapter.resolveServingMap(stage);
   try {
@@ -112,20 +121,21 @@ export function* publish(j: Row, proof: Proof, production: Production, now: stri
   const [r] = yield [`SELECT * FROM hosted_releases WHERE tenant_id=? AND site_id=? AND id=?`, ...key, id];
   const preview = j.operation === "preview_stage";
   const environment = preview ? "preview" : "production";
-  if (!r || r.kind !== "standard" || r.status !== (preview ? "draft" : "publishing") ||
+  const rollback = j.operation === "production_rollback";
+  if (!r || r.kind !== (rollback ? "rollback" : "standard") || r.status !== (preview ? "draft" : "publishing") ||
       r.version !== j.expected_release_version || proof.releaseId !== id || proof.environment !== environment)
     return "VERSION_CONFLICT";
   if (!preview && (
       r.base_generation !== j.expected_generation || r.base_release_id !== j.expected_previous_release_id ||
-      r.preview_only_host || r.rollback_fast_path || r.canonical_domain_environment !== "production" ||
-      r.approved_domain_environment !== "production")) return "VERSION_CONFLICT";
+      r.preview_only_host || Boolean(r.rollback_fast_path) !== rollback || r.canonical_domain_environment !== "production" ||
+      (!rollback && r.approved_domain_environment !== "production"))) return "VERSION_CONFLICT";
   const [site] = yield [`SELECT s.draft_json,w.state_json FROM sites s JOIN tenant_workspaces w USING(tenant_id)
     WHERE s.tenant_id=? AND s.id=? AND s.lifecycle_status<>'archived'`, ...key];
   if (!site) return "SITE_NOT_FOUND";
   const live = yield* liveMembers(tenantId, siteId);
-  const actor = live.find(m => m.id === actorId && m.permissions.includes(preview ? "hosting:stage" : "hosting:publish"));
+  const actor = live.find(m => m.id === actorId && m.permissions.includes(rollback ? "hosting:rollback" : preview ? "hosting:stage" : "hosting:publish"));
   if (!actor) return "PERMISSION_DENIED";
-  if (!preview) {
+  if (!preview && !rollback) {
     const denied = activatorError(live, actorId, r.approved_by);
     if (denied) return denied;
   }
@@ -134,27 +144,51 @@ export function* publish(j: Row, proof: Proof, production: Production, now: stri
   if (preview) {
     if (domain.id !== proof.binding || domain.hostname !== proof.host || domain.domain_generation !== proof.domainGeneration)
       return "VERSION_CONFLICT";
+  } else if (rollback) {
+    if (domain.id !== r.canonical_domain_binding_id || domain.hostname !== r.canonical_host ||
+        domain.domain_generation !== r.fast_path_domain_generation) return "APPROVAL_STALE_DOMAIN";
+    if (r.version !== 1 || j.expected_domain_generation !== null || r.approved_by !== null || r.approval_digest !== null ||
+        actorId !== r.created_by || !nonempty(r.reason) || !r.reason.trim()) return "RELEASE_CHECK_FAILED";
+    let accepted, ids;
+    try {
+      accepted = parse(j.progress_json)?.accepted?.rollbackPreviewDigest;
+      ids = parse(r.confirmed_withdrawn_products_json);
+    } catch { return staleDisclosure; }
+    try {
+      const target = yield* disclosure({tenantId,siteId,actorId,now,traceId:trace,email:actor.email,role:actor.role},
+        String(r.rollback_of_release_id),Number(j.expected_generation),j.expected_previous_release_id as string|null,ids,accepted);
+      if (target.bundle_key !== r.bundle_key || target.content_manifest_sha256 !== r.content_manifest_sha256 ||
+          target.canonical_host !== domain.hostname || target.canonical_domain_binding_id !== domain.id ||
+          target.frozen_input_sha256 !== r.frozen_input_sha256) return "RELEASE_CHECK_FAILED";
+    } catch (err) {
+      if (err instanceof WorkspaceChangeError) return err.code;
+      throw err;
+    }
+    if (sha256(canonical(ids)) !== r.confirmed_withdrawn_products_sha256) return staleDisclosure;
+    if (fastDigest(r) !== r.rollback_fast_path_digest) return "RELEASE_CHECK_FAILED";
   } else if (staleDomain(r, domain)) return "APPROVAL_STALE_DOMAIN";
   const error = domainError(domain, now);
   if (error) return error;
   const policy = (production.activePolicyVersion ?? activePolicyVersion)();
-  if (!preview && (!r.approved_policy_version || policy !== r.approved_policy_version))
+  if (rollback && (!policy || policy !== r.fast_path_policy_version)) return "APPROVAL_STALE_POLICY";
+  if (!preview && !rollback && (!r.approved_policy_version || policy !== r.approved_policy_version))
     return "APPROVAL_STALE_POLICY";
   if (proof.bundle !== r.bundle_key || (!preview && proof.host !== r.canonical_host) || proof.manifest !== r.content_manifest_sha256 ||
       proof.frozen !== r.frozen_input_sha256 || sha256(canonical(parse(r.content_manifest_json))) !== proof.manifest ||
       sha256(canonical(parse(r.frozen_input_json))) !== proof.frozen ||
-      (!preview && r.approval_digest !== approvalDigest(r, Number(r.version)-1))) return "RELEASE_CHECK_FAILED";
-  if (!preview) {
+      (!preview && !rollback && r.approval_digest !== approvalDigest(r, Number(r.version)-1))) return "RELEASE_CHECK_FAILED";
+  if (!preview && !rollback) {
     const blocked = yield* contentError(r, site);
     if (blocked) return blocked;
   }
   const previous = j.expected_previous_release_id as string | null, base = Number(j.expected_generation);
   const binding = String(domain.id), domainGeneration = Number(domain.domain_generation);
-  const { generation } = yield* commitEnvironmentSwitch({ tenantId, siteId, operation: preview ? "preview_stage" : "production_publish",
+  const { generation } = yield* commitEnvironmentSwitch({ tenantId, siteId, operation: preview ? "preview_stage" : rollback ? "production_rollback" : "production_publish",
     expectedGeneration: base, expectedPreviousReleaseId: previous, now, jobId, leaseEpoch: Number(j.lease_epoch),
     releaseId: id, domainBindingId: binding, domainGeneration, bundleKey: proof.bundle,
     contentManifestSha256: proof.manifest, healthCheckedAt: proof.checkedAt,
     healthFreshUntil: new Date(Date.parse(proof.checkedAt) + 300000).toISOString() });
+  let displaced: number | null = null;
   let updated: Row;
   if (preview) {
     [updated] = yield [`UPDATE hosted_releases SET preview_verified_at=?,version=version+1,updated_at=?
@@ -173,7 +207,21 @@ export function* publish(j: Row, proof: Proof, production: Production, now: stri
       published_at=?,updated_at=? WHERE tenant_id=? AND site_id=? AND id=? AND status='publishing' AND version=?
       RETURNING version`, actorId, now, now, ...key, id, Number(r.version)];
     if (!updated) fail("VERSION_CONFLICT");
-    const [activation] = yield [`INSERT INTO hosted_activations(tenant_id,site_id,environment,generation,base_generation,
+    if (rollback) {
+      if (previous !== null) {
+        const [old] = yield [`UPDATE hosted_releases SET status='rolled_back',version=version+1,updated_at=?
+          WHERE tenant_id=? AND site_id=? AND id=? AND status='published' RETURNING version`,now,...key,previous];
+        if (!old) fail("VERSION_CONFLICT");
+        displaced = Number(old.version);
+      }
+      yield [`INSERT INTO hosted_activations(tenant_id,site_id,environment,generation,base_generation,operation,job_id,
+        previous_release_id,new_release_id,domain_binding_id,domain_generation,policy_version,frozen_input_sha256,bundle_key,
+        content_manifest_sha256,actor_id,rollback_of_release_id,displaced_by_rollback,fast_path_digest,reason,occurred_at)
+        VALUES (?,?,'production',?,?,'rollback',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,...key,generation,base,jobId,previous,id,
+        binding,domainGeneration,policy,proof.frozen,proof.bundle,proof.manifest,actorId,String(r.rollback_of_release_id),
+        Number(previous !== null),String(r.rollback_fast_path_digest),String(r.reason),now];
+    } else {
+      const [activation] = yield [`INSERT INTO hosted_activations(tenant_id,site_id,environment,generation,base_generation,
       operation,job_id,previous_release_id,new_release_id,domain_binding_id,domain_generation,policy_version,
       frozen_input_sha256,bundle_key,content_manifest_sha256,actor_id,approved_by,approved_domain_environment,
       approved_domain_binding_id,approved_domain_generation,approved_policy_version,approval_digest,occurred_at)
@@ -183,6 +231,7 @@ export function* publish(j: Row, proof: Proof, production: Production, now: stri
       approval_digest,? FROM hosted_releases WHERE tenant_id=? AND site_id=? AND id=? RETURNING generation`,
       generation, jobId, actorId, now, ...key, id];
     if (!activation) fail("INVALID_STATE");
+    }
     yield [`UPDATE hosted_failure_tasks SET status='resolved',resolved_by_release_id=?,resolved_at_production_generation=?,
       resolved_at=? WHERE tenant_id=? AND site_id=? AND status='open' AND failed_at_production_generation<=?`,
       id, generation, now, ...key, base];
@@ -192,11 +241,14 @@ export function* publish(j: Row, proof: Proof, production: Production, now: stri
     resource_id,trace_id,metadata_json,created_at) VALUES (?,?,?,?,?,?,'release',?,?,?,?) RETURNING id`,
     randomUUID(), tenantId, actorId, actor.email, actor.role, "hosting." + action, id, trace, JSON.stringify({ siteId, jobId, generation }), now];
   if (!audit) fail("INVALID_STATE");
-  yield* emitRelease(tenantId, siteId, id, actorId, trace, now, action, {
+  const data = {
     release_id: id, release_number: Number(r.release_number), release_version: Number(updated.version),
-      status: preview ? "draft" : "published", kind: "standard", environment, generation, previous_release_id: previous,
-      bundle_key: r.bundle_key, content_manifest_sha256: proof.manifest, ...(preview ? {} : { approval_digest: r.approval_digest }),
-      domain_binding_id: binding, domain_generation: domainGeneration, hostname: domain.hostname, domain_status: domain.status });
+      status: preview ? "draft" : "published", kind: r.kind, environment, generation, previous_release_id: previous,
+      bundle_key: r.bundle_key, content_manifest_sha256: proof.manifest, ...(rollback ? {fast_path_digest:r.rollback_fast_path_digest,rollback_of_release_id:r.rollback_of_release_id} : preview ? {} : { approval_digest: r.approval_digest }),
+      domain_binding_id: binding, domain_generation: domainGeneration, hostname: domain.hostname, domain_status: domain.status };
+  yield* emitRelease(tenantId,siteId,id,actorId,trace,now,action,data);
+  if (rollback) yield* emitRelease(tenantId,siteId,id,actorId,trace,now,"rolled_back",
+    {...data,displaced_release_id:previous,displaced_release_version:displaced});
   return null;
 }
 
@@ -429,4 +481,117 @@ export function* transition(scope: Scope, id: string, command: Command, policyVe
     domain_status: domain.status, approval_digest: written.approval_digest });
   return { status: 200, body: { id, version: written.version, status: written.status,
     selfApproved: Boolean(written.self_approved), approvalDigest: written.approval_digest } };
+}
+
+type Removal = { expectedPreviousReleaseId: string | null; reason: string } & (
+  | { removal: "unpublish"; expectedGeneration: number }
+  | { removal: "rollback"; expectedProductionGeneration: number; confirmedWithdrawnProductIds: unknown; rollbackPreviewDigest: unknown });
+
+export function removalCommand(action: string, body: unknown): Removal | undefined {
+  if (action !== "rollback" && action !== "unpublish") return;
+  if (!body || typeof body !== "object" || Array.isArray(body)) fail("VALIDATION_FAILED");
+  const { expectedPreviousReleaseId, reason, expectedGeneration, expectedProductionGeneration,
+    confirmedWithdrawnProductIds, rollbackPreviewDigest } = body as Row;
+  if (!predecessor(expectedPreviousReleaseId) || !nonempty(reason) || !reason.trim()) fail("VALIDATION_FAILED");
+  if (action === "unpublish") {
+    if (!generation(expectedGeneration)) fail("VALIDATION_FAILED");
+    return { removal: action, ...strictCommand(body, { expectedGeneration, expectedPreviousReleaseId, reason }) };
+  }
+  if (!generation(expectedProductionGeneration)) fail("VALIDATION_FAILED");
+  return { removal: action, ...strictCommand({ confirmedWithdrawnProductIds, rollbackPreviewDigest, ...body },
+    { expectedProductionGeneration, expectedPreviousReleaseId, reason, confirmedWithdrawnProductIds, rollbackPreviewDigest }) };
+}
+
+function fastDigest(r: Row) {
+  return sha256(canonical([r.created_by, r.reason, r.rollback_of_release_id, r.base_release_id,
+    [r.bundle_key, r.content_manifest_sha256], r.canonical_domain_binding_id,
+    [r.fast_path_domain_generation, r.base_generation], r.fast_path_policy_version, r.confirmed_withdrawn_products_sha256]));
+}
+
+const staleDisclosure = "ROLLBACK_WITHDRAWAL_DISCLOSURE_STALE";
+function* disclosure(scope: Scope, targetId: string, base: number, previous: string | null,
+  ids: unknown, accepted: unknown): Operation<Row> {
+  const [target] = yield [`SELECT r.*,a.bundle_key AS ledger_bundle,a.content_manifest_sha256 AS ledger_manifest,
+    a.frozen_input_sha256 AS ledger_input FROM hosted_releases r JOIN hosted_activations a
+    ON a.tenant_id=r.tenant_id AND a.site_id=r.site_id AND a.new_release_id=r.id
+    WHERE r.tenant_id=? AND r.site_id=? AND r.id=? AND a.environment='production' AND a.operation IN ('publish','rollback')`,
+    scope.tenantId,scope.siteId,targetId];
+  if (!target || target.preview_only_host || target.canonical_domain_environment !== "production") fail("INVALID_STATE");
+  const view = yield* rollbackPreview(scope,target);
+  if (view.revokedTargets.length) fail("ROLLBACK_CONTAINS_REVOKED_CONTENT");
+  if (view.currentProductionGeneration !== base || view.incumbentReleaseId !== previous) fail("VERSION_CONFLICT");
+  if (!Array.isArray(ids) || canonical(ids) !== canonical(view.withdrawnProductIds) ||
+      !digest(accepted) || view.rollbackPreviewDigest !== accepted) fail(staleDisclosure);
+  if (target.bundle_key !== target.ledger_bundle || target.content_manifest_sha256 !== target.ledger_manifest ||
+      target.frozen_input_sha256 !== target.ledger_input) fail("RELEASE_CHECK_FAILED");
+  return target;
+}
+
+export function* removeOrRollback(scope: Scope, id: string, command: Removal, policyVersion = activePolicyVersion,
+  retained?: string): Operation<import("./routes.js").HostingResult> {
+  const { tenantId,siteId,actorId,traceId,now } = scope;
+  const { expectedPreviousReleaseId: previous, reason } = command;
+  const key = [tenantId,siteId];
+  const policy = policyVersion();
+  if (command.removal === "unpublish") {
+    if (id !== "preview" && id !== "production") fail("VALIDATION_FAILED");
+    const [old] = yield [`SELECT r.*,d.hostname,d.status AS domain_status,e.active_domain_binding_id,e.active_domain_generation
+      FROM site_environments e JOIN hosted_releases r ON r.tenant_id=e.tenant_id AND r.site_id=e.site_id AND r.id=e.current_release_id
+      LEFT JOIN hosted_domains d ON d.tenant_id=e.tenant_id AND d.site_id=e.site_id AND d.id=e.active_domain_binding_id
+      WHERE e.tenant_id=? AND e.site_id=? AND e.environment=?`,...key,id];
+    if (!old || !previous) fail("VERSION_CONFLICT");
+    const { generation } = yield* commitEnvironmentSwitch({tenantId,siteId,environment:id,operation:"unpublish",
+      expectedGeneration:command.expectedGeneration,expectedPreviousReleaseId:previous,now});
+    yield [`INSERT INTO hosted_activations(tenant_id,site_id,environment,generation,base_generation,operation,
+      previous_release_id,policy_version,actor_id,reason,occurred_at) VALUES (?,?,?,?,?,'unpublish',?,?,?,?,?)`,
+      ...key,id,generation,command.expectedGeneration,previous,policy,actorId,reason,now];
+    yield* emitRelease(tenantId,siteId,previous,actorId,traceId,now,"unpublished",{
+      release_id:previous,release_number:old.release_number,release_version:old.version,kind:old.kind,
+      environment:id,generation,previous_release_id:previous,status:"unpublished",bundle_key:old.bundle_key,
+      content_manifest_sha256:old.content_manifest_sha256,domain_binding_id:old.active_domain_binding_id,
+      domain_generation:old.active_domain_generation,hostname:old.hostname,domain_status:old.domain_status });
+    return {status:200,body:{environment:id,generation,status:"unpublished",releaseId:previous},
+      caches:[{tenantId,siteId,environment:id,domainBindingId:String(old.active_domain_binding_id),hostname:String(old.hostname)}]};
+  }
+  const { expectedProductionGeneration:base,confirmedWithdrawnProductIds:ids,rollbackPreviewDigest } = command;
+  const target = yield* disclosure(scope,id,base,previous,ids,rollbackPreviewDigest);
+  const { domain } = yield* primaryDomain(tenantId,siteId,"production");
+  if (!domain || target.canonical_domain_binding_id !== domain.id || target.canonical_host !== domain.hostname)
+    fail("APPROVAL_STALE_DOMAIN");
+  const error = domainError(domain,now);
+  if (error) fail(error);
+  if (!policy) fail("APPROVAL_STALE_POLICY");
+  const manifestJson = canonical(parse(target.content_manifest_json));
+  const contentManifestSha256 = String(target.content_manifest_sha256);
+  if (sha256(manifestJson) !== contentManifestSha256 || sha256(canonical(parse(target.frozen_input_json))) !== target.frozen_input_sha256)
+    fail("RELEASE_CHECK_FAILED");
+  if (!retained) return {status:0,body:{},check:{tenantId,siteId,releaseId:id,manifestJson,contentManifestSha256}};
+  if (retained !== contentManifestSha256) fail("VERSION_CONFLICT");
+  const releaseId = randomUUID(), jobId = randomUUID(), list = canonical(ids), hash = sha256(list);
+  const domainGeneration = Number(domain.domain_generation);
+  const fast = fastDigest({...target,created_by:actorId,reason,rollback_of_release_id:id,base_release_id:previous,
+    fast_path_domain_generation:domainGeneration,base_generation:base,fast_path_policy_version:policy,confirmed_withdrawn_products_sha256:hash});
+  const [last] = yield ["SELECT MAX(release_number) AS n FROM hosted_releases WHERE tenant_id=? AND site_id=?",...key];
+  const releaseNumber = Number(last.n)+1;
+  const fields = `source_workspace_revision,source_site_revision,renderer_version,canonical_host,canonical_domain_environment,
+    canonical_domain_binding_id,preview_only_host,frozen_input_json,frozen_input_sha256,bundle_key,content_manifest_json,
+    content_manifest_sha256,artifact_count,artifact_total_bytes,diff_summary_json,preflight_json`;
+  yield [`INSERT INTO hosted_releases(tenant_id,site_id,id,release_number,kind,status,version,base_release_id,base_generation,
+    rollback_of_release_id,confirmed_withdrawn_products_json,confirmed_withdrawn_products_sha256,rollback_fast_path,
+    fast_path_domain_generation,fast_path_policy_version,rollback_fast_path_digest,reason,created_by,created_at,updated_at,${fields})
+    SELECT tenant_id,site_id,?,?,'rollback','publishing',1,?,?,id,?,?,1,?,?,?,?,?,?,?,${fields}
+    FROM hosted_releases WHERE tenant_id=? AND site_id=? AND id=?`,
+    releaseId,releaseNumber,previous,base,list,hash,domainGeneration,policy,fast,reason,actorId,now,now,...key,id];
+  for (const [table,columns] of [
+    ["hosted_release_items","item_kind,stable_item_id,ordinal,source_version,output_path,content_sha256,mime_type,bytes,change_type,public_snapshot_json"],
+    ["hosted_release_assets","product_id,media_ref_id,upload_id,sanitized_sha256"]]) {
+    yield [`INSERT INTO ${table}(tenant_id,site_id,release_id,${columns}) SELECT tenant_id,site_id,?,${columns}
+      FROM ${table} WHERE tenant_id=? AND site_id=? AND release_id=?`,releaseId,...key,id];
+  }
+  yield [`INSERT INTO hosted_jobs(tenant_id,site_id,job_id,operation,target_id,status,stage,expected_release_version,
+    expected_generation,expected_previous_release_id,initiating_actor_id,max_attempts,next_run_at,trace_id,created_at,updated_at,progress_json)
+    VALUES (?,?,?,'production_rollback',?,'queued','queued',1,?,?,?,3,?,?,?,?,?)`,...key,jobId,releaseId,base,previous,actorId,
+    now,traceId,now,now,JSON.stringify({accepted:{rollbackPreviewDigest}})];
+  const statusPath = "/api/v1/tenants/"+encodeURIComponent(tenantId)+"/sites/"+encodeURIComponent(siteId)+"/hosting/jobs/"+jobId;
+  return {status:202,body:{releaseId,releaseNumber,version:1,jobId,statusPath}};
 }

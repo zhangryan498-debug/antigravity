@@ -22,6 +22,7 @@ export function createJobWorker(repo: Repository, deps: Dependencies) {
     switch (job.operation) {
       case "preview_stage":
       case "production_publish":
+      case "production_rollback":
         return executeRelease(repo, job, deps);
       case "asset_validate":
         return executeAssetValidateJob(repo, job, deps.storage, deps.assets);
@@ -54,7 +55,7 @@ export function createJobWorker(repo: Repository, deps: Dependencies) {
 }
 
 type Job = { tenantId: string; siteId: string; jobId: string };
-type Target = Job & { releaseId: string; operation: "preview_stage" | "production_publish"; attempt: number };
+type Target = Job & { releaseId: string; operation: "preview_stage" | "production_publish" | "production_rollback"; attempt: number };
 type Outcome = "DOMAIN_NOT_READY" | "ADAPTER_UNAVAILABLE" | "RELEASE_CHECK_FAILED" | "uncertain";
 type ReleaseOutcome = Outcome | Proof | "health_probe_failed";
 type ReleaseAdapter = (target: Target) => Promise<Outcome>;
@@ -81,7 +82,7 @@ function* advance(job: Job, result?: { epoch: number; outcome: ReleaseOutcome; p
   const now = new Date().toISOString();
   const key = [tenantId, siteId, jobId];
   const [j] = yield [`SELECT * FROM hosted_jobs WHERE tenant_id=? AND site_id=? AND job_id=?
-    AND operation IN ('preview_stage','production_publish')`, ...key];
+    AND operation IN ('preview_stage','production_publish','production_rollback')`, ...key];
   if (!j) fail("JOB_NOT_FOUND");
   const status = String(j.status);
   let epoch = Number(j.lease_epoch);
@@ -151,7 +152,7 @@ function* failPublication({ tenantId, siteId, jobId }: Job, id: string, version:
   actorId: string, traceId: string, code: string, now: string): Operation<void> {
   const [release] = yield [`UPDATE hosted_releases SET status='failed',version=version+1,
     safe_error_code=?,failed_at=?,updated_at=? WHERE tenant_id=? AND site_id=? AND id=?
-    AND kind='standard' AND status='publishing' AND version=? RETURNING *`, code, now, now, tenantId, siteId, id, version];
+    AND kind IN ('standard','rollback') AND status='publishing' AND version=? RETURNING *`, code, now, now, tenantId, siteId, id, version];
   if (!release) return;
   const generation = Number(release.base_generation);
   yield [`INSERT INTO hosted_failure_tasks(tenant_id,site_id,release_id,dedupe_key,status,
@@ -164,7 +165,7 @@ function* failPublication({ tenantId, siteId, jobId }: Job, id: string, version:
     // POST /publish must atomically record one hosting.publish audit with the job's created_at,
     // actor email/role and identifiers below. This snapshot attributes failure only, never activation.
     const requests = yield [`SELECT actor_email AS email,actor_role AS role FROM audit_logs
-      WHERE tenant_id=? AND actor_id=? AND action='hosting.publish' AND resource_type='release'
+      WHERE tenant_id=? AND actor_id=? AND action IN ('hosting.publish','hosting.rollback') AND resource_type='release'
       AND resource_id=? AND trace_id=? AND (metadata_json->>'siteId')=? AND (metadata_json->>'jobId')=?
       AND created_at=(SELECT created_at FROM hosted_jobs WHERE tenant_id=? AND site_id=? AND job_id=?) LIMIT 2`,
       tenantId, actorId, id, traceId, siteId, jobId, tenantId, siteId, jobId];

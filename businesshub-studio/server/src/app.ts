@@ -76,6 +76,7 @@ import {
 export type AppEnv = "development" | "production";
 
 export type ServerOptions = {
+  rollbackStorage?: Pick<import("./modules/hosting/adapter.js").HostingAdapter,"resolveServingMap">;
   retireCaches?: import("./modules/hosting/revocationService.js").RetireCaches;
   reservedHostingHosts?: string[];
   repo: Repository;
@@ -1150,7 +1151,7 @@ export function createBusinessHubServer(options: ServerOptions) {
           const hosted = await handleHostingRoute(repo,
             method==="POST" && /^\/sites\/[^/]+\/hosting\/assets$/.test(subPath) ? req : undefined, {
             tenantId,method,subPath,traceId,idemKey,query:url.searchParams,match:req.headers["if-match"],reserved,
-          }, async () => (await requireAuth(req)).session.user.id, () => readJsonBody(req,true), options.retireCaches);
+          }, async () => (await requireAuth(req)).session.user.id, () => readJsonBody(req,true), options.retireCaches, undefined, options.rollbackStorage);
           if (hosted) {
             sendJson(req,res,hosted.status,hosted.body,traceId,
               method === "POST" && hosted.status === 201 &&

@@ -843,6 +843,10 @@ it("I14 checks AA contrast against the actual six WS1 badge palettes", async () 
     });
     return 0.2126 * r + 0.7152 * g + 0.0722 * b;
   }
+  for (const ink of ["ink-900", "ink-600", "red-ink", "indigo-deep"]) {
+    expect((luminance("surface") + 0.05) / (luminance(ink) + 0.05)).toBeGreaterThanOrEqual(4.5);
+  }
+  expect((luminance("indigo-soft") + 0.05) / (luminance("indigo-deep") + 0.05)).toBeGreaterThanOrEqual(4.5);
   for (const tone of ["blue", "purple", "teal", "amber", "red", "neutral"]) {
     const ink = luminance(tone === "neutral" ? "ink-600" : tone + "-ink");
     const soft = luminance(tone === "neutral" ? "ink-100" : tone + "-soft");
@@ -884,7 +888,7 @@ function captureHarness(dirty = true, pair: [CardEnvironment, CardEnvironment] =
   const discard = vi.fn<(signal: AbortSignal) => Promise<boolean>>().mockResolvedValue(true);
   const setup = captureSetup(scope.siteId, update, fence, fetcher);
   const workspace: Parameters<typeof setup.run>[1] = { dirty, saved, save, discard };
-  const run = (choice: "start" | "save" | "discard") => setup.run(choice, workspace, pair, session);
+  const run = (choice: "start" | "save" | "discard" | "accept") => setup.run(choice, workspace, pair, session);
   const state = () => update.mock.calls.at(-1)?.[0] ?? { modal: false, busy: false };
   const html = () => renderToStaticMarkup(createElement(CaptureView, {
     environments: pair, actions: { run, close: setup.close }, state: state(),
@@ -1073,4 +1077,260 @@ it.each(["PREVIEW_DOMAIN_NOT_READY", "PRODUCTION_DOMAIN_NOT_READY"])("G9 localiz
   await h.run("start");
   expect(h.state().error).toBe(formatHostedError(code));
   expect(h.html()).not.toMatch(/private diagnostic|422/);
+});
+
+import { siteScopeKey } from "./cloudRequestGuard";
+
+const images = [
+  { productId: "p1", mediaRefId: "m1", file: new File(["a"], "<a>.png", { type: "image/png" }) },
+  { productId: "p2", mediaRefId: "m2", file: new File(["b"], "b.webp", { type: "image/webp" }) },
+];
+const hashes = [
+  "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb",
+  "3e23e8160039594a33894f6564e1b1348bbd7a0088d42c4acb73eeaed59c009d",
+];
+const media = { scopeKey: siteScopeKey(scope), siteName: "<商店>", images };
+const acceptedUpload = (n: number) => ({ jobId: "j" + n, targetId: "u" + n, statusPath: "ignored" });
+const uploadJob = (n: number) => ({ ...job, jobId: "j" + n, targetId: "u" + n, status: "succeeded" });
+function uploadAsset(n: number, validationState = "verified") {
+  const { productId, mediaRefId, file } = images[n - 1];
+  return { productId, mediaRefId, inputSha256: hashes[n - 1], validationState,
+    ...validationState === "verified"
+      ? { sanitizedSha256: "cd".repeat(32), measuredMime: file.type, width: 1, height: 2, bytes: 3 }
+      : { sanitizedSha256: null, measuredMime: null, width: null, height: null, bytes: null } };
+}
+function mediaHarness(dirty = false) {
+  const h = captureHarness(dirty);
+  h.workspace.saved = { ...saved, media };
+  const reply = (value: unknown, status = 200) => h.fetcher.mockResolvedValueOnce(Response.json(value, { status }));
+  const success = (n: number) => {
+    reply(acceptedUpload(n), 202);
+    reply(uploadJob(n));
+    reply(uploadAsset(n));
+  };
+  return { ...h, reply, success };
+}
+
+it("M1-M2/M5 renders scoped consent, cancels without bytes or reference changes", async () => {
+  const h = mediaHarness();
+  await h.run("accept");
+  await h.run("start");
+  const html = h.html();
+  expect(html).toMatch(/<dialog[^>]*aria-modal="true" aria-labelledby="([^"]+)" aria-busy="false"><h3 id="\1">上传图片用于托管发布？/);
+  for (const line of [
+    "发布到预览或正式环境时，此站点商品中的图片需要上传到 Studio 托管存储，供访客查看。只有本站点会使用这些图片。",
+    "Studio 托管存储中仅属于站点 &lt;商店&gt; 的存储区，原始文件不公开。",
+    "2 张图片，合计 2 B：&lt;a&gt;.png、b.webp。", "上传限制", "每张图片不超过 5 MiB", "每个商品最多 5 张",
+    "每个发布版本合计不超过 100 MiB", "每个租户合计不超过 1 GiB",
+    "图片会随引用它们的发布版本一起保留：90 天内的发布版本、最近 10 个已发布版本和你固定的版本都会保留其图片。当前版本不会自动删除已上传的图片。",
+    "本次同意只适用于站点 &lt;商店&gt;，共 2 张图片，合计 2 B。", "上传后，图片仍不包含在 JSON 备份中。", "同意并上传", "暂不上传",
+  ]) expect(html).toContain(line);
+  await h.run("discard");
+  h.close();
+  await h.run("accept");
+  expect(h.html()).toContain("暂不上传不等于移除图片引用。商品仍引用的图片未上传时，无法创建版本，并显示阻止项 RELEASE_MEDIA_MISSING。如不需要这些图片，请在工作区从商品中移除它们。");
+  expect(h.workspace.saved.media?.images.map(i => i.mediaRefId)).toEqual(["m1", "m2"]);
+  expect(h.discard).not.toHaveBeenCalled();
+  expect(h.fetcher).not.toHaveBeenCalled();
+});
+
+it.each(["save", "discard"] as const)("M3/M6/M9/M12 %s before consent and complete verified capture", async choice => {
+  const access = vi.fn(() => { throw new Error(); });
+  for (const key of ["localStorage", "sessionStorage", "indexedDB"]) vi.stubGlobal(key, new Proxy({}, { get: access }));
+  const h = mediaHarness(true);
+  const gate = deferred<void>();
+  h.save.mockImplementationOnce(async () => { await gate.promise; return { ...nextSaved, media }; });
+  h.discard.mockImplementationOnce(async () => { await gate.promise; return true; });
+  h.success(1);
+  h.success(2);
+  await h.run("start");
+  const saving = h.run(choice);
+  await h.run("accept");
+  expect(h.html()).not.toContain("同意并上传");
+  gate.resolve();
+  await saving;
+  expect(h.html().match(/<dialog/g)).toHaveLength(1);
+  expect(h.html()).not.toContain("保存并创建");
+  expect(h.fetcher).not.toHaveBeenCalled();
+  const sending = h.run("accept");
+  expect(h.html()).toMatch(/<dialog[^>]*aria-busy="true".*disabled="">同意并上传/);
+  await h.run("accept");
+  await sending;
+  const calls = h.fetcher.mock.calls;
+  expect(calls.map(([url]) => String(url).split("/site/hosting/").pop())).toEqual([
+    "assets", "jobs/j1", "assets/u1", "assets", "jobs/j2", "assets/u2", "releases",
+  ]);
+  const revisions = choice === "save" ? nextSaved : saved;
+  const keys = new Set<string | null>();
+  images.forEach(({ productId, mediaRefId, file }, i) => {
+    const init = calls[i * 3][1]!;
+    expect(init.method).toBe("POST");
+    expect(init.body).toBe(file);
+    const headers = new Headers(init.headers);
+    expect(headers.get("Content-Type")).toBe(file.type);
+    expect(headers.get("Idempotency-Key")).toMatch(/^hosting:.+/);
+    keys.add(headers.get("Idempotency-Key"));
+    expect(JSON.parse(headers.get("X-Asset-Metadata")!)).toEqual({
+      productId, mediaRefId, inputSha256: hashes[i], consentConfirmed: true, sourceRevision: revisions.expectedSiteRevision,
+    });
+  });
+  expect(keys.size).toBe(2);
+  expect(JSON.parse(String(calls[6][1]?.body))).toEqual({ ...revisions, expectedBaseGeneration: 8,
+    expectedBaseReleaseId: null, assetUploadIds: ["u1", "u2"] });
+  expect(h.html()).toContain("已创建版本 v9");
+  expect(access).not.toHaveBeenCalled();
+});
+
+it.each(["jobId", "targetId", "failed", "dead_letter", "rejected", "abandoned", "digest", "ref", "product", "duplicate", "200"])(
+  "M7-M8 fails closed on %s after a verified first upload", async reason => {
+    const h = mediaHarness();
+    h.success(1);
+    h.reply(acceptedUpload(reason === "duplicate" ? 1 : 2), reason === "200" ? 200 : 202);
+    h.reply({ ...uploadJob(2), safeErrorCode: "private diagnostic",
+      ...(["jobId", "targetId"].includes(reason) && { [reason]: "wrong" }),
+      ...(["failed", "dead_letter"].includes(reason) && { status: reason }) });
+    h.reply({ ...uploadAsset(2, ["rejected", "abandoned"].includes(reason) ? reason : "verified"),
+      ...(reason === "digest" && { inputSha256: hashes[0] }), ...(reason === "ref" && { mediaRefId: "m1" }),
+      ...(reason === "product" && { productId: "p1" }) });
+    await h.run("start");
+    await h.run("accept");
+    expect(h.html()).toContain('role="alert"');
+    expect(h.html()).not.toMatch(/private diagnostic|trace|已创建版本/);
+    expect(h.fetcher.mock.calls.some(([url]) => String(url).endsWith("/releases"))).toBe(false);
+  });
+
+it.each(["ASSET_NOT_FOUND", "PAYLOAD_TOO_LARGE", "VERSION_CONFLICT", "RELEASE_MEDIA_MISSING", "unknown"])(
+  "M10 localizes upload error %s", async code => {
+    const h = mediaHarness();
+    h.reply({ error: { code, message: "private diagnostic" } }, 422);
+    await h.run("start");
+    await h.run("accept");
+    expect(h.state().error).toBe(formatHostedError(code));
+    expect(h.html()).not.toContain("private diagnostic");
+    expect(h.fetcher).toHaveBeenCalledTimes(1);
+  });
+
+it.each(["close", "unmount", "logout", "token", "siteId", "accountId", "tenantId", "revision", "batch", "fence"])(
+  "M4/M11 %s aborts every media phase and ignores late completions", async change => {
+    vi.useFakeTimers();
+    for (const phase of ["upload", "job", "asset", "capture"]) {
+      const h = mediaHarness();
+      if (phase === "capture") { h.success(1); h.success(2); }
+      else if (phase !== "upload") {
+        h.reply(acceptedUpload(1), 202);
+        if (phase === "asset") h.reply(uploadJob(1));
+      }
+      const gate = deferred<Response>();
+      const started = deferred<void>();
+      h.fetcher.mockImplementationOnce(() => { started.resolve(); return gate.promise; });
+      await h.run("start");
+      const task = h.run("accept");
+      await started.promise;
+      const count = h.fetcher.mock.calls.length;
+      const signal = h.fetcher.mock.calls.at(-1)![1]!.signal;
+      if (change === "close") h.close();
+      else if (change === "unmount") h.cancel();
+      else if (change === "fence") h.fence.invalidate();
+      else if (change === "revision") h.workspace.saved = { ...nextSaved, media };
+      else if (change === "batch") h.workspace.saved = { ...saved, media: { ...media, images: images.slice(1) } };
+      else if (change === "logout" || change === "token") {
+        h.guard.noteSession(change === "logout" ? null : { ...session, token: "other" });
+        h.guard.noteSession(session);
+      } else {
+        h.fence.noteScope({ ...scope, [change]: "other" });
+        h.fence.noteScope(scope);
+      }
+      await vi.advanceTimersByTimeAsync(250);
+      expect(signal?.aborted).toBe(true);
+      const updates = h.update.mock.calls.length;
+      if (phase === "asset") gate.reject(new Error("late"));
+      else gate.resolve(phase === "upload" ? Response.json(acceptedUpload(1), { status: 202 })
+        : Response.json(phase === "job" ? uploadJob(1) : captured));
+      await task;
+      expect(h.update).toHaveBeenCalledTimes(updates);
+      expect(h.fetcher).toHaveBeenCalledTimes(count);
+      expect(vi.getTimerCount()).toBe(0);
+    }
+  });
+
+it.each(["reserved", "quarantined", "verified"])("M8/M11 %s alone cannot complete polling", async validation => {
+  vi.useFakeTimers();
+  const h = mediaHarness();
+  h.reply(acceptedUpload(1), 202);
+  h.reply({ ...uploadJob(1), status: validation === "verified" ? "running" : "succeeded" });
+  const read = deferred<void>();
+  h.fetcher.mockImplementationOnce(async () => { read.resolve(); return Response.json(uploadAsset(1, validation)); });
+  h.reply(uploadJob(1));
+  h.reply(uploadAsset(1));
+  h.success(2);
+  await h.run("start");
+  const task = h.run("accept");
+  await read.promise;
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(h.fetcher).toHaveBeenCalledTimes(3);
+  if (validation === "reserved") h.close();
+  await vi.advanceTimersByTimeAsync(2000);
+  await task;
+  expect(h.fetcher).toHaveBeenCalledTimes(validation === "reserved" ? 3 : 9);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it("M4 refuses foreign snapshots and replacement files of the same name and size", async () => {
+  const h = mediaHarness();
+  await h.run("start");
+  h.workspace.saved = { ...saved, media: { ...media, images: [
+    { ...images[0], file: new File(["x"], "<a>.png", { type: "image/png" }) }, images[1],
+  ] } };
+  await h.run("accept");
+  expect(h.html()).not.toContain("<dialog");
+  h.workspace.saved = { ...saved, media: { ...media, scopeKey: siteScopeKey({ ...scope, siteId: "other" }) } };
+  await h.run("start");
+  expect(h.state().error).toBe(formatHostedError("RELEASE_MEDIA_MISSING"));
+  expect(h.fetcher).not.toHaveBeenCalled();
+});
+
+it("M2/M13 shares native focus cleanup and responsive WS1 controls", async () => {
+  const fsModule = "node:fs";
+  const { readFileSync } = await import(/* @vite-ignore */ fsModule);
+  const css: string = readFileSync(new URL("../styles.css", import.meta.url), "utf8");
+  const panel: string = readFileSync(new URL("../HostedPublishingPanel.tsx", import.meta.url), "utf8");
+  expect(panel).not.toMatch(/localStorage|sessionStorage|indexedDB/);
+  expect(panel).toMatch(/function ReleaseUnsavedModal[\s\S]*dialog\.showModal\(\)[\s\S]*opener\?\.isConnected\) opener\.focus\(\)[\s\S]*release-consent[\s\S]*onCancel=[\s\S]*onClose=[\s\S]*onClick=\{actions.close\}>暂不上传/);
+  expect(css).toContain("dialog.release-consent { overflow-wrap: anywhere; }");
+  expect(css).toMatch(/dialog.release-consent,\s*\.hosted-inspection dialog.release-unsaved \{[^}]*width: min\(480px/);
+  expect(css).toMatch(/\.hosted-inspection :is\(button, summary\) \{[^}]*min-height: 44px;\s*min-width: 44px/);
+  expect(css).toContain(".hosted-inspection :is(button, summary):focus-visible { outline: 2px solid var(--indigo)");
+  expect(css).toMatch(/@media \(max-width: 720px\)\s*\{\s*\.capture-actions \{ flex-direction: column/);
+});
+
+it("M6 sends JPEG with the default site's workspace revision", async () => {
+  const siteId = "site-default";
+  const fence = new SiteRequestFence(new CloudRequestGuard(session), { ...scope, siteId });
+  const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(acceptedUpload(1), { status: 202 }))
+    .mockResolvedValueOnce(Response.json(uploadJob(1)))
+    .mockResolvedValueOnce(Response.json({ ...uploadAsset(1), measuredMime: "image/jpeg" }))
+    .mockResolvedValueOnce(Response.json(captured, { status: 201 }));
+  const setup = captureSetup(siteId, vi.fn(), fence, fetcher);
+  const file = new File(["a"], "a.jpg", { type: "image/jpeg" });
+  const workspace = { dirty: false, save: async () => saved, saved: { ...saved, media: {
+    ...media, scopeKey: siteScopeKey({ ...scope, siteId }), images: [{ ...images[0], file }],
+  } } };
+  await setup.run("start", workspace, bothReady, session);
+  await setup.run("accept", workspace, bothReady, session);
+  const headers = new Headers(fetcher.mock.calls[0][1]?.headers);
+  expect(headers.get("Content-Type")).toBe("image/jpeg");
+  expect(JSON.parse(headers.get("X-Asset-Metadata")!).sourceRevision).toBe(saved.expectedWorkspaceRevision);
+  expect(fetcher).toHaveBeenCalledTimes(4);
+});
+
+it("M4 invalidates consent when a saved revision is replaced and then restored", async () => {
+  const h = mediaHarness(true);
+  const updated = { ...nextSaved, media };
+  h.save.mockResolvedValueOnce(updated);
+  await h.run("start");
+  await h.run("save");
+  expect(h.sync({ ...h.workspace, saved: updated }, session)).toBe(true);
+  expect(h.sync(h.workspace, session)).toBe(false);
+  await h.run("accept");
+  expect(h.fetcher).not.toHaveBeenCalled();
 });

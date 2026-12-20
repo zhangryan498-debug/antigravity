@@ -2944,6 +2944,8 @@ textarea {
   .hosted-inspection :is(button, summary, dialog) { transition: none; animation: none; }
 }
 
+.hosted-inspection dialog.release-consent { overflow-wrap: anywhere; }
+.hosted-inspection dialog.release-consent,
 .hosted-inspection dialog.release-unsaved {
   margin: auto;
   width: min(480px, calc(100% - 2 * var(--space-4)));

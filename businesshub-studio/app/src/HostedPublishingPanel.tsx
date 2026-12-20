@@ -475,13 +475,86 @@ export function HostedReleaseInspection(props: Omit<Scope, "session"> & { sessio
 }
 
 type Revisions = Pick<Parameters<Client["capture"]>[1], "expectedWorkspaceRevision" | "expectedSiteRevision">;
+type MediaBatch = {
+  scopeKey: string;
+  siteName: string;
+  images: readonly { productId: string; mediaRefId: string; file: File }[];
+};
+type Snapshot = Revisions & { media?: MediaBatch };
+type Consent = { siteName: string; names: string[]; bytes: number };
+
+function snapshot(saved: Snapshot): Snapshot {
+  const media = saved.media;
+  return { ...saved, media: media && { ...media, images: media.images.map(image => ({ ...image })) } };
+}
+
+// File contents are immutable. Even a replacement with the same name and size needs new consent.
+function sameSnapshot(a: Snapshot, b: Snapshot) {
+  return a.expectedWorkspaceRevision === b.expectedWorkspaceRevision && a.expectedSiteRevision === b.expectedSiteRevision
+    && a.media?.scopeKey === b.media?.scopeKey && a.media?.siteName === b.media?.siteName
+    && a.media?.images.length === b.media?.images.length && (!a.media || a.media.images.every((image, i) => {
+      const other = b.media!.images[i];
+      return image.file === other.file && image.productId === other.productId && image.mediaRefId === other.mediaRefId;
+    }));
+}
+
+function pollDelay(signal: AbortSignal) {
+  return new Promise<void>(resolve => {
+    const timer = setTimeout(done, 2000);
+    function done() {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", done);
+      resolve();
+    }
+    signal.addEventListener("abort", done, { once: true });
+  });
+}
+
+async function uploadImages(client: Client, images: MediaBatch["images"], sourceRevision: number,
+  signal: AbortSignal, active: () => boolean) {
+  const ids: string[] = [];
+  const jobs = new Set<string>();
+  const check = () => { if (!active()) throw new Error(); };
+  for (const { file, productId, mediaRefId } of images) {
+    check();
+    const mime = file.type;
+    if (mime !== "image/png" && mime !== "image/jpeg" && mime !== "image/webp") throw new Error();
+    const digest = await crypto.subtle.digest("SHA-256", await file.arrayBuffer());
+    const inputSha256 = Array.from(new Uint8Array(digest), n => n.toString(16).padStart(2, "0")).join("");
+    check();
+    const { targetId, jobId } = await client.uploadAsset(crypto.randomUUID(), {
+      consentConfirmed: true, productId, mediaRefId, sourceRevision, inputSha256,
+    }, file, mime);
+    if (ids.includes(targetId) || jobs.has(jobId) || targetId === jobId) throw new Error();
+    jobs.add(jobId);
+    for (;;) {
+      check();
+      const job = await client.job(jobId);
+      if (job.jobId !== jobId || job.targetId !== targetId) throw new Error();
+      if (job.status === "failed" || job.status === "dead_letter") throw { code: job.safeErrorCode };
+      check();
+      const asset = await client.asset(targetId);
+      if (asset.productId !== productId || asset.mediaRefId !== mediaRefId || asset.inputSha256 !== inputSha256
+        || asset.validationState === "rejected" || asset.validationState === "abandoned") {
+        throw { code: "RELEASE_MEDIA_MISSING" };
+      }
+      if (asset.validationState === "verified" && job.status === "succeeded") break;
+      check();
+      await pollDelay(signal);
+    }
+    ids.push(targetId);
+  }
+  return ids;
+}
+
 type Workspace = {
   dirty: boolean;
-  saved: Revisions;
-  save: (signal: AbortSignal) => Promise<Revisions | false>;
+  saved: Snapshot;
+  save: (signal: AbortSignal) => Promise<Snapshot | false>;
   discard?: (signal: AbortSignal) => void | boolean | Promise<void | boolean>;
 };
 type CaptureState = {
+  consent?: Consent;
   modal: boolean;
   busy: boolean;
   error?: string;
@@ -519,31 +592,53 @@ export function captureSetup(
     state = next;
     update(next);
   }
-  function close() {
+  let pending: (() => Promise<void>) | undefined;
+  let matches: ((workspace: Workspace, session: CloudSession) => boolean) | undefined;
+  function reset() {
+    pending = undefined;
+    matches = undefined;
     request?.abort();
-    if (current()) set(idleCapture);
+    request = undefined;
+  }
+  function close() {
+    reset();
+    if (current()) set(state.consent ? { ...idleCapture,
+      error: "暂不上传不等于移除图片引用。商品仍引用的图片未上传时，无法创建版本，并显示阻止项 RELEASE_MEDIA_MISSING。如不需要这些图片，请在工作区从商品中移除它们。",
+    } : idleCapture);
+  }
+  function sync(workspace: Workspace, session: CloudSession) {
+    if (!current() || (matches && !matches(workspace, session))) {
+      reset();
+      if (current()) set(idleCapture);
+      return false;
+    }
+    return true;
   }
 
   async function run(
-    choice: "start" | "save" | "discard", workspace: Workspace,
+    choice: "start" | "save" | "discard" | "accept", workspace: Workspace,
     environments: Props["environments"], session: CloudSession,
   ) {
     const { ready, production } = targets(environments);
-    if (!current() || state.busy || !ready || state.modal !== (choice !== "start")) return;
+    if (!sync(workspace, session) || state.busy || !ready) return;
+    if (choice === "accept") return pending?.();
+    if (state.consent || state.modal !== (choice !== "start")) return;
     if (choice === "start" && workspace.dirty) {
       set({ modal: true, busy: false });
       return;
     }
     request = new AbortController();
     const { signal } = request;
-    const active = () => current() && !signal.aborted;
+    let observed = workspace;
+    const active = () => !signal.aborted && sync(observed, session);
     set({ modal: state.modal, busy: true });
-    let revisions = workspace.saved;
+    const original = snapshot(workspace.saved);
+    let revisions = original;
     try {
       if (choice === "save") {
         const saved = await workspace.save(signal);
         if (!saved) throw new Error();
-        revisions = saved;
+        revisions = snapshot(saved);
       } else if (choice === "discard" && await workspace.discard?.(signal) === false) {
         throw new Error();
       }
@@ -554,24 +649,90 @@ export function captureSetup(
       return;
     }
     if (!active()) return;
-    try {
-      const client = createClient(session, siteId, { signal, fence, fetchImpl });
-      const { releaseNumber, previewOnlyHost } = await client.capture(crypto.randomUUID(), {
-        expectedWorkspaceRevision: revisions.expectedWorkspaceRevision,
-        expectedSiteRevision: revisions.expectedSiteRevision,
-        expectedBaseGeneration: production.generation,
-        expectedBaseReleaseId: production.currentReleaseId,
-        assetUploadIds: [],
-      });
-      if (active()) set({ ...idleCapture, result: { releaseNumber, previewOnlyHost } });
-    } catch (error) {
-      if (active()) set({ ...idleCapture, error: formatHostedError(error) });
+    const scopeOf = (s: CloudSession) => siteScopeKey({ accountId: s.user.id, tenantId: s.tenant.id, siteId });
+    const scope = scopeOf(session);
+    const media = revisions.media;
+    if ((original.media && !media) || (media && (media.scopeKey !== scope || !media.siteName.trim()
+      || new Set(media.images.map(i => JSON.stringify([i.productId, i.mediaRefId]))).size !== media.images.length))) {
+      set({ ...idleCapture, error: formatHostedError("RELEASE_MEDIA_MISSING") });
+      return;
     }
+
+    async function capture() {
+      if (!active()) return;
+      pending = undefined;
+      if (state.consent) set({ ...state, busy: true });
+      try {
+        const client = createClient(session, siteId, { signal, fence, fetchImpl });
+        const { expectedWorkspaceRevision, expectedSiteRevision } = revisions;
+        const assetUploadIds = media?.images.length ? await uploadImages(client, media.images,
+          siteId === "site-default" ? expectedWorkspaceRevision : expectedSiteRevision, signal, active) : [];
+        if (!active()) return;
+        const { releaseNumber, previewOnlyHost } = await client.capture(crypto.randomUUID(), {
+          expectedWorkspaceRevision, expectedSiteRevision,
+          expectedBaseGeneration: production.generation,
+          expectedBaseReleaseId: production.currentReleaseId,
+          assetUploadIds,
+        });
+        if (active()) set({ ...idleCapture, result: { releaseNumber, previewOnlyHost } });
+      } catch (error) {
+        if (active()) set({ ...idleCapture, error: formatHostedError(error) });
+      } finally {
+        if (!signal.aborted) reset();
+      }
+    }
+
+    if (!media?.images.length) return capture();
+    if (media.images.some(i => i.file.size > 5 * 1024 ** 2)
+      || media.images.reduce((sum, i) => sum + i.file.size, 0) > 100 * 1024 ** 2) {
+      set({ ...idleCapture, error: formatHostedError("PAYLOAD_TOO_LARGE") });
+      return;
+    }
+    const token = session.token;
+    let awaitingSave = choice === "save";
+    let wasDirty = workspace.dirty;
+    matches = (w, s) => {
+      if (scopeOf(s) !== scope || s.token !== token || (!wasDirty && w.dirty)) return false;
+      if (sameSnapshot(w.saved, revisions)) awaitingSave = false;
+      else if (!awaitingSave || !sameSnapshot(w.saved, original)) return false;
+      observed = w;
+      wasDirty = w.dirty;
+      return true;
+    };
+    if (!sync(workspace, session)) return;
+    // The fence has no subscription. Abort even a stalled transport without waiting for its response.
+    const watch = setInterval(() => sync(observed, session), 200);
+    signal.addEventListener("abort", () => clearInterval(watch), { once: true });
+    pending = capture;
+    set({ modal: true, busy: false, consent: {
+      siteName: media.siteName, names: media.images.map(i => i.file.name),
+      bytes: media.images.reduce((sum, i) => sum + i.file.size, 0),
+    } });
   }
-  return { run, close, cancel() { disposed = true; request?.abort(); } };
+  return { run, close, sync, cancel() { disposed = true; reset(); } };
 }
 
-type CaptureActions = { run: (choice: "start" | "save" | "discard") => void; close: () => void };
+function ConsentDetails({ consent }: { consent: Consent }) {
+  const { siteName, names, bytes } = consent;
+  const total = names.length + " 张图片，合计 " + bytes + " B";
+  return <>
+    <p>发布到预览或正式环境时，此站点商品中的图片需要上传到 Studio 托管存储，供访客查看。只有本站点会使用这些图片。</p>
+    <p>Studio 托管存储中仅属于站点 {siteName} 的存储区，原始文件不公开。</p>
+    <p>{total}：{names.join("、")}。</p>
+    <h4>上传限制</h4>
+    <ul>
+      <li>每张图片不超过 5 MiB</li>
+      <li>每个商品最多 5 张</li>
+      <li>每个发布版本合计不超过 100 MiB</li>
+      <li>每个租户合计不超过 1 GiB</li>
+    </ul>
+    <p>图片会随引用它们的发布版本一起保留：90 天内的发布版本、最近 10 个已发布版本和你固定的版本都会保留其图片。当前版本不会自动删除已上传的图片。</p>
+    <p>本次同意只适用于站点 {siteName}，共 {total}。</p>
+    <p>上传后，图片仍不包含在 JSON 备份中。</p>
+  </>;
+}
+
+type CaptureActions = { run: (choice: "start" | "save" | "discard" | "accept") => void; close: () => void };
 
 function ReleaseUnsavedModal({ state, actions, opener, ready }: {
   state: CaptureState; actions: CaptureActions; opener: HTMLButtonElement | null; ready: boolean;
@@ -586,20 +747,29 @@ function ReleaseUnsavedModal({ state, actions, opener, ready }: {
       if (opener?.isConnected) opener.focus();
     };
   }, [opener]);
-  return <dialog ref={ref} className="release-unsaved" aria-modal="true" aria-labelledby={heading}
+  return <dialog ref={ref} className={state.consent ? "release-consent" : "release-unsaved"} aria-modal="true" aria-labelledby={heading}
     aria-busy={state.busy} onCancel={event => {
       event.preventDefault();
       actions.close();
     }} onClose={event => { if (!event.currentTarget.open) actions.close(); }}>
-    <h3 id={heading}>工作区有未保存的更改</h3>
-    <p>保存后创建版本，或放弃更改并使用上次保存的内容创建版本。</p>
-    {state.error && <p role="alert">{state.error}</p>}
-    {!ready && <p role="alert">{formatHostedError("PREVIEW_DOMAIN_NOT_READY")}</p>}
-    <div className="capture-actions">
-      <button type="button" disabled={state.busy || !ready} onClick={() => actions.run("save")}>保存并创建</button>
-      <button type="button" disabled={state.busy || !ready} onClick={() => actions.run("discard")}>放弃更改并创建</button>
-      <button type="button" onClick={actions.close}>取消</button>
-    </div>
+    {state.consent ? <>
+      <h3 id={heading}>上传图片用于托管发布？</h3>
+      <ConsentDetails consent={state.consent} />
+      <div className="capture-actions">
+        <button type="button" disabled={state.busy || !ready} onClick={() => actions.run("accept")}>同意并上传</button>
+        <button type="button" onClick={actions.close}>暂不上传</button>
+      </div>
+    </> : <>
+      <h3 id={heading}>工作区有未保存的更改</h3>
+      <p>保存后创建版本，或放弃更改并使用上次保存的内容创建版本。</p>
+      {state.error && <p role="alert">{state.error}</p>}
+      {!ready && <p role="alert">{formatHostedError("PREVIEW_DOMAIN_NOT_READY")}</p>}
+      <div className="capture-actions">
+        <button type="button" disabled={state.busy || !ready} onClick={() => actions.run("save")}>保存并创建</button>
+        <button type="button" disabled={state.busy || !ready} onClick={() => actions.run("discard")}>放弃更改并创建</button>
+        <button type="button" onClick={actions.close}>取消</button>
+      </div>
+    </>}
   </dialog>;
 }
 
@@ -616,7 +786,7 @@ export function CaptureView({ environments, state, actions }: {
     </>}
     <button type="button" disabled={state.busy || !ready} aria-busy={state.busy}
       onClick={event => { setOpener(event.currentTarget); actions.run("start"); }}>创建版本</button>
-    {state.modal ? <ReleaseUnsavedModal state={state} opener={opener} actions={actions} ready={ready} />
+    {state.modal ? <ReleaseUnsavedModal key={state.consent ? "consent" : "unsaved"} state={state} opener={opener} actions={actions} ready={ready} />
       : state.error && <p role="alert">{state.error}</p>}
     {state.result && <div aria-live="polite">已创建版本 v{state.result.releaseNumber} <ReleaseTarget previewOnly={state.result.previewOnlyHost} /></div>}
   </section>;
@@ -630,6 +800,7 @@ function ReleaseCapture({ session, siteId, environments, workspace }: Scope & { 
     setup.current = active;
     return active.cancel;
   }, [siteId]);
+  useLayoutEffect(() => { setup.current!.sync(workspace, session); });
   return <CaptureView environments={environments} state={state} actions={{
     run: choice => void setup.current!.run(choice, workspace, environments, session),
     close: () => setup.current!.close(),

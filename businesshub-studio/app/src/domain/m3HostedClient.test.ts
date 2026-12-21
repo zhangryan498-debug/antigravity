@@ -119,7 +119,14 @@ const unverified = {
   validationState: "reserved", productId: "p", mediaRefId: "m", inputSha256: sha,
   sanitizedSha256: null, measuredMime: null, width: null, height: null, bytes: null,
 };
+const failureTask = {
+  siteId: "s x", releaseId: "r2", status: "open", failedAtProductionGeneration: 2,
+  safeErrorCode: "RELEASE_CHECK_FAILED", createdAt: "2026-12-16T00:00:00Z",
+};
+
 const valid = {
+  hostedFailureTaskSchema: failureTask,
+  failureTasksSchema: { tasks: [failureTask] },
   hostedAssetStatusSchema: unverified,
   releaseTransitionSchema: submitted,
   releaseFieldsSchema: row,
@@ -259,6 +266,51 @@ function stub(response: unknown, status = 200) {
   }
   return { site, registry, check, fetchImpl };
 }
+
+it("GETs empty and populated open failure tasks", async () => {
+  const first = { ...failureTask, releaseId: "r1", failedAtProductionGeneration: 0 };
+  for (const tasks of [[], [first, failureTask]]) {
+    const read = stub({ tasks });
+    expect(await read.site.failureTasks()).toEqual({ tasks });
+    read.check(root + "/failure-tasks");
+  }
+});
+
+it.each([
+  ["missing tasks", {}],
+  ["non-array tasks", { tasks: failureTask }],
+  ["extra envelope field", { tasks: [], nextCursor: null }],
+  ["extra task field", { tasks: [{ ...failureTask, dedupeKey: "internal" }] }],
+  ["resolved status", { tasks: [{ ...failureTask, status: "resolved" }] }],
+  ["missing release ID", { tasks: [{ ...failureTask, releaseId: undefined }] }],
+  ["negative generation", { tasks: [{ ...failureTask, failedAtProductionGeneration: -1 }] }],
+  ["fractional generation", { tasks: [{ ...failureTask, failedAtProductionGeneration: 1.5 }] }],
+  ["empty error code", { tasks: [{ ...failureTask, safeErrorCode: "" }] }],
+  ["null timestamp", { tasks: [{ ...failureTask, createdAt: null }] }],
+  ["wrong site", { tasks: [failureTask, { ...failureTask, siteId: "sibling", releaseId: "r3" }] }],
+] as const)("rejects failure tasks with %s", async (_, response) => {
+  const read = stub(response);
+  await expect(read.site.failureTasks()).rejects.toThrow();
+  read.check(root + "/failure-tasks");
+});
+
+it("isolates failure tasks across tenants and sites", async () => {
+  const otherSession = { ...session, tenant: { ...session.tenant, id: "other" } };
+  const otherTask = { ...failureTask, releaseId: "other-release" };
+  const siblingTask = { ...failureTask, siteId: "sibling", releaseId: "sibling-release" };
+  const current = stub({ tasks: [failureTask] });
+  const other = stub({ tasks: [otherTask] });
+  const sibling = stub({ tasks: [siblingTask] });
+  const results = await Promise.all([
+    current.site.failureTasks(),
+    hostedSite(otherSession, "s x", { fetchImpl: other.fetchImpl }).failureTasks(),
+    hostedSite(session, "sibling", { fetchImpl: sibling.fetchImpl }).failureTasks(),
+  ]);
+  expect(results).toEqual([{ tasks: [failureTask] }, { tasks: [otherTask] }, { tasks: [siblingTask] }]);
+  current.check(root + "/failure-tasks");
+  other.check("/api/v1/tenants/other/sites/s%20x/hosting/failure-tasks");
+  sibling.check(tenant + "/sites/sibling/hosting/failure-tasks");
+});
 
 it("requests scoped reads and keeps the revocation cursor opaque", async () => {
   const e = stub(valid.environmentsSchema);
@@ -448,7 +500,7 @@ it("rejects invalid inputs before sending, rejects malformed responses and prese
   await expect(error.site.domains()).rejects.toMatchObject({ code: "DOMAIN_NOT_READY", statusCode: 409 });
 });
 
-for (const method of ["domains", "previewAccess", "uploadAsset"] as const) {
+for (const method of ["domains", "failureTasks", "previewAccess", "uploadAsset"] as const) {
   it.each(["siteId", "tenantId", "accountId", "logout"])(method + " discards stale responses after %s changes", async change => {
     const guard = new CloudRequestGuard(session);
     const scope = { siteId: "s", tenantId: session.tenant.id, accountId: session.user.id };
@@ -461,7 +513,7 @@ for (const method of ["domains", "previewAccess", "uploadAsset"] as const) {
     const request = () => {
       if (method === "uploadAsset") return client.uploadAsset(key, consent, new Uint8Array([1]), "image/png");
       if (method === "previewAccess") return client.previewAccess("t", valid.previewAccessSchema);
-      return client.domains();
+      return client[method]();
     };
     const result = request().then(apply);
     expect(fetchImpl).toHaveBeenCalledOnce();
@@ -469,6 +521,7 @@ for (const method of ["domains", "previewAccess", "uploadAsset"] as const) {
     else fence.noteScope({ ...scope, [change]: "next" });
     finish(method === "uploadAsset" ? Response.json(accepted, { status: 202 })
       : method === "previewAccess" ? Response.json(valid.previewAccessTokenSchema, { status: 201 })
+      : method === "failureTasks" ? Response.json({ tasks: [{ ...failureTask, siteId: scope.siteId }] })
       : Response.json(valid.domainsSchema));
     await expect(result).rejects.toBeInstanceOf(StaleCloudResponseError);
     expect(apply).not.toHaveBeenCalled();

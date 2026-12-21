@@ -2477,3 +2477,60 @@ it.each([
     h.cancel();
   }
 });
+
+it.each(["success", "error"])("6b retires a paged preview lookup before late %s", async outcome => {
+  const invalidate = vi.fn();
+  const h = inspector(bothReady, undefined, invalidate);
+  const launch = launcher();
+  try {
+    h.reply(historyPage);
+    await h.more();
+    expect(h.view().rows).toHaveLength(25);
+    expect(h.view().cursor).toBe("MTA");
+    const late = deferred<Response>();
+    h.fetcher.mockReturnValueOnce(late.promise);
+    const pending = h.syncEnvironments(stagedPair);
+    expect(h.view().resolving).toBe(true);
+    const ninth = { ...release, id: "history-9", releaseNumber: 9, jobId: null };
+    h.reply({ releases: [ninth, release], nextCursor: null });
+    await h.more();
+    const page = h.view();
+    const count = h.update.mock.calls.length;
+    const signal = h.fetcher.mock.calls[1][1]?.signal;
+    expect.soft(signal?.aborted).toBe(true);
+    expect.soft(page.resolving).toBe(false);
+    expect(page.busy).toBe(false);
+    expect(page.lookupError).toBeUndefined();
+
+    if (outcome === "success") late.resolve(Response.json(approved));
+    else late.reject(new Error("late"));
+    await pending;
+    expect.soft(h.update).toHaveBeenCalledTimes(count);
+    const v = h.view();
+    expect.soft(v.lookupError).toBeUndefined();
+    expect(v.rows).toHaveLength(27);
+    expect(v.rows.map(row => row.id)).toEqual([...historyPage.releases.map(row => row.id), "history-9", "r"]);
+    expect(v.rows.at(-1)).toMatchObject({ id: "r", releaseNumber: 8 });
+    expect(v.current).toEqual([]);
+    expect(v.cursor).toBeNull();
+    const environments = v.environments!;
+    expect(environments).toEqual(stagedPair);
+    await launch.run({ session, siteId: scope.siteId, environments, releases: [...v.rows, ...v.current] });
+    expect(launch.fetcher).toHaveBeenCalledTimes(1);
+    const [url, init] = launch.fetcher.mock.calls[0];
+    expect(String(url)).toMatch(/\/releases\/r\/preview-access$/);
+    expect(init).toMatchObject({ method: "POST", body: JSON.stringify({ expectedPreviewGeneration: 8 }) });
+    expect(launch.submit).toHaveBeenCalledTimes(1);
+    const html = renderToStaticMarkup(createElement(InspectionView, { environments, view: v, actions: h }));
+    expect(html).toContain("私密预览 v8");
+    expect(html).not.toContain("正在查询当前版本…");
+    expect(html).not.toContain(HOSTED_FALLBACK_ERROR_COPY);
+    expect(h.fetcher.mock.calls.map(([url]) => String(url))).toEqual([
+      expect.stringMatching(/\/releases$/), expect.stringMatching(/\/releases\/r$/), expect.stringContaining("cursor=MTA"),
+    ]);
+    expect(invalidate).not.toHaveBeenCalled();
+  } finally {
+    h.cancel();
+    launch.clean();
+  }
+});

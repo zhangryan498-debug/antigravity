@@ -231,7 +231,12 @@ export function inspectionSetup(
       if (invalidate) remember(page.releases);
       const rows = new Map(view.rows.map(row => [row.id, row]));
       for (const row of page.releases) rows.set(row.id, row);
-      set({ rows: [...rows.values()], cursor: page.nextCursor });
+      for (const [id, request] of lookups) {
+        if (!rows.has(id)) continue;
+        request.abort();
+        lookups.delete(id);
+      }
+      set({ rows: [...rows.values()], cursor: page.nextCursor, resolving: lookups.size > 0 });
     } catch (error) {
       if (signal.aborted) return;
       set({ error: formatHostedError(error) });

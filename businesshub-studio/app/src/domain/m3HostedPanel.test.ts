@@ -474,12 +474,12 @@ const livePair: [CardEnvironment, CardEnvironment] = [
 ];
 
 type Snapshot = Parameters<Parameters<typeof inspectionSetup>[3]>[0];
-function inspector(pair = livePair) {
+function inspector(pair = livePair, source?: ReviewProvider) {
   const guard = new CloudRequestGuard(session);
   const fence = new SiteRequestFence(guard, scope);
   const fetcher = vi.fn<typeof fetch>().mockRejectedValue(new Error("private stack"));
   const update = vi.fn<(value: Snapshot) => void>();
-  const actions = inspectionSetup(session, scope.siteId, pair, update, fence, fetcher);
+  const actions = inspectionSetup(session, scope.siteId, pair, update, fence, fetcher, source);
   function reply(...values: unknown[]) {
     for (const value of values) fetcher.mockImplementationOnce(async () => Response.json(value));
   }
@@ -1983,4 +1983,132 @@ it("M13 re-arms on entry and prevents a late rejection from changing a replaceme
   await h.actions.confirm(s);
   expect(h.state().error).toBe(HOSTED_FALLBACK_ERROR_COPY);
   expect(s.refresh).not.toHaveBeenCalled();
+});
+
+type ReviewProvider = NonNullable<Parameters<typeof inspectionSetup>[6]>;
+const authority = { previewVerified: true, canSubmit: true, canReview: true, approvers: 1, otherPublisher: false };
+function composition(resolve: ReviewProvider["resolve"] = async request => ({ request, authority })) {
+  const { production, primary, row } = reviewFixture("draft");
+  const pair: [CardEnvironment, CardEnvironment] = [env, production];
+  const h = inspector(pair, { resolve, workspace: vi.fn() });
+  const binding = { ...candidate, ...primary, status: "ready" };
+  const detail = { ...row, jobId: null };
+  const snapshots = [{ environments: [production, env] }, { domains: [binding] }];
+  return { ...h, detail, binding, snapshots };
+}
+
+it("6a composes inside the drawer and rereads detail and authority after submit", async () => {
+  const h = composition();
+  h.reply({ releases: [h.detail], nextCursor: null }, delta, h.detail, ...h.snapshots);
+  await h.more();
+  await h.open("r");
+  expect(inspectHtml(h)).toMatch(/<dialog[\s\S]*提交审核[\s\S]*<\/dialog>/);
+  const s = h.view().drawer!.review!;
+  const review = reviewHarness(s);
+  review.actions.open(s);
+  review.fetcher.mockResolvedValueOnce(Response.json({
+    id: "r", status: "awaiting_review", version: 4, selfApproved: false, approvalDigest: null,
+  }));
+  const delayed = deferred<Response>();
+  h.fetcher.mockImplementationOnce(() => delayed.promise);
+  await review.actions.confirm(s);
+  expect(h.view().drawer?.review).toBeUndefined();
+  expect(inspectHtml(h)).toContain("正在刷新版本信息");
+  h.reply(...h.snapshots);
+  delayed.resolve(Response.json({ ...h.detail, version: 4, status: "awaiting_review" }));
+  await vi.waitFor(() => expect(h.view().drawer?.review?.row.version).toBe(4));
+  expect(h.view().rows[0].status).toBe("awaiting_review");
+  expect(inspectHtml(h)).toContain(">审核</button>");
+  review.actions.cancel();
+  h.cancel();
+});
+
+it("6a preserves inspection without authority and fails closed on incomplete or conflicting inputs", async () => {
+  for (const mode of ["absent", "foreign", "missing", "ambiguous", "mismatch", "proof"]) {
+    const h = composition(async request => mode === "absent" ? null : {
+      request: mode === "foreign" ? { ...request, siteId: "other" } : request,
+      authority: mode === "missing" ? { ...authority, approvers: NaN } : authority,
+    });
+    const binding = { ...h.binding, hostname: mode === "mismatch" ? "other.example" : h.binding.hostname,
+      proofReady: mode !== "proof" };
+    h.reply(delta, h.detail, h.snapshots[0], { domains: mode === "ambiguous" ? [binding, binding] : [binding] });
+    await h.open("r");
+    expect(h.view().drawer?.detail?.id).toBe("r");
+    expect(inspectHtml(h)).not.toContain("版本审核");
+    expect(h.view().drawer?.refresh).toBe("stale");
+    h.cancel();
+  }
+});
+
+it("6a retains the transition floor through stale retry and reopen", async () => {
+  const h = composition();
+  h.reply(delta, h.detail, ...h.snapshots, h.detail, delta, { ...h.detail, version: 4 });
+  await h.open("r");
+  await h.view().drawer!.review!.refresh("awaiting_review");
+  expect(h.view().drawer?.refresh).toBe("stale");
+  h.close();
+  await h.open("r");
+  expect(h.view().drawer?.review).toBeUndefined();
+  expect(inspectHtml(h)).toContain("刷新状态");
+  h.reply({ ...h.detail, version: 4, status: "awaiting_review" }, ...h.snapshots);
+  await h.retry();
+  expect(h.view().drawer?.review?.row.version).toBe(4);
+  expect(h.view().staleIds).toEqual([]);
+  h.cancel();
+});
+
+it.each(["site", "tenant", "account", "token", "logout", "close", "cancel", "reopen"])(
+  "6a ignores late authority success and failure after %s", async change => {
+    for (const fail of [true, false]) {
+      const gate = deferred<void>(), started = deferred<AbortSignal>();
+      let first = true;
+      const h = composition(async request => {
+        if (first) {
+          first = false;
+          started.resolve(request.signal);
+          await gate.promise;
+        }
+        return { request, authority };
+      });
+      h.reply(delta, h.detail);
+      const opening = h.open("r");
+      const signal = await started.promise;
+      if (change === "reopen") {
+        h.reply(delta, { ...h.detail, version: 5 }, ...h.snapshots);
+        await h.open("r");
+      } else if (change === "close" || change === "cancel") h[change]();
+      else if (change === "logout") h.guard.noteSession(null);
+      else if (change === "token") h.guard.noteSession({ ...session, token: "replacement" });
+      else {
+        h.fence.noteScope({ ...scope, [change + "Id"]: "changed" });
+        h.fence.noteScope(scope);
+      }
+      if (["close", "cancel", "reopen"].includes(change)) expect(signal.aborted).toBe(true);
+      const before = h.view();
+      if (fail) gate.reject(new Error("private"));
+      else gate.resolve();
+      await opening;
+      expect(h.view()).toBe(before);
+      expect(h.view().drawer?.review?.row.version).toBe(change === "reopen" ? 5 : undefined);
+      h.cancel();
+    }
+  },
+);
+
+it("6a discards an older refresh failure after a newer same-selection success", async () => {
+  const h = composition();
+  h.reply(delta, h.detail, ...h.snapshots);
+  await h.open("r");
+  const refresh = h.view().drawer!.review!.refresh;
+  const old = deferred<Response>();
+  h.fetcher.mockImplementationOnce(() => old.promise);
+  const pending = refresh("awaiting_review");
+  h.reply({ ...h.detail, version: 4, status: "awaiting_review" }, ...h.snapshots);
+  await refresh("awaiting_review");
+  const latest = h.view();
+  expect(latest.drawer?.review?.row.version).toBe(4);
+  old.resolve(Response.json({}));
+  await pending;
+  expect(h.view()).toBe(latest);
+  h.cancel();
 });

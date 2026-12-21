@@ -97,7 +97,16 @@ type Row = Awaited<ReturnType<Client["releases"]>>["releases"][number];
 type Detail = Awaited<ReturnType<Client["detail"]>>;
 type Diff = Awaited<ReturnType<Client["diff"]>>;
 type Job = Awaited<ReturnType<Client["job"]>>;
+type ReviewRequest = Pick<ReviewScope, "session" | "siteId" | "row"> & { signal: AbortSignal };
+type ReviewAuthority = Pick<ReviewScope, "previewVerified" | "canSubmit" | "canReview" | "approvers" | "otherPublisher">;
+// Only a scoped provider can attest preview verification and effective site membership.
+type ReviewSource = {
+  resolve: (request: ReviewRequest) => Promise<{ request: ReviewRequest; authority: ReviewAuthority } | null>;
+  workspace: () => void;
+};
+
 type Drawer = {
+  review?: ReviewScope;
   id: string;
   detail?: Detail;
   detailError?: string;
@@ -128,12 +137,16 @@ const initial: Inspection = { rows: [], staleIds: [], busy: false, current: [], 
 export function inspectionSetup(
   session: CloudSession, siteId: string, environments: Props["environments"],
   update: (value: Inspection) => void, fence: SiteRequestFence = siteRequestFence, fetchImpl?: typeof fetch,
+  source?: ReviewSource,
 ) {
   const ticket = fence.begin();
   const list = new AbortController();
   const client = createClient(session, siteId, { signal: list.signal, fence, fetchImpl });
   const current = () => !list.signal.aborted && fence.isCurrent(ticket);
   let view = initial;
+  const minimum = new Map<string, Pick<Detail, "version" | "status" | "bundleKey" | "contentManifestSha256">>();
+  let productionGeneration = environments.find(e => e.environment === "production")?.generation;
+  let sequence = 0;
   let selection: AbortController | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
 
@@ -207,28 +220,72 @@ export function inspectionSetup(
     }
   }
 
-  function applyDetail(signal: AbortSignal, detail: Detail, jobBusy: boolean) {
+  async function compose(signal: AbortSignal, row: Detail): Promise<ReviewScope | undefined> {
+    if (!source || !["draft", "awaiting_review", "approved"].includes(row.status)) return;
+    const request = { session, siteId, row, signal };
+    const snapshot = await source.resolve(request);
+    if (!current() || signal.aborted) return;
+    if (!snapshot) throw new Error();
+    const facts = snapshot.authority;
+    if (snapshot.request !== request || !facts || typeof source.workspace !== "function" ||
+        [facts.previewVerified, facts.canSubmit, facts.canReview, facts.otherPublisher].some(v => typeof v !== "boolean") ||
+        !Number.isSafeInteger(facts.approvers) || facts.approvers < (facts.canReview ? 1 : 0)) throw new Error();
+    const selected = selectedClient(signal);
+    const [pair, bindings] = await Promise.all([selected.environments(), selected.domains()]);
+    const production = pair.environments.find(e => e.environment === "production");
+    const primaries = bindings.domains.filter(d => d.environment === "production" && d.isPrimary);
+    const primary = primaries[0];
+    if (!production || primaries.length !== 1 || primary.hostname !== production.primaryHostname ||
+        primary.proofReady !== production.primaryProofReady ||
+        productionGeneration === undefined || production.generation < productionGeneration) throw new Error();
+    return {
+      ...facts, session, siteId, row, production, primary, workspace: source.workspace,
+      refresh: status => {
+        if (!current() || signal.aborted || view.drawer?.detail !== row) return;
+        minimum.set(row.id, { version: row.version + 1, status,
+          bundleKey: row.bundleKey, contentManifestSha256: row.contentManifestSha256 });
+        return refresh(signal, row.id);
+      },
+    };
+  }
+
+  async function applyDetail(signal: AbortSignal, detail: Detail, jobBusy: boolean, order: number) {
     if (!current() || signal.aborted || view.drawer?.id !== detail.id) return;
+    if (order !== sequence) return;
+    if (source) {
+      const floor = minimum.get(detail.id) ?? view.rows.find(row => row.id === detail.id);
+      const { version, status, bundleKey, contentManifestSha256 } = detail;
+      if (floor && (version < floor.version || (version === floor.version && status !== floor.status) ||
+          bundleKey !== floor.bundleKey || contentManifestSha256 !== floor.contentManifestSha256)) throw new Error();
+      minimum.set(detail.id, { version, status, bundleKey, contentManifestSha256 });
+      patchDrawer(signal, { detail, detailError: undefined, review: undefined, refresh: "loading" });
+    }
+    const review = await compose(signal, detail);
+    if (!current() || signal.aborted || order !== sequence || view.drawer?.id !== detail.id) return;
+    if (review) productionGeneration = review.production.generation;
     const { approvalDigest, ...row } = detail;
     void approvalDigest;
     set({
       staleIds: view.staleIds.filter(id => id !== detail.id),
       rows: view.rows.map(previous => previous.id === detail.id ? row : previous),
-      drawer: { ...view.drawer, detail, jobBusy, refresh: undefined },
+      drawer: { ...view.drawer, detail, review, jobBusy, refresh: undefined },
     });
   }
 
-  async function refresh(signal: AbortSignal, id: string) {
+  async function refresh(signal: AbortSignal, id: string, opening = false) {
     if (!current() || signal.aborted || view.drawer?.id !== id) return;
-    patchDrawer(signal, { refresh: view.drawer.refresh === "stale" ? "retrying" : "loading" });
+    const order = ++sequence;
+    if (!opening) patchDrawer(signal, { review: undefined, refresh: view.drawer.refresh === "stale" ? "retrying" : "loading" });
     try {
       const detail = await selectedClient(signal).detail(id);
       if (detail.id !== id) throw new Error();
-      applyDetail(signal, detail, false);
-    } catch {
-      if (signal.aborted || view.drawer?.id !== id) return;
+      await applyDetail(signal, detail, opening && !!detail.jobId, order);
+      if (opening && detail.jobId && order === sequence) await poll(signal, id, detail.jobId);
+    } catch (error) {
+      if (!current() || order !== sequence || signal.aborted || view.drawer?.id !== id) return;
+      if (opening && !view.drawer.detail && !source) return patchDrawer(signal, { detailError: formatHostedError(error) });
       set({ staleIds: [...view.staleIds.filter(previous => previous !== id), id],
-        drawer: { ...view.drawer, refresh: "stale" } });
+        drawer: { ...view.drawer, refresh: "stale", detailError: view.drawer.detail ? undefined : formatHostedError(error) } });
     }
   }
 
@@ -257,16 +314,7 @@ export function inspectionSetup(
     selection = new AbortController();
     const { signal } = selection;
     set({ drawer: { id, diffBusy: false, jobBusy: false } });
-    const diff = changes();
-    try {
-      const detail = await selectedClient(signal).detail(id);
-      if (detail.id !== id) throw new Error();
-      applyDetail(signal, detail, !!detail.jobId);
-      if (detail.jobId) await poll(signal, id, detail.jobId);
-    } catch (error) {
-      patchDrawer(signal, { detailError: formatHostedError(error) });
-    }
-    await diff;
+    await Promise.all([changes(), refresh(signal, id, true)]);
   }
 
   return { more, open, changes, close, retry, cancel() { list.abort(); stop(); } };
@@ -400,6 +448,7 @@ function ReleaseDrawer({ drawer, actions, labels, rows, opener }: {
         <button type="button" disabled={refreshing} aria-busy={refreshing} onClick={actions.retry}>刷新状态</button>}
       {detail && <Details row={detail} labels={labels} stale={drawer.refresh === "stale" || drawer.refresh === "retrying"} />}
     </section>
+    {drawer.review && !drawer.refresh && <HostedReleaseReview {...drawer.review} labels={labels} />}
     {detail?.jobId && <section aria-label="发布任务" aria-busy={drawer.jobBusy} aria-live="polite">
       <h4>发布任务</h4>
       {drawer.jobBusy && !job && <p>正在查询任务…</p>}
@@ -449,17 +498,18 @@ export function InspectionView({ environments, view, actions, labels = {} }: {
   </>;
 }
 
-type Scope = { session: CloudSession; siteId: string; environments: Props["environments"]; labels?: Labels; workspace?: Workspace };
+type Scope = { session: CloudSession; siteId: string; environments: Props["environments"]; labels?: Labels; workspace?: Workspace; reviewSource?: ReviewSource };
 
-function ScopedInspection({ session, siteId, environments, labels, workspace }: Scope) {
+function ScopedInspection({ session, siteId, environments, labels, workspace, reviewSource }: Scope) {
   const [view, setView] = useState(initial);
   const setup = useRef<ReturnType<typeof inspectionSetup>>();
   useLayoutEffect(() => {
-    const active = inspectionSetup(session, siteId, environments, setView);
+    setView(initial);
+    const active = inspectionSetup(session, siteId, environments, setView, siteRequestFence, undefined, reviewSource);
     setup.current = active;
     void active.more();
     return active.cancel;
-  }, [session, siteId, environments]);
+  }, [session, siteId, environments, reviewSource]);
   return <>
     {workspace && <ReleaseCapture session={session} siteId={siteId} environments={environments} workspace={workspace} />}
     <PrivatePreview session={session} siteId={siteId} environments={environments} releases={[...view.rows, ...view.current]} />
@@ -947,7 +997,7 @@ type ReviewScope = {
   canReview: boolean;
   approvers: number;
   otherPublisher: boolean;
-  refresh: () => void;
+  refresh: (status: Detail["status"]) => void;
   workspace: () => void;
 };
 type ReviewStep = "submit" | "approve" | "reject" | "stale";
@@ -1058,7 +1108,7 @@ export function reviewSetup(update: (state: ReviewState) => void, fence = siteRe
     const watch = setInterval(() => sync(s), 200);
     signal.addEventListener("abort", () => clearInterval(watch), { once: true });
     set({ step, busy: true });
-    let success = false;
+    let success: Detail["status"] | undefined;
     try {
       const client = createClient(s.session, s.siteId, { signal, fence, fetchImpl });
       const key = crypto.randomUUID();
@@ -1077,7 +1127,7 @@ export function reviewSetup(update: (state: ReviewState) => void, fence = siteRe
           (action === "approve" ? !result.approvalDigest : result.approvalDigest !== null || result.selfApproved)) {
         throw new Error();
       }
-      success = true;
+      success = result.status;
     } catch (error) {
       if (!signal.aborted) sync(s);
       if (!signal.aborted) set({ step, busy: false, error: formatHostedError(error) });
@@ -1088,7 +1138,7 @@ export function reviewSetup(update: (state: ReviewState) => void, fence = siteRe
         request = undefined;
         if (!signal.aborted && success) {
           set({ busy: false, refreshRequired: true });
-          s.refresh();
+          s.refresh(success);
         }
       }
     }

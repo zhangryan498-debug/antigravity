@@ -2669,3 +2669,40 @@ it("6b preserves a failed production lookup absent from the final page", async (
     h.cancel();
   }
 });
+
+it.each(["production", "preview"] as const)("6b keeps only the uncovered production failure when %s fails first", async first => {
+  const { h, production, preview, sync, acceptPage, environments, invalidate } = await startPagingLookups(true);
+  try {
+    const prodCopy = formatHostedError("RELEASE_NOT_FOUND");
+    const previewCopy = formatHostedError("RATE_LIMITED");
+    const fail = {
+      production: () => production.resolve(Response.json({ error: { code: "RELEASE_NOT_FOUND", message: "missing" } }, { status: 404 })),
+      preview: () => preview.resolve(Response.json({ error: { code: "RATE_LIMITED", message: "slow" } }, { status: 429 })),
+    };
+    const productionFirst = first === "production";
+    fail[first]();
+    await vi.waitFor(() => expect(h.view().lookupError).toBe(productionFirst ? prodCopy : previewCopy));
+    expect(h.view()).toMatchObject({ busy: true, resolving: true, cursor: "MTA" });
+    fail[productionFirst ? "preview" : "production"]();
+    await sync;
+    await acceptPage();
+
+    const view = h.view();
+    expect(view.rows).toHaveLength(27);
+    expect(view.rows.some(row => row.id === offPageProduction.id)).toBe(false);
+    expect(view).toMatchObject({ current: [], cursor: null, busy: false, resolving: false });
+    expect.soft(view.lookupError).toBe(prodCopy);
+    expect(view.environments).toEqual(environments);
+    expect(h.fetcher).toHaveBeenCalledTimes(4);
+    expect(invalidate).not.toHaveBeenCalled();
+    const html = renderToStaticMarkup(createElement(InspectionView, { environments, view, actions: h }));
+    expect.soft(html).toContain(renderToStaticMarkup(createElement("p", { role: "status" }, prodCopy)));
+    expect.soft(html).not.toContain(previewCopy);
+    expect(html).toContain("私密预览 v8");
+    expect(html).not.toContain(HOSTED_FALLBACK_ERROR_COPY);
+    expect(html).not.toContain("正在查询当前版本…");
+    expect(html).not.toContain("加载更多");
+  } finally {
+    h.cancel();
+  }
+});

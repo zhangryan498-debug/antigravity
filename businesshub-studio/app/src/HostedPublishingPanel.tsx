@@ -180,7 +180,11 @@ export function inspectionSetup(
 
   const lookups = new Map<string, AbortController>();
 
+  const lookupFailures = new Map<string, string>();
+  const lookupError = () => [...lookupFailures.values()].at(-1);
+
   function stopLookups() {
+    lookupFailures.clear();
     for (const request of lookups.values()) request.abort();
     lookups.clear();
   }
@@ -193,6 +197,8 @@ export function inspectionSetup(
       request.abort();
       lookups.delete(id);
     }
+    // Every failed ID is either being retried or no longer missing.
+    lookupFailures.clear();
     set({ resolving: missing.length > 0, lookupError: undefined });
     await Promise.all(missing.map(async id => {
       if (lookups.has(id)) return;
@@ -206,7 +212,10 @@ export function inspectionSetup(
         const { releaseNumber, canonicalHost, previewOnlyHost, bundleKey, contentManifestSha256 } = row;
         set({ current: [...view.current, { id, releaseNumber, canonicalHost, previewOnlyHost, bundleKey, contentManifestSha256 }] });
       } catch (error) {
-        if (!signal.aborted) set({ lookupError: formatHostedError(error) });
+        if (!signal.aborted) {
+          lookupFailures.set(id, formatHostedError(error));
+          set({ lookupError: lookupError() });
+        }
       } finally {
         if (!signal.aborted) {
           request.abort();
@@ -236,12 +245,12 @@ export function inspectionSetup(
         request.abort();
         lookups.delete(id);
       }
-      const unresolved = environments.some(env => env.currentReleaseId !== null &&
-        !rows.has(env.currentReleaseId) && !view.current.some(row => row.id === env.currentReleaseId) &&
-        !lookups.has(env.currentReleaseId));
+      for (const id of lookupFailures.keys()) {
+        if (rows.has(id)) lookupFailures.delete(id);
+      }
       set({
         rows: [...rows.values()], cursor: page.nextCursor, resolving: lookups.size > 0,
-        lookupError: unresolved ? view.lookupError : undefined,
+        lookupError: lookupError(),
       });
     } catch (error) {
       if (signal.aborted) return;
@@ -284,7 +293,7 @@ export function inspectionSetup(
       sequence++;
       set({ drawer: { ...drawer, review: undefined, refresh: drawer.refresh === "stale" ? "retrying" : "loading" } });
     }
-    set({ busy: true, error: undefined, resolving: false });
+    set({ busy: true, error: undefined, resolving: false, lookupError: undefined });
     try {
       const [pair, page] = await Promise.all([client.environments(), client.releases({})]);
       if (!current() || signal.aborted) return;
@@ -296,6 +305,7 @@ export function inspectionSetup(
       remember(page.releases);
       productionGeneration = production.generation;
       environments = pair.environments;
+      lookupFailures.clear();
       set({ environments, rows: page.releases, cursor: page.nextCursor, current: [], lookupError: undefined });
       const selected = view.drawer;
       const prior = selected?.review?.production;
@@ -477,7 +487,7 @@ export function inspectionSetup(
     const idsChanged = next.some(e => e.currentReleaseId !== environments.find(old => old.environment === e.environment)?.currentReleaseId);
     environments = next;
     const active = view.current.filter(row => next.some(e => e.currentReleaseId === row.id));
-    set({ environments, current: active });
+    set({ environments, current: active, lookupError: idsChanged ? undefined : view.lookupError });
     const prior = view.drawer?.review?.production;
     if (selection && view.drawer && changedProduction(prior, production)) {
       void refresh(selection.signal, view.drawer.id, false, { environments });

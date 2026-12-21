@@ -827,7 +827,18 @@ export function createBusinessHubServer(options: ServerOptions) {
     let finishAiModelGeneration: (() => void) | undefined;
 
     if (method === "OPTIONS") {
-      res.writeHead(204, resolveCorsHeaders(req));
+      const cors = resolveCorsHeaders(req);
+      const origin = typeof req.headers.origin === "string" ? req.headers.origin.trim() : "";
+      const requestedMethod = req.headers["access-control-request-method"];
+      const allowed = cors["Access-Control-Allow-Origin"];
+      const assetPreflight =
+        /^\/api\/v1\/tenants\/[^/]+\/sites\/[^/]+\/hosting\/assets$/.test(path) &&
+        typeof requestedMethod === "string" && /^[ \t]*POST[ \t]*$/.test(requestedMethod) &&
+        origin !== "" && !/^null$/i.test(origin) &&
+        (allowed === "*" || allowed === origin);
+      const headers = cors["Access-Control-Allow-Headers"];
+      cors["Access-Control-Allow-Headers"] = assetPreflight ? headers + ", X-Asset-Metadata" : headers;
+      res.writeHead(204, cors);
       res.end();
       return;
     }

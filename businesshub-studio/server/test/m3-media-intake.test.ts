@@ -225,15 +225,37 @@ it("retrieves private quarantine after reopening SQLite and permits a second aut
 });
 
 const folders:string[]=[];
-async function dispatcher() {
+async function dispatcher(options?:{appEnv:"production"|"development",corsOrigins:string[],rateLimitPerMinute?:number}) {
   const dir=mkdtempSync(join(tmpdir(),"m304a-http-"));
   folders.push(dir);
   const {repo,db,input,site,count}=await setup(join(dir,"media.db"));
   const token=await repo.createSession(input.actorId,site.tenantId);
-  const server=createBusinessHubServer({repo,appEnv:"development"});
+  if(options) await repo.appendAudit({tenantId:site.tenantId,actorId:input.actorId,actorEmail:"media@example.invalid",
+    actorRole:"owner",action:"fixture",resourceType:"site",resourceId:siteId,traceId:"seed",metadata:{}});
+  const server=createBusinessHubServer({repo,appEnv:"development",...options});
+  const observed:string[][]=[];
   const reads:string[]=[];
-  server.prependListener("request",req=>{
+  let finishProbe:(()=>void)|undefined;
+  server.prependListener("request",(req,res)=>{
+    if(req.method==="OPTIONS") {
+      const methods=req.rawHeaders.filter((_,i)=>i%2===1 && req.rawHeaders[i-1].toLowerCase()==="access-control-request-method");
+      const read=vi.spyOn(req,"read");
+      for(const key of ["authorization","cookie","idempotency-key"]) {
+        const value=req.headers[key];
+        Object.defineProperty(req.headers,key,{configurable:true,get(){reads.push(key);return value;}});
+      }
+      // Check synchronous return before Node starts draining the request.
+      finishProbe=()=>{
+        if(read.mock.calls.length) reads.push("read");
+        if(res.writableEnded) observed.push(methods);
+        read.mockRestore();
+      };
+    }
     req.on("newListener",event=>{ if(event==="data" || event==="readable") reads.push(event); });
+  });
+  if(options) server.on("request",()=>{
+    finishProbe?.();
+    finishProbe=undefined;
   });
   await new Promise<void>(resolve=>server.listen(0,"127.0.0.1",resolve));
   servers.push(server);
@@ -249,8 +271,175 @@ async function dispatcher() {
   const root=repo.mediaRoot!;
   const files=()=>readdirSync(join(root,"quarantine"));
   const state=()=>db.prepare("SELECT validation_state FROM hosted_media_uploads").get()?.validation_state;
-  return {post,headers,files,state,reads,url,site,root,count,db,repo};
+  return {post,headers,files,state,reads,url,site,root,count,db,repo,observed};
 }
+
+describe("asset preflight",()=>{
+  afterEach(()=>{vi.restoreAllMocks();});
+  const [A,B,U]=["studio.example","alt.example","untrusted.example"].map(host=>["https","://",host].join(""));
+  const configured={appEnv:"production" as const,corsOrigins:[A,B]};
+  const wildcard={appEnv:"development" as const,corsOrigins:["*"]};
+  const full="authorization, content-type, idempotency-key, x-asset-metadata";
+  const four="Content-Type, Authorization, If-Match, Idempotency-Key";
+  const acMethod="Access-Control-Request-Method";
+  const acHeaders="Access-Control-Request-Headers";
+  const values=(raw:string[],name:string)=>raw.filter((_,i)=>i%2===1 && raw[i-1].toLowerCase()===name.toLowerCase());
+  const names=(list:string)=>list.split(",").map(name=>name.replace(/^[ \t]+|[ \t]+$/g,"").toLowerCase());
+
+  async function wire(url:string,method:string,headers:string[],body?:Buffer) {
+    return new Promise<{status:number|undefined,raw:string[],body:Buffer}>((resolve,reject)=>{
+      const target=new URL(url);
+      const client=request(target,{method,agent:false,headers:["Host",target.host,...headers]},res=>{
+        const chunks:Buffer[]=[];
+        res.on("data",chunk=>chunks.push(chunk));
+        res.on("error",reject);
+        res.on("end",()=>resolve({status:res.statusCode,raw:res.rawHeaders,body:Buffer.concat(chunks)}));
+      });
+      client.on("error",reject);
+      client.end(body);
+    });
+  }
+
+  function assertCors(raw:string[],allowed:string,metadata:boolean) {
+    const get=(name:string)=>values(raw,name);
+    expect(get("Access-Control-Allow-Origin")).toEqual([allowed]);
+    expect(get("Access-Control-Allow-Credentials")).toEqual(allowed==="*"?[]:["true"]);
+    expect(get("Vary")).toEqual(allowed==="*"?[]:["Origin"]);
+    expect(get("Access-Control-Allow-Methods")).toEqual(["GET, POST, PUT, PATCH, DELETE, OPTIONS"]);
+    expect(get("Set-Cookie")).toEqual([]);
+    expect(get("Location")).toEqual([]);
+    const expected=metadata?four+", X-Asset-Metadata":four;
+    const fields=get("Access-Control-Allow-Headers");
+    expect(fields).toEqual([expected]);
+    const actual=names(fields[0]);
+    expect(actual).toEqual(names(expected));
+    expect(actual).toHaveLength(metadata?5:4);
+    expect(new Set(actual).size).toBe(actual.length);
+    return actual;
+  }
+
+  async function preflights(options:Parameters<typeof dispatcher>[0]) {
+    const {url,reads,db,repo,root,observed}=await dispatcher(options);
+    const target=new URL(url);
+    const path=target.pathname;
+    const {existsSync}=await import("node:fs");
+    const quarantine=join(root,"quarantine");
+    const session=vi.spyOn(repo,"resolveSession");
+    const route=vi.spyOn(await import("../src/modules/hosting/routes.js"),"handleHostingRoute");
+    const intake=vi.spyOn(await import("../src/modules/hosting/mediaIntake.js"),"intakeAsset");
+    const snapshot=()=>({
+      changes:db.prepare("SELECT total_changes() AS n").get(),
+      rows:["hosted_media_uploads","hosted_jobs","idempotency_keys","audit_logs"].map(table=>
+        db.prepare("SELECT * FROM "+table+" ORDER BY rowid").all()),
+      files:existsSync(quarantine)?readdirSync(quarantine,{recursive:true,encoding:"utf8"}).sort().map(file=>{
+        const name=join(quarantine,file);
+        return [file,statSync(name).isFile()?hash(readFileSync(name)):null];
+      }):null,
+      reads:[...reads],session:session.mock.calls.length,route:route.mock.calls.length,intake:intake.mock.calls.length,
+    });
+    const before=snapshot();
+    expect(before.rows[3].length).toBeGreaterThan(0);
+    async function check(origin:string|undefined,allowed:string,metadata:boolean,
+      {resource=path,methods=["POST"],requested=full,uncovered=false}:
+      {resource?:string,methods?:string[],requested?:string|null,uncovered?:boolean}={}) {
+      const headers=[...(origin===undefined?[]:["Origin",origin]),...methods.flatMap(m=>[acMethod,m]),
+        ...(requested===null?[]:[acHeaders,requested])];
+      expect(snapshot()).toEqual(before);
+      const reply=await wire(target.origin+resource,"OPTIONS",headers);
+      expect(snapshot()).toEqual(before);
+      expect(observed.splice(0)).toEqual([methods.map(m=>m.replace(/^[ \t]+|[ \t]+$/g,""))]);
+      expect(reply.status).toBe(204);
+      expect(reply.body.length).toBe(0);
+      for(const name of ["Access-Control-Max-Age","Cache-Control","Expires","Last-Modified"])
+        expect(values(reply.raw,name)).toEqual([]);
+      const actual=assertCors(reply.raw,allowed,metadata);
+      if(metadata && requested!==null)
+        expect(names(requested).filter(name=>!actual.includes(name))).toEqual(uncovered?["x-unrelated-header"]:[]);
+    }
+    return {check,path,origin:target.origin};
+  }
+
+  for(const options of [configured,wildcard]) describe(options.appEnv,()=>{
+    const allow=(origin:string)=>options===wildcard?"*":origin;
+    for(const origin of [A,B]) it.each(["full","query","OWS","mixed","subset","absent"])(
+      "eligible asset preflight "+origin+" %s",async variant=>{
+        const {check,path}=await preflights(options);
+        await check(origin,allow(origin),true,{
+          resource:variant==="query"?path+"?probe=1":path,
+          methods:[variant==="OWS"?" \tPOST\t ":"POST"],
+          requested:variant==="mixed"?"X-Asset-Metadata, IDempotency-Key, Content-Type, Authorization":
+            variant==="subset"?"content-type, x-asset-metadata":variant==="absent"?null:full,
+        });
+      });
+
+    it("keeps resolver fallback and excludes opaque or absent origins",async()=>{
+      const {check}=await preflights(options);
+      await check(U,allow(A),options===wildcard);
+      if(options===configured) await check(B.replace("alt","ALT"),A,false);
+      for(const origin of [undefined,""," \t","null","NULL","NuLl"," \tnull\t "," NULL ","\tNuLl\t"])
+        await check(origin,allow(A),false);
+      await check(A,allow(A),true,{requested:full+", x-unrelated-header",uncovered:true});
+    });
+
+    it("isolates method and path controls from a preceding positive",async()=>{
+      const {check,path}=await preflights(options);
+      const prefix=path.slice(0,-"assets".length);
+      const resources=[path.replace(/tenants\/[^/]+/,"tenants/"),path.replace("/"+siteId+"/","//"),
+        path.replace("assets","Assets"),"/prefix"+path,path+"-extra",path+"/",path+"/ast_001",path+"/ast_001/extra",
+        ...["releases","releases/rel_001/preview-access","releases/rel_001/preview","domains","jobs/job_001"].map(p=>prefix+p),
+        "/api/v1/health","/"];
+      const controls=[[],...[""," \t","GET","PUT","PATCH","DELETE","OPTIONS","post","Post","PO ST",
+        "\u00a0POST\u00a0","POST, DELETE","POST, POST"].map(m=>[m]),["POST","POST"],["POST","DELETE"]];
+      for(const methods of controls) {
+        await check(A,allow(A),true);
+        await check(B,allow(B),false,{methods});
+      }
+      for(const resource of resources) {
+        await check(B,allow(B),true);
+        await check(A,allow(A),false,{resource});
+      }
+    });
+  });
+
+  it("excludes even explicitly listed null origins",async()=>{
+    const literals=["null","NULL","NuLl"];
+    const {check}=await preflights({...configured,corsOrigins:[A,...literals]});
+    for(const literal of literals) {
+      await check(literal,literal,false);
+      await check(" \t"+literal+"\t ",literal,false);
+    }
+  });
+
+  for(const corsOrigins of [[],["*"]]) it("rejects production origins "+JSON.stringify(corsOrigins),async()=>{
+    const {repo}=await setup();
+    expect(()=>createBusinessHubServer({repo,appEnv:"production",corsOrigins})).toThrow(/SECURITY_MISCONFIGURATION/);
+  });
+
+  it("leaves the first IP rate slot available with and without OPTIONS",async()=>{
+    const options={...configured,rateLimitPerMinute:1};
+    for(const probe of [true,false]) {
+      const start=Date.now();
+      const fixture=await preflights(options);
+      if(probe) await fixture.check(A,A,true);
+      const health=fixture.origin+"/api/v1/health";
+      for(const status of [200,429]) expect((await wire(health,"GET",[])).status).toBe(status);
+      expect(Date.now()-start).toBeLessThan(60_000);
+    }
+  });
+
+  it.each([202,422])("keeps four headers on JSON POST %i",async status=>{
+    const {url,headers}=await dispatcher(configured);
+    if(status===422) headers["Content-Type"]="text/plain";
+    const reply=await wire(url,"POST",["Origin",B,...Object.entries(headers).flat()],png);
+    expect(reply.status).toBe(status);
+    assertCors(reply.raw,B,false);
+    expect(values(reply.raw,"Content-Type")).toEqual(["application/json; charset=utf-8"]);
+    const data=JSON.parse(reply.body.toString());
+    if(status===202) expect(data.statusPath).toContain(data.jobId);
+    else expect(data.error.code).toBe("VALIDATION_FAILED");
+  });
+
+});
 
 describe("media HTTP",()=>{
   it("streams binary POST into private quarantine and enqueues validation",async()=>{

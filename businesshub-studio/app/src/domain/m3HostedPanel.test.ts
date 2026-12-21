@@ -1757,6 +1757,48 @@ function reviewHarness(s: ReviewFixture, fetcher = vi.fn<typeof fetch>()) {
 }
 
 
+it.each(["draft", "awaiting_review"] as const)("renders omission labels and safe fallbacks for %s", status => {
+  const item = (id: string) => id === "hidden-product" ? "商品甲" : undefined;
+  const omissionReason = (id: string) => id === "hidden-product" ? "图片缺失" : undefined;
+  for (const [labels, expected] of [
+    [{ item, omissionReason }, "商品甲：图片缺失。"],
+    [{ item }, "商品甲：未提供原因。"],
+    [{ omissionReason }, "商品 1：图片缺失。"],
+    [{ item: () => undefined, omissionReason: () => undefined }, "商品 1：未提供原因。"],
+    [undefined, "商品 1：未提供原因。"],
+  ] as const) {
+    const s = reviewFixture(status);
+    if (labels) s.labels = labels;
+    const h = reviewHarness(s);
+    h.actions.open(s);
+    expect(h.state().step).toBe(status === "draft" ? "submit" : "approve");
+    const html = h.html();
+    expect(html).toContain("未包含在此版本中的内容（1）");
+    expect(html).toContain(expected);
+    expect(html).not.toMatch(/hidden-product|hidden-user/);
+  }
+});
+
+it.each([
+  { otherPublisher: true, approvers: 1, expected: 1 },
+  { otherPublisher: false, approvers: 2, expected: 1 },
+  { otherPublisher: false, approvers: 1, expected: 0 },
+])("shows the separation note only to the actual approver with %o", ({ otherPublisher, approvers, expected }) => {
+  const s = { ...reviewFixture(), otherPublisher, approvers };
+  const pending = reviewHarness(s);
+  pending.actions.open(s);
+  expect(pending.state().step).toBe("approve");
+  expect(pending.html()).not.toContain("此版本由你批准");
+  const approved = { ...reviewFixture("approved"), otherPublisher, approvers };
+  approved.row.approvedDomainGeneration = 2;
+  approved.row.approvedBy = "another-reviewer";
+  expect(reviewHarness(approved).html()).not.toContain("此版本由你批准");
+  approved.row.approvedBy = session.user.id;
+  const html = reviewHarness(approved).html();
+  expect(html.match(/此版本由你批准/g) ?? []).toHaveLength(expected);
+  if (expected) expect(html).toContain("此版本由你批准，且站点还有其他可发布成员或多位审核成员，需要由其他有发布权限的成员发布。");
+});
+
 it("M1–M6 gates submission and approval, sends exact preconditions and a fresh key after resubmission", async () => {
   const s = reviewFixture("draft");
   const h = reviewHarness(s);
@@ -1788,7 +1830,7 @@ it("M1–M6 gates submission and approval, sends exact preconditions and a fresh
   open(s);
   expect(h.html()).toContain("审核 v8");
   expect(h.html()).toContain("此版本的创建人和提交人不能审核");
-  expect(h.html()).toContain("需要由其他有发布权限的成员发布。");
+  expect(h.html()).not.toContain("需要由其他有发布权限的成员发布。");
   expect(h.html()).toContain('disabled="">批准');
   await confirm(s);
   expect(h.fetcher).toHaveBeenCalledTimes(1);
@@ -1814,7 +1856,7 @@ it("M7/M12/M15 shows a labelled reject dialog with native focus, cancellation an
   const h = reviewHarness(s);
   h.actions.open(s);
   expect(h.html()).toContain("请在预览环境中查看此版本，并核对下方变更与阻止发布列表。");
-  expect(h.html()).toContain("需要由其他有发布权限的成员发布。");
+  expect(h.html()).not.toContain("需要由其他有发布权限的成员发布。");
   h.actions.reject();
   expect(h.html()).toMatch(/<dialog .*aria-modal="true" aria-labelledby="[^"]+" aria-busy="false".*退回 v8.*退回原因（必填）.*<textarea .*required.*确认退回.*取消/);
   const dialog = { showModal: vi.fn(), close: vi.fn() };

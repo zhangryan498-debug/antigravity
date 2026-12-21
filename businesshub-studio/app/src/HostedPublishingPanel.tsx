@@ -935,6 +935,7 @@ function PrivatePreview(scope: PreviewScope) {
 
 // Active members and historical preview verification are not part of the release DTO.
 type ReviewScope = {
+  labels?: Labels;
   session: CloudSession;
   siteId: string;
   row: Detail;
@@ -1149,9 +1150,8 @@ export function ReleaseReviewView({ scope, state, actions }: {
       {(step === "submit" || step === "approve") && <>
         {approvers > 1 && <p>此版本的创建人和提交人不能审核，请由其他有审核权限的成员批准。</p>}
         {approvers === 1 && scope.canReview && <p>你是此站点唯一有审核权限的成员，可以审核自己创建或提交的版本，本次批准会记入审计记录。</p>}
-        {step === "approve" && separated && <p>{publisherNote}</p>}
         <Summary row={row} stale={false} />
-        <Preflight diff={row.preflight} labels={{}} />
+        <Preflight diff={row.preflight} labels={scope.labels ?? {}} />
       </>}
       {step === "reject" && <>
         <p>请写明需要修改的内容，提交人会看到这段说明。退回后版本回到草稿，内容保持不变；如需修改，请在工作区编辑后创建新版本。</p>

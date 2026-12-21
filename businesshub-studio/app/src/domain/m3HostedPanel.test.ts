@@ -2370,3 +2370,110 @@ it("6b rejects parent generation rollback without repeating a scoped read", asyn
   expect(h.fetcher).toHaveBeenCalledTimes(2);
   h.cancel();
 });
+
+const historyPage = {
+  releases: Array.from({ length: 25 }, (_, i) => ({
+    ...release, id: `history-${34 - i}`, releaseNumber: 34 - i, jobId: null,
+  })),
+  nextCursor: "MTA",
+};
+const stagedPair: [CardEnvironment, CardEnvironment] = [bothReady[0], { ...staged, generation: 8 }];
+
+it("6b resolves a newly staged off-page preview exactly as fresh setup without paging", async () => {
+  const invalidate = vi.fn();
+  const freshInvalidate = vi.fn();
+  const updated = inspector(bothReady, undefined, invalidate);
+  const fresh = inspector(stagedPair, undefined, freshInvalidate);
+  try {
+    updated.reply(historyPage, approved);
+    await updated.more();
+    await updated.syncEnvironments(stagedPair);
+    fresh.reply(historyPage, approved);
+    await fresh.more();
+    expect(updated.view().current).toEqual(fresh.view().current);
+    for (const h of [updated, fresh]) {
+      const v = h.view();
+      const environments = v.environments ?? h.pair;
+      expect(environments).toEqual(stagedPair);
+      expect(v.current).toEqual([expect.objectContaining({ id: "r", releaseNumber: 8 })]);
+      expect(v.rows).toEqual(fresh.view().rows);
+      expect(v.rows).toHaveLength(25);
+      expect(v.cursor).toBe("MTA");
+      expect(v.resolving).toBe(false);
+      expect(v.lookupError).toBeUndefined();
+      const launch = launcher();
+      await launch.run({ session, siteId: scope.siteId, environments, releases: [...v.rows, ...v.current] });
+      expect(launch.fetcher).toHaveBeenCalledTimes(1);
+      const [url, init] = launch.fetcher.mock.calls[0];
+      expect(String(url)).toMatch(/\/releases\/r\/preview-access$/);
+      expect(init).toMatchObject({ method: "POST", body: JSON.stringify({ expectedPreviewGeneration: 8 }) });
+      expect(launch.submit).toHaveBeenCalledTimes(1);
+      launch.clean();
+      await h.syncEnvironments([...stagedPair]);
+      await h.syncEnvironments([bothReady[0], { ...staged, generation: 9 }]);
+      expect(h.view().current).toEqual(v.current);
+      await h.syncEnvironments([bothReady[0], { ...staged, generation: 10, currentReleaseId: "history-34" }]);
+      expect(h.view().current).toEqual([]);
+      expect(h.fetcher.mock.calls.map(([url]) => String(url))).toEqual([
+        expect.stringMatching(/\/releases$/), expect.stringMatching(/\/releases\/r$/),
+      ]);
+    }
+    expect(invalidate).not.toHaveBeenCalled();
+    expect(freshInvalidate).not.toHaveBeenCalled();
+  } finally {
+    updated.cancel();
+    fresh.cancel();
+  }
+});
+
+it.each([
+  ["replace", "success"], ["replace", "error"], ["cancel", "success"], ["cancel", "error"],
+])("6b preserves history and drawer on %s with late preview %s", async (mode, outcome) => {
+  vi.useFakeTimers();
+  const invalidate = vi.fn();
+  const h = inspector(bothReady, undefined, invalidate);
+  try {
+    h.reply(historyPage, delta, { ...approved, id: "history-34", releaseNumber: 34, jobId: null });
+    await h.more();
+    await h.open("history-34");
+    const { rows, drawer, staleIds } = h.view();
+    expect(drawer?.detail?.id).toBe("history-34");
+    expect(drawer?.diff).toBeDefined();
+    const late = deferred<Response>();
+    h.fetcher.mockReturnValueOnce(late.promise);
+    const pending = h.syncEnvironments(stagedPair);
+    h.syncEnvironments([bothReady[0], { ...staged, generation: 9 }]);
+    expect(h.fetcher).toHaveBeenCalledTimes(4);
+    const signal = h.fetcher.mock.calls[3][1]?.signal;
+    const v = h.view();
+    expect(v.resolving).toBe(true);
+    const launch = launcher();
+    await launch.run({ session, siteId: scope.siteId, environments: v.environments!, releases: [...v.rows, ...v.current] });
+    expect(launch.fetcher).not.toHaveBeenCalled();
+    launch.clean();
+    if (mode === "replace") {
+      h.reply({ ...approved, id: "second" });
+      await h.syncEnvironments([bothReady[0], { ...staged, generation: 10, currentReleaseId: "second" }]);
+      expect(h.view().current.map(row => row.id)).toEqual(["second"]);
+      expect(h.view().resolving).toBe(false);
+    } else {
+      h.cancel();
+      expect(vi.getTimerCount()).toBe(0);
+    }
+    expect(signal?.aborted).toBe(true);
+    const count = h.update.mock.calls.length;
+    if (outcome === "success") late.resolve(Response.json(approved));
+    else late.reject(new Error("late"));
+    await pending;
+    expect(h.update).toHaveBeenCalledTimes(count);
+    expect(h.view().lookupError).toBeUndefined();
+    expect(h.view().drawer).toBe(drawer);
+    expect(h.view().rows).toBe(rows);
+    expect(h.view().staleIds).toBe(staleIds);
+    expect(h.view().cursor).toBe("MTA");
+    expect(h.fetcher).toHaveBeenCalledTimes(mode === "replace" ? 5 : 4);
+    expect(invalidate).not.toHaveBeenCalled();
+  } finally {
+    h.cancel();
+  }
+});

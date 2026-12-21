@@ -178,24 +178,43 @@ export function inspectionSetup(
     update(view);
   }
 
-  async function resolveVersions(signal: AbortSignal) {
-    const client = selectedClient(signal);
+  const lookups = new Map<string, AbortController>();
+
+  function stopLookups() {
+    for (const request of lookups.values()) request.abort();
+    lookups.clear();
+  }
+
+  async function resolveVersions() {
     const ids = new Set(environments.map(env => env.currentReleaseId));
     const missing = [...ids].filter((id): id is string => id !== null && !view.rows.some(row => row.id === id) && !view.current.some(row => row.id === id));
-    if (!missing.length) return set({ lookupError: undefined });
-    set({ resolving: true, lookupError: undefined });
+    for (const [id, request] of lookups) {
+      if (missing.includes(id)) continue;
+      request.abort();
+      lookups.delete(id);
+    }
+    set({ resolving: missing.length > 0, lookupError: undefined });
     await Promise.all(missing.map(async id => {
+      if (lookups.has(id)) return;
+      const request = new AbortController();
+      lookups.set(id, request);
+      const { signal } = request;
       try {
-        const row = await client.detail(id);
-        if (signal.aborted) return;
+        const row = await selectedClient(signal).detail(id);
+        if (signal.aborted || view.rows.some(item => item.id === id)) return;
         if (row.id !== id) throw new Error();
         const { releaseNumber, canonicalHost, previewOnlyHost, bundleKey, contentManifestSha256 } = row;
         set({ current: [...view.current, { id, releaseNumber, canonicalHost, previewOnlyHost, bundleKey, contentManifestSha256 }] });
       } catch (error) {
         if (!signal.aborted) set({ lookupError: formatHostedError(error) });
+      } finally {
+        if (!signal.aborted) {
+          request.abort();
+          lookups.delete(id);
+          if (!lookups.size) set({ resolving: false });
+        }
       }
     }));
-    if (!signal.aborted) set({ resolving: false });
   }
 
   async function more() {
@@ -217,7 +236,7 @@ export function inspectionSetup(
       if (signal.aborted) return;
       set({ error: formatHostedError(error) });
     }
-    if (current() && needVersions) await resolveVersions(signal);
+    if (current() && needVersions) await resolveVersions();
     if (!signal.aborted) set({ busy: false });
   }
 
@@ -242,6 +261,7 @@ export function inspectionSetup(
   async function reload(reinspect = false) {
     if (!current()) return;
     history.abort();
+    stopLookups();
     history = new AbortController();
     const { signal } = history;
     const client = selectedClient(signal);
@@ -273,7 +293,7 @@ export function inspectionSetup(
       const newer = detail && (minimum.get(detail.id)?.version ?? 0) > detail.version;
       const reread = selected && selection && ((refreshDrawer && selection === target) || changed || newer)
         ? refresh(selection.signal, selected.id, false, pair) : undefined;
-      await Promise.all([resolveVersions(signal), reread]);
+      await Promise.all([resolveVersions(), reread]);
     } catch (error) {
       if (!current() || signal.aborted) return;
       retrySnapshot = true;
@@ -443,12 +463,15 @@ export function inspectionSetup(
     if (!production || production.generation < (productionGeneration ?? 0) ||
         next.some(e => e.generation < (environments.find(old => old.environment === e.environment)?.generation ?? 0))) return;
     productionGeneration = production.generation;
+    const idsChanged = next.some(e => e.currentReleaseId !== environments.find(old => old.environment === e.environment)?.currentReleaseId);
     environments = next;
-    set({ environments });
+    const active = view.current.filter(row => next.some(e => e.currentReleaseId === row.id));
+    set({ environments, current: active });
     const prior = view.drawer?.review?.production;
     if (selection && view.drawer && changedProduction(prior, production)) {
       void refresh(selection.signal, view.drawer.id, false, { environments });
     }
+    if (idsChanged) return resolveVersions();
   }
 
   function syncSource(next: ReviewSource | undefined) {
@@ -461,6 +484,7 @@ export function inspectionSetup(
     clearInterval(watch);
     disposed = true;
     history.abort();
+    stopLookups();
     stop();
   }
   return { more, open, changes, close, retry, reload, syncSource, syncEnvironments, cancel };

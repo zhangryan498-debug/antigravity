@@ -236,7 +236,13 @@ export function inspectionSetup(
         request.abort();
         lookups.delete(id);
       }
-      set({ rows: [...rows.values()], cursor: page.nextCursor, resolving: lookups.size > 0 });
+      const unresolved = environments.some(env => env.currentReleaseId !== null &&
+        !rows.has(env.currentReleaseId) && !view.current.some(row => row.id === env.currentReleaseId) &&
+        !lookups.has(env.currentReleaseId));
+      set({
+        rows: [...rows.values()], cursor: page.nextCursor, resolving: lookups.size > 0,
+        lookupError: unresolved ? view.lookupError : undefined,
+      });
     } catch (error) {
       if (signal.aborted) return;
       set({ error: formatHostedError(error) });

@@ -2534,3 +2534,138 @@ it.each(["success", "error"])("6b retires a paged preview lookup before late %s"
     launch.clean();
   }
 });
+
+const offPageProduction = { ...approved, id: "prod-offpage", releaseNumber: 7 };
+
+async function startPagingLookups(withProduction: boolean) {
+  const invalidate = vi.fn();
+  const h = inspector(bothReady, undefined, invalidate);
+  h.reply(historyPage);
+  await h.more();
+  expect(h.view().rows).toHaveLength(25);
+  expect(h.view().cursor).toBe("MTA");
+  const production = deferred<Response>();
+  const preview = deferred<Response>();
+  const page = deferred<Response>();
+  const environments: typeof stagedPair = withProduction ? [
+    { ...bothReady[0], status: "live", currentReleaseId: offPageProduction.id, generation: bothReady[0].generation + 1 },
+    stagedPair[1],
+  ] : stagedPair;
+  if (withProduction) h.fetcher.mockReturnValueOnce(production.promise);
+  h.fetcher.mockReturnValueOnce(preview.promise).mockReturnValueOnce(page.promise);
+  const sync = h.syncEnvironments(environments);
+  const paging = h.more();
+  expect(h.view()).toMatchObject({ busy: true, resolving: true });
+  expect(h.view().lookupError).toBeUndefined();
+  async function acceptPage() {
+    const ninth = { ...release, id: "history-9", releaseNumber: 9, jobId: null };
+    page.resolve(Response.json({ releases: [ninth, release], nextCursor: null }));
+    await paging;
+    expect(h.view()).toMatchObject({ cursor: null, busy: false });
+    expect(h.view().rows.map(row => row.id)).toEqual([...historyPage.releases.map(row => row.id), "history-9", "r"]);
+    expect(h.view().rows.at(-1)).toMatchObject({ id: "r", releaseNumber: 8 });
+    expect(h.fetcher.mock.calls.map(([url]) => String(url))).toEqual([
+      expect.stringMatching(/\/releases$/),
+      ...(withProduction ? [expect.stringMatching(/\/releases\/prod-offpage$/)] : []),
+      expect.stringMatching(/\/releases\/r$/), expect.stringContaining("cursor=MTA"),
+    ]);
+  }
+  return { h, production, preview, sync, acceptPage, environments, invalidate, withProduction };
+}
+
+async function verifyPagedPreview(race: Awaited<ReturnType<typeof startPagingLookups>>) {
+  const { h, environments, invalidate, withProduction } = race;
+  const v = h.view();
+  expect(v.rows).toHaveLength(27);
+  expect(v.cursor).toBeNull();
+  expect(v.resolving).toBe(false);
+  expect(v.lookupError).toBeUndefined();
+  expect(v.current.map(row => [row.id, row.releaseNumber])).toEqual(withProduction ? [["prod-offpage", 7]] : []);
+  expect(v.environments).toEqual(environments);
+  expect(h.fetcher).toHaveBeenCalledTimes(withProduction ? 4 : 3);
+  expect(invalidate).not.toHaveBeenCalled();
+  const html = renderToStaticMarkup(createElement(InspectionView, { environments, view: v, actions: h }));
+  expect(html).toContain("私密预览 v8");
+  expect(html).not.toContain(HOSTED_FALLBACK_ERROR_COPY);
+  expect(html).not.toContain("正在查询当前版本…");
+  expect(html).not.toContain("加载更多");
+  const launch = launcher();
+  try {
+    await launch.run({ session, siteId: scope.siteId, environments, releases: [...v.rows, ...v.current] });
+    expect(launch.fetcher).toHaveBeenCalledTimes(1);
+    const [url, init] = launch.fetcher.mock.calls[0];
+    expect(String(url)).toMatch(/\/releases\/r\/preview-access$/);
+    expect(init).toMatchObject({ method: "POST", body: JSON.stringify({ expectedPreviewGeneration: 8 }) });
+    expect(launch.submit).toHaveBeenCalledTimes(1);
+  } finally {
+    launch.clean();
+  }
+}
+
+it.each(["success", "error"])("6b keeps production pending through late preview %s", async outcome => {
+  const race = await startPagingLookups(true);
+  const { h, preview, production, sync, acceptPage } = race;
+  try {
+    const prodSignal = h.fetcher.mock.calls[1][1]?.signal;
+    const previewSignal = h.fetcher.mock.calls[2][1]?.signal;
+    expect(previewSignal?.aborted).toBe(false);
+    await acceptPage();
+    expect(previewSignal?.aborted).toBe(true);
+    expect(prodSignal?.aborted).toBe(false);
+    expect(h.view().resolving).toBe(true);
+    const count = h.update.mock.calls.length;
+    if (outcome === "success") preview.resolve(Response.json(approved));
+    else preview.reject(new Error("late"));
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(h.update).toHaveBeenCalledTimes(count);
+    expect(prodSignal?.aborted).toBe(false);
+    production.resolve(Response.json(offPageProduction));
+    await sync;
+    await verifyPagedPreview(race);
+  } finally {
+    h.cancel();
+  }
+});
+
+it.each([false, true])("6b clears a preview failure covered by the final page (production pending: %s)", async withProduction => {
+  const race = await startPagingLookups(withProduction);
+  const { h, preview, production, sync, acceptPage } = race;
+  try {
+    preview.reject(new Error("preview failed"));
+    if (withProduction) await vi.waitFor(() => expect(h.view().lookupError).toBe(HOSTED_FALLBACK_ERROR_COPY));
+    else await sync;
+    expect(h.view()).toMatchObject({ busy: true, lookupError: HOSTED_FALLBACK_ERROR_COPY });
+    await acceptPage();
+    expect.soft(h.view().lookupError).toBeUndefined();
+    expect(h.view().resolving).toBe(withProduction);
+    if (withProduction) {
+      expect(h.fetcher.mock.calls[1][1]?.signal?.aborted).toBe(false);
+      production.resolve(Response.json(offPageProduction));
+      await sync;
+    }
+    await verifyPagedPreview(race);
+  } finally {
+    h.cancel();
+  }
+});
+
+it("6b preserves a failed production lookup absent from the final page", async () => {
+  const { h, production, preview, sync, acceptPage, environments, invalidate } = await startPagingLookups(true);
+  try {
+    production.reject(new Error("production failed"));
+    await vi.waitFor(() => expect(h.view().lookupError).toBe(HOSTED_FALLBACK_ERROR_COPY));
+    expect(h.view().busy).toBe(true);
+    await acceptPage();
+    expect(h.view().lookupError).toBe(HOSTED_FALLBACK_ERROR_COPY);
+    expect(h.fetcher.mock.calls[2][1]?.signal?.aborted).toBe(true);
+    preview.resolve(Response.json(approved));
+    await sync;
+    const view = h.view();
+    expect(view).toMatchObject({ current: [], resolving: false, lookupError: HOSTED_FALLBACK_ERROR_COPY });
+    expect(renderToStaticMarkup(createElement(InspectionView, { environments, view, actions: h }))).toContain(HOSTED_FALLBACK_ERROR_COPY);
+    expect(h.fetcher).toHaveBeenCalledTimes(4);
+    expect(invalidate).not.toHaveBeenCalled();
+  } finally {
+    h.cancel();
+  }
+});

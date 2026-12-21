@@ -474,12 +474,12 @@ const livePair: [CardEnvironment, CardEnvironment] = [
 ];
 
 type Snapshot = Parameters<Parameters<typeof inspectionSetup>[3]>[0];
-function inspector(pair = livePair, source?: ReviewProvider) {
+function inspector(pair = livePair, source?: ReviewProvider, invalidate?: () => void) {
   const guard = new CloudRequestGuard(session);
   const fence = new SiteRequestFence(guard, scope);
   const fetcher = vi.fn<typeof fetch>().mockRejectedValue(new Error("private stack"));
   const update = vi.fn<(value: Snapshot) => void>();
-  const actions = inspectionSetup(session, scope.siteId, pair, update, fence, fetcher, source);
+  const actions = inspectionSetup(session, scope.siteId, pair, update, fence, fetcher, source, invalidate);
   function reply(...values: unknown[]) {
     for (const value of values) fetcher.mockImplementationOnce(async () => Response.json(value));
   }
@@ -2192,5 +2192,181 @@ it("6a discards an older refresh failure after a newer same-selection success", 
   old.resolve(Response.json({}));
   await pending;
   expect(h.view()).toBe(latest);
+  h.cancel();
+});
+
+function panelHarness() {
+  const { pair, binding, detail } = composition();
+  const invalidate = vi.fn();
+  const resolve = vi.fn<ReviewProvider["resolve"]>(async request => ({ request, authority }));
+  const h = inspector(pair, { resolve, workspace: vi.fn() }, invalidate);
+  const snapshot = (generation: number) => ({ environments: [env, { ...pair[1], generation }] });
+  const page = (row: typeof detail) => ({ releases: [row], nextCursor: null });
+  return { ...h, domains: { domains: [binding] }, detail, invalidate, resolve, snapshot, page };
+}
+
+it("6b composes one pair with capture, preview and history only for valid sessions", () => {
+  const props = { session, siteId: scope.siteId, workspace: captureHarness(false).workspace, environments: bothReady };
+  const render = (changes = {}) => renderToStaticMarkup(createElement(HostedPublishingPanel, { ...props, ...changes }));
+  expect(render({ session: null })).toBe("");
+  expect(render({ siteId: "" })).toBe("");
+  const html = render();
+  for (const label of ["托管发布", "创建发布版本", "私密预览", "发布历史"]) {
+    expect(html.split('aria-label="' + label + '"')).toHaveLength(2);
+  }
+});
+
+it("6b capture supersedes old history and keeps success feedback on generation regression", async () => {
+  const h = panelHarness();
+  const old = deferred<Response>();
+  h.fetcher.mockImplementationOnce(() => old.promise);
+  const pending = h.more();
+  const c = captureHarness(false);
+  const done = vi.fn(() => h.reload());
+  const capture = captureSetup(scope.siteId, c.update, c.fence, c.fetcher, done);
+  h.reply(h.snapshot(2), h.page(h.detail));
+  await capture.run("start", c.workspace, [previewReady, prod], session);
+  expect(done).toHaveBeenCalledTimes(1);
+  await done.mock.results[0].value;
+  old.resolve(Response.json({ releases: [], nextCursor: "Mg" }));
+  await pending;
+  expect(h.view().rows).toEqual([h.detail]);
+  expect(h.view().cursor).toBeNull();
+  h.reply(h.snapshot(1), { releases: [], nextCursor: null });
+  await h.reload();
+  expect(h.view().error).toBeTruthy();
+  expect(h.view().environments).toEqual(h.snapshot(2).environments);
+  expect(c.html()).toContain("已创建版本 v9");
+  h.reply(h.snapshot(3), h.page(h.detail));
+  await h.more();
+  expect(h.view().error).toBeUndefined();
+  expect(c.fetcher).toHaveBeenCalledTimes(1);
+  h.cancel();
+  capture.cancel();
+});
+
+it("6b preserves equivalent drawer and retries regressed review history", async () => {
+  const h = panelHarness();
+  h.reply(delta, h.detail, h.snapshot(0), h.domains);
+  await h.open("r");
+  const review = h.view().drawer!.review!;
+  h.reply(h.snapshot(0), h.page(h.detail));
+  await h.reload();
+  expect(h.view().drawer?.review).toBe(review);
+  expect(h.resolve).toHaveBeenCalledTimes(1);
+  h.reply(h.snapshot(1), h.page(h.detail));
+  await review.refresh("awaiting_review");
+  expect(h.view().drawer?.refresh).toBe("stale");
+  expect(h.view().drawer?.review).toBeUndefined();
+  const next = { ...h.detail, version: 4, status: "awaiting_review" as const };
+  h.reply(h.snapshot(2), h.page(next), next, h.domains);
+  await h.retry();
+  expect(h.view().drawer?.review?.row).toEqual(next);
+  expect(h.view().rows).toEqual([next]);
+  expect(h.view().environments).toEqual(h.snapshot(2).environments);
+  expect(h.fetcher).toHaveBeenCalledTimes(12);
+  h.cancel();
+});
+
+it("6b terminal job refreshes history without inferring activation", async () => {
+  const h = panelHarness();
+  const next = { ...h.detail, status: "approved" as const, version: 4 };
+  h.reply(delta, publishing, { ...queued, status: "succeeded" }, h.snapshot(0), h.page(next),
+    { ...next, approvalDigest: approved.approvalDigest }, h.domains);
+  await h.open("r");
+  expect(h.view().rows).toEqual([next]);
+  expect(h.view().drawer?.detail?.approvalDigest).toBe(approved.approvalDigest);
+  expect(h.view().environments?.every(e => e.currentReleaseId === null)).toBe(true);
+  expect(h.fetcher).toHaveBeenCalledTimes(7);
+  h.cancel();
+});
+
+it.each(["site", "tenant", "account", "token", "logout", "fence"])("6b aborts snapshot, detail and diff on %s", async mode => {
+  vi.useFakeTimers();
+  const h = panelHarness();
+  const late = deferred<Response>();
+  h.fetcher.mockImplementation(() => late.promise);
+  const pending = Promise.all([h.reload(), h.open("r")]);
+  const count = h.update.mock.calls.length;
+  if (mode === "site") h.fence.noteScope({ ...scope, siteId: "next" });
+  else if (mode === "account") h.fence.noteScope({ ...scope, accountId: "next" });
+  else if (mode === "tenant") h.guard.noteSession({ ...session, tenant: { id: "next" } });
+  else if (mode === "token") h.guard.noteSession({ ...session, token: "next" });
+  else if (mode === "logout") h.guard.noteSession(null);
+  else h.fence.invalidate();
+  await vi.advanceTimersByTimeAsync(250);
+  expect(h.invalidate).toHaveBeenCalledTimes(1);
+  expect(h.fetcher).toHaveBeenCalledTimes(4);
+  for (const [, init] of h.fetcher.mock.calls) expect(init?.signal?.aborted).toBe(true);
+  late.reject(new Error("late"));
+  await pending;
+  expect(h.update).toHaveBeenCalledTimes(count);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it("6b drops superseded snapshot failures and preserves the selected review and its labels", async () => {
+  const h = panelHarness();
+  h.reply(delta, h.detail, h.snapshot(0), h.domains);
+  await h.open("r");
+  const old = deferred<Response>();
+  h.fetcher.mockImplementationOnce(() => old.promise);
+  h.reply(h.page(h.detail), h.snapshot(0), h.page(h.detail));
+  const pending = h.reload();
+  await h.reload();
+  const current = h.view();
+  old.reject(new Error("late"));
+  await pending;
+  expect(h.view()).toBe(current);
+  const labels = { item: () => "目录商品", member: () => "成员乙", omissionReason: () => "缺图" };
+  const html = renderToStaticMarkup(createElement(InspectionView, {
+    environments: h.pair, view: current, actions: h, labels,
+  }));
+  expect(html).toContain("成员乙");
+  expect(html).toContain("目录商品：缺图。");
+  expect(html).toContain("目录商品 · 移除");
+  const s = current.drawer!.review!;
+  const review = reviewHarness(s);
+  review.actions.open(s);
+  s.labels = labels;
+  review.actions.sync(s);
+  expect(review.html()).toContain("目录商品：缺图。");
+  s.labels = undefined;
+  review.actions.sync(s);
+  expect(review.html()).toContain("商品 1：未提供原因。");
+  expect(h.resolve).toHaveBeenCalledTimes(1);
+  review.actions.cancel();
+  h.cancel();
+});
+
+it("6b memoizes provider callbacks independently of labels and snapshot renders", async () => {
+  const fsModule = "node:fs";
+  const { readFileSync } = await import(/* @vite-ignore */ fsModule);
+  const panel = readFileSync(new URL("../HostedPublishingPanel.tsx", import.meta.url), "utf8");
+  expect(panel).toMatch(/const source = useMemo\(.*\[resolve, navigate\]\)/);
+  expect(panel).toContain("<InspectionView environments={pair} labels={labels}");
+  expect(panel).toContain("<HostedReleaseReview {...drawer.review} labels={labels}");
+  expect(panel).toContain("<Preflight diff={row.preflight} labels={scope.labels ?? {}}");
+  expect(panel).toContain("scope, identity.epoch, ticket.generation, ticket.siteGeneration");
+});
+
+it("6b clears approved digest while authority is missing or stale", async () => {
+  const h = panelHarness();
+  h.resolve.mockResolvedValueOnce(null);
+  h.reply(delta, { ...approved, jobId: null });
+  await h.open("r");
+  expect(h.view().drawer?.refresh).toBe("stale");
+  expect(JSON.stringify(h.view())).not.toContain(approved.approvalDigest);
+  h.cancel();
+});
+
+it("6b rejects parent generation rollback without repeating a scoped read", async () => {
+  const h = panelHarness();
+  h.reply(h.snapshot(2), h.page(h.detail));
+  await h.reload();
+  h.syncEnvironments([env, { ...h.pair[1], generation: 1 }]);
+  expect(h.view().environments).toEqual(h.snapshot(2).environments);
+  h.syncEnvironments([env, { ...h.pair[1], generation: 3 }]);
+  expect(h.view().environments).toEqual(h.snapshot(3).environments);
+  expect(h.fetcher).toHaveBeenCalledTimes(2);
   h.cancel();
 });

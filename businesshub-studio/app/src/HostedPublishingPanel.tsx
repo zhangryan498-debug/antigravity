@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CloudSession } from "./domain/cloudClient";
 import { hostedSite as createClient } from "./domain/cloudClient";
 import { siteRequestFence, siteScopeKey, type SiteRequestFence } from "./domain/cloudRequestGuard";
@@ -86,7 +86,13 @@ function EnvironmentCard({ env, releases }: { env: Environment; releases: Props[
   </section>;
 }
 
-export function HostedPublishingPanel({ environments: [a, b], releases }: Props) {
+type PanelScope = Omit<Scope, "session"> & { session: CloudSession | null };
+
+export function HostedPublishingPanel(props: Props | PanelScope) {
+  return "session" in props ? <HostedReleaseInspection {...props} /> : <EnvironmentCards {...props} />;
+}
+
+function EnvironmentCards({ environments: [a, b], releases }: Props) {
   const ordered = a.environment === "preview" ? [a, b] : [b, a];
   return <section className="hosted-environments" aria-label="托管发布">
     {ordered.map(env => <EnvironmentCard key={env.environment} env={env} releases={releases} />)}
@@ -121,6 +127,7 @@ type Drawer = {
 type PreviewRow = Pick<Row, "id" | "releaseNumber" | "canonicalHost" | "previewOnlyHost" | "bundleKey" | "contentManifestSha256">;
 
 type Inspection = {
+  environments?: Props["environments"];
   rows: Row[];
   staleIds: string[];
   cursor?: string | null;
@@ -137,12 +144,20 @@ const initial: Inspection = { rows: [], staleIds: [], busy: false, current: [], 
 export function inspectionSetup(
   session: CloudSession, siteId: string, environments: Props["environments"],
   update: (value: Inspection) => void, fence: SiteRequestFence = siteRequestFence, fetchImpl?: typeof fetch,
-  source?: ReviewSource,
+  source?: ReviewSource, invalidate?: () => void,
 ) {
   const ticket = fence.begin();
-  const list = new AbortController();
-  const client = createClient(session, siteId, { signal: list.signal, fence, fetchImpl });
-  const current = () => !list.signal.aborted && fence.isCurrent(ticket);
+  let disposed = false;
+  let history = new AbortController();
+  let retrySnapshot = false;
+  let parentPair = environments;
+  const watch = invalidate && setInterval(() => {
+    if (!fence.isCurrent(ticket)) {
+      cancel();
+      invalidate();
+    }
+  }, 200);
+  const current = () => !disposed && fence.isCurrent(ticket);
   let view = initial;
   const minimum = new Map<string, Pick<Detail, "version" | "status" | "bundleKey" | "contentManifestSha256">>();
   let productionGeneration = environments.find(e => e.environment === "production")?.generation;
@@ -153,11 +168,18 @@ export function inspectionSetup(
 
   function set(patch: Partial<Inspection>) {
     if (!current()) return;
+    const drawer = patch.drawer;
+    if (invalidate && drawer?.detail?.approvalDigest && (!drawer.review || drawer.refresh)) {
+      const detail = { ...drawer.detail };
+      delete detail.approvalDigest;
+      patch.drawer = { ...drawer, detail };
+    }
     view = { ...view, ...patch };
     update(view);
   }
 
-  async function resolveVersions() {
+  async function resolveVersions(signal: AbortSignal) {
+    const client = selectedClient(signal);
     const ids = new Set(environments.map(env => env.currentReleaseId));
     const missing = [...ids].filter((id): id is string => id !== null && !view.rows.some(row => row.id === id) && !view.current.some(row => row.id === id));
     if (!missing.length) return set({ lookupError: undefined });
@@ -165,28 +187,102 @@ export function inspectionSetup(
     await Promise.all(missing.map(async id => {
       try {
         const row = await client.detail(id);
+        if (signal.aborted) return;
         if (row.id !== id) throw new Error();
         const { releaseNumber, canonicalHost, previewOnlyHost, bundleKey, contentManifestSha256 } = row;
         set({ current: [...view.current, { id, releaseNumber, canonicalHost, previewOnlyHost, bundleKey, contentManifestSha256 }] });
       } catch (error) {
-        set({ lookupError: formatHostedError(error) });
+        if (!signal.aborted) set({ lookupError: formatHostedError(error) });
       }
     }));
-    set({ resolving: false });
+    if (!signal.aborted) set({ resolving: false });
   }
 
   async function more() {
-    if (!current() || view.busy || view.cursor === null) return;
+    if (!current() || view.busy) return;
+    if (retrySnapshot) return reload();
+    if (view.cursor === null) return;
+    const { signal } = history;
+    const client = selectedClient(signal);
     const needVersions = view.cursor === undefined || !!view.lookupError;
     set({ busy: true, error: undefined });
     try {
       const page = await client.releases({ cursor: view.cursor });
-      set({ rows: [...view.rows, ...page.releases], cursor: page.nextCursor });
+      if (!current() || signal.aborted) return;
+      if (invalidate) remember(page.releases);
+      const rows = new Map(view.rows.map(row => [row.id, row]));
+      for (const row of page.releases) rows.set(row.id, row);
+      set({ rows: [...rows.values()], cursor: page.nextCursor });
     } catch (error) {
+      if (signal.aborted) return;
       set({ error: formatHostedError(error) });
     }
-    if (current() && needVersions) await resolveVersions();
-    set({ busy: false });
+    if (current() && needVersions) await resolveVersions(signal);
+    if (!signal.aborted) set({ busy: false });
+  }
+
+  function remember(rows: Row[]) {
+    if (new Set(rows.map(row => row.id)).size !== rows.length) throw new Error();
+    for (const row of rows) {
+      const floor = minimum.get(row.id) ?? view.rows.find(previous => previous.id === row.id);
+      if (floor && (row.version < floor.version || (row.version === floor.version && row.status !== floor.status) ||
+          row.bundleKey !== floor.bundleKey || row.contentManifestSha256 !== floor.contentManifestSha256)) throw new Error();
+    }
+    for (const { id, version, status, bundleKey, contentManifestSha256 } of rows) {
+      minimum.set(id, { version, status, bundleKey, contentManifestSha256 });
+    }
+  }
+
+  function changedProduction(prior: Environment | undefined, next: Environment) {
+    return prior && (prior.generation !== next.generation || prior.currentReleaseId !== next.currentReleaseId ||
+      prior.primaryHostname !== next.primaryHostname || prior.primaryProofReady !== next.primaryProofReady);
+  }
+
+  // Replace a page and its environment pair together. Drawer polling owns a separate lifetime.
+  async function reload(reinspect = false) {
+    if (!current()) return;
+    history.abort();
+    history = new AbortController();
+    const { signal } = history;
+    const client = selectedClient(signal);
+    const drawer = view.drawer;
+    const target = selection;
+    const refreshDrawer = reinspect || retrySnapshot || !!drawer?.refresh;
+    retrySnapshot = false;
+    if (drawer && refreshDrawer) {
+      sequence++;
+      set({ drawer: { ...drawer, review: undefined, refresh: drawer.refresh === "stale" ? "retrying" : "loading" } });
+    }
+    set({ busy: true, error: undefined, resolving: false });
+    try {
+      const [pair, page] = await Promise.all([client.environments(), client.releases({})]);
+      if (!current() || signal.aborted) return;
+      const production = pair.environments.find(e => e.environment === "production");
+      if (!production || production.generation < (productionGeneration ?? 0) ||
+          pair.environments.some(e => e.generation < (environments.find(old => old.environment === e.environment)?.generation ?? 0))) {
+        throw new Error();
+      }
+      remember(page.releases);
+      productionGeneration = production.generation;
+      environments = pair.environments;
+      set({ environments, rows: page.releases, cursor: page.nextCursor, current: [], lookupError: undefined });
+      const selected = view.drawer;
+      const prior = selected?.review?.production;
+      const changed = changedProduction(prior, production);
+      const detail = selected?.detail;
+      const newer = detail && (minimum.get(detail.id)?.version ?? 0) > detail.version;
+      const reread = selected && selection && ((refreshDrawer && selection === target) || changed || newer)
+        ? refresh(selection.signal, selected.id, false, pair) : undefined;
+      await Promise.all([resolveVersions(signal), reread]);
+    } catch (error) {
+      if (!current() || signal.aborted) return;
+      retrySnapshot = true;
+      sequence++;
+      const selected = view.drawer;
+      set({ error: formatHostedError(error), drawer: selected && { ...selected, review: undefined, refresh: "stale" },
+        staleIds: selected ? [...new Set([...view.staleIds, selected.id])] : view.staleIds });
+    }
+    if (!signal.aborted) set({ busy: false });
   }
 
   function stop() {
@@ -221,7 +317,7 @@ export function inspectionSetup(
     }
   }
 
-  async function compose(signal: AbortSignal, row: Detail, source: ReviewSource): Promise<ReviewScope | undefined> {
+  async function compose(signal: AbortSignal, row: Detail, source: ReviewSource, pairSnapshot?: Props): Promise<ReviewScope | undefined> {
     const request = { session, siteId, row, signal };
     const snapshot = await source.resolve(request);
     if (!current() || signal.aborted) return;
@@ -231,7 +327,7 @@ export function inspectionSetup(
         [facts.previewVerified, facts.canSubmit, facts.canReview, facts.otherPublisher].some(v => typeof v !== "boolean") ||
         !Number.isSafeInteger(facts.approvers) || facts.approvers < (facts.canReview ? 1 : 0)) throw new Error();
     const selected = selectedClient(signal);
-    const [pair, bindings] = await Promise.all([selected.environments(), selected.domains()]);
+    const [pair, bindings] = await Promise.all([pairSnapshot ?? selected.environments(), selected.domains()]);
     const production = pair.environments.find(e => e.environment === "production");
     const primaries = bindings.domains.filter(d => d.environment === "production" && d.isPrimary);
     const primary = primaries[0];
@@ -244,21 +340,15 @@ export function inspectionSetup(
         if (!current() || signal.aborted || view.drawer?.detail !== row) return;
         minimum.set(row.id, { version: row.version + 1, status,
           bundleKey: row.bundleKey, contentManifestSha256: row.contentManifestSha256 });
-        return refresh(signal, row.id);
+        return invalidate ? reload(true) : refresh(signal, row.id);
       },
     };
   }
 
-  async function applyDetail(signal: AbortSignal, detail: Detail, order: number) {
+  async function applyDetail(signal: AbortSignal, detail: Detail, order: number, snapshot?: Props) {
     if (!current() || signal.aborted || view.drawer?.id !== detail.id) return;
     if (order !== sequence) return;
-    if (source) {
-      const floor = minimum.get(detail.id) ?? view.rows.find(row => row.id === detail.id);
-      const { version, status, bundleKey, contentManifestSha256 } = detail;
-      if (floor && (version < floor.version || (version === floor.version && status !== floor.status) ||
-          bundleKey !== floor.bundleKey || contentManifestSha256 !== floor.contentManifestSha256)) throw new Error();
-      minimum.set(detail.id, { version, status, bundleKey, contentManifestSha256 });
-    }
+    if (source || invalidate) remember([detail]);
     const changedJob = detail.jobId !== view.drawer.detail?.jobId;
     const jobState = changedJob ? { job: undefined, jobError: undefined, jobBusy: !!detail.jobId } : {};
     if (changedJob) {
@@ -275,15 +365,19 @@ export function inspectionSetup(
     }
     await Promise.all([
       changedJob && detail.jobId ? poll(signal, detail.id, detail.jobId, jobSequence) : undefined,
-      provider ? applyReview(signal, detail, provider, order) : undefined,
+      provider ? applyReview(signal, detail, provider, order, snapshot) : undefined,
     ]);
   }
 
-  async function applyReview(signal: AbortSignal, detail: Detail, provider: ReviewSource, order: number) {
-    const review = await compose(signal, detail, provider);
+  async function applyReview(signal: AbortSignal, detail: Detail, provider: ReviewSource, order: number, snapshot?: Props) {
+    const review = await compose(signal, detail, provider, snapshot);
     if (!current() || signal.aborted || order !== sequence || view.drawer?.id !== detail.id) return;
-    if (review) productionGeneration = review.production.generation;
-    reconcile(detail, { ...view.drawer, review, refresh: undefined });
+    if (review) {
+      if (review.production.generation < (productionGeneration ?? 0) || retrySnapshot) throw new Error();
+      productionGeneration = review.production.generation;
+    }
+    if (invalidate) remember([detail]);
+    reconcile(detail, { ...view.drawer, detail, review, refresh: undefined });
   }
 
   function reconcile(detail: Detail, drawer: Drawer) {
@@ -296,14 +390,14 @@ export function inspectionSetup(
     });
   }
 
-  async function refresh(signal: AbortSignal, id: string, opening = false) {
+  async function refresh(signal: AbortSignal, id: string, opening = false, snapshot?: Props) {
     if (!current() || signal.aborted || view.drawer?.id !== id) return;
     const order = ++sequence;
     if (!opening) patchDrawer(signal, { review: undefined, refresh: view.drawer.refresh === "stale" ? "retrying" : "loading" });
     try {
       const detail = await selectedClient(signal).detail(id);
       if (detail.id !== id) throw new Error();
-      await applyDetail(signal, detail, order);
+      await applyDetail(signal, detail, order, snapshot);
     } catch (error) {
       if (!current() || order !== sequence || signal.aborted || view.drawer?.id !== id) return;
       if (opening && !view.drawer.detail && !source) return patchDrawer(signal, { detailError: formatHostedError(error) });
@@ -313,7 +407,7 @@ export function inspectionSetup(
   }
 
   function retry() {
-    if (selection && view.drawer?.refresh === "stale") return refresh(selection.signal, view.drawer.id);
+    if (selection && view.drawer?.refresh === "stale") return invalidate ? reload(true) : refresh(selection.signal, view.drawer.id);
   }
 
   async function poll(signal: AbortSignal, id: string, jobId: string, order: number) {
@@ -325,7 +419,7 @@ export function inspectionSetup(
       if (job.jobId !== jobId || job.targetId !== id) throw new Error();
       const jobBusy = job.status === "queued" || job.status === "running";
       patchDrawer(signal, { job, jobBusy });
-      if (!jobBusy && view.drawer?.detail?.status === "publishing") return refresh(signal, id);
+      if (!jobBusy && view.drawer?.detail?.status === "publishing") return invalidate ? reload(true) : refresh(signal, id);
       if (jobBusy && active()) timer = setTimeout(() => void poll(signal, id, jobId, order), 2000);
     } catch (error) {
       if (!active()) return;
@@ -342,7 +436,34 @@ export function inspectionSetup(
     await Promise.all([changes(), refresh(signal, id, true)]);
   }
 
-  return { more, open, changes, close, retry, cancel() { list.abort(); stop(); } };
+  function syncEnvironments(next: Props["environments"]) {
+    if (!current() || next === parentPair || JSON.stringify(next) === JSON.stringify(parentPair)) return;
+    parentPair = next;
+    const production = next.find(e => e.environment === "production");
+    if (!production || production.generation < (productionGeneration ?? 0) ||
+        next.some(e => e.generation < (environments.find(old => old.environment === e.environment)?.generation ?? 0))) return;
+    productionGeneration = production.generation;
+    environments = next;
+    set({ environments });
+    const prior = view.drawer?.review?.production;
+    if (selection && view.drawer && changedProduction(prior, production)) {
+      void refresh(selection.signal, view.drawer.id, false, { environments });
+    }
+  }
+
+  function syncSource(next: ReviewSource | undefined) {
+    if (source === next || !current()) return;
+    source = next;
+    if (selection && view.drawer) void refresh(selection.signal, view.drawer.id);
+  }
+
+  function cancel() {
+    clearInterval(watch);
+    disposed = true;
+    history.abort();
+    stop();
+  }
+  return { more, open, changes, close, retry, reload, syncSource, syncEnvironments, cancel };
 }
 
 type Actions = Pick<ReturnType<typeof inspectionSetup>, "open" | "more" | "close" | "changes" | "retry">;
@@ -503,7 +624,7 @@ export function InspectionView({ environments, view, actions, labels = {} }: {
   const [opener, setOpener] = useState<HTMLButtonElement | null>(null);
   return <>
     <div aria-busy={view.resolving}>
-      <HostedPublishingPanel environments={environments} releases={[...view.rows, ...view.current]} />
+      <EnvironmentCards environments={environments} releases={[...view.rows, ...view.current]} />
       {view.resolving && <p role="status">正在查询当前版本…</p>}
       {view.lookupError && <p role="status">{view.lookupError}</p>}
     </div>
@@ -527,31 +648,49 @@ type Scope = { session: CloudSession; siteId: string; environments: Props["envir
 
 function ScopedInspection({ session, siteId, environments, labels, workspace, reviewSource }: Scope) {
   const [view, setView] = useState(initial);
+  const [invalid, setInvalid] = useState(false);
+  const [seed] = useState({ session, environments });
+  const resolve = reviewSource?.resolve;
+  const navigate = reviewSource?.workspace;
+  const source = useMemo(() => resolve && navigate ? { resolve, workspace: navigate } : undefined, [resolve, navigate]);
+  const [initialSource] = useState(source);
   const setup = useRef<ReturnType<typeof inspectionSetup>>();
+  const captured = useMemo(() => () => { void setup.current?.reload(); }, []);
   useLayoutEffect(() => {
     setView(initial);
-    const active = inspectionSetup(session, siteId, environments, setView, siteRequestFence, undefined, reviewSource);
+    if (invalid) return;
+    const active = inspectionSetup(seed.session, siteId, seed.environments, setView, siteRequestFence, undefined, initialSource,
+      () => setInvalid(true));
     setup.current = active;
     void active.more();
     return active.cancel;
-  }, [session, siteId, environments, reviewSource]);
+  }, [seed, siteId, initialSource, invalid]);
+  useLayoutEffect(() => { setup.current?.syncSource(source); }, [source]);
+  useLayoutEffect(() => { setup.current?.syncEnvironments(environments); }, [environments]);
+  if (invalid) return null;
+  const pair = view.environments ?? seed.environments;
   return <>
-    {workspace && <ReleaseCapture session={session} siteId={siteId} environments={environments} workspace={workspace} />}
-    <PrivatePreview session={session} siteId={siteId} environments={environments} releases={[...view.rows, ...view.current]} />
-    <InspectionView environments={environments} labels={labels} view={view} actions={{
+    {workspace && <ReleaseCapture session={session} siteId={siteId} environments={pair} workspace={workspace} captured={captured} />}
+    <PrivatePreview session={session} siteId={siteId} environments={pair} releases={[...view.rows, ...view.current]} />
+    <InspectionView environments={pair} labels={labels} view={view} actions={{
       retry: () => setup.current!.retry(), more: () => setup.current!.more(), changes: () => setup.current!.changes(),
       open: id => setup.current!.open(id), close: () => setup.current!.close(),
     }} />
   </>;
 }
 
-// The parent owns the authoritative environment snapshot. A job result never implies activation.
-export function HostedReleaseInspection(props: Omit<Scope, "session"> & { session: CloudSession | null }) {
+// Rotate the subtree on credential changes without putting credentials in React keys.
+export function HostedReleaseInspection(props: PanelScope) {
   const { session, siteId } = props;
+  const [identity, setIdentity] = useState({ token: session?.token, epoch: 0 });
+  if (identity.token !== session?.token) {
+    setIdentity({ token: session?.token, epoch: identity.epoch + 1 });
+    return null;
+  }
   if (!session || !siteId) return null;
   const scope = siteScopeKey({ accountId: session.user.id, tenantId: session.tenant.id, siteId });
   const ticket = siteRequestFence.begin();
-  return <ScopedInspection {...props} session={session} key={[scope, ticket.generation, ticket.siteGeneration].join(":")} />;
+  return <ScopedInspection {...props} session={session} key={[scope, identity.epoch, ticket.generation, ticket.siteGeneration].join(":")} />;
 }
 
 type Revisions = Pick<Parameters<Client["capture"]>[1], "expectedWorkspaceRevision" | "expectedSiteRevision">;
@@ -661,7 +800,7 @@ function ReleaseTarget({ previewOnly }: { previewOnly: boolean }) {
 
 export function captureSetup(
   siteId: string, update: (state: CaptureState) => void,
-  fence: SiteRequestFence = siteRequestFence, fetchImpl?: typeof fetch,
+  fence: SiteRequestFence = siteRequestFence, fetchImpl?: typeof fetch, captured?: () => void,
 ) {
   const ticket = fence.begin();
   let disposed = false;
@@ -754,7 +893,10 @@ export function captureSetup(
           expectedBaseReleaseId: production.currentReleaseId,
           assetUploadIds,
         });
-        if (active()) set({ ...idleCapture, result: { releaseNumber, previewOnlyHost } });
+        if (active()) {
+          set({ ...idleCapture, result: { releaseNumber, previewOnlyHost } });
+          captured?.();
+        }
       } catch (error) {
         if (active()) set({ ...idleCapture, error: formatHostedError(error) });
       } finally {
@@ -872,14 +1014,14 @@ export function CaptureView({ environments, state, actions }: {
   </section>;
 }
 
-function ReleaseCapture({ session, siteId, environments, workspace }: Scope & { workspace: Workspace }) {
+function ReleaseCapture({ session, siteId, environments, workspace, captured }: Scope & { workspace: Workspace; captured: () => void }) {
   const [state, setState] = useState(idleCapture);
   const setup = useRef<ReturnType<typeof captureSetup>>();
   useLayoutEffect(() => {
-    const active = captureSetup(siteId, setState);
+    const active = captureSetup(siteId, setState, siteRequestFence, undefined, captured);
     setup.current = active;
     return active.cancel;
-  }, [siteId]);
+  }, [siteId, captured]);
   useLayoutEffect(() => { setup.current!.sync(workspace, session); });
   return <CaptureView environments={environments} state={state} actions={{
     run: choice => void setup.current!.run(choice, workspace, environments, session),

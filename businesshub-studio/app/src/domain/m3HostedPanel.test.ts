@@ -1997,6 +1997,88 @@ function composition(resolve: ReviewProvider["resolve"] = async request => ({ re
   return { ...h, detail, binding, snapshots };
 }
 
+it("6a skips review entirely for a preview-only draft without a production primary", async () => {
+  const resolve = vi.fn(async () => null);
+  const harness = inspector([previewReady, prod], { resolve, workspace: vi.fn() });
+  const detail = { ...reviewFixture("draft").row, ...captured, jobId: null };
+  harness.reply(delta, detail);
+  await harness.open("r");
+  expect(harness.view().drawer?.detail).toEqual(detail);
+  expect(resolve).not.toHaveBeenCalled();
+  expect(harness.fetcher).toHaveBeenCalledTimes(2);
+  for (const [view] of harness.update.mock.calls) {
+    expect(view.drawer?.review).toBeUndefined();
+    expect(view.drawer?.refresh).toBeUndefined();
+    expect(view.staleIds).toEqual([]);
+  }
+  expect(inspectHtml(harness)).not.toMatch(/版本审核|刷新状态/);
+  harness.cancel();
+});
+
+it("6a keeps one job poll through missing authority and a stale retry", async () => {
+  vi.useFakeTimers();
+  const resolve = vi.fn(async () => null);
+  const harness = composition(resolve);
+  const detail = { ...harness.detail, jobId: "j" };
+  harness.reply(delta, detail, queued, detail);
+  await harness.open("r");
+  await vi.advanceTimersByTimeAsync(0);
+  expect(harness.fetcher).toHaveBeenCalledTimes(3);
+  expect(harness.view().drawer).toMatchObject({ jobBusy: true, job: { status: "queued" }, refresh: "stale" });
+  expect(inspectHtml(harness)).toContain("排队中");
+  await harness.retry();
+  expect(resolve).toHaveBeenCalledTimes(2);
+  expect(harness.fetcher).toHaveBeenCalledTimes(4);
+  expect(harness.view().drawer?.jobBusy).toBe(true);
+  expect(vi.getTimerCount()).toBe(1);
+  const pending = deferred<Response>();
+  harness.fetcher.mockImplementationOnce(() => pending.promise);
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(harness.fetcher).toHaveBeenCalledTimes(5);
+  harness.reply(detail);
+  await harness.retry();
+  expect(harness.fetcher).toHaveBeenCalledTimes(6);
+  pending.resolve(Response.json({ ...queued, status: "succeeded" }));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(harness.view().drawer).toMatchObject({ jobBusy: false, job: { status: "succeeded" }, refresh: "stale" });
+  expect(harness.view().staleIds).toEqual(["r"]);
+  expect(harness.view().drawer?.review).toBeUndefined();
+  expect(inspectHtml(harness)).not.toContain("版本审核");
+  expect(vi.getTimerCount()).toBe(0);
+  harness.cancel();
+});
+
+it("6a starts one publishing poll on retry after failed open and reconciles once", async () => {
+  vi.useFakeTimers();
+  const resolve = vi.fn(async () => null);
+  const harness = composition(resolve);
+  harness.reply({ releases: [publishing], nextCursor: null }, delta, {});
+  await harness.more();
+  await harness.open("r");
+  expect(harness.view().drawer?.refresh).toBe("stale");
+  expect(harness.fetcher).toHaveBeenCalledTimes(3);
+  expect(vi.getTimerCount()).toBe(0);
+  harness.reply(publishing, queued, { ...queued, status: "running" }, { ...queued, status: "succeeded" }, published);
+  await Promise.all([harness.retry(), harness.retry()]);
+  await harness.retry();
+  expect(harness.fetcher).toHaveBeenCalledTimes(5);
+  expect(harness.view().drawer?.detailError).toBeUndefined();
+  expect(harness.view().drawer?.job?.status).toBe("queued");
+  expect(vi.getTimerCount()).toBe(1);
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(harness.view().drawer?.job?.status).toBe("running");
+  expect(vi.getTimerCount()).toBe(1);
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(harness.view().drawer).toMatchObject({ detail: published, jobBusy: false, job: { status: "succeeded" } });
+  expect(harness.view().rows).toEqual([published]);
+  expect(harness.view().staleIds).toEqual([]);
+  expect(resolve).not.toHaveBeenCalled();
+  expect(vi.getTimerCount()).toBe(0);
+  await vi.advanceTimersByTimeAsync(6000);
+  expect(harness.fetcher).toHaveBeenCalledTimes(8);
+  harness.cancel();
+});
+
 it("6a composes inside the drawer and rereads detail and authority after submit", async () => {
   const h = composition();
   h.reply({ releases: [h.detail], nextCursor: null }, delta, h.detail, ...h.snapshots);

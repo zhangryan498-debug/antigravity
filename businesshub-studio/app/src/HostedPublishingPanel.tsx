@@ -147,6 +147,7 @@ export function inspectionSetup(
   const minimum = new Map<string, Pick<Detail, "version" | "status" | "bundleKey" | "contentManifestSha256">>();
   let productionGeneration = environments.find(e => e.environment === "production")?.generation;
   let sequence = 0;
+  let jobSequence = 0;
   let selection: AbortController | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
 
@@ -220,8 +221,7 @@ export function inspectionSetup(
     }
   }
 
-  async function compose(signal: AbortSignal, row: Detail): Promise<ReviewScope | undefined> {
-    if (!source || !["draft", "awaiting_review", "approved"].includes(row.status)) return;
+  async function compose(signal: AbortSignal, row: Detail, source: ReviewSource): Promise<ReviewScope | undefined> {
     const request = { session, siteId, row, signal };
     const snapshot = await source.resolve(request);
     if (!current() || signal.aborted) return;
@@ -249,7 +249,7 @@ export function inspectionSetup(
     };
   }
 
-  async function applyDetail(signal: AbortSignal, detail: Detail, jobBusy: boolean, order: number) {
+  async function applyDetail(signal: AbortSignal, detail: Detail, order: number) {
     if (!current() || signal.aborted || view.drawer?.id !== detail.id) return;
     if (order !== sequence) return;
     if (source) {
@@ -258,17 +258,41 @@ export function inspectionSetup(
       if (floor && (version < floor.version || (version === floor.version && status !== floor.status) ||
           bundleKey !== floor.bundleKey || contentManifestSha256 !== floor.contentManifestSha256)) throw new Error();
       minimum.set(detail.id, { version, status, bundleKey, contentManifestSha256 });
-      patchDrawer(signal, { detail, detailError: undefined, review: undefined, refresh: "loading" });
     }
-    const review = await compose(signal, detail);
+    const changedJob = detail.jobId !== view.drawer.detail?.jobId;
+    const jobState = changedJob ? { job: undefined, jobError: undefined, jobBusy: !!detail.jobId } : {};
+    if (changedJob) {
+      jobSequence++;
+      clearTimeout(timer);
+    }
+    const provider = detail.kind === "standard" && !detail.previewOnlyHost && productionGeneration !== undefined &&
+      ["draft", "awaiting_review", "approved"].includes(detail.status) ? source : undefined;
+    const drawer = { ...view.drawer, ...jobState, detail, detailError: undefined, review: undefined };
+    if (provider) {
+      set({ drawer: { ...drawer, refresh: "loading" } });
+    } else {
+      reconcile(detail, { ...drawer, refresh: undefined });
+    }
+    await Promise.all([
+      changedJob && detail.jobId ? poll(signal, detail.id, detail.jobId, jobSequence) : undefined,
+      provider ? applyReview(signal, detail, provider, order) : undefined,
+    ]);
+  }
+
+  async function applyReview(signal: AbortSignal, detail: Detail, provider: ReviewSource, order: number) {
+    const review = await compose(signal, detail, provider);
     if (!current() || signal.aborted || order !== sequence || view.drawer?.id !== detail.id) return;
     if (review) productionGeneration = review.production.generation;
+    reconcile(detail, { ...view.drawer, review, refresh: undefined });
+  }
+
+  function reconcile(detail: Detail, drawer: Drawer) {
     const { approvalDigest, ...row } = detail;
     void approvalDigest;
     set({
       staleIds: view.staleIds.filter(id => id !== detail.id),
       rows: view.rows.map(previous => previous.id === detail.id ? row : previous),
-      drawer: { ...view.drawer, detail, review, jobBusy, refresh: undefined },
+      drawer,
     });
   }
 
@@ -279,8 +303,7 @@ export function inspectionSetup(
     try {
       const detail = await selectedClient(signal).detail(id);
       if (detail.id !== id) throw new Error();
-      await applyDetail(signal, detail, opening && !!detail.jobId, order);
-      if (opening && detail.jobId && order === sequence) await poll(signal, id, detail.jobId);
+      await applyDetail(signal, detail, order);
     } catch (error) {
       if (!current() || order !== sequence || signal.aborted || view.drawer?.id !== id) return;
       if (opening && !view.drawer.detail && !source) return patchDrawer(signal, { detailError: formatHostedError(error) });
@@ -293,17 +316,19 @@ export function inspectionSetup(
     if (selection && view.drawer?.refresh === "stale") return refresh(selection.signal, view.drawer.id);
   }
 
-  async function poll(signal: AbortSignal, id: string, jobId: string) {
-    if (!current() || signal.aborted) return;
+  async function poll(signal: AbortSignal, id: string, jobId: string, order: number) {
+    const active = () => current() && !signal.aborted && order === jobSequence;
+    if (!active()) return;
     try {
       const job = await selectedClient(signal).job(jobId);
-      if (!current() || signal.aborted) return;
+      if (!active()) return;
       if (job.jobId !== jobId || job.targetId !== id) throw new Error();
       const jobBusy = job.status === "queued" || job.status === "running";
       patchDrawer(signal, { job, jobBusy });
       if (!jobBusy && view.drawer?.detail?.status === "publishing") return refresh(signal, id);
-      if (jobBusy && current() && !signal.aborted) timer = setTimeout(() => void poll(signal, id, jobId), 2000);
+      if (jobBusy && active()) timer = setTimeout(() => void poll(signal, id, jobId, order), 2000);
     } catch (error) {
+      if (!active()) return;
       patchDrawer(signal, { job: undefined, jobBusy: false, jobError: formatHostedError(error) });
     }
   }

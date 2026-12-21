@@ -1620,3 +1620,325 @@ it("P6 keeps the grant out of navigation, storage, diagnostics and JSX and reuse
   expect(css).toMatch(/\.hosted-inspection \{[^}]*min-width: 0;[^}]*overflow-wrap: anywhere/);
   expect(css).toContain(".private-preview button { max-width: 100%; white-space: normal;");
 });
+
+// Bundle the real server sources in memory, outside the app TS project. SQLite never uses pg.
+async function rejectRepository() {
+  const moduleName = "node:module";
+  const { createRequire } = await import(/* @vite-ignore */ moduleName);
+  const require = createRequire(import.meta.url);
+  const { build } = require("esbuild") as typeof import("esbuild");
+  const { fileURLToPath } = require("node:url");
+  const root = new URL("../../../server/src/", import.meta.url);
+  const result = await build({
+    stdin: {
+      contents: 'export { SqliteRepository } from "./db/repository.ts"; export { handleHostingRoute } from "./modules/hosting/routes.ts";',
+      resolveDir: fileURLToPath(root),
+    },
+    nodePaths: [fileURLToPath(new URL("../../node_modules/", import.meta.url))],
+    bundle: true, platform: "node", format: "esm", write: false,
+    define: { "import.meta.url": JSON.stringify(new URL("db/migrations.ts", root).href) },
+    plugins: [{ name: "sqlite-only", setup(builder) {
+      builder.onResolve({ filter: /^pg$/ }, () => ({ path: "pg", namespace: "unused" }));
+      builder.onLoad({ filter: /^pg$/, namespace: "unused" }, () => ({ contents: "export default null" }));
+    } }],
+  });
+  const source = "data:text/javascript;charset=utf-8," + encodeURIComponent(result.outputFiles[0].text);
+  const { SqliteRepository, handleHostingRoute } = await import(/* @vite-ignore */ source);
+  const repo = new SqliteRepository(":memory:");
+  return { repo, handleHostingRoute };
+}
+
+it("M16 real SQLite reject route returns the immutable release to draft", async () => {
+  const { repo, handleHostingRoute } = await rejectRepository();
+  try {
+    const { tenant, user } = await repo.registerUserWithTenant({
+      email: "owner@example.invalid", displayName: "Owner", password: crypto.randomUUID(), tenantName: "Shop",
+    });
+    const now = new Date().toISOString();
+    const db = repo.db;
+    db.prepare(`INSERT INTO hosted_domains(tenant_id,site_id,id,environment,kind,hostname,is_primary,status,
+      domain_generation,created_by,created_at,updated_at)
+      VALUES (?,'site-default','binding','production','custom','shop.example',1,'ready',1,?,?,?)`)
+      .run(tenant.id, user.id, now, now);
+    db.prepare(`INSERT INTO hosted_releases(tenant_id,site_id,id,release_number,kind,status,version,base_generation,
+      source_workspace_revision,source_site_revision,renderer_version,canonical_host,canonical_domain_environment,
+      canonical_domain_binding_id,preview_only_host,frozen_input_json,frozen_input_sha256,bundle_key,content_manifest_json,
+      content_manifest_sha256,artifact_count,artifact_total_bytes,diff_summary_json,preflight_json,created_by,
+      created_at,updated_at,submitted_by,submitted_at,preview_verified_at)
+      VALUES (?,'site-default','r',8,'standard','awaiting_review',3,0,1,1,'1','shop.example','production',
+      'binding',0,'{}',?,?,'{}',?,1,1,'{}','{}',?,?,?,?,?,?)`)
+      .run(tenant.id, release.bundleKey, release.bundleKey, release.contentManifestSha256, user.id, now, now, user.id, now, now);
+    const receipts: unknown[] = [];
+    const fetcher = vi.fn<typeof fetch>(async (input, init) => {
+      const url = new URL(String(input), "https://offline.invalid");
+      const prefix = "/api/v1/tenants/" + tenant.id;
+      expect(url.pathname).toBe(prefix + "/sites/site-default/hosting/releases/r/reject");
+      const idemKey = new Headers(init?.headers).get("Idempotency-Key");
+      expect(idemKey).toMatch(/^hosting:/);
+      try {
+        const result = await handleHostingRoute(repo, undefined, {
+          tenantId: tenant.id, method: init?.method, subPath: url.pathname.slice(prefix.length),
+          query: url.searchParams, traceId: "test", reserved: [], idemKey,
+        }, async () => user.id, async () => JSON.parse(String(init?.body)));
+        receipts.push(result);
+        return Response.json(result.body, { status: result.status });
+      } catch (error) {
+        const { code, statusCode } = error as CloudApiError;
+        receipts.push({ code, statusCode });
+        return Response.json({ error: { code, message: "diagnostic" } }, { status: statusCode });
+      }
+    });
+    const s = reviewFixture();
+    s.session = { ...session, tenant: { ...session.tenant, id: tenant.id }, user: { ...session.user, id: user.id } };
+    s.siteId = "site-default";
+    s.primary = null;
+    s.row.version = 2;
+    const h = reviewHarness(s, fetcher);
+    h.actions.open(s);
+    h.actions.reject();
+    for (const blank of ["", "  ", "\t\n"]) {
+      await h.actions.confirm(s, blank);
+      expect(h.html()).toContain("请填写退回原因。");
+    }
+    expect(fetcher).not.toHaveBeenCalled();
+    await h.actions.confirm(s, "修改");
+    expect(receipts[0]).toEqual({ statusCode: 409, code: "VERSION_CONFLICT" });
+    expect(h.html()).toContain(formatHostedError("VERSION_CONFLICT"));
+    s.row.version = 3;
+    db.exec("UPDATE memberships SET role='operator'");
+    h.actions.open(s);
+    h.actions.reject();
+    await h.actions.confirm(s, "修改");
+    expect(receipts[1]).toEqual({ statusCode: 403, code: "PERMISSION_DENIED" });
+    expect(db.prepare("SELECT status,version FROM hosted_releases").get()).toEqual({ status: "awaiting_review", version: 3 });
+    db.exec("UPDATE memberships SET role='reviewer'");
+    await h.actions.confirm(s, "  修改 ");
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    expect(JSON.parse(String(fetcher.mock.calls[2][1]?.body))).toEqual({ expectedReleaseVersion: 3, reason: "修改" });
+    expect(s.refresh).toHaveBeenCalledOnce();
+    expect(h.state().step).toBeUndefined();
+    expect(receipts[2]).toEqual({ status: 200, body: {
+      id: "r", version: 4, status: "draft", selfApproved: false, approvalDigest: null,
+    } });
+    expect(db.prepare("SELECT frozen_input_json FROM hosted_releases").get().frozen_input_json).toBe("{}");
+    expect(db.prepare("SELECT reason FROM audit_logs WHERE action='hosting.reject'").all()).toEqual([{ reason: "修改" }]);
+    expect(db.prepare("SELECT * FROM outbox_events WHERE event_type='release.v1.rejected'").all()).toHaveLength(1);
+  } finally {
+    await repo.close();
+  }
+});
+
+
+import { HostedReleaseReview, ReleaseReviewView, reviewSetup, showReviewDialog } from "../HostedPublishingPanel";
+
+type ReviewFixture = Parameters<typeof HostedReleaseReview>[0];
+function reviewFixture(status: ReviewFixture["row"]["status"] = "awaiting_review"): ReviewFixture {
+  return {
+    session, siteId: "site", canReview: true, canSubmit: true, previewVerified: true,
+    approvers: 1, otherPublisher: false, workspace: vi.fn(), refresh: vi.fn(),
+    production: { ...production, primaryHostname: "shop.example", primaryProofReady: true, currentReleaseId: null, generation: 0 },
+    primary: { environment: "production", isPrimary: true, proofReady: true, hostname: "shop.example", id: "binding", domainGeneration: 2 },
+    row: {
+      ...release, kind: "standard", canonicalDomainEnvironment: "production", status, baseGeneration: 0, baseReleaseId: null,
+      approvedPolicyVersion: status === "approved" ? "m3-r8" : null, approvedBy: null,
+      approvedDomainGeneration: status === "approved" ? 1 : null, approvedDomainBindingId: status === "approved" ? "binding" : null,
+      checks: [], preflight: { ...release.preflight, blockingCodes: [] },
+    },
+  };
+}
+
+function reviewHarness(s: ReviewFixture, fetcher = vi.fn<typeof fetch>()) {
+  const fence = new SiteRequestFence(new CloudRequestGuard(s.session), scope);
+  const update = vi.fn<Parameters<typeof reviewSetup>[0]>();
+  const actions = reviewSetup(update, fence, fetcher);
+  const state = () => update.mock.calls.at(-1)?.[0] ?? { busy: false };
+  const html = () => renderToStaticMarkup(createElement(ReleaseReviewView, { scope: s, state: state(), actions }));
+  return { fence, update, actions, state, html, fetcher };
+}
+
+
+it("M1–M6 gates submission and approval, sends exact preconditions and a fresh key after resubmission", async () => {
+  const s = reviewFixture("draft");
+  const h = reviewHarness(s);
+  const { open, confirm } = h.actions;
+  for (const change of [{ previewVerified: false }, { canSubmit: false }, { primary: null },
+    { row: { ...s.row, previewOnlyHost: true } }]) {
+    const blocked = { ...s, ...change };
+    open(blocked);
+    await confirm(blocked);
+    expect(h.state().step).toBeUndefined();
+  }
+  s.row.preflight.blockingCodes = ["RELEASE_MEDIA_MISSING", "RELEASE_CHECK_FAILED"];
+  open(s);
+  expect(h.html()).toMatch(/disabled="">提交审核.*请先处理 2 个阻止发布的问题。/);
+  expect(h.fetcher).not.toHaveBeenCalled();
+  s.row.preflight.blockingCodes = [];
+  s.row.rejectedBy = "reviewer";
+  open(s);
+  expect(h.html()).toContain("提交 v8 审核");
+  expect(h.html()).toContain("版本内容在创建时已固定，提交后也不能修改。如需修改，请在工作区编辑后创建新版本。");
+  expect(h.html()).toContain("你是此站点唯一有审核权限的成员");
+  const bundle = { bundleKey: release.bundleKey, contentManifestSha256: release.contentManifestSha256 };
+  h.fetcher.mockResolvedValueOnce(Response.json({ id: "r", version: 4, status: "awaiting_review", selfApproved: false, approvalDigest: null }));
+  await confirm(s);
+  expect(String(h.fetcher.mock.calls[0][0])).toContain("/r/submit");
+  expect(JSON.parse(String(h.fetcher.mock.calls[0][1]?.body))).toEqual({ ...bundle, expectedReleaseVersion: 3 });
+  s.row = { ...s.row, status: "awaiting_review", version: 4, submittedBy: session.user.id };
+  s.approvers = 2;
+  open(s);
+  expect(h.html()).toContain("审核 v8");
+  expect(h.html()).toContain("此版本的创建人和提交人不能审核");
+  expect(h.html()).toContain("需要由其他有发布权限的成员发布。");
+  expect(h.html()).toContain('disabled="">批准');
+  await confirm(s);
+  expect(h.fetcher).toHaveBeenCalledTimes(1);
+  s.approvers = 1;
+  open(s);
+  expect(h.html()).not.toContain("需要由其他有发布权限的成员发布。");
+  h.fetcher.mockResolvedValueOnce(Response.json({ id: "r", version: 5, status: "approved", selfApproved: true, approvalDigest: approved.approvalDigest }));
+  await confirm(s);
+  expect(String(h.fetcher.mock.calls[1][0])).toContain("/r/approve");
+  expect(JSON.parse(String(h.fetcher.mock.calls[1][1]?.body))).toEqual({
+    ...bundle, expectedReleaseVersion: 4, expectedBaseGeneration: 0, expectedBaseReleaseId: null,
+    expectedDomainBindingId: "binding", expectedDomainGeneration: 2, expectedPolicyVersion: "m3-r8",
+  });
+  const keys = h.fetcher.mock.calls.map(([, init]) => new Headers(init?.headers).get("Idempotency-Key"));
+  expect(new Set(keys).size).toBe(2);
+  for (const key of keys) expect(key).toMatch(/^hosting:[a-f0-9-]{36}$/);
+  expect(s.refresh).toHaveBeenCalledTimes(2);
+});
+
+it("M7/M12/M15 shows a labelled reject dialog with native focus, cancellation and connected focus return", async () => {
+  const s = reviewFixture();
+  s.otherPublisher = true;
+  const h = reviewHarness(s);
+  h.actions.open(s);
+  expect(h.html()).toContain("请在预览环境中查看此版本，并核对下方变更与阻止发布列表。");
+  expect(h.html()).toContain("需要由其他有发布权限的成员发布。");
+  h.actions.reject();
+  expect(h.html()).toMatch(/<dialog .*aria-modal="true" aria-labelledby="[^"]+" aria-busy="false".*退回 v8.*退回原因（必填）.*<textarea .*required.*确认退回.*取消/);
+  const dialog = { showModal: vi.fn(), close: vi.fn() };
+  const opener = { isConnected: true, focus: vi.fn() };
+  for (const connected of [true, false]) {
+    opener.isConnected = connected;
+    showReviewDialog(dialog as unknown as HTMLDialogElement, opener as unknown as HTMLButtonElement)();
+  }
+  expect(dialog.showModal).toHaveBeenCalledTimes(2);
+  expect(dialog.close).toHaveBeenCalledTimes(2);
+  expect(opener.focus).toHaveBeenCalledOnce();
+  const fsModule = "node:fs";
+  const { readFileSync } = await import(/* @vite-ignore */ fsModule);
+  const panel = readFileSync(new URL("../HostedPublishingPanel.tsx", import.meta.url), "utf8");
+  expect(panel.split("function ReleaseReviewView")[1]).toMatch(/showReviewDialog.*[\s\S]*onCancel=.*event.preventDefault\(\); actions.close\(\);[\s\S]*onClose=.*actions.close\(\)/);
+  expect(panel).not.toMatch(/localStorage|sessionStorage|indexedDB|document\.cookie/);
+  const css = readFileSync(new URL("../styles.css", import.meta.url), "utf8");
+  expect(css).toContain(".release-review textarea:focus-visible { outline: 2px solid var(--indigo)");
+  h.actions.close();
+  expect(h.html()).not.toContain("<dialog");
+});
+
+it("M8–M10 distinguishes renewed, replaced, unknown and policy-stale approvals", async () => {
+  const s = reviewFixture("approved");
+  const h = reviewHarness(s);
+  const { open, confirm } = h.actions;
+  s.canSubmit = false;
+  open(s);
+  expect(h.html()).toContain("所有权验证已续期");
+  expect(h.html()).not.toContain("重新提交审核");
+  s.canSubmit = true;
+  open(s);
+  expect(h.html()).toContain("重新提交审核");
+  h.fetcher.mockResolvedValueOnce(Response.json({ id: "r", version: 4, status: "awaiting_review", selfApproved: false, approvalDigest: null }));
+  await confirm(s);
+  expect(String(h.fetcher.mock.calls[0][0])).toContain("/r/submit");
+  s.row.approvedDomainGeneration = 2;
+  s.row.approvedPolicyVersion = "old";
+  open(s);
+  expect(h.html()).toMatch(/审核已失效.*批准后，发布规则已更新.*重新提交审核/);
+  s.primary!.id = "replacement";
+  open(s);
+  expect(h.html()).toMatch(/已更换为新域名.*前往工作区创建新版本/);
+  expect(h.html()).not.toContain("重新提交审核");
+  await confirm(s);
+  expect(s.workspace).toHaveBeenCalledOnce();
+  expect(h.fetcher).toHaveBeenCalledOnce();
+  s.primary = null;
+  open(s);
+  expect(h.html()).not.toContain("<dialog");
+});
+
+it.each([...Object.keys(hostingErrors), "UNKNOWN"])("M11 maps %s without diagnostics", async code => {
+  const s = reviewFixture();
+  const h = reviewHarness(s);
+  h.actions.open(s);
+  h.fetcher.mockResolvedValueOnce(Response.json({ error: { code, message: "diagnostic" } },
+    { status: hostingErrors[code as keyof typeof hostingErrors] ?? 500 }));
+  await h.actions.confirm(s);
+  expect(h.state().error).toBe(formatHostedError(code));
+  expect(h.html()).toContain('role="alert">' + renderToStaticMarkup(formatHostedError(code)));
+  expect(h.html()).not.toContain("diagnostic");
+  expect(JSON.parse(String(h.fetcher.mock.calls[0][1]?.body)).expectedPolicyVersion).toBe("m3-r8");
+});
+
+it.each(["token", "user", "tenant", "site", "release", "version", "domain", "fence", "close", "dispose"])(
+  "M13/M14 isolates a stalled review on %s and drops late settlement", async change => {
+    vi.useFakeTimers();
+    const s = reviewFixture();
+    const h = reviewHarness(s);
+    const pending = deferred<Response>();
+    h.fetcher.mockReturnValueOnce(pending.promise);
+    h.actions.open(s);
+    const first = h.actions.confirm(s);
+    await h.actions.confirm(s);
+    expect(h.fetcher).toHaveBeenCalledOnce();
+    expect(h.html()).toContain('aria-busy="true"');
+    const next = { ...s };
+    switch (change) {
+      case "token": next.session = { ...session, token: "next" }; break;
+      case "user": next.session = { ...session, user: { ...session.user, id: "other" } }; break;
+      case "tenant": next.session = { ...session, tenant: { ...session.tenant, id: "other" } }; break;
+      case "site": next.siteId = "new"; break;
+      case "release": next.row = { ...s.row, id: "new" }; break;
+      case "version": next.row = { ...s.row, version: 4 }; break;
+      case "domain": next.primary = { ...s.primary!, domainGeneration: 3 }; break;
+      case "fence": h.fence.invalidate(); vi.advanceTimersByTime(200); break;
+      case "close": h.actions.close(); break;
+      case "dispose": h.actions.cancel(); break;
+    }
+    h.actions.sync(next);
+    expect(h.fetcher.mock.calls[0][1]?.signal?.aborted).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+    h.actions.open(next);
+    h.fetcher.mockRejectedValueOnce(new Error("diagnostic"));
+    await h.actions.confirm(next);
+    expect(h.fetcher).toHaveBeenCalledTimes(change === "dispose" ? 1 : 2);
+    const count = h.update.mock.calls.length;
+    pending.resolve(Response.json({ id: "r", version: 4, status: "approved", selfApproved: false, approvalDigest: approved.approvalDigest }));
+    await first;
+    expect(h.update).toHaveBeenCalledTimes(count);
+    expect(s.refresh).not.toHaveBeenCalled();
+    vi.useRealTimers();
+  });
+
+
+it("M13 re-arms on entry and prevents a late rejection from changing a replacement dialog", async () => {
+  const s = reviewFixture();
+  const h = reviewHarness(s);
+  h.actions.open(s);
+  h.actions.reject();
+  const pending = deferred<Response>();
+  h.fetcher.mockReturnValueOnce(pending.promise);
+  const first = h.actions.confirm(s, "修改");
+  h.fence.invalidate();
+  h.actions.open(s);
+  expect(h.fetcher.mock.calls[0][1]?.signal?.aborted).toBe(true);
+  expect(h.state()).toEqual({ step: "approve", busy: false });
+  pending.reject(new Error("late"));
+  await first;
+  expect(h.state()).toEqual({ step: "approve", busy: false });
+  h.fetcher.mockResolvedValueOnce(Response.json({ id: "wrong", status: "approved", version: 4,
+    approvalDigest: approved.approvalDigest, selfApproved: false }));
+  await h.actions.confirm(s);
+  expect(h.state().error).toBe(HOSTED_FALLBACK_ERROR_COPY);
+  expect(s.refresh).not.toHaveBeenCalled();
+});

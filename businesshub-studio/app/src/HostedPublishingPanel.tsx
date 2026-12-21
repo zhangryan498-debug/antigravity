@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { CloudSession } from "./domain/cloudClient";
 import { hostedSite as createClient } from "./domain/cloudClient";
 import { siteRequestFence, siteScopeKey, type SiteRequestFence } from "./domain/cloudRequestGuard";
+import { HOSTED_ACTIVE_POLICY_VERSION } from "./domain/hostedPublishing";
 import { formatHostedError } from "./p14ErrorCopy";
 import { useId } from "react";
 import { Icon, type IconName } from "./Icon";
@@ -332,7 +333,7 @@ function Details({ row, labels, stale }: { row: Detail; labels: Labels; stale: b
   </>;
 }
 
-function Preflight({ diff, labels }: { diff: Diff; labels: Labels }) {
+function Preflight({ diff, labels }: { diff: Detail["preflight"]; labels: Labels }) {
   return <>
     <h4>阻止发布的问题（{diff.blockingCodes.length}）</h4>
     {!diff.blockingCodes.length && <p>没有阻止发布的问题。</p>}
@@ -930,4 +931,261 @@ function PrivatePreview(scope: PreviewScope) {
   }, [scope.session.token, scope.session.user.id, scope.session.tenant.id, scope.siteId]);
   useLayoutEffect(() => { setup.current!.sync(scope); });
   return <PrivatePreviewControl ready={!!previewTarget(scope)} state={state} launch={() => void setup.current!.run(scope)} />;
+}
+
+// Active members and historical preview verification are not part of the release DTO.
+type ReviewScope = {
+  session: CloudSession;
+  siteId: string;
+  row: Detail;
+  production: Environment;
+  primary: Pick<Awaited<ReturnType<Client["domains"]>>["domains"][number],
+    "id" | "hostname" | "environment" | "isPrimary" | "proofReady" | "domainGeneration"> | null;
+  previewVerified: boolean;
+  canSubmit: boolean;
+  canReview: boolean;
+  approvers: number;
+  otherPublisher: boolean;
+  refresh: () => void;
+  workspace: () => void;
+};
+type ReviewStep = "submit" | "approve" | "reject" | "stale";
+type ReviewState = {
+  step?: ReviewStep;
+  busy: boolean;
+  error?: string;
+  invalid?: boolean;
+  refreshRequired?: boolean;
+};
+const staleReviewCopy = {
+  renewed: "批准后，此版本所用域名的所有权验证已续期，原审核不再有效。版本内容和域名都没有变化，请重新提交同一版本审核。",
+  replaced: "批准后，此环境已更换为新域名，此版本不能再提交或发布。请在工作区用新域名创建新版本，暂存到预览环境并通过预览验证后再提交审核。",
+  policy: "批准后，发布规则已更新，原审核不再有效。需要重新审核后才能发布。",
+};
+
+function reviewEligibility(s: ReviewScope) {
+  const { row, production, primary, approvers } = s;
+  const standard = row.kind === "standard" && !row.previewOnlyHost && row.canonicalDomainEnvironment === "production";
+  const known = primary?.environment === "production" && primary.isPrimary &&
+    production.environment === "production" && production.primaryHostname === primary.hostname;
+  const same = known && primary.id === row.canonicalDomainBindingId && primary.hostname === row.canonicalHost;
+  const stale: keyof typeof staleReviewCopy | null = !standard || row.status !== "approved" || !known ? null
+    : !same ? "replaced"
+    : row.approvedDomainGeneration !== null && row.approvedDomainGeneration !== primary.domainGeneration ? "renewed"
+    : row.approvedPolicyVersion !== null && row.approvedPolicyVersion !== HOSTED_ACTIVE_POLICY_VERSION ? "policy" : null;
+  const ready = standard && same && primary.proofReady && production.primaryProofReady &&
+    Number.isSafeInteger(primary.domainGeneration) && primary.domainGeneration > 0 &&
+    s.previewVerified && !row.preflight.blockingCodes.length;
+  const self = [row.createdBy, row.submittedBy].includes(s.session.user.id);
+  const review = standard && s.canReview && row.status === "awaiting_review";
+  return {
+    stale, review,
+    submit: ready && s.canSubmit && (row.status === "draft" || !!stale),
+    approve: ready && review && approvers > 0 && (!self || approvers === 1) &&
+      production.generation === row.baseGeneration && production.currentReleaseId === row.baseReleaseId,
+  };
+}
+
+function reviewIdentity(s: ReviewScope) {
+  const { session, siteId, row, primary, production } = s;
+  return JSON.stringify([session.token, session.user.id, session.tenant.id, siteId, row.id, row.version, row.status,
+    row.baseReleaseId, row.baseGeneration, row.bundleKey, row.contentManifestSha256, row.approvedPolicyVersion,
+    row.canonicalDomainBindingId, row.canonicalHost, primary, production.generation, production.currentReleaseId,
+    production.primaryHostname, production.primaryProofReady, s.previewVerified, s.canSubmit, s.canReview,
+    s.approvers, s.otherPublisher, reviewEligibility(s)]);
+}
+
+export function reviewSetup(update: (state: ReviewState) => void, fence = siteRequestFence, fetchImpl?: typeof fetch) {
+  let ticket = fence.begin();
+  let identity: string | undefined;
+  let disposed = false;
+  let state: ReviewState = { busy: false };
+  let request: AbortController | undefined;
+  function set(next: ReviewState) {
+    state = next;
+    update(next);
+  }
+  function stop() {
+    request?.abort();
+    request = undefined;
+  }
+  function sync(s: ReviewScope) {
+    if (disposed) return;
+    const next = reviewIdentity(s);
+    if (!fence.isCurrent(ticket) || identity !== next) {
+      stop();
+      ticket = fence.begin();
+      identity = next;
+      set({ busy: false });
+    }
+  }
+  function open(s: ReviewScope) {
+    sync(s);
+    if (disposed || state.step || state.refreshRequired) return;
+    const { stale, review, submit } = reviewEligibility(s);
+    const step = stale ? "stale" : review ? "approve" : submit ? "submit" : undefined;
+    if (step) set({ busy: false, step });
+  }
+  function reject() {
+    if (!disposed && !state.busy && state.step === "approve") set({ busy: false, step: "reject" });
+  }
+  function close() {
+    if (disposed || !state.step) return;
+    stop();
+    set({ busy: false });
+  }
+  async function confirm(s: ReviewScope, reason = "") {
+    sync(s);
+    const { step } = state;
+    if (disposed || !step || request || state.refreshRequired) return;
+    const { row, primary } = s;
+    const allowed = reviewEligibility(s);
+    if (step === "stale" && allowed.stale === "replaced") {
+      close();
+      s.workspace();
+      return;
+    }
+    const action = step === "stale" ? "submit" : step;
+    if (!(action === "reject" ? allowed.review : allowed[action])) return;
+    if (action === "reject" && !reason.trim()) {
+      set({ step, busy: false, invalid: true, error: "请填写退回原因。" });
+      return;
+    }
+    const controller = new AbortController();
+    request = controller;
+    const { signal } = controller;
+    const watch = setInterval(() => sync(s), 200);
+    signal.addEventListener("abort", () => clearInterval(watch), { once: true });
+    set({ step, busy: true });
+    let success = false;
+    try {
+      const client = createClient(s.session, s.siteId, { signal, fence, fetchImpl });
+      const key = crypto.randomUUID();
+      const expectedReleaseVersion = row.version;
+      const bundle = { expectedReleaseVersion, bundleKey: row.bundleKey, contentManifestSha256: row.contentManifestSha256 };
+      const result = action === "reject"
+        ? await client.reject(row.id, key, { expectedReleaseVersion, reason: reason.trim() })
+        : action === "submit" ? await client.submit(row.id, key, bundle)
+        : await client.approve(row.id, key, {
+          ...bundle, expectedBaseGeneration: row.baseGeneration, expectedBaseReleaseId: row.baseReleaseId,
+          expectedDomainBindingId: primary!.id, expectedDomainGeneration: primary!.domainGeneration,
+          expectedPolicyVersion: row.approvedPolicyVersion ?? HOSTED_ACTIVE_POLICY_VERSION,
+        });
+      const expected = { reject: "draft", submit: "awaiting_review", approve: "approved" };
+      if (result.id !== row.id || result.version !== expectedReleaseVersion + 1 || result.status !== expected[action] ||
+          (action === "approve" ? !result.approvalDigest : result.approvalDigest !== null || result.selfApproved)) {
+        throw new Error();
+      }
+      success = true;
+    } catch (error) {
+      if (!signal.aborted) sync(s);
+      if (!signal.aborted) set({ step, busy: false, error: formatHostedError(error) });
+    } finally {
+      clearInterval(watch);
+      if (request === controller) {
+        sync(s);
+        request = undefined;
+        if (!signal.aborted && success) {
+          set({ busy: false, refreshRequired: true });
+          s.refresh();
+        }
+      }
+    }
+  }
+  return { open, reject, close, confirm, sync, cancel() { disposed = true; stop(); } };
+}
+
+
+export function showReviewDialog(dialog: HTMLDialogElement, opener: HTMLButtonElement | null) {
+  dialog.showModal();
+  return () => {
+    dialog.close();
+    if (opener?.isConnected) opener.focus();
+  };
+}
+
+type ReviewActions = Pick<ReturnType<typeof reviewSetup>, "open" | "close" | "confirm" | "reject">;
+
+export function ReleaseReviewView({ scope, state, actions }: {
+  scope: ReviewScope; state: ReviewState; actions: ReviewActions;
+}) {
+  const heading = useId();
+  const input = useId();
+  const opener = useRef<HTMLButtonElement>(null);
+  const dialog = useRef<HTMLDialogElement>(null);
+  const reason = useRef<HTMLTextAreaElement>(null);
+  const { row, approvers, otherPublisher } = scope;
+  const { step, busy } = state;
+  const { stale, submit, approve, review } = reviewEligibility(scope);
+  const visible = !!step;
+  useEffect(() => {
+    if (visible) return showReviewDialog(dialog.current!, opener.current);
+  }, [visible]);
+  useEffect(() => {
+    if (step === "reject") reason.current?.focus();
+  }, [step, state.invalid]);
+  const blockers = row.preflight.blockingCodes.length;
+  const blocked = blockers > 0 && (row.status === "draft" || !!stale);
+  const separated = otherPublisher || approvers > 1;
+  const draft = row.status === "draft" && row.kind === "standard" && scope.canSubmit;
+  const label = stale ? "审核已失效" : review ? "审核" : "提交审核";
+  const version = "v" + row.releaseNumber;
+  const publisherNote = "此版本由你批准，且站点还有其他可发布成员或多位审核成员，需要由其他有发布权限的成员发布。";
+  const title = step === "submit" ? "提交 " + version + " 审核" : step === "approve" ? "审核 " + version
+    : step === "reject" ? "退回 " + version : "审核已失效";
+  return <section className="hosted-inspection" aria-label="版本审核">
+    {(draft || review || stale) && <button type="button" ref={opener} aria-haspopup="dialog"
+      aria-disabled={state.refreshRequired} disabled={!review && !stale && !submit}
+      onClick={() => actions.open(scope)}>{label}</button>}
+    {blocked && <p>请先处理 {blockers} 个阻止发布的问题。</p>}
+    {row.status === "approved" && row.approvedBy === scope.session.user.id && separated && <p>{publisherNote}</p>}
+    {state.refreshRequired && <p role="status">版本信息可能已过期，请刷新状态。</p>}
+    {step && <dialog className="release-review" ref={dialog} aria-modal="true" aria-labelledby={heading}
+      aria-busy={busy} onCancel={event => { event.preventDefault(); actions.close(); }}
+      onClose={event => { if (!event.currentTarget.open) actions.close(); }}>
+      <h3 id={heading}>{title}</h3>
+      {step === "submit" && <p>版本内容在创建时已固定，提交后也不能修改。如需修改，请在工作区编辑后创建新版本。</p>}
+      {step === "approve" && <p>请在预览环境中查看此版本，并核对下方变更与阻止发布列表。</p>}
+      {(step === "submit" || step === "approve") && <>
+        {approvers > 1 && <p>此版本的创建人和提交人不能审核，请由其他有审核权限的成员批准。</p>}
+        {approvers === 1 && scope.canReview && <p>你是此站点唯一有审核权限的成员，可以审核自己创建或提交的版本，本次批准会记入审计记录。</p>}
+        {step === "approve" && separated && <p>{publisherNote}</p>}
+        <Summary row={row} stale={false} />
+        <Preflight diff={row.preflight} labels={{}} />
+      </>}
+      {step === "reject" && <>
+        <p>请写明需要修改的内容，提交人会看到这段说明。退回后版本回到草稿，内容保持不变；如需修改，请在工作区编辑后创建新版本。</p>
+        <label htmlFor={input}>退回原因（必填）</label>
+        <textarea ref={reason} id={input} required disabled={busy} aria-invalid={!!state.invalid}
+          aria-describedby={state.error ? input + "-error" : undefined} />
+      </>}
+      {step === "stale" && stale && <p>{staleReviewCopy[stale]}</p>}
+      {state.error && <p id={input + "-error"} role="alert">{state.error}</p>}
+      <div className="capture-actions">
+        {(step !== "stale" || stale === "replaced" || submit) &&
+          <button type="button" disabled={busy || (step === "approve" && !approve) || (step === "submit" && !submit)}
+            onClick={() => void actions.confirm(scope, reason.current?.value)}>
+            {step === "submit" ? "提交审核" : step === "approve" ? "批准" : step === "reject" ? "确认退回"
+              : stale === "replaced" ? "前往工作区创建新版本" : "重新提交审核"}
+          </button>}
+        {step === "approve" && <button type="button" disabled={busy} onClick={actions.reject}>退回</button>}
+        <button type="button" onClick={actions.close}>取消</button>
+      </div>
+    </dialog>}
+  </section>;
+}
+
+export function HostedReleaseReview(scope: ReviewScope) {
+  const [state, setState] = useState<ReviewState>({ busy: false });
+  const setup = useRef<ReturnType<typeof reviewSetup>>();
+  useLayoutEffect(() => {
+    const active = reviewSetup(setState);
+    setup.current = active;
+    return active.cancel;
+  }, []);
+  useLayoutEffect(() => { setup.current!.sync(scope); });
+  return <ReleaseReviewView scope={scope} state={state} actions={{
+    open: s => setup.current!.open(s), reject: () => setup.current!.reject(),
+    close: () => setup.current!.close(), confirm: (s, reason) => setup.current!.confirm(s, reason),
+  }} />;
 }

@@ -2945,6 +2945,7 @@ textarea {
 }
 
 .hosted-inspection dialog.release-consent { overflow-wrap: anywhere; }
+.hosted-inspection dialog.release-review,
 .hosted-inspection dialog.release-consent,
 .hosted-inspection dialog.release-unsaved {
   margin: auto;
@@ -2960,3 +2961,20 @@ textarea {
 
 .private-preview button { max-width: 100%; white-space: normal; }
 .private-preview p { margin: var(--space-2) 0 0; }
+
+
+.hosted-inspection .release-review textarea {
+  box-sizing: border-box;
+  display: block;
+  width: 100%;
+  min-height: 96px;
+  margin-top: var(--space-2);
+  padding: var(--space-2);
+  color: var(--ink-900);
+  background: var(--surface);
+  border: 1px solid var(--line-control);
+  border-radius: var(--radius-md);
+  font: inherit;
+  resize: vertical;
+}
+.hosted-inspection .release-review textarea:focus-visible { outline: 2px solid var(--indigo); outline-offset: 2px; }

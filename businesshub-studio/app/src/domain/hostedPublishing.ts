@@ -75,6 +75,11 @@ export const hostedJobSchema = z.strictObject({
   status: z.enum(["queued", "running", "failed", "succeeded", "dead_letter"]),
   safeErrorCode: z.string().nullable(),
 });
+export const hostedFailureTaskSchema = z.strictObject({
+  siteId: id, releaseId: id, status: z.literal("open"),
+  failedAtProductionGeneration: generation, safeErrorCode: z.string().min(1), createdAt: z.string().min(1),
+});
+export const failureTasksSchema = z.strictObject({ tasks: z.array(hostedFailureTaskSchema) });
 export const revocationTargetSchema = z.strictObject({
   targetKind: hostingRevocationSchema.shape.targetKind, targetId: id,
 });

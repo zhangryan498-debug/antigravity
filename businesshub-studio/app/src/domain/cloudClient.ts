@@ -1969,6 +1969,9 @@ export function hostedSite(session: CloudSession, siteId: string, options: Hoste
   return {
     environments: () => send(root + "/environments", hosted.environmentsSchema),
     domains: () => send(domains, hosted.domainsSchema),
+    failureTasks: () => send(root + "/failure-tasks", hosted.failureTasksSchema.refine(
+      ({ tasks }) => tasks.every(task => task.siteId === siteId),
+    )),
     async job(id: string) {
       return send(root + "/jobs/" + hostedId.parse(id), hosted.hostedJobSchema);
     },

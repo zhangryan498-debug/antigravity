@@ -3,7 +3,7 @@ import { HostedDomainSection } from "./HostedDomainSection";
 import { siteRequestFence } from "./domain/cloudRequestGuard";
 import { formatHostedError } from "./p14ErrorCopy";
 import { isSameCloudSession } from "./domain/cloudApproval";
-import { useEffect, useId, useMemo, useRef, useState, type ChangeEvent, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { useEffect, useInsertionEffect, useId, useMemo, useRef, useState, type ChangeEvent, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import * as m2Model from "./domain/model";
 import * as m2Store from "./domain/store";
 import * as cloudSites from "./domain/cloudClient";
@@ -6532,10 +6532,25 @@ type HostedClient = ReturnType<typeof cloudSites.hostedSite>;
 type HostedSnapshot = Awaited<ReturnType<HostedClient["environments"]>> &
   Awaited<ReturnType<HostedClient["domains"]>> & { expectedWorkspaceRevision: number; expectedSiteRevision: number };
 
-function HostedWorkspace({ session, siteId, dirty, save, discard, editable }: {
+type HostedWorkspaceProps = {
   session: CloudSession; siteId: string; dirty: boolean; editable: boolean;
   save: (signal: AbortSignal) => Promise<number | false>; discard: () => void;
-}) {
+};
+
+export function HostedDisclosure(props: HostedWorkspaceProps) {
+  const [open, setOpen] = useState(false);
+  return <>
+    <button type="button" aria-expanded={open} onClick={() => setOpen(value => !value)}>
+      {open ? "收起站点托管" : "展开站点托管"}
+    </button>
+    {open && <HostedWorkspace {...props} />}
+  </>;
+}
+
+function HostedWorkspace({ session, siteId, dirty, save, discard, editable }: HostedWorkspaceProps) {
+  siteRequestFence.noteScope({ accountId: session.user.id, tenantId: session.tenant.id, siteId });
+  // React 18 StrictMode replays layout and passive cleanup while children remain mounted.
+  useInsertionEffect(() => () => { siteRequestFence.noteScope(null); }, []);
   const [data, setData] = useState<HostedSnapshot>();
   const [error, setError] = useState("");
   const [attempt, setAttempt] = useState(0);
@@ -6548,17 +6563,17 @@ function HostedWorkspace({ session, siteId, dirty, save, discard, editable }: {
   useEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
-    siteRequestFence.noteScope({ accountId: session.user.id, tenantId: session.tenant.id, siteId });
+    const ticket = siteRequestFence.begin();
     const client = cloudSites.hostedSite(session, siteId, { signal });
     void Promise.all([client.environments(), client.domains(), cloudSites.fetchWorkspace(session),
       fetchSiteDetail(session, siteId, { signal })]).then(([pair, domains, workspace, site]) => {
-      if (signal.aborted) return;
+      if (signal.aborted || !siteRequestFence.isCurrent(ticket)) return;
       setData({ ...pair, ...domains, expectedWorkspaceRevision: workspace.revision, expectedSiteRevision: site.siteRevision });
-    }).catch(reason => { if (!signal.aborted) setError(formatHostedError(reason)); });
-    return () => {
-      controller.abort();
-      siteRequestFence.noteScope(null);
-    };
+    }).catch(reason => {
+      if (signal.aborted || !siteRequestFence.isCurrent(ticket)) return;
+      setError(formatHostedError(reason));
+    });
+    return () => controller.abort();
   }, [session, siteId, attempt]);
   // Hosted requests use the same-origin client. Release detail does not attest
   // historical preview verification or effective approvers. Keep review unavailable.
@@ -6584,7 +6599,7 @@ function HostedWorkspace({ session, siteId, dirty, save, discard, editable }: {
           const { revision: expectedWorkspaceRevision } = await cloudSites.fetchWorkspace(session);
           if (signal.aborted) return false;
           const saved = { expectedWorkspaceRevision, expectedSiteRevision };
-          setData({ ...data, ...saved });
+          setData(prev => prev ? { ...prev, ...saved } : prev);
           return saved;
         },
       } : undefined} />}
@@ -7447,7 +7462,7 @@ export function SiteWorkspace({
           siteId={activeSite.id} pending={builderPending} onDraft={onReplaceBuilderPending} />
       )}
       {cloudSession && activeSite && !activeSite.archived && !directoryDenied && activeVisible && activeCaps && (
-        <HostedWorkspace key={JSON.stringify([cloudSession.user.id, cloudSession.tenant.id, activeSite.id])}
+        <HostedDisclosure key={JSON.stringify([cloudSession.user.id, cloudSession.tenant.id, activeSite.id])}
           session={cloudSession} siteId={activeSite.id} dirty={dirty} editable={activeCaps.canEditSite}
           discard={() => { setPendingOrder(null); onDiscardBuilder(); }}
           save={async signal => {
@@ -7459,7 +7474,7 @@ export function SiteWorkspace({
               draft: cloudSites.toServerSiteDraft(draft), expectedRevision,
             }, { signal });
             if (signal.aborted) return false;
-            const detail = answer.site && answer.draft ? answer : await fetchSiteDetail(cloudSession, activeSite.id);
+            const detail = answer.site && answer.draft ? answer : await fetchSiteDetail(cloudSession, activeSite.id, { signal });
             if (signal.aborted || !detail.siteRevision) return false;
             const folded = applyServerSite(stateRef.current, detail, now(), viewKey);
             if (!onCommit(folded)) return false;

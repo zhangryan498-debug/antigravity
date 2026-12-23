@@ -1108,7 +1108,7 @@ function previewTarget({ environments, releases, trust }: PreviewScope) {
     if (primary.length !== 1 || domain.kind !== "custom" || domain.status !== "ready" ||
         !domain.proofReady || !domain.dnsVerified || domain.hostname !== host ||
         domain.id !== preview.activeDomainBindingId || domain.domainGeneration !== preview.activeDomainGeneration ||
-        trust.domains.some(d => d.environment === "production" && d.hostname.toLowerCase() === host)) return null;
+        trust.domains.some(d => d.environment === "production" && d.hostname.toLowerCase().replace(/\.$/, "") === host)) return null;
     try {
       for (const value of [trust.api, trust.workbench]) {
         const url = new URL(value);
@@ -1224,7 +1224,7 @@ export function PrivatePreviewControl({ ready, state, launch }: {
   </section>;
 }
 
-function PrivatePreview(scope: PreviewScope) {
+export function PrivatePreview(scope: PreviewScope) {
   const [state, setState] = useState<PreviewState>({ busy: false });
   const setup = useRef<ReturnType<typeof previewSetup>>();
   useLayoutEffect(() => {

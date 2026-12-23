@@ -2717,25 +2717,35 @@ const trust = {
 };
 
 it("A1 checks the exact origin on both upload cycles and capture", async () => {
-  const h = mediaHarness();
-  h.success(1);
-  h.success(2);
-  await h.run("start");
-  await h.run("accept");
-  const urls = h.fetcher.mock.calls.map(([url]) => new URL(String(url), bench));
-  expect(urls.map(url => url.origin)).toEqual(Array(7).fill(bench));
-  const send = vi.fn<typeof fetch>();
-  for (const url of urls) {
-    for (const wrong of ["http://studio.example.org:8443", "https://other.example.org:8443", "https://studio.example.org"]) {
-      await expect(originFetch(bench, send)(wrong + url.pathname)).rejects.toThrow();
+  vi.stubGlobal("window", { location: { origin: bench } });
+  try {
+    const h = mediaHarness();
+    h.success(1);
+    h.success(2);
+    await h.run("start");
+    await h.run("accept");
+    const root = "/api/v1/tenants/tenant/sites/site/hosting/";
+    const paths = ["assets", "jobs/j1", "assets/u1", "assets", "jobs/j2", "assets/u2", "releases"];
+    expect(h.fetcher.mock.calls.map(([url, init]) => [url, init?.redirect]))
+      .toEqual(paths.map(path => [bench + root + path, "error"]));
+    const send = vi.fn<typeof fetch>();
+    for (const path of paths) {
+      for (const wrong of ["//other.example.org", "https://user@studio.example.org:8443",
+        "http://studio.example.org:8443", "https://other.example.org:8443", "https://studio.example.org"]) {
+        await expect(originFetch(bench, send)(wrong + root + path)).rejects.toThrow();
+      }
     }
+    expect(send).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllGlobals();
   }
-  expect(send).not.toHaveBeenCalled();
 });
 
 it.each([
   { api: "https://preview.example.org:8443" }, { workbench: "http://preview.example.org" },
-  { domains: [] }, ...[{ isPrimary: false }, { status: "failed" }, { kind: "platform" },
+  { domains: [...trust.domains, { ...trust.domains[0], environment: "production",
+    hostname: staged.primaryHostname + "." }] },
+  { domains: [] }, ...[{ dnsVerified: false }, { isPrimary: false }, { status: "failed" }, { kind: "platform" },
     { proofReady: false }, { domainGeneration: 4 }, { environment: "production" }]
     .map(change => ({ domains: [{ ...trust.domains[0], ...change }] })),
 ])("A2 denies unsafe preview %#", async change => {
@@ -2834,3 +2844,119 @@ it.each(["success", "submit", "form", "body", "cancel", "timeout", "expiry"])(
       vi.unstubAllGlobals();
     }
   });
+
+import { PrivatePreview } from "../HostedPublishingPanel";
+import { HostedDisclosure } from "../features";
+import { cloudRequestGuard, siteRequestFence } from "./cloudRequestGuard";
+import { viewSchema } from "./model";
+import * as React from "react";
+
+vi.mock("react", async original => ({ ...await original<typeof React>() }));
+
+it("A2 disables private preview without browser trust", async () => {
+  const h = launcher();
+  vi.stubGlobal("window", { location: { origin: bench } });
+  expect(renderToStaticMarkup(createElement(PrivatePreview, launchScope))).toMatch(/<button[^>]*disabled/);
+  await h.run();
+  expect(h.fetcher).not.toHaveBeenCalled();
+  expect(h.createElement).not.toHaveBeenCalled();
+  h.clean();
+});
+
+it("keeps six views and gates hosting on visible, non-archived cloud access", async () => {
+  expect(viewSchema.options).toEqual(["overview", "products", "site", "automations", "tasks", "cloud"]);
+  const fsModule = "node:fs";
+  const { readFileSync } = await import(/* @vite-ignore */ fsModule);
+  const source = (file: string): string => readFileSync(new URL("../" + file, import.meta.url), "utf8").replaceAll("\r", "");
+  expect(source("features.tsx").includes("cloudSession && activeSite && !activeSite.archived && !directoryDenied && activeVisible && activeCaps && (\n        <HostedDisclosure key={JSON.stringify([cloudSession.user.id, cloudSession.tenant.id, activeSite.id])}")).toBe(true);
+  for (const file of ["features.tsx", "HostedPublishingPanel.tsx", "HostedDomainSection.tsx"]) {
+    expect(source(file)).not.toMatch(/failureTasks|failure-tasks/);
+  }
+});
+
+it("starts collapsed and preserves child tickets across mount and refresh only", () => {
+  const fetcher = vi.fn<typeof fetch>(() => new Promise(() => {}));
+  vi.stubGlobal("fetch", fetcher);
+  cloudRequestGuard.noteSession(session);
+  const props = { session, siteId: scope.siteId, editable: true, dirty: false, save: vi.fn(), discard: vi.fn() };
+  const effects: React.EffectCallback[] = [];
+  const unmounts: React.EffectCallback[] = [];
+  const values: unknown[] = [];
+  let index = 0;
+  try {
+    // Drive the render and commit phases separately in Node, without a browser.
+    vi.spyOn(React, "useState").mockImplementation((initial?: unknown) => {
+      const slot = index++;
+      if (!(slot in values)) values[slot] = initial;
+      return [values[slot], (next: unknown) => {
+        values[slot] = typeof next === "function" ? next(values[slot]) : next;
+      }];
+    });
+    vi.spyOn(React, "useEffect").mockImplementation(effect => { effects.push(effect); });
+    vi.spyOn(React, "useInsertionEffect").mockImplementation((effect, deps) => {
+      expect(deps).toEqual([]);
+      unmounts.push(effect);
+    });
+    const render = () => {
+      index = 0;
+      const [toggle, panel] = HostedDisclosure(props).props.children;
+      return { toggle, body: panel && panel.type(panel.props) };
+    };
+    const closed = render();
+    expect(closed.toggle.props["aria-expanded"]).toBe(false);
+    expect(closed.body).toBeFalsy();
+    expect(effects).toHaveLength(0);
+    expect(fetcher).not.toHaveBeenCalled();
+    const before = siteRequestFence.begin();
+    closed.toggle.props.onClick();
+    const opened = render();
+    expect(opened.body.props.children[0].type).toBe(HostedDomainSection);
+    expect(siteRequestFence.isCurrent(before)).toBe(false);
+    const begin = vi.spyOn(siteRequestFence, "begin");
+    const domainNode = opened.body.props.children[0];
+    domainNode.type(domainNode.props);
+    const domain = begin.mock.results.at(-1)!.value;
+    const cleanup = unmounts[0]();
+    const stop = effects[0]();
+    expect(fetcher.mock.calls.map(([url]) => String(url))).toEqual(expect.arrayContaining([
+      expect.stringContaining("/hosting/environments"), expect.stringContaining("/hosting/domains"),
+    ]));
+    expect(siteRequestFence.isCurrent(domain)).toBe(true);
+    // Supply the loaded snapshot in the workspace's first state slot after the toggle.
+    values[1] = { environments: [shop, staged], domains: trust.domains };
+    effects.length = 0;
+    const loaded = render();
+    const panel = loaded.body.props.children.at(-1);
+    expect(panel.type).toBe(HostedPublishingPanel);
+    const inspection = panel.type(panel.props);
+    begin.mockClear();
+    inspection.type(inspection.props);
+    const publishing = begin.mock.results.at(-1)!.value;
+    const refresh = loaded.body.props.children.find((node: React.ReactElement) => node?.type === "button");
+    expect(refresh.props.children).toBe("刷新托管信息");
+    expect(refresh.props.disabled).toBe(false);
+    refresh.props.onClick();
+    props.session = { ...session };
+    render();
+    if (stop) stop();
+    const stopRefresh = effects[1]();
+    expect(unmounts).toHaveLength(3);
+    for (const ticket of [domain, publishing]) expect(siteRequestFence.isCurrent(ticket)).toBe(true);
+    if (stopRefresh) stopRefresh();
+    opened.toggle.props.onClick();
+    expect(render().body).toBeFalsy();
+    if (cleanup) cleanup();
+    expect(siteRequestFence.isCurrent(publishing)).toBe(false);
+    siteRequestFence.noteScope(scope);
+    const switched = siteRequestFence.begin();
+    siteRequestFence.noteScope({ ...scope, siteId: "other" });
+    expect(siteRequestFence.isCurrent(switched)).toBe(false);
+    const renewed = siteRequestFence.begin();
+    cloudRequestGuard.noteSession({ ...session, token: "rotated" });
+    expect(siteRequestFence.isCurrent(renewed)).toBe(false);
+  } finally {
+    vi.restoreAllMocks();
+    siteRequestFence.noteScope(null);
+    cloudRequestGuard.noteSession(null);
+  }
+});

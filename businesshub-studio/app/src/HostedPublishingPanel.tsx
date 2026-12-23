@@ -689,9 +689,10 @@ export function InspectionView({ environments, view, actions, labels = {} }: {
   </>;
 }
 
-type Scope = { session: CloudSession; siteId: string; environments: Props["environments"]; labels?: Labels; workspace?: Workspace; reviewSource?: ReviewSource };
+type Trust = { api: string; workbench: string; domains: Awaited<ReturnType<Client["domains"]>>["domains"] };
+type Scope = { trust?: Trust; session: CloudSession; siteId: string; environments: Props["environments"]; labels?: Labels; workspace?: Workspace; reviewSource?: ReviewSource };
 
-function ScopedInspection({ session, siteId, environments, labels, workspace, reviewSource }: Scope) {
+function ScopedInspection({ trust, session, siteId, environments, labels, workspace, reviewSource }: Scope) {
   const [view, setView] = useState(initial);
   const [invalid, setInvalid] = useState(false);
   const [seed] = useState({ session, environments });
@@ -716,7 +717,7 @@ function ScopedInspection({ session, siteId, environments, labels, workspace, re
   const pair = view.environments ?? seed.environments;
   return <>
     {workspace && <ReleaseCapture session={session} siteId={siteId} environments={pair} workspace={workspace} captured={captured} />}
-    <PrivatePreview session={session} siteId={siteId} environments={pair} releases={[...view.rows, ...view.current]} />
+    <PrivatePreview trust={trust} session={session} siteId={siteId} environments={pair} releases={[...view.rows, ...view.current]} />
     <InspectionView environments={pair} labels={labels} view={view} actions={{
       retry: () => setup.current!.retry(), more: () => setup.current!.more(), changes: () => setup.current!.changes(),
       open: id => setup.current!.open(id), close: () => setup.current!.close(),
@@ -772,6 +773,14 @@ function pollDelay(signal: AbortSignal) {
     }
     signal.addEventListener("abort", done, { once: true });
   });
+}
+
+export function originFetch(origin: string, send: typeof fetch): typeof fetch {
+  return async (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : String(input), origin);
+    if (url.origin !== origin || url.username || url.password) throw new Error();
+    return send(input instanceof Request ? input : url.href, { ...init, redirect: "error" });
+  };
 }
 
 async function uploadImages(client: Client, images: MediaBatch["images"], sourceRevision: number,
@@ -927,7 +936,8 @@ export function captureSetup(
       pending = undefined;
       if (state.consent) set({ ...state, busy: true });
       try {
-        const client = createClient(session, siteId, { signal, fence, fetchImpl });
+        const client = createClient(session, siteId, { signal, fence,
+          fetchImpl: typeof window === "undefined" ? fetchImpl : originFetch(window.location.origin, fetchImpl ?? fetch) });
         const { expectedWorkspaceRevision, expectedSiteRevision } = revisions;
         const assetUploadIds = media?.images.length ? await uploadImages(client, media.images,
           siteId === "site-default" ? expectedWorkspaceRevision : expectedSiteRevision, signal, active) : [];
@@ -1077,7 +1087,7 @@ function ReleaseCapture({ session, siteId, environments, workspace, captured }: 
 type PreviewScope = Scope & { releases: PreviewRow[] };
 type PreviewState = { busy: boolean; error?: string };
 
-function previewTarget({ environments, releases }: PreviewScope) {
+function previewTarget({ environments, releases, trust }: PreviewScope) {
   const preview = environments.find(e => e.environment === "preview");
   const production = environments.find(e => e.environment === "production");
   const row = releases.find(r => r.id === preview?.currentReleaseId);
@@ -1087,10 +1097,28 @@ function previewTarget({ environments, releases }: PreviewScope) {
       preview.status === "empty" || preview.status === "unpublished" ||
       !preview.activeDomainBindingId || preview.activeDomainGeneration === null || host !== preview.activeHostname ||
       row.bundleKey !== preview.activeBundleKey || row.contentManifestSha256 !== preview.activeContentManifestSha256 ||
-      host === production.primaryHostname || host === production.activeHostname || (!row.previewOnlyHost && host === row.canonicalHost) ||
+      [production.primaryHostname, production.activeHostname, row.previewOnlyHost ? null : row.canonicalHost]
+        .some(name => name?.toLowerCase().replace(/\.$/, "") === host) ||
       host.length > 253 || !/^[a-z0-9.-]+$/.test(host) || !/\.[a-z][a-z0-9-]*$/.test(host) ||
       host.split(".").some(label => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) return null;
-  return { host, id: row.id, generation: preview.generation, binding: preview.activeDomainBindingId,
+  let expiry = Infinity;
+  if (trust) {
+    const primary = trust.domains.filter(d => d.environment === "preview" && d.isPrimary);
+    const domain = primary[0];
+    if (primary.length !== 1 || domain.kind !== "custom" || domain.status !== "ready" ||
+        !domain.proofReady || !domain.dnsVerified || domain.hostname !== host ||
+        domain.id !== preview.activeDomainBindingId || domain.domainGeneration !== preview.activeDomainGeneration ||
+        trust.domains.some(d => d.environment === "production" && d.hostname.toLowerCase() === host)) return null;
+    try {
+      for (const value of [trust.api, trust.workbench]) {
+        const url = new URL(value);
+        if (url.origin !== value || !["https:", "http:"].includes(url.protocol) ||
+            url.hostname.replace(/\.$/, "") === host) return null;
+      }
+    } catch { return null; }
+    if (domain.expiresAt !== null) expiry = Date.parse(domain.expiresAt);
+  } else if (typeof window !== "undefined") return null;
+  return { expiry, host, id: row.id, generation: preview.generation, binding: preview.activeDomainBindingId,
     domainGeneration: preview.activeDomainGeneration, bundle: row.bundleKey, manifest: row.contentManifestSha256 };
 }
 
@@ -1113,6 +1141,7 @@ function submitPreview(host: string, token: string) {
   } finally {
     input.value = "";
     form.remove();
+    input.remove?.();
   }
 }
 
@@ -1139,6 +1168,10 @@ export function previewSetup(update: (state: PreviewState) => void, fence = site
     sync(scope);
     const target = previewTarget(scope);
     if (!current() || request || !target) return;
+    if (!(target.expiry > Date.now())) {
+      update({ busy: false, error: "预览授权已过期，请重新打开私密预览。" });
+      return;
+    }
     const { session, siteId } = scope;
     const { token, user: { id: userId }, tenant: { id: tenantId } } = session;
     matches = next => next.siteId === siteId && next.session.token === token &&
@@ -1154,9 +1187,17 @@ export function previewSetup(update: (state: PreviewState) => void, fence = site
     let error: string | undefined;
     try {
       const client = createClient(session, siteId, { signal, fence, fetchImpl });
+      const started = Date.now();
+      const monotonic = performance.now();
       const grant = await client.previewAccess(target.id, { expectedPreviewGeneration: target.generation });
       if (signal.aborted) return;
       sync(scope);
+      const now = Date.now();
+      if (!(now >= started && now < Math.min(started + 60_000, target.expiry) &&
+          performance.now() - monotonic < 60_000)) {
+        error = "预览授权已过期，请重新打开私密预览。";
+        return;
+      }
       if (!signal.aborted) submitPreview(target.host, grant.token);
     } catch (reason) {
       if (!signal.aborted) sync(scope);
@@ -1165,6 +1206,7 @@ export function previewSetup(update: (state: PreviewState) => void, fence = site
       clearInterval(watch);
       if (request === controller) {
         request = undefined;
+        matches = undefined;
         if (current()) update({ busy: false, error });
       }
     }
@@ -1192,7 +1234,7 @@ function PrivatePreview(scope: PreviewScope) {
     return active.cancel;
   }, [scope.session.token, scope.session.user.id, scope.session.tenant.id, scope.siteId]);
   useLayoutEffect(() => { setup.current!.sync(scope); });
-  return <PrivatePreviewControl ready={!!previewTarget(scope)} state={state} launch={() => void setup.current!.run(scope)} />;
+  return <PrivatePreviewControl ready={(previewTarget(scope)?.expiry ?? 0) > Date.now()} state={state} launch={() => void setup.current!.run(scope)} />;
 }
 
 // Active members and historical preview verification are not part of the release DTO.

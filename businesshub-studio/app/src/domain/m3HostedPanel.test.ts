@@ -2706,3 +2706,131 @@ it.each(["production", "preview"] as const)("6b keeps only the uncovered product
     h.cancel();
   }
 });
+
+import { originFetch } from "../HostedPublishingPanel";
+
+const bench = "https://studio.example.org:8443";
+const trust = {
+  api: "https://api.example.org", workbench: bench,
+  domains: [{ ...candidate, id: staged.activeDomainBindingId!, hostname: staged.primaryHostname!,
+    isPrimary: true, proofReady: true, dnsVerified: true, status: "ready" as const }],
+};
+
+it("A1 checks the exact origin on both upload cycles and capture", async () => {
+  const h = mediaHarness();
+  h.success(1);
+  h.success(2);
+  await h.run("start");
+  await h.run("accept");
+  const urls = h.fetcher.mock.calls.map(([url]) => new URL(String(url), bench));
+  expect(urls.map(url => url.origin)).toEqual(Array(7).fill(bench));
+  const send = vi.fn<typeof fetch>();
+  for (const url of urls) {
+    for (const wrong of ["http://studio.example.org:8443", "https://other.example.org:8443", "https://studio.example.org"]) {
+      await expect(originFetch(bench, send)(wrong + url.pathname)).rejects.toThrow();
+    }
+  }
+  expect(send).not.toHaveBeenCalled();
+});
+
+it.each([
+  { api: "https://preview.example.org:8443" }, { workbench: "http://preview.example.org" },
+  { domains: [] }, ...[{ isPrimary: false }, { status: "failed" }, { kind: "platform" },
+    { proofReady: false }, { domainGeneration: 4 }, { environment: "production" }]
+    .map(change => ({ domains: [{ ...trust.domains[0], ...change }] })),
+])("A2 denies unsafe preview %#", async change => {
+  const h = launcher();
+  await h.run({ ...launchScope, trust: { ...trust, ...change } } as LaunchScope);
+  expect(h.fetcher).not.toHaveBeenCalled();
+  expect(h.createElement).not.toHaveBeenCalled();
+  h.clean();
+});
+
+it.each(["success", "submit", "form", "body", "cancel", "timeout", "expiry"])(
+  "A3-A6 clears synchronously and on first microtask, retries once after %s", async mode => {
+    const h = launcher();
+    const start = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+    const sentinels = new Map(["localStorage", "sessionStorage", "indexedDB", "cookie"].map(key => [key, "seed"]));
+    const writes = vi.fn();
+    vi.stubGlobal("document", Object.create(document));
+    for (const key of sentinels.keys()) {
+      const target = key === "cookie" ? document : globalThis;
+      const descriptor = Object.getOwnPropertyDescriptor(key === "cookie" ? Object.getPrototypeOf(document) : target, key)!;
+      Object.defineProperty(target, key, { ...descriptor, set(value) {
+        writes();
+        sentinels.set(key, String(value));
+      } });
+    }
+    const first = deferred<Response>();
+    const next = "B".repeat(43);
+    h.fetcher.mockReturnValueOnce(first.promise).mockResolvedValueOnce(Response.json({ token: next }, { status: 201 }));
+    const sent: string[] = [];
+    const observed: string[] = [];
+    const snapshots: boolean[] = [];
+    const completion: boolean[] = [];
+    const updated = h.update;
+    updated.mockImplementation(state => { if (!state.busy) completion.push(clean()); });
+    const clean = () => h.input.value === "" && !connected && !child;
+    const observe = () => {
+      observed.push(h.input.value);
+      queueMicrotask(() => snapshots.push(clean()));
+    };
+    let connected = false;
+    let child = false;
+    Object.defineProperties(h.form, {
+      isConnected: { get: () => connected }, contains: { value: () => child },
+    });
+    Object.assign(h.input, { remove: () => { child = false; } });
+    h.form.remove.mockImplementation(() => { connected = false; return true; });
+    h.form.append.mockImplementation(() => {
+      child = true;
+      if (mode === "form" && !observed.length) { observe(); throw new Error(); }
+    });
+    document.body.append = () => {
+      connected = true;
+      if (mode === "body" && !observed.length) { observe(); throw new Error(); }
+    };
+    h.form.submit = () => {
+      expect(connected && child).toBe(true);
+      observe();
+      sent.push(h.input.value);
+      if (mode === "submit" && sent.length === 1) throw new Error();
+    };
+    const secure = { ...launchScope, trust };
+    const firstScope = mode === "expiry" ? { ...secure, trust: { ...trust,
+      domains: [{ ...trust.domains[0], expiresAt: new Date(start + 5000).toISOString() }] } } : secure;
+    try {
+      const pending = h.run(firstScope);
+      if (mode === "cancel") h.sync({ ...secure, siteId: "different" });
+      clock.mockReturnValue(start + (mode === "timeout" ? 60000 : 59999));
+      first.resolve(issued());
+      await pending;
+      expect(clean()).toBe(true);
+      expect(h.fetcher).toHaveBeenCalledTimes(1);
+      if (["cancel", "timeout", "expiry"].includes(mode)) {
+        expect(h.createElement).not.toHaveBeenCalled();
+        expect(await Promise.resolve().then(clean)).toBe(true);
+        if (mode !== "cancel") expect(h.html()).toContain("已过期");
+      } else {
+        expect(snapshots).toEqual([true]);
+        expect(observed[0] === synthetic).toBe(true);
+      }
+      expect(sent.length).toBe(["success", "submit"].includes(mode) ? 1 : 0);
+      await h.run(secure);
+      expect(h.fetcher).toHaveBeenCalledTimes(2);
+      expect(sent.at(-1) === next && sent.at(-1) !== synthetic).toBe(true);
+      if (sent.length === 2) expect(sent[1] !== sent[0]).toBe(true);
+      expect(snapshots.every(Boolean)).toBe(true);
+      expect(completion.length).toBeGreaterThanOrEqual(2);
+      expect(completion.every(Boolean)).toBe(true);
+      expect(writes).not.toHaveBeenCalled();
+      expect([...sentinels.values()]).toEqual(Array(4).fill("seed"));
+      expect(clean()).toBe(true);
+      h.clean();
+    } finally {
+      clock.mockRestore();
+      h.cancel();
+      vi.unstubAllGlobals();
+    }
+  });

@@ -142,10 +142,11 @@ function checkSlot(slot, pro, lock, report) {
   };
   for (const key of ['slot_id','primary_claim_id','primary_selling_point']) requireField(filled(slot[key]), key);
   requireField(['main_image','detail_page','cover'].includes(slot.slot_group), 'slot_group');
-  requireField(/^BC-0[1-8]$/.test(slot.slot_concern_id), 'slot_concern_id');
+  requireField(typeof slot.slot_concern_id === 'string' && /^BC-0[1-8]$/.test(slot.slot_concern_id), 'slot_concern_id');
   requireField(slot.echo_only === undefined || typeof slot.echo_only === 'boolean', 'echo_only');
-  requireField(/^[1-9]\d*:[1-9]\d*$/.test(spec?.aspect_ratio) &&
-    /^[1-9]\d*x[1-9]\d*$/.test(spec?.pixel_dimensions), pro ? 'image_spec' : 'platform_target_spec');
+  requireField(typeof spec?.aspect_ratio === 'string' && /^[1-9]\d*:[1-9]\d*$/.test(spec.aspect_ratio) &&
+    typeof spec.pixel_dimensions === 'string' && /^[1-9]\d*x[1-9]\d*$/.test(spec.pixel_dimensions),
+    pro ? 'image_spec' : 'platform_target_spec');
   requireField(['model-rendered','post-production'].includes(t?.render_mode) &&
     typeof t.in_image_text_explicit === 'boolean' && filled(t.main_headline) && overlays.every(k => typeof t[k] === 'string'), 'typography');
   if (!filled(slot.style_lock_id) || slot.style_lock_id !== lock)
@@ -270,23 +271,36 @@ export function lint(input, file = '-') {
     const key = group + 's';
     const items = list(data[key] ?? data[group] ?? fallback ?? []);
     const slots = items.filter(object);
-    const ids = new Set(slots.map(s => s.slot_id));
+    const byId = new Map(slots.map(s => [s.slot_id, s]));
     if (visual) {
-      if (!slots.length || items.length !== slots.length || ids.size !== slots.length ||
+      if (!slots.length || items.length !== slots.length || byId.size !== slots.length ||
           (h.slot_count !== undefined && h.slot_count !== slots.length))
         report('QA-04', data, key, 'Expected unique slots', slots.length, 'declared count >= 1');
-      for (const slot of slots) checkSlot(slot, card, h.style_lock_id, report);
+      for (const slot of slots) {
+        checkSlot(slot, card, h.style_lock_id, report);
+        if (card && Number.isFinite(lock?.safe_area_pct) && slot.image_spec?.safe_area_pct !== lock.safe_area_pct)
+          report('CL-08', slot.image_spec ?? slot, 'safe_area_pct', 'Safe area differs from style lock', 'mismatch', lock.safe_area_pct);
+      }
     }
     compareSlots(slots, report);
-    return ids;
+    return byId;
   }
   if (visual && !validLock(lock, h.style_lock_id))
     report('CL-08', h, 'style_lock_id', 'Style lock', 'invalid', 'complete matching block');
   const storyboard = checkGroup('storyboard_slot', false, data.slots);
   if (pro) {
     const cards = checkGroup('execution_card', true);
-    if (cards.size !== storyboard.size || [...cards].some(id => !storyboard.has(id)))
+    if (cards.size !== storyboard.size || [...cards.keys()].some(id => !storyboard.has(id)))
       report('QA-04', data, 'execution_cards', 'Card and storyboard IDs', 'mismatch', 'one card per slot');
+    for (const [id, card] of cards) {
+      const slot = storyboard.get(id);
+      if (!slot) continue;
+      if (card.primary_claim_id !== slot.primary_claim_id)
+        report('QA-04', card, 'primary_claim_id', 'Primary claim differs from storyboard', 'mismatch', 'matching claim');
+      for (const field of ['aspect_ratio', 'pixel_dimensions'])
+        if (card.image_spec?.[field] !== slot.platform_target_spec?.[field])
+          report('QA-04', card.image_spec ?? card, field, field + ' differs from storyboard', 'mismatch', 'matching target');
+    }
   }
   if (visual || record !== undefined) review(record, issues, report);
   return issues;

@@ -272,6 +272,60 @@ test('Professional pairs match by ID across reversed order without self-comparis
   expectCli(pairs());
 });
 
+for (const group of ['storyboard_slots', 'execution_cards']) {
+  for (const field of ['slot_concern_id', 'aspect_ratio', 'pixel_dimensions'])
+    test(group + ' rejects a singleton array for ' + field, () => {
+      const data = pack(group === 'execution_cards');
+      const slot = data[group][0];
+      const target = field === 'slot_concern_id' ? slot : slot.platform_target_spec ?? slot.image_spec;
+      target[field] = [target[field]];
+      expectCli(data, 'QA-04');
+    });
+
+  test(group + ' rejects duplicate scalar main-image concerns', () => {
+    const data = pairs();
+    data[group][1].slot_concern_id = data[group][0].slot_concern_id;
+    expectCli(data, 'CL-07');
+  });
+}
+
+test('Standard duplicate concern cannot hide inside a singleton array', () => {
+  const data = pack();
+  data.storyboard_slots = pairs().storyboard_slots;
+  data.storyboard_slots[1].slot_concern_id = ['BC-01'];
+  expectCli(data, 'QA-04');
+});
+
+test('Reversed cards must retain the primary claim for each slot_id', () => {
+  const data = pairs();
+  const [b, a] = data.execution_cards;
+  [a.primary_claim_id, b.primary_claim_id] = [b.primary_claim_id, a.primary_claim_id];
+  expectCli(data, 'QA-04');
+});
+
+for (const [field, value] of [['aspect_ratio', '4:5'], ['pixel_dimensions', '800x800']])
+  test('Reversed cards must match ' + field + ' by slot_id', () => {
+    const data = pairs();
+    data.execution_cards[0].image_spec[field] = value;
+    expectCli(data, 'QA-04');
+  });
+
+test('Reversed cards match distinct target specs by slot_id', () => {
+  const data = pairs();
+  const target = { aspect_ratio: '4:5', pixel_dimensions: '800x1000' };
+  Object.assign(data.storyboard_slots[1].platform_target_spec, target);
+  Object.assign(data.execution_cards[0].image_spec, target);
+  expectCli(data);
+});
+
+for (const pct of [1, 12, 10])
+  test('Professional safe area locked at 10 with card value ' + pct, () => {
+    const data = pack(true);
+    data.execution_cards[0].image_spec.safe_area_pct = pct;
+    if (pct === 10) expectCli(data);
+    else expectCli(data, 'CL-08');
+  });
+
 test('Professional storyboard lock must match', () => {
   const data = pack(true);
   data.storyboard_slots[0].style_lock_id = 'wrong';

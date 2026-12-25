@@ -9,6 +9,10 @@ const check = data => lint(JSON.stringify({ ...base, ...data }));
 const has = (data, id) => assert.ok(check(data).some(d => d.ruleId === id), id);
 const pass = data => assert.deepEqual(check(data), []);
 
+const run = (input, ...args) => spawnSync(process.execPath,
+  [fileURLToPath(new URL('./lint-copy-deliverable.mjs', import.meta.url)), ...args, '-'],
+  { input, encoding: 'utf8' });
+
 function pack(pro = false) {
   const spec = { aspect_ratio: '1:1', pixel_dimensions: '1200x1200' };
   const slot = {
@@ -24,8 +28,17 @@ function pack(pro = false) {
     slot.local_archive_path = 'D:/assets/photo.png';
   } else slot.platform_target_spec = spec;
   return { ...base, language: 'zh-CN', mode: pro ? 'professional' : 'standard',
-    [pro ? 'execution_cards' : 'storyboard_slots']: [slot],
-    style_lock_id: 'L', style_lock: { style_lock_id: 'L', safe_area_pct: 10 },
+    storyboard_slots: pro ? pack().storyboard_slots : [slot],
+    ...(pro ? { execution_cards: [slot] } : {}),
+    style_lock_id: 'L', style_lock: {
+      style_lock_id: 'L', first_route_image_engine: 'gflow',
+      color_palette: { primary_hex: '#1F2937', secondary_hex: '#F3F4F6', accent_hex: '#D97706', background_rule: 'white' },
+      lighting_profile: { direction: 'top left', color_temp_k: '5200K-5600K', shadow_style: 'soft' },
+      camera_profile: { focal_length_mm: '50mm', angle_rule: 'eye level', depth_of_field: 'deep' },
+      surface_and_props: { approved_surfaces: ['stone'], forbidden_elements: ['watermarks'] },
+      typography_system: { primary_font: 'Inter', hierarchy_ratio: '1:0.55:0.40', min_contrast_ratio: '4.5:1' },
+      safe_area_pct: 10,
+    },
     self_review: { round: 0, copy_lint_status: 'PASS', copy_lint_errors: 0,
       dimensions: { 'QA-01_conversion_logic': 80, 'QA-02_visual_hierarchy': 90,
         'QA-03_consistency': 90, 'QA-04_executability': 90, 'QA-05_platform_rule_hygiene': 90 },
@@ -37,7 +50,9 @@ test('CL-01 rejects raw and escaped controls, BOM, invalid UTF-8 and invisible c
     has({ detail_body: 'a' + c }, 'CL-01');
   for (const prefix of ['\ufeff', '\r\n'])
     assert.equal(lint(prefix + JSON.stringify(base))[0].ruleId, 'CL-01');
-  assert.equal(lint(Buffer.from([255]))[0].ruleId, 'CL-01');
+  const corrupt = Buffer.concat([Buffer.from('{"note":"'), Buffer.from([255]), Buffer.from('"}')]);
+  assert.equal(lint(corrupt)[0].ruleId, 'CL-01');
+  assert.equal(run(Buffer.from([255])).status, 2);
 });
 
 test('CL-02 whitespace and CL-03 template markers', () => {
@@ -183,9 +198,6 @@ test('CL-09 scans copy only and never prints matched values', () => {
 });
 
 test('CLI text, JSON, Markdown, line location and exits', () => {
-  const run = (input, ...args) => spawnSync(process.execPath,
-    [fileURLToPath(new URL('./lint-copy-deliverable.mjs', import.meta.url)), ...args, '-'],
-    { input, encoding: 'utf8' });
   const warn = run(JSON.stringify({ ...base, platform: 'amazon', listing_bullet: 'a'.repeat(201) }));
   assert.equal(warn.status, 0);
   assert.match(warn.stdout, /WARN/);
@@ -208,6 +220,163 @@ test('Malformed slot lists, invalid hierarchy and stale self-review fail closed'
   has({ ...data, self_review: { ...data.self_review, min_dimension_score: 99 } }, 'CL-08');
   has({ ...data, self_review: { ...data.self_review, dimensions: { ...data.self_review.dimensions, extra: 90 } } }, 'CL-08');
   has({ ...data, self_review: { ...data.self_review, dimensions: { ...data.self_review.dimensions, 'QA-01_conversion_logic': {} } } }, 'QA-01');
-  has({ ...data, self_review: { ...data.self_review, round: 1 } }, 'CL-08');
-  pass({ ...data, self_review: { ...data.self_review, round: 1, remediation_notes: ['Adjusted heading'] } });
+});
+
+function expectCli(data, ...rules) {
+  const input = typeof data === 'string' ? data : JSON.stringify({ ...base, ...data });
+  const result = run(input, '--json');
+  assert.equal(result.status, rules.length ? 1 : 0, result.stderr || result.stdout);
+  const issues = JSON.parse(result.stdout);
+  for (const id of rules)
+    assert.ok(issues.some(d => d.ruleId === id && d.severity === 'ERROR'), id);
+  return issues;
+}
+
+for (const [name, value, rules] of [
+  ['zero width', 'a\u200bb', ['CL-01']],
+  ['tab', 'a\tb', ['CL-01', 'CL-02']],
+]) {
+  for (const [shape, listing_bullet] of [['scalar', value], ['array', ['ok', value]]])
+    test('Decoded ' + name + ' in ' + shape, () => {
+      expectCli(JSON.stringify({ ...base, listing_bullet }).replace('\u200b', '\\u200b'), ...rules);
+    });
+}
+
+test('CL-02 counts leading blank lines', () => {
+  expectCli({ detail_body: '\na' });
+  expectCli({ detail_body: '\n\na' }, 'CL-02');
+});
+
+for (const pro of [false, true]) {
+  const data = pack(pro);
+  test(data.mode + ' requires a complete style lock', () => {
+    expectCli(data);
+    expectCli({ ...data, style_lock: { style_lock_id: 'L' } }, 'CL-08');
+  });
+}
+
+function pairs() {
+  const data = pack(true);
+  for (const slots of [data.storyboard_slots, data.execution_cards]) {
+    const b = structuredClone(slots[0]);
+    Object.assign(b, { slot_id: 'B', slot_concern_id: 'BC-02', primary_claim_id: 'C2',
+      primary_selling_point: 'Durable steel' });
+    b.typography.main_headline = 'Steel';
+    slots.push(b);
+  }
+  data.execution_cards.reverse();
+  return data;
+}
+
+test('Professional pairs match by ID across reversed order without self-comparison', () => {
+  expectCli(pairs());
+});
+
+test('Professional storyboard lock must match', () => {
+  const data = pack(true);
+  data.storyboard_slots[0].style_lock_id = 'wrong';
+  expectCli(data, 'CL-08');
+});
+
+test('Professional storyboard B cannot match card A', () => {
+  const data = pack(true);
+  data.storyboard_slots[0].slot_id = 'B';
+  expectCli(data, 'QA-04');
+});
+
+for (const group of ['storyboard_slots', 'execution_cards']) {
+  test(group + ' requires unique IDs', () => {
+    const data = pairs();
+    data[group][1].slot_id = data[group][0].slot_id;
+    expectCli(data, 'QA-04');
+  });
+  test(group + ' checks duplicate headlines independently', () => {
+    const data = pairs();
+    const [a, b] = data[group];
+    b.typography.main_headline = a.typography.main_headline;
+    expectCli(data, 'CL-07');
+  });
+}
+
+test('Professional storyboard requires its own target spec even with a valid card', () => {
+  const data = pack(true);
+  const [slot] = data.storyboard_slots;
+  slot.image_spec = data.execution_cards[0].image_spec;
+  delete slot.platform_target_spec;
+  expectCli(data, 'QA-04');
+});
+
+test('Round one PASS requires remediation_notes', () => {
+  const data = pack();
+  data.self_review.round = 1;
+  delete data.self_review.remediation_notes;
+  expectCli(data, 'CL-08');
+});
+
+for (const notes of [[], ['Adjusted heading']])
+  test('Round one PASS accepts ' + notes.length + ' notes', () => {
+    const data = pack();
+    Object.assign(data.self_review, { round: 1, remediation_notes: notes });
+    expectCli(data);
+  });
+
+for (const platform of ['jd', 'jd\n', ' jd', 'jd '])
+  test('Platform ID ' + JSON.stringify(platform) + ' with 46 characters', () => {
+    expectCli({ platform, listing_title: 'a'.repeat(46) }, platform === 'jd' ? 'CL-05' : 'CL-08');
+  });
+
+test('Parseable CRLF JSON triggers CL-01', () => {
+  expectCli('{\r\n' + JSON.stringify(base).slice(1), 'CL-01');
+});
+
+test('Unparseable CRLF JSON retains exit 2', () => {
+  assert.equal(run('{\r\n', '--json').status, 2);
+});
+
+for (const markdown of [false, true])
+  test('CL-03 points to the array value in ' + (markdown ? 'Markdown' : 'JSON'), () => {
+    const json = JSON.stringify({ ...base, listing_bullet: ['a', 'TODO'] }, null, 2);
+    const fence = '\x60'.repeat(3);
+    const input = markdown ? fence + 'json\n' + json + '\n' + fence : json;
+    const issue = expectCli(input, 'CL-03').find(d => d.ruleId === 'CL-03');
+    const line = markdown ? 9 : 8;
+    assert.deepEqual([issue.line, issue.location], [line, '-:' + line]);
+  });
+
+test('CL-01 checks nested metadata arrays independently of copy rules', () => {
+  has({ metadata: [['a\u200b']] }, 'CL-01');
+});
+
+test('CL-08 rejects incomplete nested lock fields and invalid safe areas', () => {
+  const data = pack();
+  for (const [key, block] of Object.entries(data.style_lock)) {
+    if (typeof block !== 'object') continue;
+    for (const field of Object.keys(block)) {
+      const incomplete = structuredClone(data);
+      delete incomplete.style_lock[key][field];
+      has(incomplete, 'CL-08');
+    }
+  }
+  for (const safe_area_pct of [-1, 50, '10'])
+    has({ ...data, style_lock: { ...data.style_lock, safe_area_pct } }, 'CL-08');
+});
+
+test('Professional requires both representations', () => {
+  for (const key of ['storyboard_slots', 'execution_cards']) {
+    const data = pack(true);
+    delete data[key];
+    has(data, 'QA-04');
+  }
+});
+
+test('Array locations survive escaped delimiters, nested objects and numeric keys', () => {
+  const data = { ...base, metadata: ['":[]{},', { flag: false }, null, -1.2e-8],
+    listing_bullet: ['ok', 'TODO'] };
+  const input = JSON.stringify(data, null, 2).replace('{', '{"42": {},');
+  const issue = lint(input).find(d => d.ruleId === 'CL-03');
+  assert.equal(issue.line, input.split('\n').findIndex(s => s.includes('TODO')) + 1);
+});
+
+test('Ambiguous duplicate JSON keys cannot misattribute diagnostics', () => {
+  assert.throws(() => lint('{"note":1,"note":{}}'), SyntaxError);
 });

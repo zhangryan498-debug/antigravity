@@ -10,6 +10,8 @@ const ceilings = new Map(Object.entries({
   detail_section_heading: [16,48,64,2], detail_body: [80,240,300,4],
   listing_bullet: [60,200,250,2], cta_label: [8,24,32,1], cover_overlay: [12,30,48,2],
 }));
+const copyFields = new Set([...ceilings.keys(), 'listing_title', 'note_title', 'seo_title',
+  'meta_description', 'primary_selling_point']);
 const titles = new Map(Object.entries({ jd: 45, amazon: 200, tiktok_shop: 255, temu: 120, shopee_lazada: 120 }));
 const weightedTitles = ['taobao_tmall','pdd','douyin_shop','wechat_shop'];
 const overlays = ['main_headline','main_subheadline','badge_tag','cta_label'];
@@ -82,20 +84,19 @@ function compareSlots(slots, report) {
   }
 }
 
-function checkCopy(key, value, header, emit) {
+function checkCopy(key, value, language, p, emit) {
   if (typeof value !== 'string') return emit('CL-08', 'Copy type', typeof value, 'string');
-  if (/^ | $|\t|\n\n\n/m.test(value) || (!value.includes('\n') && value.includes('  ')))
+  if (/^ | $|\t|^\n\n/m.test(value) || (!value.includes('\n') && value.includes('  ')))
     emit('CL-02', 'Whitespace violation', 'present', 'none');
   if (marker.test(value)) emit('CL-03', 'Template marker', 'present', 'none');
   if (sensitive.test(value)) emit('CL-09', 'Credential or local path', 'present', 'none');
   const count = [...value].length;
   const bytes = Buffer.byteLength(value);
-  const p = header.platform;
   const amazonBullet = p === 'amazon' && key === 'listing_bullet';
   if (ceilings.has(key) && !amazonBullet) {
     const [zh,en,maxBytes,maxLines] = ceilings.get(key);
     for (const [unit, actual, limit] of [
-      ['characters',count,header.language === 'zh-CN' ? zh : en],
+      ['characters',count,language === 'zh-CN' ? zh : en],
       ['UTF-8 bytes',bytes,maxBytes], ['lines',lines(value),maxLines],
     ]) if (actual > limit) emit('CL-04', key + ' ' + unit, actual, limit);
   }
@@ -115,6 +116,22 @@ function checkCopy(key, value, header, emit) {
   else if (p === 'shopify_dtc' && key === 'meta_description') hard = 160;
   if (size > hard) emit('CL-05', key + ' platform cap', size, hard);
   else if (count > soft) emit('CL-05', key + ' soft target', count, soft, 'WARN');
+}
+
+function validLock(lock, id) {
+  const hasText = (block, ...keys) => object(block) && keys.every(key => filled(block[key]));
+  const palette = lock?.color_palette;
+  return filled(id) && lock?.style_lock_id === id && lock.first_route_image_engine === 'gflow' &&
+    hasText(palette, 'background_rule') &&
+    ['primary_hex','secondary_hex','accent_hex'].every(key => filled(palette[key]) && /^#[0-9a-f]{6}$/i.test(palette[key])) &&
+    hasText(lock.lighting_profile, 'direction', 'color_temp_k', 'shadow_style') &&
+    hasText(lock.camera_profile, 'focal_length_mm', 'angle_rule', 'depth_of_field') &&
+    ['approved_surfaces','forbidden_elements'].every(key => {
+      const items = lock.surface_and_props?.[key];
+      return Array.isArray(items) && items.length > 0 && items.every(filled);
+    }) &&
+    hasText(lock.typography_system, 'primary_font', 'hierarchy_ratio', 'min_contrast_ratio') &&
+    Number.isFinite(lock.safe_area_pct) && lock.safe_area_pct >= 0 && lock.safe_area_pct < 50;
 }
 
 function checkSlot(slot, pro, lock, report) {
@@ -156,8 +173,9 @@ function review(record, issues, report) {
   if (!Number.isFinite(r.min_dimension_score) || !scores.every(Number.isFinite) || r.min_dimension_score !== Math.min(...scores))
     invalid('min_dimension_score', 'minimum score');
   if ((r.round > 0 || r.verdict !== 'PASS') &&
-      (!Array.isArray(r.remediation_notes) || !r.remediation_notes.length || !r.remediation_notes.every(filled)))
-    invalid('remediation_notes', 'nonempty notes');
+      (!Array.isArray(r.remediation_notes) || !r.remediation_notes.every(filled) ||
+       (r.verdict !== 'PASS' && !r.remediation_notes.length)))
+    invalid('remediation_notes', 'notes array, nonempty for failed reviews');
   const errors = issues.filter(d => d.ruleId.startsWith('CL-') && d.severity === 'ERROR').length;
   if (r.copy_lint_errors !== errors) invalid('copy_lint_errors', errors);
   if (r.copy_lint_status !== (errors ? 'FAIL' : 'PASS')) invalid('copy_lint_status', errors ? 'FAIL' : 'PASS');
@@ -184,50 +202,50 @@ export function lint(input, file = '-') {
   const blocks = [...text.matchAll(/^\x60{3}json[ \t]*\r?\n([\s\S]*?)^\x60{3}[ \t]*\r?$/gim)];
   if (blocks.length > 1) throw new SyntaxError('Expected one JSON block');
   const source = blocks[0]?.[1] ?? text.replace(/^\ufeff/, '');
-  let data;
-  try {
-    data = JSON.parse(source);
-  } catch (error) {
-    if (issues.length) return issues;
-    throw error;
-  }
+  const data = JSON.parse(source);
   if (!object(data)) throw new SyntaxError('Expected a deliverable object');
   const h = data.header ?? data;
   if (!object(h)) throw new SyntaxError('Invalid header');
+  const platform = filled(h.platform) && h.platform === h.platform.trim() &&
+    !/[\r\n\u2028\u2029]/.test(h.platform) ? h.platform : undefined;
   const pro = h.mode === 'professional';
   const visual = pro || h.mode === 'standard';
-  const group = pro ? 'execution_card' : 'storyboard_slot';
-  const items = list(data[group + 's'] ?? data[group] ?? data.slots ?? []);
-  const slots = items.filter(object);
   const lock = data.style_lock ?? h.style_lock;
   const record = data.self_review ?? h.self_review;
 
-  // Track JSON keys in document order so repeated fields point at the right slot.
+  // Consume keys and values in source order, including individual array elements.
   let cursor = 0;
   let line = blocks.length ? lines(text.slice(0, blocks[0].index)) + 1 : 1;
-  const keyPattern = /"(?:[^"\\]|\\.)*"\s*:/g;
-  function visit(node, slotId = '-') {
-    if (Array.isArray(node)) {
-      for (const item of node) visit(item, slotId);
-      return;
-    }
-    if (!object(node)) return;
+  const tokenPattern = /"(?:[^"\\]|\\.)*"|[{}[\]]|[-+.\w]+/g;
+  function nextToken() {
+    const match = tokenPattern.exec(source);
+    line += lines(source.slice(cursor, match.index)) - 1;
+    cursor = tokenPattern.lastIndex;
+    return match[0];
+  }
+  function visit(node, slotId = '-', copyKey) {
+    const array = Array.isArray(node);
     const loc = { keys: new Map(), line, slotId: filled(node.slot_id) ? node.slot_id : slotId };
     locations.set(node, loc);
-    for (const [key, value] of Object.entries(node)) {
-      const match = keyPattern.exec(source);
-      if (match) {
-        line += lines(source.slice(cursor, match.index)) - 1;
-        cursor = match.index;
+    let index = 0;
+    for (let token = nextToken(); token !== '}' && token !== ']'; token = nextToken()) {
+      const key = array ? index++ : JSON.parse(token);
+      if (!array) {
+        if (loc.keys.has(key)) throw new SyntaxError('Duplicate JSON key');
+        const start = nextToken();
+        // JSON.parse keeps the last duplicate, which can change the container type.
+        if ((start === '{') !== object(node[key]) || (start === '[') !== Array.isArray(node[key]))
+          throw new SyntaxError('Ambiguous JSON value');
       }
       loc.keys.set(key, line);
+      const value = node[key];
       const emit = (id, ...args) => report(id, node, key, ...args);
       if (forbidden.test(key) || (typeof value === 'string' && forbidden.test(value)))
         emit('CL-01', 'Decoded control or invisible character', 'present', 'none');
-      if (ceilings.has(key) || ['listing_title','note_title','seo_title','meta_description','primary_selling_point'].includes(key)) {
-        for (const item of list(value)) checkCopy(key, item, h, emit);
-      }
-      visit(value, loc.slotId);
+      const field = array ? copyKey : key;
+      if (copyFields.has(field) && (array || !Array.isArray(value)))
+        checkCopy(field, value, h.language, platform, emit);
+      if (object(value) || Array.isArray(value)) visit(value, loc.slotId, field);
     }
     if (node.render_mode === 'model-rendered') {
       const explicit = Object.hasOwn(node, 'in_image_text_explicit') ? node.in_image_text_explicit : h.in_image_text_explicit;
@@ -239,21 +257,37 @@ export function lint(input, file = '-') {
           { explicit: true, size: 24, height: 2 });
     }
   }
+  nextToken();
   visit(data);
   if (!visual && h.mode !== 'concise') report('CL-08', h, 'mode', 'Invalid mode', 'invalid', 'concise/standard/professional');
   for (const key of ['platform','language','schema_version'])
     if (!filled(h[key])) report('CL-08', h, key, key, 'missing', 'nonempty string');
+  if (filled(h.platform) && !platform)
+    report('CL-08', h, 'platform', 'Invalid platform ID', 'invalid', 'single line without outer whitespace');
   if ('in_image_text_explicit' in h && typeof h.in_image_text_explicit !== 'boolean')
     report('CL-08', h, 'in_image_text_explicit', 'Invalid opt-in', 'invalid', 'boolean');
-  if (visual) {
-    if (!slots.length || items.length !== slots.length || new Set(slots.map(s => s.slot_id)).size !== slots.length ||
-        (h.slot_count !== undefined && h.slot_count !== slots.length))
-      report('QA-04', data, group, 'Expected unique slots', slots.length, 'declared count >= 1');
-    if (!filled(h.style_lock_id) || lock?.style_lock_id !== h.style_lock_id)
-      report('CL-08', h, 'style_lock_id', 'Style lock', 'invalid', 'matching block');
-    for (const slot of slots) checkSlot(slot, pro, h.style_lock_id, report);
+  function checkGroup(group, card, fallback) {
+    const key = group + 's';
+    const items = list(data[key] ?? data[group] ?? fallback ?? []);
+    const slots = items.filter(object);
+    const ids = new Set(slots.map(s => s.slot_id));
+    if (visual) {
+      if (!slots.length || items.length !== slots.length || ids.size !== slots.length ||
+          (h.slot_count !== undefined && h.slot_count !== slots.length))
+        report('QA-04', data, key, 'Expected unique slots', slots.length, 'declared count >= 1');
+      for (const slot of slots) checkSlot(slot, card, h.style_lock_id, report);
+    }
+    compareSlots(slots, report);
+    return ids;
   }
-  compareSlots(slots, report);
+  if (visual && !validLock(lock, h.style_lock_id))
+    report('CL-08', h, 'style_lock_id', 'Style lock', 'invalid', 'complete matching block');
+  const storyboard = checkGroup('storyboard_slot', false, data.slots);
+  if (pro) {
+    const cards = checkGroup('execution_card', true);
+    if (cards.size !== storyboard.size || [...cards].some(id => !storyboard.has(id)))
+      report('QA-04', data, 'execution_cards', 'Card and storyboard IDs', 'mismatch', 'one card per slot');
+  }
   if (visual || record !== undefined) review(record, issues, report);
   return issues;
 }

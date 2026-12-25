@@ -165,6 +165,10 @@ export const unpublishSchema = z.strictObject({
   expectedGeneration: generation, expectedPreviousReleaseId: id, reason,
 });
 
+export const unpublishResponseSchema = z.strictObject({
+  environment: hostingEnvironmentSchema, generation, status: z.literal("unpublished"), releaseId: id,
+});
+
 export const jobAcceptedSchema = z.strictObject({ jobId: id, targetId: id, statusPath: id });
 export const rollbackAcceptedSchema = z.strictObject({
   releaseId: id, releaseNumber: positive, version: z.literal(1), jobId: id, statusPath: id,

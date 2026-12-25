@@ -57,6 +57,7 @@ const root = join(drive, 'synthetic-v1-repo');
 const runner = pathToFileURL(join(root, 'server', 'test', 'v1-run-offline.mjs')).href;
 const guard = fileURLToPath(new URL('./v1-egress.cjs', runner)).replaceAll('\\', '/');
 const expectedV1 = '--require "' + guard + '"';
+const serial = ['--maxWorkers=1', '--no-file-parallelism'];
 const focus = ['test/v1-adapter-contract.test.ts', '--reporter=verbose'];
 const env = Object.freeze(testEnvironment({}, 'fixture-home'));
 const v1 = Object.freeze({ ...env, NODE_OPTIONS: expectedV1 });
@@ -131,7 +132,7 @@ function verifyPlan(f, prepared, tail = []) {
     process.execPath, argv, { cwd: f.server, env: childEnv, stdio: 'inherit', windowsHide: true },
   ];
   const vitest = [join(f.server, 'node_modules/vitest/vitest.mjs'), 'run', '--config', 'vitest.config.ts', ...tail];
-  const legacy = prepared.NODE_OPTIONS === expectedV1;
+  const legacy = Object.hasOwn(prepared, 'NODE_OPTIONS');
   assert.deepEqual(f.calls, [
     command([join(f.server, 'node_modules/typescript/bin/tsc'), '-p', 'tsconfig.json'], prepared),
     legacy ? command(vitest, prepared)
@@ -223,8 +224,54 @@ test('F-08 private formatter matches V1 runner and both native tails', async () 
   for (const tail of [[], focus]) {
     const f = fixture();
     assert.equal(runTests('server', tail, v1, f.spy, f.ops), 0);
-    verifyPlan(f, v1, tail);
+    verifyPlan(f, v1, tail.length ? tail : serial);
     assert.deepEqual(f.events, ['check', 'T', 'recheck', 'V']);
+  }
+});
+
+function recordV1(tail, extra) {
+  const url = new URL('../server/test/v1-run-offline.mjs', import.meta.url);
+  const body = readFileSync(url, 'utf8').replace(/^import .*;$/gm, '').replaceAll('import.meta.url', JSON.stringify(url.href));
+  const invoke = vm.compileFunction(body, ['process', 'fileURLToPath', 'join', 'mkdtempSync', 'tmpdir',
+    'rmSync', 'testEnvironment', 'runTests', 'spawnSync', 'console']);
+  const f = fixture(fileURLToPath(new URL('../', import.meta.url)));
+  const cli = { argv: ['node', 'runner', 'server', ...tail], env: extra };
+  invoke(cli, fileURLToPath, join, f.fs.mkdtempSync, () => drive, f.fs.rmSync, testEnvironment,
+    (kind, args, prepared) => runTests(kind, args, prepared, f.spy), f.spy, { error: line => f.errors.push(line) });
+  assert.deepEqual(f.removals, [[home, cleanup]]);
+  return { status: cli.exitCode, f };
+}
+
+test('full server plans use the checkout guards and exactly one worker', () => {
+  const { status, f } = recordV1([], {});
+  assert.equal(status, 0);
+  const preload = '--require "' + f.legacy.replaceAll('\\', '/') + '"';
+  verifyPlan(f, { ...testEnvironment({}, home), NODE_OPTIONS: preload }, serial);
+
+  const v2 = fixture(fileURLToPath(new URL('../', import.meta.url)));
+  assert.equal(runIsolatedCli('server', serial, {}, v2.spy, { fs: {
+    mkdtempSync: v2.fs.mkdtempSync, rmSync: v2.fs.rmSync,
+  } }), 0);
+  verifyPlan(v2, testEnvironment({}, home), serial);
+});
+
+test('V1 refuses external worker flags and tampered plans before launch', () => {
+  refused(fixture(), { ...v1, VITEST_MAX_WORKERS: '2' });
+  refused(fixture(), { ...env, VITEST_MAX_WORKERS: '2' }, serial);
+  for (const tail of [serial, ...serial.map(flag => [flag]), ['--maxWorkers=2'], [...focus, ...serial]]) {
+    refused(fixture(), v1, tail);
+  }
+  const changed = fixture();
+  changed.ops.transformPlan = plan => { plan[1].argv.pop(); return plan; };
+  refused(changed, v1);
+});
+
+test('V1 wrapper rejects extra arguments and worker overrides before launch', () => {
+  for (const [tail, extra] of [[serial, {}], [['test/foo.test.ts'], {}], [['--'], {}],
+    [[], { VITEST_MAX_WORKERS: '2' }], [[], { node_options: '--trace-warnings' }], [[], { V2_OFFLINE_GUARD: '1' }]]) {
+    const { status, f } = recordV1(tail, extra);
+    assert.equal(status, 1);
+    assert.deepEqual(f.calls, []);
   }
 });
 

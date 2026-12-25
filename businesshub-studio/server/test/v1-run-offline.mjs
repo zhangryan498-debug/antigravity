@@ -11,7 +11,12 @@ const home = mkdtempSync(join(tmpdir(), 'businesshub-v1-'));
 const env = { ...testEnvironment(process.env, home), NODE_OPTIONS: `--require "${guard}"` };
 try {
   const mode = process.argv[2];
-  if (mode === 'focus' || mode === 'server') {
+  const testing = mode === 'focus' || mode === 'server';
+  if (process.argv.length !== 3 || (testing && Object.keys(process.env).some(key =>
+    /^(?:VITEST_|NODE_OPTIONS$|V2_OFFLINE_GUARD$)/i.test(key)))) {
+    console.error('Invalid offline verification arguments or environment');
+    process.exitCode = 1;
+  } else if (testing) {
     process.exitCode = runTests('server', mode === 'focus' ? ['test/v1-adapter-contract.test.ts', '--reporter=verbose'] : [], env);
   } else {
     const steps = mode === 'lint' ? [['app/node_modules/eslint/bin/eslint.js', '--config', 'app/eslint.config.mjs', 'app/src', 'app/e2e', 'app/*.ts', 'app/eslint.config.mjs', 'server/src', 'server/test', 'scripts', '--max-warnings', '0']]

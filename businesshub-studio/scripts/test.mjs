@@ -190,16 +190,18 @@ function runServer(args, input, run, ops) {
     );
     const guard = check();
     const { cwd, legacy, url } = guard;
+    // Only inject controls after the external V1 tail has passed the guard.
+    const testArgs = legacy && !tail.length ? ['--maxWorkers=1', '--no-file-parallelism'] : tail;
     const step = (argv, childEnv) => ({
       cmd: process.execPath, argv, options: { cwd, env: childEnv, stdio: 'inherit', windowsHide: true },
     });
     let plan = [
       step([join(cwd, 'node_modules/typescript/bin/tsc'), '-p', 'tsconfig.json'], { ...env }),
       step([...(legacy ? [] : ['--import', url]), join(cwd, 'node_modules/vitest/vitest.mjs'),
-        'run', '--config', 'vitest.config.ts', ...tail], legacy ? { ...env } : { ...env, V2_OFFLINE_GUARD: '1' }),
+        'run', '--config', 'vitest.config.ts', ...testArgs], legacy ? { ...env } : { ...env, V2_OFFLINE_GUARD: '1' }),
     ];
     if (ops?.transformPlan) plan = structuredClone(ops.transformPlan(plan));
-    validateServerPlan(plan, guard, env, tail);
+    validateServerPlan(plan, guard, env, testArgs);
     for (const [index, { cmd, argv, options }] of plan.entries()) {
       if (index === 1) requireValid(isDeepStrictEqual(check(), guard));
       const status = launch(run, cmd, argv, options, ops, 'Server test launch failed');

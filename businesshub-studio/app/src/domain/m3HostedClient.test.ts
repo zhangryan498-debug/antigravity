@@ -124,6 +124,8 @@ const failureTask = {
   safeErrorCode: "RELEASE_CHECK_FAILED", createdAt: "2026-12-16T00:00:00Z",
 };
 
+const unpublished = { environment: "production", generation: 2, status: "unpublished", releaseId: "r" };
+
 const valid = {
   hostedFailureTaskSchema: failureTask,
   failureTasksSchema: { tasks: [failureTask] },
@@ -168,6 +170,7 @@ const valid = {
   publishSchema: { ...production, expectedReleaseVersion: 2, reason, approvalDigest: sha },
   rollbackSchema: rollback,
   unpublishSchema: { expectedGeneration: 1, expectedPreviousReleaseId: "r", reason },
+  unpublishResponseSchema: unpublished,
   jobAcceptedSchema: accepted,
   rollbackAcceptedSchema: { releaseId: "r", releaseNumber: 2, version: 1, jobId: "j", statusPath: "/jobs/j" },
   captureFieldsSchema: capture,
@@ -433,9 +436,31 @@ it("validates release transitions and sends exact preconditions", async () => {
   const back = stub(valid.rollbackAcceptedSchema, 202);
   expect(await back.site.rollback("t", key, rollback)).toEqual(valid.rollbackAcceptedSchema);
   back.check(path + "rollback", rollback);
-  const u = stub(env);
-  await u.site.unpublish("production", key, valid.unpublishSchema);
-  u.check(root + "/environments/production/unpublish", valid.unpublishSchema);
+});
+
+it.each(["production", "preview"] as const)("returns the %s unpublish receipt", async environment => {
+  const receipt = { ...unpublished, environment };
+  expect(h.unpublishResponseSchema.parse(receipt)).toStrictEqual(receipt);
+  const u = stub(receipt);
+  expect(await u.site.unpublish(environment, key, valid.unpublishSchema)).toStrictEqual(receipt);
+  u.check(root + "/environments/" + environment + "/unpublish", valid.unpublishSchema);
+});
+
+it.each([
+  ["extra field", { ...unpublished, extra: true }],
+  ["full environment", env],
+  ...Object.keys(unpublished).map(field => [
+    "missing " + field, Object.fromEntries(Object.entries(unpublished).filter(([name]) => name !== field)),
+  ] as const),
+  ...["live", "empty", "degraded"].map(status => ["status " + status, { ...unpublished, status }] as const),
+  ["invalid environment", { ...unpublished, environment: "staging" }],
+  ["negative generation", { ...unpublished, generation: -1 }],
+  ["fractional generation", { ...unpublished, generation: 1.5 }],
+  ["empty releaseId", { ...unpublished, releaseId: "" }],
+  ["null releaseId", { ...unpublished, releaseId: null }],
+] as const)("rejects unpublish response with %s", async (_, response) => {
+  expect(h.unpublishResponseSchema.safeParse(response).success).toBe(false);
+  await expect(stub(response).site.unpublish("production", key, valid.unpublishSchema)).rejects.toThrow();
 });
 
 it("prospective /reject parses draft transition per section 5.2 pending M3-06b Slice 2", async () => {

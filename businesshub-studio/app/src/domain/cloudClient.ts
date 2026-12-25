@@ -2045,7 +2045,7 @@ export function hostedSite(session: CloudSession, siteId: string, options: Hoste
     },
     async unpublish(environment: "preview" | "production", key: string, input: z.input<typeof hosted.unpublishSchema>) {
       const name = hosted.hostedEnvironmentSchema.shape.environment.parse(environment);
-      return send(root + "/environments/" + name + "/unpublish", hosted.hostedEnvironmentSchema,
+      return send(root + "/environments/" + name + "/unpublish", hosted.unpublishResponseSchema,
         { key, body: hosted.unpublishSchema.parse(input) });
     },
   };
